@@ -347,6 +347,6 @@ Not measured with this build. In an earlier one, with nothing in the page cache,
 ```sh
 test/climb/opponents.sh && test/climb/shapes.sh jq vite t3code split linux   # rivals and repositories, in ~/climb
 test/climb/climb.py dist/git                                                 # reading
-test/numbers.py 11 --rival git-2.98=/opt/git-2.98.0/bin/git                  # everyday commands
+test/everyday.py 11 --rival git-2.98=/opt/git-2.98.0/bin/git                  # everyday commands
 test/gc/mkcase.py; test/gc/mkpartial.py                                      # the clones for gc, in ~/bit-case
 ```

@@ -27,7 +27,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `gc/writers.py` SECONDS | `gc` again and again beside eight gits that commit |
 | `gc/kill.py`, `gc/failures.sh`, `gc/background.sh` | a `gc` killed at random, on a full disk, and in the background; they need `gc/mkcase.py` |
 | `gc/mkcase.py`, `gc/mkpartial.py` | the clones for the timings: 7,400 packs, 143,000 loose objects, 216 worktrees |
-| `numbers.py`, `climb.py`, `speed.sh`, `speed.py`, `ab.py`, `cost.py` | times and memory |
+| `everyday.py`, `climb.py`, `speed.sh`, `speed.py`, `ab.py`, `cost.py` | times and memory |
 | `why.py OUT` | builds a bit that says where it hands a call over |
 
 A test proves nothing about a call that was handed over. Most print how many were.
