@@ -9,22 +9,22 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="status in 41,216 files: bit 28 ms, git 2.47.3 62, git 2.98.0 65. log --oneline -20: 1.0, 2.0, 2.3. grep -n in 41,216 files: 93, 344, 315. add -A with 20,000 new files: 166, 789, 867. gc with 7,400 packs: 15 s, 306, 225. log -3 --stat: 6.7 ms, 6.4, 5.7." width="760">
+  <img src="docs/numbers-light.svg" alt="status, 41,216 files: bit 30 ms, git 2.47.3 66 ms, git 2.98.0 78 ms. log --oneline -20: 1.3 ms, 2.1 ms, 1.8 ms. grep -n, 41,216 files: 73 ms, 339 ms, 316 ms. add -A, 20,000 new files: 166 ms, 789 ms, 867 ms. gc, 7,400 packs: 15 s, 306 s, 225 s. log -3 --stat: 8.4 ms, 6.9 ms, 6.3 ms." width="760">
 </picture>
 
 <!-- numbers -->
-Fastest of all in 70 of 150 rows, level in 53, behind in 27. Those are 15 reading commands in five repositories, each as cloned and once with all of git's own caches on, against git 2.47.3, git 2.98.0, gitoxide and libgit2. In 75 of these rows bit doesn't know the case yet and the original git answers after a short detour. jj, Sapling and Game of Trees follow.
+Fastest of all in 66 of 160 rows, level in 58, behind in 36. Those are 16 reading commands in five repositories, each as cloned and once with all of git's own caches on, against git 2.47.3, git 2.98.0, gitoxide and libgit2. In 81 of these rows bit doesn't know the case yet and the original git answers after a short detour. jj, Sapling and Game of Trees follow.
 
 | Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` | **28.0 ms** | 61.9 ms | 65.0 ms | 71.2 ms | 212 ms | – | 2.2x faster |
-| `diff` | **9.4 ms** | 11.7 ms | 11.6 ms | – | 160 ms | – | 1.2x faster |
-| `log --oneline -20` | **1.0 ms** | 2.0 ms | 2.3 ms | – | 233 ms | – | 2.1x faster |
-| `show HEAD` | **2.9 ms** | 4.3 ms | 3.7 ms | – | – | – | 1.2x faster |
-| `show HEAD:FILE` | **0.8 ms** | 1.9 ms | 1.2 ms | 3.5 ms | – | – | 1.7x faster |
-| `grep -n WORD` | **92.7 ms** | 344 ms | 315 ms | – | – | – | 3.4x faster |
-| `log -3 --stat` ¹ | 6.7 ms | 6.4 ms | **5.7 ms** | – | – | – | 1.2x slower, git 2.98.0 |
-| `blame FILE` ¹ | 320 ms | **321 ms** | 325 ms | 459 ms | 8.00 s | – | level |
+| `status --short` | **30.0 ms** | 65.9 ms | 77.5 ms | 78.7 ms | 209 ms | 18 MB, 19 MB | 2.2x faster |
+| `diff` | **11.7 ms** | 14.4 ms | 15.2 ms | – | 169 ms | 20 MB, 19 MB | 1.2x faster |
+| `log --oneline -20` | **1.3 ms** | 2.1 ms | 1.8 ms | – | 260 ms | 6 MB, 8 MB | 1.5x faster |
+| `show HEAD` | **3.0 ms** | 4.3 ms | 3.3 ms | – | – | 9 MB, 10 MB | 1.1x faster |
+| `show HEAD:FILE` | **0.7 ms** | 1.1 ms | 1.1 ms | 3.0 ms | – | 4 MB, 7 MB | 1.6x faster |
+| `grep -n WORD` | **73.5 ms** | 339 ms | 316 ms | – | – | 84 MB, 80 MB | 4.3x faster |
+| `log -3 --stat` ¹ | 8.4 ms | 6.9 ms | **6.3 ms** | – | – | 12 MB, 13 MB | 1.3x slower, git 2.98.0 |
+| `blame FILE` ¹ | 350 ms | 365 ms | **360 ms** | 477 ms | 8.50 s | 217 MB, 218 MB | level |
 | `add -A`, 20,000 new files | **166 ms** | 789 ms | 867 ms | – | – | 17 MB, 10 MB | 4.8x faster |
 | `commit -am`, one file | **9.5 ms** | 11.8 ms | 11.4 ms | – | – | 9 MB, 10 MB | 1.2x faster |
 | `switch`, 4,000 files differ | **38.3 ms** | 118 ms | 126 ms | – | – | 25 MB, 28 MB | 3.1x faster |
