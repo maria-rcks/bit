@@ -12,7 +12,7 @@
   <img src="docs/numbers-light.svg" alt="git status, 41,216 files: bit 32 ms, jj 50 ms, git 2.47 70 ms, git 2.98 71 ms, gitoxide 79 ms, libgit2 215 ms. git show HEAD:FILE: bit 0.8 ms, git 2.98 1.4 ms, git 2.47 1.7 ms, gitoxide 3.7 ms, jj 13 ms, Game of Trees 23 ms. git grep, 41,216 files: bit 91 ms, git 2.98 313 ms, git 2.47 316 ms. git add, 20,000 new files: bit 166 ms, git 2.47 789 ms, git 2.98 867 ms. git gc, 7,400 packs: bit 15 s, git 2.98 225 s, git 2.47 306 s. git log -3 --stat: git 2.98 6.9 ms, git 2.47 7.4 ms, bit 7.9 ms." width="760">
 </picture>
 
-Fastest in 73 of 160 tests, tied in 58, behind in 29. Behind is mostly where git still does the work, as in `log --stat`.
+Fastest in 73 of 160 tests, tied in 58, behind in 29. Behind is mostly where git still does the work, as in `log --stat`. Measured at commit 5ab98c4, `add` and `gc` on earlier builds of the same day.
 
 [All tests](docs/numbers.md)
 

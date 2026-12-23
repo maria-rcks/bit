@@ -7,7 +7,7 @@ Everything the [README](../README.md) quotes, and all the rest. `test/page.py` w
 - **What the others do:** gitoxide, libgit2, jj, Sapling and Game of Trees print in their own form, so they are compared by task, not by bytes. jj works on its own copy with its own index, and but for `status` and `diff` it is told not to look at the files first, its fastest way. Sapling runs in a plain git repository, which it supports but isn't made for: expect it to be much faster in a clone of its own kind.
 - **How:** all programs in turn on the same files, with a warm page cache. Times are medians of up to 11 runs. bit's output had to be the same as git 2.47.3's, byte for byte, and was in every row.
 - **Noise:** two passes of one build differ by 9 to 12% in the middle row and by up to 53% in the worst. A row counts as ahead or behind only when the difference is larger than 10% and than half the spread of its own runs.
-- **bit's build:** the reading commands were measured with the normal build of this repository at 5ab98c4; how they read hasn't changed since. The everyday commands and `gc` come from builds of the same day, before it.
+- **bit's build:** the reading commands were measured with the normal build of this repository at 5ab98c4. Later fixes to how refs (bde3053) and shallow clones (1e47c94) are read aren't in these times. The everyday commands and `gc` were measured earlier the same day, before this repository's first commit (0cc5e10); which builds those were wasn't recorded.
 - **Memory:** the most that the largest process of a call held, by GNU time.
 - ¹ bit hands the call to git 2.47.3, so the time is git's plus the detour, about half a millisecond.
 

@@ -45,7 +45,8 @@ shown = [*(reading['main', 't3code', n] for n in ('status', 'show file', 'grep')
 tests = [(title(r), 'ms', {SHORT[k]: v for k, v in r.ms.items() if k != 'sl'}) for r in shown]
 sys.path.insert(0, 'test'); from races import races, words
 for mode, svg in races('bit', tests).items(): open(f'docs/numbers-{mode}.svg', 'w').write(svg)
-top = f"""Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}. Behind is mostly where git still does the work, as in `log --stat`."""
+made = {json.loads(l)['commit'] for l in open('docs/results/reading.jsonl')}; assert len(made) == 1, made; made = made.pop()
+top = f"""Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}. Behind is mostly where git still does the work, as in `log --stat`. Measured at commit {made}, `add` and `gc` on earlier builds of the same day."""
 s = re.sub(r'(numbers-light\.svg" alt=")[^"]*', lambda m: m.group(1) + words(tests), open('README.md').read())
 s, n = re.subn(r'Fastest in \d+ of \d+ tests.*', lambda m: top, s); assert n == 1; open('README.md', 'w').write(s)
 lost = [r for r in main if r.state == 'behind']; own_lost = [r for r in lost if not r.handed]; assert len(own_lost) * 5 < len(lost), 'the sentence about lost tests is wrong now'
@@ -58,7 +59,7 @@ Everything the [README](../README.md) quotes, and all the rest. `test/page.py` w
 - **What the others do:** gitoxide, libgit2, jj, Sapling and Game of Trees print in their own form, so they are compared by task, not by bytes. jj works on its own copy with its own index, and but for `status` and `diff` it is told not to look at the files first, its fastest way. Sapling runs in a plain git repository, which it supports but isn't made for: expect it to be much faster in a clone of its own kind.
 - **How:** all programs in turn on the same files, with a warm page cache. Times are medians of up to 11 runs. bit's output had to be the same as git 2.47.3's, byte for byte, and was in every row.
 - **Noise:** two passes of one build differ by 9 to 12% in the middle row and by up to 53% in the worst. A row counts as ahead or behind only when the difference is larger than 10% and than half the spread of its own runs.
-- **bit's build:** the reading commands were measured with the normal build of this repository at 5ab98c4; how they read hasn't changed since. The everyday commands and `gc` come from builds of the same day, before it.
+- **bit's build:** the reading commands were measured with the normal build of this repository at {made}. Later fixes to how refs (bde3053) and shallow clones (1e47c94) are read aren't in these times. The everyday commands and `gc` were measured earlier the same day, before this repository's first commit (0cc5e10); which builds those were wasn't recorded.
 - **Memory:** the most that the largest process of a call held, by GNU time.
 - ¹ bit hands the call to git 2.47.3, so the time is git's plus the detour, about half a millisecond.
 
