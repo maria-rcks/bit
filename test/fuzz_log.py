@@ -35,6 +35,8 @@ def make(r, d):
     if r.random() < .3: g("worktree", "add", "-q", "--detach", "wt", "main")
     if r.random() < .25: g("worktree", "add", "-q", "-b", "elsewhere", ".git/wt2", f"main~{r.randrange(3)}"); g("-C", ".git/wt2", "commit", "-qm", "only there", "--allow-empty") if r.random() < .5 else None
     tuned(r, g); ids = g("rev-list", "--all").stdout.decode().split(); links(r, g, d)
+    if r.random() < .15 and ids:  # a history that ends early, as in a shallow clone
+        p = os.path.join(d, g("rev-parse", "--git-common-dir").stdout.decode().strip(), "shallow"); open(p, "w").write("".join(i + "\n" for i in r.sample(ids, r.randrange(1, min(4, len(ids)) + 1))))
     return ids, g("for-each-ref", "--format=%(refname:short)").stdout.decode().split() or ["main"]
 def tuned(r, g):
     """Now and then git's own ways to be fast: another index format, its caches, commit graphs, several packs."""
