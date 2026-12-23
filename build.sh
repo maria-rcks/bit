@@ -4,7 +4,7 @@
 #   `all` is everything. `read` leaves out all that writes, deletes or sends. `checked`, the default, has the reading
 #   commands and those in the line below; the rest is cut from its source before it is compiled.
 # OUT is dist/git unless given. Needs Blood 0.0.20, clang, lld and musl-dev.
-WITH=${WITH:-gc add read-tree write-tree commit-tree hash-object init update-ref restore worktree commit tag branch apply}
+WITH=${WITH:-gc add read-tree write-tree commit-tree hash-object init update-ref restore worktree commit tag branch apply switch checkout merge stash}
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "${1:-$here/dist/git}"); mkdir -p "$(dirname "$out")"; (cd "$here" && blood pkg fetch > /dev/null 2>&1); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mode=${2:-checked}; case $mode in checked|read|all) ;; *) echo "build.sh: checked, read or all" >&2; exit 1;; esac

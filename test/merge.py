@@ -4,6 +4,7 @@ import concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='mg-', dir='/dev/shm')
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EDITOR': 'true', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
 def run(exe, *a, cwd, env={}): r = subprocess.run([exe, *a], cwd=cwd, env={**base, **env}, capture_output=True, stdin=subprocess.DEVNULL); return r.returncode, r.stdout, r.stderr
+def inside(r, m): return '' if r.random() < .7 else r.choice(sorted(os.path.relpath(p, m) for p, _, _ in os.walk(m) if '/.git' not in p))
 def shape(g):
     out = {'refs': run(R, 'for-each-ref', cwd=g), 'index': run(R, 'ls-files', '-s', '-v', cwd=g)[1], 'status': run(R, 'status', '--porcelain', '--ignored', cwd=g)[1], 'fsck': run(R, 'fsck', cwd=g)[0]}
     for p, ds, fs in os.walk(g):
@@ -13,7 +14,7 @@ def shape(g):
         for f in fs:
             if '/logs' in p or 'lock' in f or f in ('HEAD', 'ORIG_HEAD', 'MERGE_HEAD', 'MERGE_MSG', 'MERGE_MODE', 'AUTO_MERGE'): out[os.path.join(p, f)[len(g):]] = open(os.path.join(p, f), 'rb').read()
     return out
-NAMES = ['a', 'b c', 'd/e', 'd/f', 'd/g/h', 'é', 'run', 'x.bat', 'log', 'z/y/x', 'd', 'long/' + 'n' * 60 + '/and/a/name.ts']
+NAMES = ['a', 'b c', 'd/e', 'd/f', 'd/g/h', 'é', 'run', 'x.bat', 'two\nlines', 'log', 'z/y/x', 'd', 'long/' + 'n' * 60 + '/and/a/name.ts']
 def edit(r, g, k):
     for _ in range(k):
         p = f'{g}/{r.choice(NAMES)}'; x = r.random()
@@ -35,11 +36,13 @@ def case(seed):
     for step in range(5):
         git('checkout', '-qf', *r.choice([['main']] * 6 + [['fork'], ['--detach', 'start']])); git('clean', '-fdqx')
         if r.random() < .5: edit(r, m, r.randint(1, 2)); r.random() < .2 and git('add', '-A')
+        r.random() < .08 and git('checkout', '-q', '-m', r.choice(['far', 'fork']))
         far = git('rev-parse', 'far')[1].decode().strip(); open(m + '/.git/FETCH_HEAD', 'w').write(''.join([f"{far}\tnot-for-merge\tbranch 'x' of y\n"] * r.randint(0, 2) + [f"{far}\t\tbranch 'far' of ../there\n"] * r.choice([1, 1, 1, 2, 0])))
-        a = r.choice([[], [], ['--ff-only'], ['--ff-only'], ['-q'], ['-q', '--ff-only'], ['--ff'], ['--no-stat', '--ff-only'], ['--no-edit'], ['--no-ff'], ['--squash']]) + [r.choice(['far', 'far', 'far', 'FETCH_HEAD', 'FETCH_HEAD', 'far~1', far, far[:10], 'note', 'start', 'main', 'HEAD', 'fork', 'nothing'])]
+        a = r.choice([[], [], ['--ff-only'], ['--ff-only'], ['-q'], ['-q', '--ff-only'], ['--ff'], ['--no-stat', '--ff-only'], ['--no-edit'], ['--no-commit'], ['-m', 'own words'], ['-m', 'own words', '-q'], ['--no-ff'], ['--squash']]) + [r.choice(['far', 'far', 'far', 'FETCH_HEAD', 'FETCH_HEAD', 'far~1', far, far[:10], 'note', 'start', 'main', 'HEAD', 'fork', 'nothing'])]
         e = r.choice([{}] * 6 + [{'GIT_REFLOG_ACTION': 'pull'}]); got = []
         for exe, k in ((R, 'r'), (O, 'o')):
-            t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); open(w + '/hand', 'w').close(); got.append((run(exe, 'merge', *a, cwd=t, env={**e, 'HANDOFF': w + '/hand'}), shape(t)))
+            if k == 'r': at = inside(r, m)
+            t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); open(w + '/hand', 'w').close(); got.append((run(exe, 'merge', *a, cwd=f'{t}/{at}', env={**e, 'HANDOFF': w + '/hand'}), shape(t)))
         forward = b'Fast-forward' in (got[0][1].get('/.git/logs/HEAD') or b'').splitlines()[-1]; n[0] += 1; n[1] += forward; theirs = forward and any(l.split()[:1] == ['merge'] for l in open(w + '/hand')); n[2] += theirs; theirs and n[3].append((seed, step, a, e, open(m + '/.git/config').read().split(']')[-1].strip(), os.path.exists(m + '/.gitattributes') and open(m + '/.gitattributes').read(), git('status', '--porcelain', '--ignored')[1]))
         if got[0] != got[1]: x, y = got[0][1], got[1][1]; bad.append(f'DIFF seed {seed} step {step} merge {a} {e}: said {got[0][0]} / {got[1][0]} | ' + str([(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3])[:700])
     shutil.rmtree(w); return n, bad

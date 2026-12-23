@@ -32,26 +32,60 @@ pub fn Index.refresh(mut ix: Index, repo: wlib.Repo) -> bool needs { std.sys.Env
         out
     }
     let changed: bool = false
-    let racy: Racy = Racy { odd: [], same: [] }
+    let unread: Racy = Racy { odd: [], same: [] }
+    // Files that were read: whether each has carriage returns, and whether its bytes are those of the object.
+    let paths: Vec<Vec<u8>> = []
+    let read: Vec<(u64, bool, bool, std.sys.CStat)> = []
     let fresh: Vec<bool> = Vec.filled(ix.entries.len(), true)
     for part in found { for (i, state, st) in part {
         let sure: u8 = state & 15
-        if (state & READ) != 0 { if (state & RETURNS) != 0 { racy.odd.push(ix.path(ix.entries[i]).to_vec()) } else { racy.same.push(ix.path(ix.entries[i]).to_vec()) } }
+        if (state & READ) != 0 {
+            paths.push(ix.path(ix.entries[i]).to_vec())
+            read.push((i, (state & RETURNS) != 0, sure != UNSURE, st))
+        }
         if sure == UNSURE {
             if (ix.entries[i].mode & 0o170000u32) == 0o120000u32 {
                 let to: std.bytes.Bytes = bit.sys.read_link(ix.path(ix.entries[i])) catch { std.os.Errno { .. } => fail wlib.Pass {} }
                 sure = if git.Oid.hash_object(ix.fmt, .Blob, to) != ix.entries[i].id { LEAVE } else if ix.same_facts(ix.entries[i], st) { FRESH } else { TOUCHED }
             } else {
-                if (state & READ) == 0 { racy.odd.push(ix.path(ix.entries[i]).to_vec()) }
+                if (state & READ) == 0 { unread.odd.push(ix.path(ix.entries[i]).to_vec()) }
                 sure = LEAVE
             }
         }
         fresh[i] = sure == FRESH || sure == TOUCHED
         if sure == TOUCHED { ix.entries[i].note(st); changed = true }
     } }
-    bit.write.add.unconverted(repo, racy)?
+    bit.write.add.unconverted(repo, unread)?
+    if paths.len() > 0 {
+        bit.write.add.linked_attributes(paths)?
+        let ends: Vec<bit.outgoing.Ends> = bit.outgoing.ends_of(repo, paths)?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in 0..read.len() {
+            let (i, returns, equal, st) = read[k]
+            // Without a carriage return, or a rule about them, the bytes are all there is to it.
+            if !returns || ends[k] is .Kept { continue }
+            // `text=auto` leaves a file as it is when the index has the same.
+            if ends[k] is .Auto { if equal { continue }; fail wlib.Pass {} }
+            if equal || !bit.write.add.load(paths[k], st, .None, mut raw) || !same_turned(raw, ix.entries[i].id) { if equal { fail wlib.Pass {} }; continue }
+            fresh[i] = true
+            if !ix.same_facts(ix.entries[i], st) { ix.entries[i].note(st); changed = true }
+        }
+    }
     ix.fresh = move fresh
     changed
+}
+
+/// Whether a file, as [[bit.write.add.load]] gives it, is the object `id` once each CRLF is an LF.
+priv fn same_turned(raw: std.bytes.Bytes, id: git.Oid) -> bool {
+    let at: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    while at < raw.len() {
+        let end: u64 = std.bytes.find_byte(raw, at, raw.len(), '\r')
+        out.push_bytes(raw.view_of()[at..end])
+        if end < raw.len() && (end + 1 == raw.len() || raw.byte(end + 1) != '\n') { out.push_byte('\r') }
+        at = end + 1
+    }
+    git.Oid.hash_object(.Sha1, .Blob, out) == id
 }
 
 priv fn look(ix: Index, e: Entry, mut raw: std.bytes.Bytes, mut known: std.bytes.Bytes) -> (u8, std.sys.CStat) needs { std.os.Libc } {

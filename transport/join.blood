@@ -1,0 +1,233 @@
+/// Joins many small packs into one and leaves the others alone. In a partial clone every fetch of a missing
+/// file makes a pack, and a full clean-up for those reads everything there is.
+///
+/// Nothing is dropped, whether anything needs it or not, so nothing has to be known about history. The stored
+/// bytes are copied. The new pack is read back in full, and only when each object in it has the name it should
+/// have, and none is missing, do the old packs go.
+namespace transport.join
+
+/// One pack that may be joined, by the size of its file.
+pub struct Small { pub base: str, pub bytes: u64, pub promisor: bool }
+
+/// Which packs to join: those from a remote that promised them, and the others. They never mix.
+pub struct Choice { pub promised: Vec<str>, pub own: Vec<str> }
+
+/// Every pack that could be joined, the smallest first, and how many there are in all that count for git.
+/// Kept packs, packs of what nothing needs, and packs with a bitmap are left out.
+priv fn candidates(dir: str) -> (Vec<Small>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Set<str> = Set.new<str>()
+    let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for f in files { let _ = names.insert(f.name.clone()) }
+    let out: Vec<Small> = []
+    let all: u64 = 0
+    for f in files {
+        if !f.name.starts_with("pack-") || !f.name.ends_with(".idx") { continue }
+        let base: str = f.name[0..f.name.len() - 4].clone()
+        if !names.contains("$base.pack") || names.contains("$base.keep") { continue }
+        all += 1
+        if names.contains("$base.mtimes") || names.contains("$base.bitmap") { continue }
+        out.push(Small { base: base.clone(), bytes: std.sys.Fs.stat("$dir/$base.pack")?.len, promisor: names.contains("$base.promisor") })
+    }
+    out.sort_by { a, b => if a.bytes != b.bytes { a.bytes.cmp(b.bytes) } else { std.bytes.cmp(std.bytes.of_str(a.base), std.bytes.of_str(b.base)) } }
+    (out, all)
+}
+
+/// What to join so that few packs are left without touching the big ones: as many of the smallest as are
+/// together at most half as large as the next one. None when that leaves more than `most` packs, or there is
+/// nothing to join: then a full clean-up is worth more.
+pub fn choose(dir: str, most: u64) -> Option<Choice> needs { std.sys.Fs } {
+    let (all, count): (Vec<Small>, u64) = candidates(dir) catch { std.sys.IoError { .. } => return .None }
+    let left: u64 = 0
+    let sum: u64 = 0
+    for i in 1..all.len() { sum += all[i - 1].bytes; if 2 * sum <= all[i].bytes { left = i } }
+    if left < 2 { return .None }
+    let out: Choice = Choice { promised: [], own: [] }
+    for s in all.view_of()[0..left] { if s.promisor { out.promised.push(s.base.clone()) } else { out.own.push(s.base.clone()) } }
+    let after: u64 = count - left + (if out.promised.is_empty() { 0 } else { 1 }) + (if out.own.is_empty() { 0 } else { 1 })
+    if after > most { return .None }
+    .Some(out)
+}
+
+/// A pack isn't what it should be. Nothing was changed.
+pub struct Doubt { pub why: str }
+
+priv fn doubt(why: str) -> Doubt { Doubt { why: why.clone() } }
+
+/// An entry's head: how many bytes the kind and size take, its kind, and for a delta the distance to its base.
+@derive(Copy)
+priv struct Head { size_len: u64, kind: u8, back: u64, len: u64 }
+
+priv fn head(d: [u8]) -> Head fails { Doubt } {
+    let p: u64 = 0
+    while p < d.len() && d[p] & 0x80 != 0 { p += 1 }
+    p += 1
+    if p > 10 || p >= d.len() { fail doubt("has a damaged entry") }
+    let h: Head = Head { size_len: p, kind: (d[0] >> 4) & 7, back: 0, len: p }
+    if h.kind == 6 {
+        let b: u64 = d[p].to_u64()
+        p += 1
+        h.back = b & 0x7f
+        while b & 0x80 != 0 {
+            if p >= d.len() || p > 24 { fail doubt("has a damaged entry") }
+            b = d[p].to_u64()
+            p += 1
+            h.back = ((h.back + 1) << 7) | (b & 0x7f)
+        }
+        h.len = p
+    }
+    h
+}
+
+priv fn push_back(mut out: std.bytes.Bytes, distance: u64) {
+    let raw: [u8; 10] = [0; 10]
+    let at: u64 = 9
+    let n: u64 = distance
+    raw[at] = (n & 0x7f).to_u8()
+    n = n >> 7
+    while n > 0 { n -= 1; at -= 1; raw[at] = (0x80 | (n & 0x7f)).to_u8(); n = n >> 7 }
+    out.push_bytes(raw[at..10])
+}
+
+/// The entries of a pack in the order they lie in it: place, and which name.
+@derive(Copy)
+priv struct Entry { at: u64, nth: u32 }
+
+bundle Sys = { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Stdio, transport.sys.SignalSys }
+
+/// Joins `packs` of the folder `dir` into one, with a `.promisor` file when `promised`. Answers how many went.
+/// `limit` counts until the old ones are about to go.
+pub fn run(dir: str, packs: Vec<str>, promised: bool, tag: str, limit: transport.sys.Limit) -> u64 needs { Sys } fails { Doubt, std.sys.IoError } {
+    if packs.len() < 2 { return 0 }
+    let temp: str = "$dir/tmp_pack_join_$tag"
+    let done: Result<Vec<u8>, Doubt> = try { .Ok(join(dir, packs, promised, temp, limit)?) } catch {
+        Doubt { why } => .Err(Doubt { why }),
+        std.sys.IoError { path, kind } => .Err(Doubt { why: "'$path': ${kind.message()}" }),
+    }
+    if done is .Err(_) { for end in ["", ".idx", ".rev", ".promisor"] { try { if std.sys.Fs.exists("$temp$end")? { std.sys.Fs.remove("$temp$end")? } } catch { std.sys.IoError { .. } => {} } } }
+    let sum: Vec<u8> = done?
+    let new: str = "pack-${transport.odb.hex(sum)}"
+    // The new one is on disk under its name before the first old one goes.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    let gone: Vec<str> = []
+    for p in packs { if p != new && !(std.sys.Fs.exists("$dir/$p.keep") ?? true) { gone.push(p.clone()) } }
+    unlist(dir, gone)?
+    // The index first: without it nobody looks for the rest.
+    for p in gone { for ext in ["idx", "rev", "pack", "promisor"] { try { if std.sys.Fs.exists("$dir/$p.$ext")? { std.sys.Fs.remove("$dir/$p.$ext")? } } catch { std.sys.IoError { .. } => {} } } }
+    gone.len()
+}
+
+/// An index over several packs that names one of `gone` would lead to a file that isn't there.
+priv fn unlist(dir: str, gone: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = "$dir/multi-pack-index"
+    if !std.sys.Fs.exists(path)? { return }
+    let d: Vec<u8> = std.sys.Fs.read(path)?
+    for p in gone { if std.bytes.find(d, 0, d.len(), "$p.idx") < d.len() { std.sys.Fs.remove(path)?; return } }
+}
+
+/// Writes the new pack and its files under their names. Answers its checksum.
+priv fn join(dir: str, packs: Vec<str>, promised: bool, temp: str, limit: transport.sys.Limit) -> Vec<u8> needs { Sys } fails { Doubt, std.sys.IoError } {
+    let open: Vec<transport.odb.Pack> = Vec.new_linear<transport.odb.Pack>()
+    let made: Result<Vec<u8>, Doubt> = try {
+        for p in packs {
+            open.push_linear(transport.odb.open_pack("$dir/$p", 20)?)
+            let last: transport.odb.Pack = open[open.len() - 1]
+            // Things may have changed since the choice.
+            if last.keep || last.promisor != promised || !last.mtimes.is_empty() { fail doubt("$p is another kind of pack now") }
+        }
+        .Ok(write(open, dir, temp, promised, limit)?)
+    } catch {
+        transport.odb.Error.Damaged { path, what } => .Err(Doubt { why: "$path $what" }),
+        transport.odb.Error.Missing { oid, .. } => .Err(Doubt { why: "$oid is missing" }),
+        transport.odb.Error.Unreadable { path } => .Err(Doubt { why: "$path can't be read" }),
+        transport.odb.Error.Vanished { path } => .Err(Doubt { why: "$path went away" }),
+        transport.odb.Error.Halted { during } => .Err(Doubt { why: "stopped while $during" }),
+        Doubt { why } => .Err(Doubt { why }),
+        std.sys.IoError { path, kind } => .Err(Doubt { why: "'$path': ${kind.message()}" }),
+    }
+    Vec.drain_with(move open) { move p => transport.odb.close_pack(move p) }
+    made?
+}
+
+priv fn write(open: Vec<transport.odb.Pack>, dir: str, temp: str, promised: bool, limit: transport.sys.Limit) -> Vec<u8> needs { Sys } fails { Doubt, std.sys.IoError } {
+    // Each object once, from the first pack that has it.
+    let names: transport.receive.Names = transport.receive.Names.new()
+    for p in open { for i in 0..p.count { let _ = names.add(p.oid(20, i)) } }
+    let count: u64 = names.len()
+    if count == 0 || count >= 0xffff_ffff { fail doubt("the packs hold no usable number of objects") }
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o444)?
+    let r: transport.receive.Receiver = transport.receive.Receiver.new(transport.receive.Rules { ends: transport.receive.Names.new(), lazy: true })
+    let wrote: Result<(), Doubt> = try { copy(open, names, count, fd, mut r, limit)?; std.sys.Fs.sync(fd, .Stable)?; .Ok(()) } catch {
+        Doubt { why } => .Err(Doubt { why }),
+        transport.receive.Bad { why, at } => .Err(Doubt { why: "the new pack has $why at byte $at" }),
+        std.sys.IoError { path, kind } => .Err(Doubt { why: "'$path': ${kind.message()}" }),
+    }
+    std.sys.Fs.close(move fd)?
+    wrote?
+    transport.land.resolve(temp, false, mut r) catch { transport.land.Lost { text } => fail doubt(text), std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } }
+    // Every name comes from the content that was read back from the new file.
+    if r.len() != count || r.doubled() { fail doubt("the new pack has another number of objects") }
+    for i in 0..count { if r.names.find(names.oids.view_of()[i * 20..(i + 1) * 20]).is_none() { fail doubt("the new pack lacks an object") } }
+    let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
+    if limit.over() || transport.sys.stopping() { fail doubt("the time was up") }
+    transport.land.place(temp, dir, sum, if promised { .Some("") } else { .None })?
+    sum
+}
+
+/// Copies the entries to `fd`, and gives them to `r` as they are written.
+priv fn copy(open: Vec<transport.odb.Pack>, names: transport.receive.Names, count: u64, fd: std.os.Fd, mut r: transport.receive.Receiver, limit: transport.sys.Limit) needs { Sys } fails { Doubt, transport.receive.Bad, std.sys.IoError } {
+    let place: Vec<u64> = Vec.filled<u64>(count, 0)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_100_000)
+    out.push_str("PACK")
+    out.push_u32_be(2)
+    out.push_u32_be(count.to_u32())
+    let at: u64 = 12
+    let hash: transport.hash.Hasher = transport.hash.Hasher.new(20)
+    for p in open {
+        if limit.over() || transport.sys.stopping() { fail doubt("the time was up") }
+        let d: [u8] = p.data.view_of()
+        let end: u64 = d.len() - 20
+        let list: Vec<Entry> = []
+        for i in 0..p.count { list.push(Entry { at: p.offset(20, i), nth: i.to_u32() }) }
+        list.sort_unstable_by({ (a: Entry, b: Entry) -> std.Ordering => a.at.cmp(b.at) })
+        for k in 0..list.len() {
+            let from: u64 = list[k].at
+            let to: u64 = if k + 1 < list.len() { list[k + 1].at } else { end }
+            if to <= from { fail doubt("${p.base} has two objects in one place") }
+            let raw: [u8] = d[from..to]
+            // The file may have been damaged since it was written.
+            if std.hash.crc32(raw) != p.crc(20, list[k].nth.to_u64()) { fail doubt("${p.base}.pack is damaged at byte $from") }
+            let .Some(me) = names.find(p.oid(20, list[k].nth.to_u64())) else { fail doubt("the packs changed") }
+            if place[me.to_u64()] != 0 { continue }
+            let h: Head = head(raw)?
+            let start: u64 = out.len()
+            if h.kind == 6 {
+                if h.back == 0 || h.back > from { fail doubt("${p.base} has a delta without its base") }
+                let base: u64 = find(list, from - h.back) ?? { fail doubt("${p.base} has a delta without its base") }
+                let .Some(b) = names.find(p.oid(20, list[base].nth.to_u64())) else { fail doubt("the packs changed") }
+                let there: u64 = place[b.to_u64()]
+                if there == 0 || there >= at { fail doubt("${p.base} has a delta before its base") }
+                out.push_bytes(raw[0..h.size_len])
+                push_back(mut out, at - there)
+                out.push_bytes(raw[h.len..])
+            } else { out.push_bytes(raw) }
+            place[me.to_u64()] = at
+            at += out.len() - start
+            if out.len() >= 1_048_576 { hash.update(out); r.feed(out)?; std.sys.Fs.write_all(fd, out)?; out.clear() }
+        }
+    }
+    hash.update(out)
+    let sum: Vec<u8> = []
+    hash.finish_into(mut sum)
+    out.push_bytes(sum)
+    r.feed(out)?
+    r.finish()?
+    std.sys.Fs.write_all(fd, out)?
+}
+
+/// Which entry starts at `at`.
+priv fn find(list: Vec<Entry>, at: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = list.len()
+    while lo < hi { let mid: u64 = lo + (hi - lo) / 2; if list[mid].at < at { lo = mid + 1 } else { hi = mid } }
+    if lo < list.len() && list[lo].at == at { .Some(lo) } else { .None }
+}

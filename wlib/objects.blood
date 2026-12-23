@@ -32,6 +32,8 @@ pub linear struct Pack {
     /// Whether git may have read something from it by now, and whether it surely has. [[Store.name_length]] asks.
     pub used: bool
     pub sure: bool
+    /// How often [[probe]] has opened its index.
+    asked: u64
 }
 
 pub linear struct Store {
@@ -42,6 +44,8 @@ pub linear struct Store {
     pub listed: bool
     /// The pack that had the last object, where the next one likely is.
     pub last: u64
+    /// The packs outside of the multi-pack index, the one that had something last first.
+    order: Vec<u64>
     /// Trees read lately. Walking a history compares the same ones again and again.
     trees: Map<Oid, Vec<u8>>
     /// Set by commands that read many versions of the same files.
@@ -270,7 +274,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
         .Some(map) => map,
         .None => std.ReadMap.empty(),
     }
-    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, trees: Map.new(), kept: Kept.new(), begun: false, length: .None, graph: open_graph(common), shallow }
+    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), kept: Kept.new(), begun: false, length: .None, graph: open_graph(common), shallow }
     let good: bool = !store.graph.odd && try { name_packs(mut store)?; true } catch { Pass {} => false }
     if !good {
         close_store(move store)
@@ -280,7 +284,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
 }
 
 pub fn close_store(move store: Store) {
-    let Store { dir: _, multi, packs, listed: _, last: _, trees: _, kept: _, begun: _, length: _, graph, shallow: _ } = store
+    let Store { dir: _, multi, packs, listed: _, last: _, order: _, trees: _, kept: _, begun: _, length: _, graph, shallow: _ } = store
     close_graph(move graph)
     unmap(move multi)
     close_packs(move packs)
@@ -317,7 +321,7 @@ priv fn need_chunk(d: [u8], id: [u8]) -> (u64, u64) fails { Pass } {
 }
 
 priv fn add_pack(mut store: Store, move base: str) {
-    store.packs.push_linear(Pack { base, idx: std.ReadMap.empty(), pack: std.ReadMap.empty(), open: false, gone: false, used: false, sure: false })
+    store.packs.push_linear(Pack { base, idx: std.ReadMap.empty(), pack: std.ReadMap.empty(), open: false, gone: false, used: false, sure: false, asked: 0 })
 }
 
 priv fn name_packs(mut store: Store) fails { Pass } {
@@ -456,6 +460,8 @@ priv fn find_in(pack: Pack, id: Oid) -> Option<u64> fails { Pass } {
 /// Most names read at once when looking into an index without mapping it.
 priv const FEW: u64 = 512
 
+priv const PATIENCE: u64 = 4
+
 /// Whether pack `i` has `id`, from two short reads of its index. Mapping thousands of files to look
 /// for one object takes longer than everything else.
 priv fn probe(store: Store, i: u64, id: Oid, mut buffer: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Pass } {
@@ -495,22 +501,35 @@ priv fn list_packs(mut store: Store) needs { std.os.Libc } fails { Pass } {
     }
 }
 
+/// Whether objects are spread over many packs without a multi-pack index.
+pub fn Store.scattered(store: Store) -> bool { store.order.len() > 32 }
+
 pub fn place(mut store: Store, id: Oid) -> Option<Place> needs { std.os.Libc } fails { Pass } {
     if find_multi(store, id)? is .Some(found) {
         if ready(mut store, found.pack, false)? { return .Some(found) }
     }
     if store.last < store.packs.len() && place_in(mut store, store.last, id)? is .Some(found) { return .Some(found) }
     list_packs(mut store)?
-    let i: u64 = if store.multi.len() == 0 { 0 } else { be32(store.multi.view_of(), 8)? }
+    let from: u64 = if store.multi.len() == 0 { 0 } else { be32(store.multi.view_of(), 8)? }
+    if store.order.len() != store.packs.len() - from { store.order = [i for i in from..store.packs.len()] }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(FEW * 20)
-    while i < store.packs.len() {
-        if i != store.last && (store.packs[i].idx.len() > 0 || probe(store, i, id, mut buffer)?) {
-            if place_in(mut store, i, id)? is .Some(found) {
-                store.last = i
-                return .Some(found)
+    for k in 0..store.order.len() {
+        let i: u64 = store.order[k]
+        if i == store.last { continue }
+        // Asked again and again, an index is better mapped after all.
+        if store.packs[i].idx.len() == 0 { store.packs[i].asked += 1 }
+        if store.packs[i].idx.len() == 0 && store.packs[i].asked <= PATIENCE && !probe(store, i, id, mut buffer)? { continue }
+        if place_in(mut store, i, id)? is .Some(found) {
+            store.last = i
+            // Objects asked for one after the other often came in the same few packs.
+            let at: u64 = k
+            while at > 0 {
+                store.order[at] = store.order[at - 1]
+                at -= 1
             }
+            store.order[0] = i
+            return .Some(found)
         }
-        i += 1
     }
     .None
 }
@@ -630,6 +649,32 @@ pub fn unpacked(mut store: Store, ids: Vec<Oid>) -> Vec<u64> needs { std.os.Libc
     let out: Vec<u64> = []
     for part in move found { for k in (move part)? { out.push(k) } }
     out
+}
+
+/// How large many objects are, without unpacking them: a delta says so at its start.
+pub fn Store.sizes_of(mut store: Store, ids: Vec<Oid>) -> Vec<u64> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let places: Vec<Place> = place_all(mut store, ids)?
+    let sizes: Vec<u64> = Vec.with_capacity(ids.len())
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let part: Vec<u8> = []
+    for k in 0..ids.len() {
+        if places[k].pack == LOOSE {
+            sizes.push(loose_object(store.dir, ids[k])?.data.len())
+            continue
+        }
+        let d: [u8] = store.packs[places[k].pack].pack.view_of()
+        let e: PackEntry = read_entry(store.packs[places[k].pack], d, places[k].offset)?
+        if e.base.is_none() {
+            sizes.push(e.size)
+            continue
+        }
+        part.clear()
+        inflate_entry(d, e, mut scratch, mut part)?
+        let at: u64 = 0
+        let _ = delta_size(part, mut at)?
+        sizes.push(delta_size(part, mut at)?)
+    }
+    sizes
 }
 
 /// Where many objects are, for writers. Loose ones count as not found. Names are looked up in order, so

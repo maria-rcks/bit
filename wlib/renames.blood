@@ -19,8 +19,11 @@ priv struct Pieces { counts: Vec<(u32, u64)>, size: u64, bad: bool }
 @derive(Copy)
 priv struct Candidate { score: u64, same_name: bool, from: u64, used: bool }
 
-/// Replaces new and deleted files in `c` by renames where they match.
-pub fn find_renames(mut store: Store, mut c: Changes) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+/// Replaces new and deleted files in `c` by renames where they match. With `lone`, git looks for the source of one
+/// file only, and then compares it with every deleted one.
+/// `far` has the sizes of files that are known to be nothing like it. Those aren't read, but they still count: git
+/// remembers a few candidates in fixed places, and of two equal ones the place decides.
+pub fn find_renames(mut store: Store, mut c: Changes, lone: bool = false, far: Map<Oid, u64> = Map.new()) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let gone: Vec<u64> = []
     let come: Vec<u64> = []
     for i in 0..c.list.len() {
@@ -41,8 +44,8 @@ pub fn find_renames(mut store: Store, mut c: Changes) needs { std.os.Libc, ReadS
         let wanted: Vec<u64> = []
         for g in left { wanted.push(g) }
         for n in open { wanted.push(n) }
-        let pieces: Vec<Pieces> = cut_all(mut store, c, wanted)?
-        by_base_name(c, left, open, pieces, mut from, mut used)?
+        let pieces: Vec<Pieces> = cut_all(mut store, c, wanted, far)?
+        if !lone { by_base_name(c, left, open, pieces, mut from, mut used)? }
         by_content(c, left, open, pieces, mut from, mut used)?
     }
     let list: Vec<Changed> = []
@@ -99,7 +102,9 @@ priv fn exact(c: Changes, gone: Vec<u64>, come: Vec<u64>, mut from: Map<u64, (u6
     }
 }
 
-priv fn cut_all(mut store: Store, c: Changes, wanted: Vec<u64>) -> Vec<Pieces> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+priv fn cut_all(mut store: Store, c: Changes, all_wanted: Vec<u64>, far: Map<Oid, u64>) -> Vec<Pieces> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let wanted: Vec<u64> = []
+    for i in all_wanted { if !far.contains(if c.list[i].old.mode == 0 { c.list[i].new.id } else { c.list[i].old.id }) { wanted.push(i) } }
     let ids: Vec<Oid> = []
     for i in wanted { ids.push(if c.list[i].old.mode == 0 { c.list[i].new.id } else { c.list[i].old.id }) }
     let places: Vec<Place> = place_all(mut store, ids)?
@@ -110,7 +115,14 @@ priv fn cut_all(mut store: Store, c: Changes, wanted: Vec<u64>) -> Vec<Pieces> n
         for some in move made { for one in move some { all.push(move one) } }
     }
     for p in all { if p.bad { fail Pass {} } }
-    all
+    if wanted.len() == all_wanted.len() { return all }
+    all.reverse()
+    let out: Vec<Pieces> = []
+    for i in all_wanted {
+        if far.lookup(if c.list[i].old.mode == 0 { c.list[i].new.id } else { c.list[i].old.id }) is .Some(size) { out.push(Pieces { counts: [], size, bad: false }) }
+        else { out.push(all.pop() ?? { fail Pass {} }) }
+    }
+    out
 }
 
 priv fn cut_some(packs: Vec<Pack>, dir: str, ids: Vec<Oid>, places: Vec<Place>, part: (u64, u64)) -> Vec<Pieces> needs { std.os.Libc } {

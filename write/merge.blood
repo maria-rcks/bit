@@ -29,9 +29,9 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
         if repo.prefix.len() > 0 { wlib.ReadSys.chdir(wlib.c_path(repo.root)) catch { std.os.Errno { .. } => fail wlib.Pass {} } }
         let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
         let action: str = if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { wlib.text(v)? } else if q.word == "FETCH_HEAD" { "merge ${to.hex()}" } else { q.action.clone() }
-        let moved: Result<u8, wlib.Pass> = if q.always || q.stop { try both(repo, mut keeper, q, to, action) } else { try forward(repo, mut keeper, to, q.quiet, q.stat, action) }
+        let moved: Result<u8, wlib.Pass> = if q.always { try both(repo, mut keeper, q, to, action) } else { try forward(repo, mut keeper, to, q.quiet, q.stat, action, q.message.is_some()) }
         // Nothing has changed yet when it can't just move forward.
-        if moved is .Ok(status) { status } else { if q.only || q.always || q.stop { fail wlib.Pass {} }; both(repo, mut keeper, q, to, action)? }
+        if moved is .Ok(status) { status } else { if q.only || q.always { fail wlib.Pass {} }; both(repo, mut keeper, q, to, action)? }
     }
     if r is .Ok(status) { return .Done { status } }
     wlib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
@@ -115,10 +115,10 @@ priv fn fetched(repo: wlib.Repo) -> wlib.Oid needs { std.os.Libc } fails { wlib.
 }
 
 /// Moves `HEAD`, its branch, index and files forward to `to`, as `git merge --ff-only` does, and says so.
-/// `action` is what the reflog says before the colon. The current folder is the top one. Raises `Pass` with
+/// `action` is what the reflog says before the colon. `worded`: there is a message, and nothing to use it for. The current folder is the top one. Raises `Pass` with
 /// nothing changed: when `to` doesn't lead on from here, when a local change is in the way, and for
 /// everything a switch leaves to the original.
-pub fn forward(repo: wlib.Repo, mut keeper: bit.lock.Keeper, to: wlib.Oid, quiet: bool, stat: bool, action: str) -> u8
+pub fn forward(repo: wlib.Repo, mut keeper: bit.lock.Keeper, to: wlib.Oid, quiet: bool, stat: bool, action: str, worded: bool) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { wlib.Pass }
 {
     bit.write.checkout.ready(repo)?
@@ -132,10 +132,13 @@ pub fn forward(repo: wlib.Repo, mut keeper: bit.lock.Keeper, to: wlib.Oid, quiet
         let was: wlib.Oid = bit.names.one(repo, mut store, "HEAD")?
         let mark: bit.refs.Change = bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: std.bytes.of_str("updating ORIG_HEAD") }
         if leads_to(repo, mut store, to, was)? {
+            // With unresolved conflicts git refuses even when there is nothing to do.
+            if bit.index.conflicts_in(bit.env.index_of(repo)?) ?? true { fail wlib.Pass {} }
             refs(repo, mut keeper, [mark], who, true)?
             if !quiet && !bit.sys.say("Already up to date.\n") { 128 } else { 0 }
         } else {
             if !leads_to(repo, mut store, was, to)? { fail wlib.Pass {} }
+            let ignored: str = if worded { " (no commit created; -m option ignored)" } else { "" }
             let digits: u64 = store.usual_length()?
             let words: str = "Updating ${was.hex()[0..store.unique_length(was, digits)?]}..${to.hex()[0..store.unique_length(to, digits)?]}\n"
             let state: u8 = bit.write.checkout.advance(repo, mut keeper, mut store, branch, was, to, if !quiet && wlib.ReadSys.isatty(1) != 0 { words.clone() } else { "" })?
@@ -146,9 +149,9 @@ pub fn forward(repo: wlib.Repo, mut keeper: bit.lock.Keeper, to: wlib.Oid, quiet
                 if !quiet && wlib.ReadSys.isatty(1) == 0 { let _ = bit.sys.say(words) }
                 1
             } else if state != 0 { state } else {
-                let step: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(to), old: .Some(was), message: std.bytes.of_str("$action: Fast-forward") }
+                let step: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(to), old: .Some(was), message: std.bytes.of_str("$action: Fast-forward$ignored") }
                 let status: u8 = refs(repo, mut keeper, [mark, step], who, false)?
-                if status == 0 && !quiet { if !bit.sys.say("${words}Fast-forward\n") { status = 128 } }
+                if status == 0 && !quiet { if !bit.sys.say("${words}Fast-forward$ignored\n") { status = 128 } }
                 if status == 0 {
                     bit.write.commit.maintain(repo, quiet)
                     if stat { show(was, to) }
@@ -225,19 +228,20 @@ priv fn both(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, to: wlib.Oid,
         let was: wlib.Oid = bit.names.one(repo, mut store, "HEAD")?
         let h: wlib.History = wlib.open_history(repo)?
         let bases: Vec<wlib.Oid> = wlib.merge_bases(mut store, mut h, was, to)?
-        // Several are merged with each other first. When theirs is the base, there is nothing to do.
-        if bases.len() != 1 || bases[0].raw == to.raw { fail wlib.Pass {} }
-        let (old, ours, theirs): (wlib.Oid, wlib.Oid, wlib.Oid) = (wlib.read_commit(mut store, bases[0])?.tree, wlib.read_commit(mut store, was)?.tree, wlib.read_commit(mut store, to)?.tree)
+        // When theirs is the base, there is nothing to do, and without one git refuses. When ours is, git only
+        // moves forward; it takes a failed try at that to get here.
+        if bases.len() == 0 || bases[0].raw == to.raw || (bases[0].raw == was.raw && !q.always) { fail wlib.Pass {} }
+        let (ours, theirs): (wlib.Oid, wlib.Oid) = (wlib.read_commit(mut store, was)?.tree, wlib.read_commit(mut store, to)?.tree)
         let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail wlib.Pass {} }
         for e in ix.entries { if e.stage() != 0 || e.ext != 0 { fail wlib.Pass {} } }
         if bit.trees.short(bit.trees.plan(ix).root)?.raw != ours.raw { fail wlib.Pass {} }
-        let digits: u64 = store.usual_length()?
-        let names: bit.ort.Names = bit.ort.Names { theirs: if q.word == "FETCH_HEAD" { to.hex() } else { q.word.clone() }, old: bases[0].hex()[0..store.unique_length(bases[0], digits)?].clone(), favor: q.favor }
-        if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
         let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
         w.sync = bit.settings.sync_of(repo.config)?.loose
+        let (old, label): (wlib.Oid, str) = bit.ort.ancestor(repo, mut store, mut w, ix, mut h, bases, 0)?
+        let names: bit.ort.Names = bit.ort.Names { theirs: if q.word == "FETCH_HEAD" { to.hex() } else { q.word.clone() }, old: label, favor: q.favor }
+        if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
         let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, old, ours, theirs, names)?
-        let state: u8 = bit.write.checkout.enter(repo, mut keeper, mut store, was, m.tree, m.clashes)?
+        let state: u8 = bit.write.checkout.enter(repo, mut keeper, mut store, was, ours, m.tree, m.clashes, [])?
         if state != 0 { state } else { settle(repo, mut keeper, q, m, was, to, message, author, who, mut store, mut w, action)? }
     }
     wlib.close_store(move store)
@@ -263,7 +267,12 @@ priv fn settle(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.
         text.push('\n')
         if m.clashes.len() > 0 {
             text.push_str("\n# Conflicts:\n")
-            for c in m.clashes { text.push_str("#\t"); text.push_bytes(c.path); text.push('\n') }
+            for c in m.clashes {
+                text.push_str("#\t")
+                // A name can have line breaks, and every line is a comment.
+                for b in c.path { text.push(b); if b == '\n' { text.push_str("# ") } }
+                text.push('\n')
+            }
         }
         let wrote: Result<(), std.os.Errno> = try {
             leave(repo, q, m, to)?

@@ -34,4 +34,13 @@ d = fresh('short'); p = lock(d, 'refs/heads/work', 0); threading.Timer(.4, lambd
 for path, words, code in (('gc.pid', ['gc', '--auto'], 128), ('gc.pid', ['maintenance', 'run', '--auto'], 1), ('objects/maintenance', ['maintenance', 'run', '--auto'], 1)):
     for age, want, said in ((60, 0, ''), (3 * 86400 + 5, code, "%s.lock' is 3 days old" % path)):
         d = fresh('own-%d' % n); lock(d, path, age); r = run(d, '-c', 'gc.autoPackLimit=1', '-c', 'gc.autoDetach=false', *words, p=O); check((path, words, age), r.returncode == want and (said in r.stderr if said else 'Unable' not in r.stderr) and objects(d) == all_, r.returncode, r.stderr)
+# Somebody deletes refs all the time: the lock of `packed-refs` is nearly always there, and never old. gc has to do its work all the same, and may leave the refs unpacked.
+d = T + '/busy'; shutil.copytree(B, d); g(d, 'pack-refs', '--all'); lost = g(d, 'commit-tree', 'HEAD^{tree}', '-m', 'held by a loose ref'); g(d, 'update-ref', 'refs/heads/loose', lost); lock = d + '/.git/packed-refs.lock'; stop = []
+def hold():
+    while not stop:
+        try: os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError: time.sleep(.001); continue
+        time.sleep(.04); os.replace(lock, T + '/was-lock'); time.sleep(.0005)
+t = threading.Thread(target=hold, daemon=True); t.start(); r = [run(d, 'gc', '--quiet', p=O) for _ in range(5)]; stop.append(1); t.join()
+check('busy packed-refs', all(x.returncode == 0 for x in r), [(x.returncode, x.stderr[-160:]) for x in r if x.returncode][:1]); check('busy packed-refs', run(d, 'cat-file', '-e', lost).returncode == 0 and run(d, 'fsck').returncode == 0, 'lost')
 print(n, 'checks,', bad, 'wrong')

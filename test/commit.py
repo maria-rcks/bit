@@ -85,6 +85,8 @@ def case(seed):
         elif y < .2: git('gc', '-q', cwd=m)
         elif y < .24: git('update-index', r.choice(['--assume-unchanged', '--skip-worktree']), r.choice(NAMES), cwd=m)
         elif y < .28: git('commit', '-qm', 'side', '--allow-empty', cwd=m); git('branch', '-f', 'side', cwd=m); git('reset', '-q', '--hard', 'HEAD~', cwd=m); git('merge', '--no-commit', '--no-ff', 'side', cwd=m)
+        # A clone made shallow later: older commits are still there, but git no longer knows them for parents.
+        if r.random() < .12: x = git('rev-parse', '-q', '--verify', r.choice(['HEAD', 'HEAD', 'HEAD~1']), cwd=m); x[0] or open(m + '/.git/shallow', 'wb').write(x[1])
         fresh = r.random() < .5; a = typing(r, m) if EDIT else options(r); sub = r.random() < .15 and os.path.isdir(m + '/s')
         calm()
         for t in (g, o):
@@ -105,6 +107,7 @@ def special(part, of):
     setups = [({h: t}, (), {}) for h, t in hooks.items()] + [({h: say + 'echo no >&2; exit 1\n'}, (), {}) for h in ('pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit')]
     setups += [({'commit-msg': say + 'echo changed >"$1"\n'}, (), {}), ({'pre-commit': say + 'git add a\n'}, (), {}), ({'prepare-commit-msg': say + 'echo added >>"$1"\n'}, (), {}), ({'pre-commit': say + 'kill -9 $PPID\n'}, (), {}),
         ({}, ('commit.gpgsign', 'true'), {}), ({}, ('gpg.program', 'false'), {}), ({}, ('commit.template', 'tpl'), {}), ({}, ('commit.template', 'tpl'), {'GIT_EDITOR': 'echo edited >>'}), ({}, (), {'GIT_EDITOR': 'true'}), ({}, (), {'GIT_EDITOR': 'echo typed >'}), ({}, (), {'GIT_EDITOR': 'sh -c "kill -9 $$"'}), ({}, (), {'GIT_EDITOR': 'sh -c "kill -TERM $$"'}), ({}, (), {'GIT_EDITOR': '/nonexistent'})]
+    keep = "sed -i 's/^#/./'"; setups += [({}, (), {'GIT_INDEX_FILE': 'alt', 'GIT_EDITOR': keep}), ({}, (), {'GIT_INDEX_FILE': '.git/alt', 'GIT_EDITOR': keep})]
     for files, conf, e in setups[part::of]:
         for a in (['-m', 'x'], ['-qm', 'x', '-n'], ['-qam', 'x'], ['--amend', '--no-edit'], ['-m', 'x', '--', 'a'], [], ['-a'], ['--amend'], ['-S', '-m', 'x'], ['-m', 'x', '-e'], ['-t', 'tpl'], ['-s', '-m', 'x'], ['--fixup', 'HEAD'], ['-C', 'HEAD', '-a'], ['--dry-run'], ['-m', 'x', '--author', 'N <e@f>'], ['-m', 'x', '--date', '2001-02-03T04:05:06Z']):
             n += 1
@@ -113,6 +116,7 @@ def special(part, of):
               got = []
               for exe in (R, O):
                   t = w + '/t'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t); conf and git('config', *conf, cwd=t); os.makedirs(t + '/.git/hooks', exist_ok=True)
+                  'GIT_INDEX_FILE' in e and shutil.copy(t + '/.git/index', f"{t}/{e['GIT_INDEX_FILE']}")
                   for h, text in files.items(): open(f'{t}/.git/hooks/{h}', 'w').write(text); os.chmod(f'{t}/.git/hooks/{h}', 0o755)
                   r = git('commit', *a, cwd=t, exe=exe, env=e); r = (r[0], r[1], b'\n'.join(l for l in r[2].splitlines() if b'gpg: ' not in l)); got.append((r, shape(t)))
               if got[0] == got[1]: break

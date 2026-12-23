@@ -13,15 +13,25 @@ priv fn kind_of(path: [u8], mut st: std.sys.CStat) -> u32 needs { std.os.Libc } 
     std.sys.stat_mode(st).to_u32() & 0o170000u32
 }
 
-/// Deletes files, then the folders that became empty.
-pub fn remove(paths: Vec<Vec<u8>>) -> Vec<str> needs { std.os.Libc } {
+/// Whether a file can be opened to read it. Only files can be unreadable.
+pub fn readable(path: [u8]) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if kind_of(path, mut st) != 0o100000u32 { return true }
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY, 0) catch { std.os.Errno { .. } => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+/// Deletes files, then the folders that became empty. A name that ends in a slash is an empty folder. The
+/// folder `stand`, where the user is, stays.
+pub fn remove(paths: Vec<Vec<u8>>, stand: [u8]) -> Vec<str> needs { std.os.Libc } {
     let errors: Vec<str> = []
     let known: std.bytes.Bytes = std.bytes.Bytes.new()
     let folders: Set<Vec<u8>> = Set.new()
     for p in paths {
         // Seen through a link, the file isn't ours.
         if bit.write.add.through_link(p, mut known) { continue }
-        let r: Result<(), std.os.Errno> = try std.os.unlink_bytes(p)
+        let r: Result<(), std.os.Errno> = if p[p.len() - 1] == '/' { .Ok(()) } else { try std.os.unlink_bytes(p) }
         if r is .Err(e) {
             if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR { errors.push("warning: unable to unlink '${std.text.from_utf8_lossy(p)}': ${std.sys.io_of(e.code, "").kind.message()}") }
         }
@@ -33,7 +43,8 @@ pub fn remove(paths: Vec<Vec<u8>>) -> Vec<str> needs { std.os.Libc } {
     }
     let list: Vec<Vec<u8>> = [f.clone() for f in folders.items_view()]
     list.sort_by { a, b => std.Ord.cmp(b.len(), a.len()) }
-    for f in list { let _ = try std.os.rmdir_bytes(f) }
+    let here: [u8] = if stand.len > 0 && stand[stand.len - 1] == '/' { stand[0..stand.len - 1] } else { stand }
+    for f in list { if !std.bytes.eq(f, here) { let _ = try std.os.rmdir_bytes(f) } }
     errors
 }
 

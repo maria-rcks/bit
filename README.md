@@ -33,13 +33,13 @@ Keep the original git installed. bit looks for it in `/usr/bin` and a few other 
 Before it writes or prints anything, bit decides whether it covers a call. If not, the process becomes the original, with the same arguments.
 
 - **Reading:** common forms of `status`, `diff`, `log`, `show`, `grep`, `rev-parse`, `rev-list`, `merge-base`, `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `config --get`, `remote -v` and `branch --show-current`
-- **Writing:** `add`, `commit`, `restore`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`. Built with `all` also `checkout`, `switch`, `reset` and `merge`
+- **Writing:** `add`, `commit`, `switch`, `checkout`, `merge`, `stash`, `restore`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`. Built with `all` also `reset`
 - **Clean-up:** `gc` and `maintenance run`, also for partial clones and many worktrees
 
 ## What still goes to git
 
 - everything that uses the network: `clone`, `fetch`, `pull`, `push`, `ls-remote`
-- `rebase`, `cherry-pick`, `revert`, `stash`, `bisect`, deleting a branch, and lists of branches and tags
+- `rebase`, `cherry-pick`, `revert`, `reset`, `bisect`, and lists of branches and tags
 - `blame`, `describe`, `reflog`, `shortlog`, `log --graph`, and searches through a whole history
 - hooks, editors, signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable
 - rare options of the commands above, and forms where git is still faster
@@ -48,7 +48,7 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 
 ## How far to trust it
 
-This is early work. A second tester, who tried to break it, has passed everything in the normal build: the reading commands, `gc`, and the writing commands above. `checkout`, `switch`, `reset` and `merge` have only their author's tests behind them. The normal build leaves them to git. No test has found lost work since the last fixes, but keep a second copy of anything that matters.
+This is early work. A second tester, who tried to break it, has passed everything in the normal build: the reading commands, `gc`, and the writing commands above. `reset` has only its author's tests behind it, and the normal build leaves it to git. No test has found lost work since the last fixes, but keep a second copy of anything that matters.
 
 ## Tests
 

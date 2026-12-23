@@ -38,6 +38,8 @@ struct Ask {
     opening: str = ""
     /// Conflicts to enter, and that refusing is left to the original.
     clashes: Vec<bit.index.Clash> = []
+    /// Entries that go back to what they were once the files are there: their changes stay unstaged.
+    unstaged: Vec<bit.index.Put> = []
     hands_over: bool = false
 }
 
@@ -287,7 +289,7 @@ priv fn paths(q: Ask, repo: wlib.Repo, mut store: wlib.Store, tree: Option<wlib.
         .Err(_) => { keeper.abandon(move l); fail wlib.Pass {} },
         .Ok(p) => {
             // From here on files change.
-            let errors: Vec<str> = bit.files.remove(p.gone)
+            let errors: Vec<str> = bit.files.remove(p.gone, b"")
             let count: u64 = p.writes.len()
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             let failed: bool = false
@@ -493,6 +495,16 @@ priv fn calm(repo: wlib.Repo) needs { wlib.StatSys } fails { wlib.Pass } {
 priv fn switch(q: Ask, repo: wlib.Repo, packed: std.ReadMap, mut store: wlib.Store, word: Option<str>) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
 {
+    let list: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: Result<u8, wlib.Pass> = try switch_to(q, repo, packed, mut store, word, mut list)
+    // git's list of changed files leaves its buffer last, and at once only on a terminal.
+    if list.len() > 0 { let _ = bit.sys.say(list) }
+    r?
+}
+
+priv fn switch_to(q: Ask, repo: wlib.Repo, packed: std.ReadMap, mut store: wlib.Store, word: Option<str>, mut list: std.bytes.Bytes) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
+{
     calm(repo)?
     let branch: Option<str> = wlib.current_branch(repo)?
     let head: Option<wlib.Oid> = wlib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })?
@@ -527,7 +539,8 @@ priv fn switch(q: Ask, repo: wlib.Repo, packed: std.ReadMap, mut store: wlib.Sto
 
     if bit.refs.blocked(repo, old.branch, q.create).is_some() { fail wlib.Pass {} }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
-    let state: u8 = if q.stay { 0 } else { move_files(q, repo, mut keeper, mut store, old, to)? }
+    let state: u8 = if q.stay { 0 } else { move_all(q, repo, mut keeper, mut store, old, to, mut list)? }
+    if list.len() > 0 && wlib.ReadSys.isatty(1) != 0 { let _ = bit.sys.say(list); list.clear() }
     if state == REFUSED { return 1 }
     if state > 1 { return state }
     for line in lines { std.sys.Stdio.eprintln(line) }
@@ -579,7 +592,8 @@ priv fn check_new(q: Ask, repo: wlib.Repo, packed: std.ReadMap, name: str, to: T
     if name == "HEAD" || name.starts_with("-") || !wlib.plain_name("refs/heads/$name") || name.contains("@{") { fail wlib.Pass {} }
     let there: bool = wlib.read_ref(repo, packed, "refs/heads/$name")?.is_some()
     if there && !q.reset { fail wlib.Pass {} }
-    if there { if in_use(repo, name)? { fail wlib.Pass {} } }
+    // Another worktree can be on a branch that has no commit, or none any more.
+    if in_use(repo, name)? { fail wlib.Pass {} }
     // `a` and `a/b` can't both be branches. Better to know before files move.
     if !there {
         if wlib.list_refs(repo, packed, "refs/heads/$name/")?.list.len() > 0 { fail wlib.Pass {} }
@@ -681,13 +695,41 @@ priv fn reset(q: Ask, repo: wlib.Repo, packed: std.ReadMap, mut store: wlib.Stor
         // Once index and files are there, this can't be left to the original any more.
         wlib.Pass {} => {
             if q.reach is .Soft { fail wlib.Pass {} }
-            .Some(if bit.refs.blocked(repo, branch, .None) is .Some(why) { "update_ref failed for ref 'HEAD': $why" } else { "update_ref failed for ref 'HEAD'" })
+            push_on(repo, mut keeper, bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(was), message: note.1.clone() }, who, was)
         },
     }
     if broken is .Some(text) { std.sys.Stdio.eprintln("error: $text"); return 1 }
     bit.refs.forget_merge(repo)
     if line.len() > 0 { if !bit.sys.say("$line\n") { return 128 } }
     0
+}
+
+/// Moves `HEAD` when it didn't work the first time: another program had a lock, or has moved it. Answers git's
+/// words when it still doesn't.
+priv fn push_on(repo: wlib.Repo, mut keeper: bit.lock.Keeper, c: bit.refs.Change, who: [u8], was: wlib.Oid) -> Option<str>
+    needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys }
+{
+    let held: Option<str> = .None
+    for _ in 0..20 {
+        let now: Result<(Option<str>, wlib.Oid), wlib.Pass> = try {
+            let branch: Option<str> = wlib.current_branch(repo)?
+            let packed: std.ReadMap = wlib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+            let id: Result<Option<wlib.Oid>, wlib.Pass> = try wlib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })
+            wlib.unmap(move packed)
+            (branch, id? ?? bit.refs.ZERO)
+        }
+        if now is .Ok((branch, id)) {
+            if id.raw == bit.refs.ZERO.raw { return .Some("update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': unable to resolve reference 'HEAD'") }
+            if id.raw != was.raw { return .Some("update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': is at ${id.hex()} but expected ${was.hex()}") }
+            // Whoever holds it for longer than git waits is named.
+            let why: Option<str> = bit.refs.blocked(repo, branch, .None)
+            if why is .Some(text) && held is .Some(before) { if text == before { return .Some("update_ref failed for ref 'HEAD': $text") } }
+            held = why
+        }
+        let r: Result<(), bit.refs.Broken> = try { try { bit.refs.apply(repo, mut keeper, c, who)? } catch { bit.refs.Broken { text } => fail bit.refs.Broken { text }, wlib.Pass {} => continue } }
+        return if r is .Err(b) { .Some(b.text.clone()) } else { .None }
+    }
+    .Some("update_ref failed for ref 'HEAD': ${held ?? "cannot lock ref 'HEAD'"}")
 }
 
 /// Everything that makes a change of files one for the original, before it starts.
@@ -706,14 +748,15 @@ pub fn advance(repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut store: wlib.Sto
     move_files(Ask { command: .Switch, quiet: true, merging: true, opening: opening.clone() }, repo, mut keeper, mut store, old, next)?
 }
 
-/// Takes index and files from the commit `from` to a merged tree, conflicts and all, and keeps local changes.
+/// Takes index and files from the tree `before` to a merged one, conflicts and all, and keeps local changes.
+/// `head` is the current commit.
 /// Raises `Pass` with nothing changed, also when local work is in the way.
-pub fn enter(repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut store: wlib.Store, from: wlib.Oid, tree: wlib.Oid, clashes: Vec<bit.index.Clash>) -> u8
+pub fn enter(repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut store: wlib.Store, head: wlib.Oid, before: wlib.Oid, tree: wlib.Oid, clashes: Vec<bit.index.Clash>, unstaged: Vec<bit.index.Put>) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
 {
-    let old: Old = Old { branch: .None, id: .Some(from), tree: .Some(wlib.read_commit(mut store, from)?.tree) }
-    let next: Target = Target { name: "HEAD", id: from, tree, branch: .None }
-    move_files(Ask { command: .Switch, quiet: true, merging: true, hands_over: true, clashes: [bit.index.Clash { path: c.path.clone(), old: c.old, ours: c.ours, theirs: c.theirs } for c in clashes] }, repo, mut keeper, mut store, old, next)?
+    let old: Old = Old { branch: .None, id: .Some(head), tree: .Some(before) }
+    let next: Target = Target { name: "HEAD", id: head, tree, branch: .None }
+    move_files(Ask { command: .Switch, quiet: true, merging: true, hands_over: true, clashes: [bit.index.Clash { path: c.path.clone(), old: c.old, ours: c.ours, theirs: c.theirs } for c in clashes], unstaged: [bit.index.Put { path: u.path.clone(), mode: u.mode, id: u.id, st: u.st } for u in unstaged] }, repo, mut keeper, mut store, old, next)?
 }
 
 /// Fills the working tree and the index from the commit `HEAD` names, and touches no ref or reflog: the last
@@ -779,18 +822,30 @@ priv fn mix(repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut store: wlib.Store,
 priv fn move_files(q: Ask, repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut store: wlib.Store, old: Old, to: Target) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
 {
+    let list: std.bytes.Bytes = std.bytes.Bytes.new()
+    let status: u8 = move_all(q, repo, mut keeper, mut store, old, to, mut list)?
+    if list.len() > 0 { let _ = bit.sys.say(list) }
+    status
+}
+
+/// [[move_files]], with the changed files to list in `list`.
+priv fn move_all(q: Ask, repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut store: wlib.Store, old: Old, to: Target, mut list: std.bytes.Bytes) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
+{
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail wlib.Pass {} }
-    let plan: Result<Restore, wlib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging)? } }
+    let plan: Result<Restore, wlib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over)? } }
     match move plan {
         .Err(_) => { keeper.abandon(move l); fail wlib.Pass {} },
         .Ok(p) => {
+            // A file where the folder is that the user is in: git refuses.
+            for w in p.writes { if repo.prefix.len() > w.path.len() && std.bytes.of_str(repo.prefix)[w.path.len()] == '/' && std.bytes.eq(std.bytes.of_str(repo.prefix)[0..w.path.len()], w.path) { keeper.abandon(move l); fail wlib.Pass {} } }
             if p.refusal.len() > 0 && q.hands_over { keeper.abandon(move l); fail wlib.Pass {} }
             if p.refusal.len() > 0 && q.opening.len() > 0 { let _ = bit.sys.say(q.opening) }
             if p.refusal.len() > 0 { keeper.abandon(move l); std.sys.Stdio.eprintln(p.refusal); return REFUSED }
             let errors: Vec<str> = []
-            for e in bit.files.remove(p.gone) { errors.push(e.clone()) }
+            for e in bit.files.remove(p.gone, std.bytes.of_str(repo.prefix)) { errors.push(e.clone()) }
             let failed: bool = false
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
@@ -802,16 +857,21 @@ priv fn move_files(q: Ask, repo: wlib.Repo, mut keeper: bit.lock.Keeper, mut sto
             }
             for e in w.errors { errors.push(e.clone()); failed = true }
             for e in errors { std.sys.Stdio.eprintln(e) }
+            if q.unstaged.len() > 0 {
+                if p.ix.fresh.len() != p.ix.entries.len() { p.ix.fresh = Vec.filled(p.ix.entries.len(), false) }
+                for i in p.fresh { p.ix.fresh[i] = true }
+                p.fresh = []
+                if !p.ix.merge(Vec.filled(p.ix.entries.len(), false), q.unstaged) { errors.push("error: could not write index"); std.sys.Stdio.eprintln("error: could not write index"); failed = true }
+            }
             let status: u8 = save(repo, keeper, move l, mut p.ix, p.fresh, sync, failed, q.clashes)
-            if status < 128 && !q.force && !q.quiet { tell_changes(repo, p.ix) }
+            if status < 128 && !q.force && !q.quiet { tell_changes(repo, p.ix, mut list) }
             status
         },
     }
 }
 
 /// Lists files that differ from the new commit, as git does after a switch.
-priv fn tell_changes(repo: wlib.Repo, ix: bit.index.Index) needs { std.sys.Stdio, std.os.Libc } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+priv fn tell_changes(repo: wlib.Repo, ix: bit.index.Index, mut out: std.bytes.Bytes) needs { std.os.Libc } {
     let high: bool = repo.config.flag("core", .None, "quotepath", true) ?? true
     let st: std.sys.CStat = std.sys.zero_stat()
     let known: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -822,7 +882,6 @@ priv fn tell_changes(repo: wlib.Repo, ix: bit.index.Index) needs { std.sys.Stdio
         wlib.put_name("", name, high, mut out)
         out.push_byte('\n')
     }
-    if out.len() > 0 { let _ = try std.sys.Stdio.write_out(out) }
 }
 
 /// What a move answers that would have cost local work. Nothing has changed then.
@@ -850,7 +909,7 @@ priv fn refuse(repo: wlib.Repo, merging: bool, changed: Vec<Vec<u8>>, strange: V
 
 /// A switch that keeps local changes: only files that differ between the two commits move, and each
 /// of them has to be as the old commit left it.
-priv fn plan_switch(repo: wlib.Repo, mut store: wlib.Store, old: Old, to: Target, path: str, merging: bool) -> Restore
+priv fn plan_switch(repo: wlib.Repo, mut store: wlib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool) -> Restore
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
 {
     let .Some(from) = old.tree else { fail wlib.Pass {} }
@@ -868,8 +927,11 @@ priv fn plan_switch(repo: wlib.Repo, mut store: wlib.Store, old: Old, to: Target
     if !next.inherit(ix) { fail wlib.Pass {} }
     // A file changed to another kind has a letter of its own in the list of changes.
     let st: std.sys.CStat = std.sys.zero_stat()
+    let behind: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..ix.entries.len() {
         if ix.fresh[i] { continue }
+        // `saves`: git puts local changes into a commit first, and gives up when it can't read one of them.
+        if saves && (bit.write.add.through_link(ix.path(ix.entries[i]), mut behind) || !bit.files.readable(ix.path(ix.entries[i]))) { fail wlib.Pass {} }
         if std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (ix.entries[i].mode & 0o170000u32) { fail wlib.Pass {} }
     }
     let gone: Vec<Vec<u8>> = []

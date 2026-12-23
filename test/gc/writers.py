@@ -20,7 +20,12 @@ def write(i):
         if r.returncode == 0: r = run(W[i], 'commit', '-qm', 'n%d' % n)
         if r.returncode: hurt.append(r.stderr[:120]); continue
         made[i].append(g(W[i], 'rev-parse', 'HEAD'))
-ts = [threading.Thread(target=write, args=(i,)) for i in range(8)]; [t.start() for t in ts]; runs = 0
+def refs(i):
+    # Branches come and go without a pause, each deletion with the lock of `packed-refs`.
+    n = 0
+    while time.time() < stop:
+        n += 1; x = run(R, 'update-ref', 'refs/heads/t%d/x%d' % (i, n % 5), 'main'); y = run(R, 'update-ref', '-d', 'refs/heads/t%d/x%d' % (i, n % 5)); [hurt.append(z.stderr[:120]) for z in (x, y) if z.returncode and 'File exists' not in z.stderr]
+ts = [threading.Thread(target=write, args=(i,)) for i in range(8)] + [threading.Thread(target=refs, args=(i,)) for i in range(int(os.environ.get('REFS', 6)))]; [t.start() for t in ts]; runs = 0
 while time.time() < stop:
     words = [*[x for x in MORE if x.startswith('-c')], 'gc', '--quiet', *[x for x in MORE if not x.startswith('-c')]]; r = run(R, *words, p=O); runs += 1
     if r.returncode: bad.append((words, r.returncode, r.stderr[-200:]))

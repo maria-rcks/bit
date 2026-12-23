@@ -72,7 +72,7 @@ priv fn History.load_at(mut h: History, g: Graph, place: u64) -> u64 fails { Pas
 }
 
 /// Parent `k` of commit `i`.
-priv fn History.parent(mut h: History, mut store: Store, i: u64, k: u64) -> u64 needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+pub fn History.parent(mut h: History, mut store: Store, i: u64, k: u64) -> u64 needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
     if h.places[i] != NO_PLACE && store.graph.parent_place(h.places[i].to_u64(), k)? is .Some(place) { return h.load_at(store.graph, place)? }
     h.load(mut store, h.commits[i].parents[k])?
 }
@@ -93,8 +93,18 @@ pub fn History.cut(mut h: History, id: Oid) { let _ = h.shallow.insert(id) }
 /// The number of a commit that was loaded.
 pub fn History.number(h: History, id: Oid) -> Option<u64> { h.index.lookup(id) }
 
-/// A commit as it is stored. One the walk has read whole isn't read again.
+/// A commit with its text. One the walk has read whole isn't read again.
 pub fn History.whole(h: History, mut store: Store, i: u64) -> Commit needs { std.os.Libc } fails { Pass } {
+    let c: Commit = h.stored(mut store, i)?
+    // Where a shallow clone ends, git knows of no parents.
+    if h.shallow.contains(c.id) { c.parents.clear() }
+    c
+}
+
+/// Whether a shallow clone ends at commit `i`.
+pub fn History.is_edge(h: History, i: u64) -> bool { h.shallow.contains(h.commits[i].id) }
+
+priv fn History.stored(h: History, mut store: Store, i: u64) -> Commit needs { std.os.Libc } fails { Pass } {
     if h.commits[i].text.len() == 0 { return read_commit(mut store, h.commits[i].id)? }
     // Its parents may have been cut off since.
     parse_commit(h.commits[i].id, h.commits[i].text.clone())?
@@ -243,6 +253,9 @@ pub struct Walk {
     next: u64
     pub specs: Vec<Spec>
     pub first_parent: bool
+    /// Several places to start from beside something hidden: with a parent newer than its child, what is hidden then
+    /// depends on the order git visits commits in.
+    pub strict: bool
     /// Commits older than this are left out. Beside something to leave out, so is all that leads to them.
     pub oldest: u64
     /// For the filters of changed paths, once a walk with paths has begun.
@@ -254,24 +267,29 @@ pub struct Walk {
 /// Without filters, comparing trees is most of the work, and no comparison needs another's answer. So a second front
 /// runs ahead of the walk and has the next ones compared on all cores. What it says is only taken where the walk
 /// comes by, which can be less.
+///
+/// At a merge the walk mostly goes on with the first parent alone, because the file is the same there. So the front
+/// only follows first parents, and begins again wherever the walk has gone another way.
 priv struct Foresight {
     /// The front, newest last.
     front: Vec<u64>
-    /// By number of a commit and of a parent, [[SAME]] or [[OTHER]].
+    /// By number of a commit, whether it is like its first parent: [[SAME_TREES]] or [[OTHER_TREES]].
     said: Map<u64, u8>
-    /// How many comparisons the walk has made itself, and how many the next batch gets.
-    alone: u64
-    batch: u64
+    /// How many comparisons the walk has asked for. The next batch is no larger, because the walk can end any time.
+    asked: u64
+    /// How many of those were at merges.
+    merges: u64
 }
 
 priv const SAME_TREES: u8 = 1
 priv const OTHER_TREES: u8 = 2
-/// Few enough comparisons to be done before threads have started.
-priv const ALONE: u64 = 200
+/// How many comparisons and commits a walk with paths does alone first. Most end before that. With many merges it
+/// stays alone, because then it needs few of the commits that lie side by side in a pack.
+priv const ALONE: u64 = 2000
 /// Set for commits the front has passed. Finding common ancestors uses the same bit, but never during a walk.
 priv const FORESEEN: u8 = 16
 
-pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), alone: 0, batch: 1024 } } }
+pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 } } }
 
 fn Walk.insert(mut w: Walk, h: History, i: u64) {
     let date: u64 = h.commits[i].date
@@ -393,18 +411,13 @@ priv fn Walk.visit(mut w: Walk, mut store: Store, mut h: History, i: u64) needs 
     let from: u64 = 0
     let to: u64 = h.commits[i].parents.len()
     if w.specs.len() > 0 && !hidden {
-        if !w.begun {
-            w.begun = true
-            if h.uses_graph() { w.keys = store.graph.path_keys(w.specs)? }
-        }
         if to == 0 {
             if same_paths(mut store, .None, h.commits[i].tree, w.specs)? { h.flags[i] = h.flags[i] | DULL }
         }
         for k in 0..to {
             let p: u64 = h.parent(mut store, i, k)?
             if w.first_parent && k > 0 { break }
-            let quick: bool = k == 0 && h.places[i] != NO_PLACE && w.keys is .Some(keys) && store.graph.unchanged(keys, h.places[i].to_u64())?
-            if quick || w.same_as(mut store, mut h, i, k, p)? {
+            if w.same_file(mut store, mut h, i, k, p)? {
                 // A hidden parent doesn't decide where a merge came from.
                 if to > 1 && h.flags[p] & HIDDEN != 0 { fail Pass {} }
                 h.flags[i] = h.flags[i] | DULL
@@ -416,6 +429,7 @@ priv fn Walk.visit(mut w: Walk, mut store: Store, mut h: History, i: u64) needs 
     }
     for k in from..to {
         let p: u64 = h.parent(mut store, i, k)?
+        if w.strict && h.commits[p].date > h.commits[i].date { fail Pass {} }
         if hidden {
             h.flags[p] = h.flags[p] | HIDDEN
             hide_parents(mut h, p)
@@ -433,15 +447,29 @@ priv fn Walk.visit(mut w: Walk, mut store: Store, mut h: History, i: u64) needs 
     }
 }
 
-/// Whether commit `i` has all paths as its parent `k`, which is commit `p`.
+/// Whether commit `i` has all paths as its parent `k`, which is commit `p`. Asks the filters first.
+pub fn Walk.same_file(mut w: Walk, mut store: Store, mut h: History, i: u64, k: u64, p: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if !w.begun {
+        w.begun = true
+        if h.uses_graph() { w.keys = store.graph.path_keys(w.specs)? }
+    }
+    if k == 0 && h.places[i] != NO_PLACE && w.keys is .Some(keys) && store.graph.unchanged(keys, h.places[i].to_u64())? { return true }
+    w.same_as(mut store, mut h, i, k, p)?
+}
+
 priv fn Walk.same_as(mut w: Walk, mut store: Store, mut h: History, i: u64, k: u64, p: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
     if h.commits[i].tree == h.commits[p].tree { return true }
-    if w.keys.is_none() && k < 2 {
-        if w.far.said.lookup(i * 2 + k) is .Some(said) { return said == SAME_TREES }
-        w.far.alone += 1
-        if w.far.alone > ALONE {
+    if k == 0 {
+        w.far.asked += 1
+        if h.commits[i].parents.len() > 1 { w.far.merges += 1 }
+    }
+    let straight: bool = w.far.merges * 20 < w.far.asked && !store.scattered()
+    h.ahead.patience = if straight { ALONE } else { std.u64.MAX }
+    if w.keys.is_none() && k == 0 {
+        if w.far.said.lookup(i) is .Some(said) { return said == SAME_TREES }
+        if straight && w.far.asked > ALONE {
             w.foresee(mut store, mut h, i)?
-            if w.far.said.lookup(i * 2 + k) is .Some(said) { return said == SAME_TREES }
+            if w.far.said.lookup(i) is .Some(said) { return said == SAME_TREES }
         }
     }
     same_paths(mut store, .Some(h.commits[p].tree), h.commits[i].tree, w.specs)?
@@ -449,7 +477,8 @@ priv fn Walk.same_as(mut w: Walk, mut store: Store, mut h: History, i: u64, k: u
 
 /// Compares the next batch, from commit `i` on.
 priv fn Walk.foresee(mut w: Walk, mut store: Store, mut h: History, i: u64) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
-    if std.tasks.Tasks.width() < 2 { return }
+    // Each thread opens the packs for itself, which with many takes longer than the comparisons.
+    if std.tasks.Tasks.width() < 2 || store.scattered() { return }
     let ahead: Walk = Walk.new()
     ahead.queue = std.mem.take(mut w.far.front)
     // The front begins where the walk is, and again when the walk has got to where the front never was.
@@ -459,24 +488,22 @@ priv fn Walk.foresee(mut w: Walk, mut store: Store, mut h: History, i: u64) need
         ahead.insert(h, i)
     }
     let pairs: Vec<(u64, Oid, Oid)> = []
-    while ahead.queue.len() > 0 && pairs.len() < w.far.batch {
+    let most: u64 = std.num.min(w.far.asked, 16384)
+    while ahead.queue.len() > 0 && pairs.len() < most {
         let at: u64 = ahead.take()
         if h.flags[at] & HIDDEN != 0 { continue }
-        for k in 0..h.commits[at].parents.len() {
-            let p: u64 = h.parent(mut store, at, k)?
-            if k < 2 && h.commits[at].tree != h.commits[p].tree { pairs.push((at * 2 + k, h.commits[p].tree, h.commits[at].tree)) }
-            if h.flags[p] & FORESEEN == 0 {
-                h.flags[p] = h.flags[p] | FORESEEN
-                ahead.insert(h, p)
-            }
-            if w.first_parent { break }
+        if h.commits[at].parents.len() == 0 { continue }
+        let p: u64 = h.parent(mut store, at, 0)?
+        if h.commits[at].tree != h.commits[p].tree { pairs.push((at, h.commits[p].tree, h.commits[at].tree)) }
+        if h.flags[p] & FORESEEN == 0 {
+            h.flags[p] = h.flags[p] | FORESEEN
+            ahead.insert(h, p)
         }
     }
     w.far.front = std.mem.take(mut ahead.queue)
-    w.far.batch = std.num.min(w.far.batch * 2, 16384)
     let specs: Vec<Spec> = w.specs.clone()
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let lanes: Vec<u64> = [n for n in 0u64..std.num.min(16u64, pairs.len() / 128 + 1)]
+    let lanes: Vec<u64> = [n for n in 0u64..std.num.min(8u64, pairs.len() / 128 + 1)]
     // Neighbours are stored as differences from each other, so each thread gets long stretches.
     let step: u64 = std.num.max(64, pairs.len() / lanes.len() / 2 + 1)
     let common: str = store.dir[0..store.dir.len() - 8].clone()
@@ -536,21 +563,55 @@ priv fn same_path(mut store: Store, old: Option<Oid>, new: Oid, spec: Spec) -> b
         let x: Option<Entry> = if a is .Some(id) { store.entry_of(id, path[at..to])? } else { .None }
         let y: Option<Entry> = if b is .Some(id) { store.entry_of(id, path[at..to])? } else { .None }
         if same_entry(x, y) || (x.is_none() && y.is_none()) { return true }
-        // Submodules, a file asked for as a folder or the other way round, and folders that could differ in nothing
-        // but empty folders take the long way.
+        // Submodules, and a file asked for as a folder or the other way round, take the long way.
         for e in [x, y] {
-            if e is .Some(f) && (f.mode & 0xF000 == 0xE000 || (f.mode != 0x4000 && (to < end || spec.folder)) || (f.mode == 0x4000 && to == end)) {
+            if e is .Some(f) && (f.mode & 0xF000 == 0xE000 || (f.mode != 0x4000 && (to < end || spec.folder))) {
                 let c: Changes = Changes.new()
                 compare_trees(mut store, old, .Some(new), b"", [spec.clone()], mut c)?
                 return c.list.len() == 0
             }
         }
-        if to == end { return false }
+        if to == end {
+            let old_folder: Option<Oid> = if x is .Some(e) && e.mode == 0x4000 { .Some(e.id) } else { .None }
+            let new_folder: Option<Oid> = if y is .Some(e) && e.mode == 0x4000 { .Some(e.id) } else { .None }
+            // One of the two is a file, or both are.
+            if (x.is_some() && old_folder.is_none()) || (y.is_some() && new_folder.is_none()) { return false }
+            return !folders_differ(mut store, old_folder, new_folder, end)?
+        }
         a = if x is .Some(e) { .Some(e.id) } else { .None }
         b = if y is .Some(f) { .Some(f.id) } else { .None }
         at = to + 1
     }
     fail Pass {}
+}
+
+/// Whether any file below two folders differs. Stops at the first one, and looks for it among the files of a folder
+/// before it opens those below. Folders without files don't count. `depth` guards against endless trees.
+priv fn folders_differ(mut store: Store, old: Option<Oid>, new: Option<Oid>, depth: u64) -> bool needs { std.os.Libc } fails { Pass } {
+    if depth > 4096 { fail Pass {} }
+    let a: Vec<u8> = load_tree(mut store, old)?
+    let b: Vec<u8> = load_tree(mut store, new)?
+    let below: Vec<(Option<Oid>, Option<Oid>)> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let x: Option<Entry> = next_entry(a, mut i)?
+    let y: Option<Entry> = next_entry(b, mut j)?
+    while x.is_some() || y.is_some() {
+        let side: std.Ordering = if x is .Some(e) { if y is .Some(f) { order(a[e.from..e.to], e.mode == 0x4000, b[f.from..f.to], f.mode == 0x4000) } else { std.Ordering.Less } } else { std.Ordering.Greater }
+        let was: Option<Entry> = if side is .Greater { .None } else { x }
+        let is_now: Option<Entry> = if side is .Less { .None } else { y }
+        if !same_entry(was, is_now) {
+            for e in [was, is_now] {
+                if e is .Some(f) && f.mode & 0xF000 == 0xE000 { fail Pass {} }
+                if e is .Some(f) && f.mode != 0x4000 { return true }
+            }
+            below.push((if was is .Some(e) { .Some(e.id) } else { .None }, if is_now is .Some(f) { .Some(f.id) } else { .None }))
+        }
+        if was.is_some() { x = next_entry(a, mut i)? }
+        if is_now.is_some() { y = next_entry(b, mut j)? }
+    }
+    for (p, q) in below { if folders_differ(mut store, p, q, depth + 1)? { return true } }
+    false
 }
 
 /// The best common ancestors of two commits, newest first, as `git merge-base --all` has them.

@@ -22,7 +22,19 @@ for i in range(6): open(f'{sw}/k/{i}', 'w').write(f'main {i}'); open(f'{sw}/top{
 open(sw + '/mine', 'w').write('committed'); git('add', '-A', cwd=sw); git('commit', '-qm', 'main', cwd=sw); git('checkout', '-q', '-b', 'other', cwd=sw)
 for i in range(3): open(f'{sw}/k/{i}', 'w').write(f'other {i}'); os.unlink(f'{sw}/k/{i + 3}'); os.makedirs(f'{sw}/new{i}/deep'); open(f'{sw}/new{i}/deep/f', 'w').write('new')
 git('add', '-A', cwd=sw); git('commit', '-qm', 'other', cwd=sw); git('checkout', '-q', 'main', cwd=sw); open(sw + '/mine', 'w').write('my own work'); open(sw + '/untracked', 'w').write('mine too')
-MOVES = ('checkout', 'switch', 'restore', 'reset')
+# The same with the local work put away already.
+sp = d + '/away'; shutil.copytree(sw, sp, symlinks=True); git('stash', '-q', '-u', cwd=sp)
+MOVES = ('checkout', 'switch', 'restore', 'reset', 'merge', 'stash')
+def start(form): return sp if form[:1] == ['stash'] and form[1:2] in (['pop'], ['drop']) else sw if form[0] in MOVES else b
+def kept(w):
+    """After a crash of `stash` the work is in the working tree or in the stash."""
+    out = []
+    for name, text, where in (('mine', 'my own work', 'stash@{0}:mine'), ('untracked', 'mine too', 'stash@{0}^3:untracked')):
+        if not (os.path.exists(f'{w}/{name}') and open(f'{w}/{name}').read() == text) and run(R, 'cat-file', 'blob', where, cwd=w).stdout != text: out.append(f'WORK LOST {name}')
+    if git('rev-parse', '-q', '--verify', 'HEAD', cwd=w) != git('rev-parse', 'main', cwd=w): out.append('HEAD LOST')
+    r = run(R, 'reset', '-q', '--hard', cwd=w); r2 = run(R, 'stash', 'list', cwd=w)
+    if r.returncode or r2.returncode or r2.stderr: out.append(f'NO WAY BACK {r.stderr[:80]} {r2.stderr[:80]}')
+    return out
 def crashed(w, hard):
     """What must hold in `moves` after a crash at any point."""
     out = []
@@ -38,12 +50,12 @@ def crashed(w, hard):
         r = run(R, 'checkout', '-q', '-f', branch, cwd=w); left = git('status', '--porcelain', '-uno', cwd=w)
         if r.returncode or left: out.append(f'NO WAY BACK {r.stderr[:80]} {left[:80]}')
     return out
-FORMS = {'checkout': [['checkout', '-q', 'other'], ['checkout', '--detach', 'other'], ['checkout', '-q', '-b', 'fresh', 'other'], ['checkout', 'other', '--', 'k', 'new1'], ['restore', '--source', 'other', '-SW', 'k'], ['switch', '-c', 'fresh']], 'reset': [['reset', '--hard', 'other'], ['reset', '-q', 'other'], ['reset', '--soft', 'other']], 'commit': [['commit', '-qm', 'x'], ['commit', '-qam', 'x'], ['commit', '-m', 'x', '--', 'a/b/new'], ['commit', '-q', '--amend', '--no-edit']], 'add': [['add', '-A'], ['add', 'n/two']], 'read-tree': [['read-tree', 't0']], 'write-tree': [['write-tree']], 'update-ref': [['update-ref', 'refs/heads/main', c0], ['update-ref', 'HEAD', c0], ['update-ref', 'refs/heads/new/one', c0], ['update-ref', '-d', 'refs/heads/b/1'], ['update-ref', '-d', 'refs/heads/deep/x/y']]}
+FORMS = {'checkout': [['checkout', '-q', 'other'], ['checkout', '--detach', 'other'], ['checkout', '-q', '-b', 'fresh', 'other'], ['checkout', 'other', '--', 'k', 'new1'], ['restore', '--source', 'other', '-SW', 'k'], ['switch', '-c', 'fresh']], 'reset': [['reset', '--hard', 'other'], ['reset', '-q', 'other'], ['reset', '--soft', 'other']], 'merge': [['merge', 'other'], ['merge', '-q', '--no-ff', '--no-edit', 'other']], 'stash': [['stash'], ['stash', 'push', '-q', '-u'], ['stash', 'pop', '-q'], ['stash', 'drop']], 'commit': [['commit', '-qm', 'x'], ['commit', '-qam', 'x'], ['commit', '-m', 'x', '--', 'a/b/new'], ['commit', '-q', '--amend', '--no-edit']], 'add': [['add', '-A'], ['add', 'n/two']], 'read-tree': [['read-tree', 't0']], 'write-tree': [['write-tree']], 'update-ref': [['update-ref', 'refs/heads/main', c0], ['update-ref', 'HEAD', c0], ['update-ref', 'refs/heads/new/one', c0], ['update-ref', '-d', 'refs/heads/b/1'], ['update-ref', '-d', 'refs/heads/deep/x/y']]}
 def refs(cwd): return dict([('index', git('ls-files', '-s', cwd=cwd))] if FORM in ('read-tree', 'add') else [], **dict(l.split()[::-1] for l in git('for-each-ref', '--format=%(objectname) %(refname)', cwd=cwd).splitlines()))
 def locks(cwd): return [os.path.join(p, f) for p, _, fs in os.walk(cwd + '/.git') for f in fs if 'lock' in f or f.endswith('.new')]
 FORM = ''; before, status, bad, points, missed = refs(b), git('status', '--porcelain', cwd=b), [], 0, []
 def one(form, name, nth, after, out):
-    w = tempfile.mkdtemp(prefix='w-', dir=d); os.rmdir(w); shutil.copytree(sw if form[0] in MOVES else b, w, symlinks=True); say = lambda t: bad.append(f'{t} at {name} {nth}: {" ".join(form)}')
+    w = tempfile.mkdtemp(prefix='w-', dir=d); os.rmdir(w); shutil.copytree(start(form), w, symlinks=True); say = lambda t: bad.append(f'{t} at {name} {nth}: {" ".join(form)}')
     r = run('strace', '-o', '/dev/null', '-e', f'trace={name}', '-e', f'inject={name}:signal=KILL:when={nth}', O, *form, cwd=w)
     if r.returncode not in (137, -9):
         # How often memory is mapped and threads meet varies from run to run, so the last few may not be reached.
@@ -53,7 +65,7 @@ def one(form, name, nth, after, out):
     while locks(w) and time.time() < end: time.sleep(.005)
     if locks(w): say(f'STALE {locks(w)}')
     if form[0] in MOVES:
-        for t in crashed(w, '--hard' in form): say(t)
+        for t in kept(w) if form[0] == 'stash' and form[1:] != ['drop'] else [] if form[0] == 'stash' else crashed(w, '--hard' in form): say(t)
         f = [l for l in run(R, 'fsck', '--strict', cwd=w).stdout.splitlines() if not l.startswith(('dangling', 'notice'))]
         if f: say(f'FSCK {f[:2]}')
         shutil.rmtree(w); return
@@ -77,14 +89,14 @@ def one(form, name, nth, after, out):
 with cf.ThreadPoolExecutor(8) as pool:
     for form in [f for k in (sys.argv[1:] or FORMS) for f in FORMS[k]]:
         FORM = form[0]; before = refs(b)
-        w = d + '/full'; shutil.copytree(sw if form[0] in MOVES else b, w, symlinks=True); r = run('strace', '-o', d + '/log', O, *form, cwd=w); after = refs(w); CM = (git('rev-parse', '-q', '--verify', 'main^{tree}', cwd=w), {k: v for k, v in after.items() if k != 'refs/heads/main'}, git('rev-list', '--count', 'main', cwd=w)); shutil.rmtree(w)
+        w = d + '/full'; shutil.copytree(start(form), w, symlinks=True); r = run('strace', '-o', d + '/log', O, *form, cwd=w); after = refs(w); CM = (git('rev-parse', '-q', '--verify', 'main^{tree}', cwd=w), {k: v for k, v in after.items() if k != 'refs/heads/main'}, git('rev-list', '--count', 'main', cwd=w)); shutil.rmtree(w)
         seen, todo = collections.Counter(), []
         for l in open(d + '/log', errors='replace'):
             m = re.match(r'(\w+)\(', l)
             if m and m[1] not in ('execve', 'exit_group'): seen[m[1]] += 1; todo.append((m[1], seen[m[1]]))
         # A guardian that dies, or was never born, must not change the outcome.
         for how, extra in (('no fork', ['-e', 'trace=fork,clone', '-e', 'inject=fork,clone:error=EAGAIN']), ('dead guardian', None)):
-            w = tempfile.mkdtemp(prefix='g-', dir=d); os.rmdir(w); shutil.copytree(sw if form[0] in MOVES else b, w, symlinks=True)
+            w = tempfile.mkdtemp(prefix='g-', dir=d); os.rmdir(w); shutil.copytree(start(form), w, symlinks=True)
             if extra: r2 = run('strace', '-o', '/dev/null', *extra, O, *form, cwd=w)
             else: r2 = run('strace', '-f', '-o', '/dev/null', '-e', 'trace=setsid', '-e', 'inject=setsid:signal=KILL:when=1', O, *form, cwd=w)
             if r2.returncode != r.returncode or locks(w): bad.append(f'GUARDIAN {how}: status {r2.returncode} {r2.stderr[:80]} {locks(w)}: {" ".join(form)}')

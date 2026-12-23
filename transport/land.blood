@@ -1,0 +1,53 @@
+/// Gives a pack that has arrived its place among the others.
+namespace transport.land
+
+/// The pack isn't what it should be.
+pub struct Lost { pub text: str }
+
+/// Builds the deltas of the pack at `temp` and writes the two files beside it. Answers the pack's name.
+pub fn index(temp: str, dir: str, shown: bool, mut r: transport.receive.Receiver) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.sys.Stdio, transport.sys.SignalSys } fails { Lost, std.sys.IoError } {
+    resolve(temp, shown, mut r)?
+    write_index(temp, dir, mut r)?
+}
+
+/// Builds the deltas of the pack at `temp`.
+pub fn resolve(temp: str, shown: bool, mut r: transport.receive.Receiver) needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.sys.Stdio, transport.sys.SignalSys } fails { Lost, std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .Read)?
+    let built: Result<(), transport.receive.Bad> = try {
+        let bar: transport.progress.Bar = transport.progress.Bar.new("Resolving deltas", shown)
+        let of: u64 = r.resolve(fd, mut bar)?
+        if of > 0 { bar.done(of) }
+    }
+    std.sys.Fs.close(move fd)?
+    if built is .Err(b) { fail Lost { text: "the server sent ${b.why} (at byte ${b.at} of the pack)" } }
+}
+
+/// Writes the index and the reverse index beside `temp`. Answers the pack's name.
+pub fn write_index(temp: str, dir: str, mut r: transport.receive.Receiver) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let e = transport.idx.Entries { width: 20, oids: std.mem.take(mut r.names.oids), crcs: std.mem.take(mut r.crcs), offsets: std.mem.take(mut r.offsets) }
+    let order: Vec<u32> = e.by_oid()
+    save("$temp.rev", transport.idx.rev_bytes(e, order, r.sum))?
+    save("$temp.idx", transport.idx.idx_bytes(e, order, r.sum))?
+    r.names.oids = e.oids
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    r.sum.clone()
+}
+
+/// Renames the pack at `temp` and its files. The index comes last: with it the pack is there for others.
+/// `promised` goes into the file that marks a pack of a remote which has the rest.
+pub fn place(temp: str, dir: str, sum: Vec<u8>, promised: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base: str = "$dir/pack-${transport.odb.hex(sum)}"
+    std.sys.Fs.rename(temp, "$base.pack")?
+    std.sys.Fs.rename("$temp.rev", "$base.rev")?
+    if promised is .Some(text) { save_as("$temp.promisor", text, 0o600)?; std.sys.Fs.rename("$temp.promisor", "$base.promisor")? }
+    std.sys.Fs.rename("$temp.idx", "$base.idx")?
+}
+
+fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { save_as(path, bytes, 0o444)? }
+
+fn save_as(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}

@@ -23,6 +23,8 @@ Three parts were written by different agents: reading (two, one after the other)
 | `merge-ort.c` | `collect_merge_info_callback`, `collect_rename_info`, `handle_content_merge`, `process_renames`, `process_entry` and their messages | `lib/ort.blood`, a port |
 | `diffcore-rename.c` | `diffcore_rename_extended`, `find_identical_files`, `find_exact_renames`, `find_basename_matches`, `idx_possible_rename`, the folder counts, `record_if_better`, `find_renames` | `wlib/merge_renames.blood`, a port |
 | `builtin/merge.c` | the order of its steps, its messages and files | `write/merge.blood`, rules and wording |
+| `builtin/stash.c` | how a stash is made, applied and dropped, its messages | `write/stash.blood`, rules and wording |
+| `merge-ort.c`, `diffcore-rename.c`, `hashmap.c`, `strmap.c` | later also the rest of the first, and the others in full: the order in which renames and folders are looked at | `lib/ort.blood`, `wlib/merge_renames.blood` |
 | `apply.c`, `builtin/init-db.c`, `setup.c`, `builtin/branch.c`, `branch.c`, `builtin/tag.c`, `builtin/commit.c`, `wt-status.c` | may have been opened for single rules or wording; which parts wasn't recorded | `write/apply.blood`, `write/edit.blood`, `write/init.blood`, `write/marks.blood` |
 | `builtin/gc.c`, `builtin/repack.c`, `builtin/pack-objects.c`, `builtin/prune.c`, `builtin/reflog.c` or `reflog.c`, `reachable.c`, `revision.c`, `list-objects.c`, `packfile.c`, `promisor-remote.c` | copies were kept at hand while the clean-up was written; which functions were read wasn't recorded | `transport/`: `cmd_gc`, `repack`, `reflog`, `roots`, `graph`, `odb`, `refuse` |
 

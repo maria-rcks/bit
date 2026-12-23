@@ -1,0 +1,296 @@
+/// Which commit each line of a file comes from.
+///
+/// A commit hands the lines that a parent has too to that parent, and keeps the rest. The first parent takes what it
+/// can, then the next. Which lines are equal is what a diff of the two whole files says, so the answer doesn't
+/// depend on the order commits are looked at in. Newest first means that most are looked at once.
+namespace wlib
+
+/// Lines `at` to `at + count` of a version of the file, which are lines from `final` on in the file asked about.
+@derive(Copy)
+priv struct Stretch { at: u64, count: u64, final: u64 }
+
+/// Lines still looking for their commit: `commit` has them in the file `path`, which is a number in [[Blame.paths]].
+priv struct Suspect { commit: u64, path: u64, blob: Oid, spans: Vec<Stretch> }
+
+/// A line's commit, its path there, and its number there, from 0.
+@derive(Copy)
+pub struct Blamed { pub commit: u64, pub path: u64, pub line: u64 }
+
+pub struct Blame {
+    pub paths: Vec<str>
+    walks: Vec<Walk>
+    open: Vec<Suspect>
+    book: LineBook
+    /// The versions read last, newest last: what is old in one diff is new in the next.
+    versions: Vec<(Oid, Numbered)>
+    pub lines: Vec<Blamed>
+}
+
+/// No commit yet: the file on disk.
+pub const ON_DISK: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Finds the commits of the lines `ranges` of `path` as commit `start` has it. With `disk`, the file has that content
+/// now, and `start` is its parent. Lines of `disk` that no commit has are [[ON_DISK]].
+pub fn find_blame(mut store: Store, mut h: History, start: u64, path: str, disk: Option<Vec<u8>>, first: u64, count: u64) -> Blame needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let b: Blame = Blame { paths: [], walks: [], open: [], book: LineBook.new(), versions: [], lines: Vec.filled(count, Blamed { commit: ON_DISK, path: 0, line: 0 }) }
+    let _ = b.path_number(path)
+    let .Some(e) = path_entry(mut store, h.commits[start].tree, path)? else { fail Pass {} }
+    if e.mode & 0xF000 != 0x8000 { fail Pass {} }
+    let spans: Vec<Stretch> = [Stretch { at: first, count, final: 0 }]
+    if disk is .Some(now) {
+        let old: Object = read_object(mut store, e.id)?
+        for k in 0..count { b.lines[k].line = first + k }
+        let was: Numbered = b.book.read(old.data.clone(), Numbered.empty())
+        let is_now: Numbered = b.book.read(now.clone(), was)
+        spans = pass_on(b.book.changes(was, is_now), mut spans)
+        b.versions.push((e.id, was))
+    }
+    b.give(h, start, 0, e.id, spans)
+    while b.open.len() > 0 {
+        let s: Suspect = b.open.pop() ?? { break }
+        b.settle(mut store, mut h, s)?
+    }
+    b
+}
+
+priv fn Blame.path_number(mut b: Blame, path: str) -> u64 {
+    for i in 0..b.paths.len() { if b.paths[i].eq(path) { return i } }
+    let w: Walk = Walk.new()
+    w.specs = [Spec { text: std.slice.to_vec(path[0..]), fixed: path.len(), folder: false, exclude: false }]
+    b.walks.push(w)
+    b.paths.push(path.clone())
+    b.paths.len() - 1
+}
+
+/// Adds lines to what is open, with the newest commit last.
+priv fn Blame.give(mut b: Blame, h: History, commit: u64, path: u64, blob: Oid, spans: Vec<Stretch>) {
+    if spans.len() == 0 { return }
+    let date: u64 = h.commits[commit].date
+    let i: u64 = b.open.len()
+    while i > 0 && h.commits[b.open[i - 1].commit].date > date { i -= 1 }
+    let k: u64 = i
+    while k > 0 && h.commits[b.open[k - 1].commit].date == date {
+        k -= 1
+        if b.open[k].commit == commit && b.open[k].path == path {
+            for s in spans { b.open[k].spans.push(s) }
+            b.open[k].spans.sort_by { x, y => std.Ord.cmp(x.at, y.at) }
+            return
+        }
+    }
+    b.open.push(Suspect { commit, path, blob, spans: spans.clone() })
+    let at: u64 = b.open.len() - 1
+    while at > i {
+        b.open.swap(at, at - 1)
+        at -= 1
+    }
+}
+
+/// Keeps the lines a commit brought in, and gives the others to its parents.
+priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, s: Suspect) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let i: u64 = s.commit
+    // Most commits don't touch the file. While there is one parent, nobody else has a say.
+    while h.commits[i].parents.len() == 1 && b.open.len() == 0 {
+        let p: u64 = h.parent(mut store, i, 0)?
+        if !b.unchanged(mut store, mut h, s.path, i, 0, p)? { break }
+        i = p
+    }
+    let n: u64 = h.commits[i].parents.len()
+    let sources: Vec<(u64, u64, Oid)> = []
+    // Parents without the file, which can have it under another name, and their place among all.
+    let lacking: Vec<(u64, u64)> = []
+    for k in 0..n {
+        let p: u64 = h.parent(mut store, i, k)?
+        if b.unchanged(mut store, mut h, s.path, i, k, p)? {
+            b.give(h, p, s.path, s.blob, s.spans)
+            return
+        }
+        let .Some(e) = path_entry(mut store, h.commits[p].tree, b.paths[s.path])? else {
+            lacking.push((sources.len() + lacking.len(), p))
+            continue
+        }
+        if e.mode & 0xF000 != 0x8000 { fail Pass {} }
+        if e.id == s.blob {
+            b.give(h, p, s.path, s.blob, s.spans)
+            return
+        }
+        sources.push((p, s.path, e.id))
+    }
+    if lacking.len() > 0 {
+        let places: Vec<(u64, u64, u64, Oid)> = []
+        for (place, p) in lacking {
+            let .Some((from, id)) = renamed_from(mut store, h.commits[p].tree, h.commits[i].tree, b.paths[s.path], s.blob)? else { continue }
+            let path: u64 = b.path_number(from)
+            if id == s.blob {
+                b.give(h, p, path, id, s.spans)
+                return
+            }
+            places.push((place, p, path, id))
+        }
+        // Each parent is asked in its turn, whatever the file is called there.
+        let all: Vec<(u64, u64, Oid)> = []
+        let given: u64 = 0
+        for k in 0..n {
+            let renamed: bool = false
+            for (place, p, path, id) in places { if place == k { all.push((p, path, id)); renamed = true } }
+            let missing: bool = for (place, _) in lacking { if place == k { break true } } else { false }
+            if !renamed && !missing && given < sources.len() {
+                all.push(sources[given])
+                given += 1
+            }
+        }
+        sources = move all
+    }
+    let left: Vec<Stretch> = s.spans.clone()
+    if sources.len() > 0 {
+        for (p, path, id) in sources {
+            if left.len() == 0 { break }
+            let now: u64 = b.version(mut store, s.blob, .None)?
+            let old: u64 = b.version(mut store, id, .Some(now))?
+            // Reading one can have moved the other.
+            now = b.version(mut store, s.blob, .None)?
+            let passed: Vec<Stretch> = pass_on(b.book.changes(b.versions[old].1, b.versions[now].1), mut left)
+            b.give(h, p, path, id, passed)
+        }
+    }
+    for span in left { for k in 0..span.count { b.lines[span.final + k] = Blamed { commit: i, path: s.path, line: span.at + k } } }
+}
+
+priv fn Blame.unchanged(mut b: Blame, mut store: Store, mut h: History, path: u64, i: u64, k: u64, p: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    b.walks[path].same_file(mut store, mut h, i, k, p)?
+}
+
+/// Versions kept. Beside a file's own line of versions there are those of branches that merged into it.
+priv const VERSIONS: u64 = 12
+
+/// The place of a version in [[Blame.versions]], which is read if it isn't there.
+priv fn Blame.version(mut b: Blame, mut store: Store, id: Oid, near: Option<u64>) -> u64 needs { std.os.Libc } fails { Pass } {
+    for k in 0..b.versions.len() { if b.versions[k].0 == id { return k } }
+    let object: Object = read_object(mut store, id)?
+    if !(object.kind is .Blob) { fail Pass {} }
+    let close: Option<u64> = if near.is_some() { near } else if b.versions.len() > 0 { .Some(b.versions.len() - 1) } else { .None }
+    let read: Numbered = if close is .Some(k) { b.book.read(object.data, b.versions[k].1) } else { b.book.read(object.data, Numbered.empty()) }
+    if b.versions.len() >= VERSIONS {
+        // The oldest goes, but not the one this is compared with.
+        let gone: u64 = if near == .Some(0) { 1 } else { 0 }
+        for k in gone + 1..b.versions.len() { b.versions.swap(k - 1, k) }
+        b.versions.truncate(b.versions.len() - 1)
+    }
+    b.versions.push((id, read))
+    b.versions.len() - 1
+}
+
+/// Takes the lines out of `left` that an older version has too, by the changes between the two, and returns them with
+/// their place there.
+priv fn pass_on(changes: Vec<Change>, mut left: Vec<Stretch>) -> Vec<Stretch> {
+    let passed: Vec<Stretch> = []
+    let kept: Vec<Stretch> = []
+    let c: u64 = 0
+    // How far a line is from its place in the old file, after the changes before it: new minus old.
+    let behind: u64 = 0
+    let ahead: u64 = 0
+    for span in left {
+        let at: u64 = span.at
+        let end: u64 = span.at + span.count
+        // Spans are in order, but two can be about the same lines.
+        while c > 0 && changes[c - 1].new + changes[c - 1].new_count > at {
+            c -= 1
+            behind -= changes[c].old_count
+            ahead -= changes[c].new_count
+        }
+        while at < end {
+            while c < changes.len() && changes[c].new + changes[c].new_count <= at {
+                behind += changes[c].old_count
+                ahead += changes[c].new_count
+                c += 1
+            }
+            let inside: bool = c < changes.len() && changes[c].new <= at
+            let stop: u64 = if c >= changes.len() { end } else if inside { std.num.min(end, changes[c].new + changes[c].new_count) } else { std.num.min(end, changes[c].new) }
+            let final: u64 = span.final + (at - span.at)
+            if inside { kept.push(Stretch { at, count: stop - at, final }) } else { passed.push(Stretch { at: at + behind - ahead, count: stop - at, final }) }
+            at = stop
+        }
+    }
+    left = kept
+    passed
+}
+
+/// What a tree has at a path.
+pub fn path_entry(mut store: Store, tree: Oid, path: str) -> Option<Entry> needs { std.os.Libc } fails { Pass } {
+    let id: Oid = tree
+    let at: u64 = 0
+    while true {
+        let to: u64 = std.bytes.find_byte(path, at, path.len(), '/')
+        let .Some(e) = store.entry_of(id, path[at..to])? else { return .None }
+        if to == path.len() { return .Some(e) }
+        if e.mode != 0x4000 { return .None }
+        id = e.id
+        at = to + 1
+    }
+    fail Pass {}
+}
+
+/// The file that became `path` in a commit, when its parent doesn't have that: its name and content. Only files that
+/// are gone can be it.
+priv fn renamed_from(mut store: Store, old: Oid, new: Oid, path: str, blob: Oid) -> Option<(str, Oid)> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let gone: Changes = Changes.new()
+    gone_files(mut store, old, .Some(new), b"", mut gone)?
+    if gone.list.len() == 0 { return .None }
+    // Equal content first, best under the same last part of the name.
+    let same: Option<u64> = .None
+    for i in 0..gone.list.len() {
+        if gone.list[i].old.id != blob || gone.list[i].old.mode & 0xF000 != 0x8000 { continue }
+        if std.bytes.eq(base_name(gone.name(i)), base_name(path)) {
+            same = .Some(i)
+            break
+        }
+        if same.is_none() { same = .Some(i) }
+    }
+    if same is .Some(i) { return .Some((text(gone.name(i))?, blob)) }
+    // Files whose sizes are too far apart can't be alike enough. That is known without reading them.
+    let size: u64 = read_object(mut store, blob)?.data.len()
+    let sizes: Vec<u64> = store.sizes_of([e.old.id for e in gone.list])?
+    let far: Map<Oid, u64> = Map.new()
+    let near: Changes = Changes.new()
+    let placed: bool = false
+    let now: Version = Version { mode: 0x81A4, id: blob, on_disk: false }
+    for i in 0..gone.list.len() {
+        if std.num.min(size, sizes[i]) * 2 < std.num.max(size, sizes[i]) { far.insert(gone.list[i].old.id, sizes[i]) }
+        if !placed && std.bytes.cmp(gone.name(i), path) is .Greater {
+            near.add(path, NOTHING, now)
+            placed = true
+        }
+        near.add(gone.name(i), gone.list[i].old, NOTHING)
+    }
+    if !placed { near.add(path, NOTHING, now) }
+    find_renames(mut store, mut near, true, far)?
+    source_in(near, path)?
+}
+
+/// Lists the files of `old` whose names `new` doesn't have. Submodules are no files.
+priv fn gone_files(mut store: Store, old: Oid, new: Option<Oid>, folder: [u8], mut gone: Changes) needs { std.os.Libc } fails { Pass } {
+    check_depth(folder)?
+    let a: Vec<u8> = store.tree(old)?
+    let b: Vec<u8> = load_tree(mut store, new)?
+    let i: u64 = 0
+    let j: u64 = 0
+    let next: Option<Entry> = next_entry(b, mut j)?
+    while next_entry(a, mut i)? is .Some(e) {
+        while next is .Some(f) && order(b[f.from..f.to], f.mode == 0x4000, a[e.from..e.to], e.mode == 0x4000) is .Less { next = next_entry(b, mut j)? }
+        let there: Option<Entry> = if next is .Some(f) && std.bytes.eq(b[f.from..f.to], a[e.from..e.to]) && (f.mode == 0x4000) == (e.mode == 0x4000) { next } else { .None }
+        if same_entry(.Some(e), there) { continue }
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        name.push_bytes(folder)
+        name.push_bytes(a[e.from..e.to])
+        if e.mode == 0x4000 {
+            name.push_byte('/')
+            gone_files(mut store, e.id, if there is .Some(f) { .Some(f.id) } else { .None }, name, mut gone)?
+        } else if there.is_none() && e.mode & 0xF000 != 0xE000 { gone.add(name, Version { mode: e.mode, id: e.id, on_disk: false }, NOTHING) }
+    }
+}
+
+priv fn source_in(c: Changes, path: str) -> Option<(str, Oid)> fails { Pass } {
+    for i in 0..c.list.len() {
+        if c.list[i].score > 0 && std.bytes.eq(c.name(i), path) { return .Some((text(c.old_name(i))?, c.list[i].old.id)) }
+    }
+    .None
+}

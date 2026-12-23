@@ -114,27 +114,66 @@ priv fn number(c: lib.Config, key: str) -> u64 fails { lib.Pass } {
 priv fn list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] } }
 
 /// Whether automatic gc has something to do, by git's estimate: one folder stands for all 256.
-priv fn needed(common: str, l: Limits) -> bool needs { std.sys.Fs } {
-    if l.loose == 0 { return false }
-    if l.packs > 0 {
-        let packs: u64 = 0
-        let names: Set<str> = Set.new<str>()
-        let files = list("$common/objects/pack")
-        for f in files { let _ = names.insert(f.name.clone()) }
-        for f in files {
-            if !f.name.starts_with("pack-") || !f.name.ends_with(".idx") { continue }
-            let base: str = f.name[0..f.name.len() - 4].clone()
-            if names.contains("$base.pack") && !names.contains("$base.keep") { packs += 1 }
-        }
-        if packs > l.packs { return true }
-    }
+@derive(Copy, Eq)
+priv enum Need { Nothing, Packs, All }
+
+priv fn needed(common: str, l: Limits) -> Need needs { std.sys.Fs } {
+    if l.loose == 0 { return .Nothing }
     let loose: u64 = 0
     for f in list("$common/objects/17") {
         let hex: bool = f.name.len() == 38
         for b in std.bytes.of_str(f.name) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { hex = false } }
         if hex { loose += 1 }
     }
-    loose > (l.loose + 255) / 256
+    if loose > (l.loose + 255) / 256 { return .All }
+    if l.packs == 0 { return .Nothing }
+    let packs: u64 = 0
+    let names: Set<str> = Set.new<str>()
+    let files = list("$common/objects/pack")
+    for f in files { let _ = names.insert(f.name.clone()) }
+    for f in files {
+        if !f.name.starts_with("pack-") || !f.name.ends_with(".idx") { continue }
+        let base: str = f.name[0..f.name.len() - 4].clone()
+        if names.contains("$base.pack") && !names.contains("$base.keep") { packs += 1 }
+    }
+    if packs > l.packs { .Packs } else { .Nothing }
+}
+
+/// How long small packs may only be joined, in seconds. Then a full clean-up is due again: old reflog entries
+/// and unused objects go only there.
+priv const WEEK: i64 = 604_800
+
+/// What to join when that is enough. The date of the last full clean-up is that of `gc.last`, which only ours
+/// leaves, or of the commit graph, which git writes too, but not in a shallow clone.
+priv fn small_packs(common: str, l: Limits, now: u64) -> Option<transport.join.Choice> needs { std.sys.Fs } {
+    let recent: bool = for f in ["$common/gc.last", "$common/objects/info/commit-graph"] {
+        let last: i64 = try { std.sys.Fs.stat(f)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => continue }
+        if now.to_i64() - last <= WEEK && last <= now.to_i64() + 86_400 { break true }
+    } else { false }
+    if !recent { return .None }
+    transport.join.choose("$common/objects/pack", l.packs / 2)
+}
+
+/// Joins them, under `gc.pid`. None when that didn't work out, and then a full clean-up looks closer.
+priv fn joined(common: str, c: transport.join.Choice, limit: transport.sys.Limit, mut k: bit.lock.Keeper) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
+{
+    let taken: Option<Busy> = try { take(common, mut k)? } catch { bit.lock.Error.Held { .. } | bit.lock.Error.Failed { .. } => return .None }
+    if taken is .Some(b) { if !b.left { return .Some(0) }; bit.refuse.say(b.said); return .Some(128) }
+    transport.sys.hold_signals()
+    let why: str = ""
+    for (packs, promised) in [(c.promised.clone(), true), (c.own.clone(), false)] {
+        let r: Result<u64, transport.join.Doubt> = try { .Ok(transport.join.run("$common/objects/pack", packs, promised, "${bit.sys.pid()}", limit)?) } catch {
+            transport.join.Doubt { why: w } => .Err(transport.join.Doubt { why: w }),
+            std.sys.IoError { path, kind } => .Err(transport.join.Doubt { why: "'$path': ${kind.message()}" }),
+        }
+        if r is .Err(d) { why = d.why.clone(); break }
+    }
+    drop_file("$common/gc.pid")
+    transport.sys.release_signals()
+    if why.is_empty() { return .Some(0) }
+    if std.sys.Env.var("BLOOD_GIT_WHY") is .Some(_) { std.sys.Stdio.eprintln("the small packs can't be joined, so everything is looked at: $why") }
+    .None
 }
 
 /// Why only the original can do it: a repository that lies across several object folders, or promisor
@@ -296,6 +335,19 @@ pub fn is_it(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
+    let before: bool = std.sys.Env.var("GIT_NO_LAZY_FETCH").is_some()
+    let out: bit.Outcome = start(args)
+    // `commit` and `pull` go on in this process, and may need what the clean-up must not fetch.
+    if !before && !(out is .Original) { may_fetch() }
+    out
+}
+
+/// Takes back what a clean-up forbids the programs it starts.
+pub fn may_fetch() needs { bit.sys.ProcSys } { let _ = bit.sys.ProcSys.unsetenv("GIT_NO_LAZY_FETCH\0") }
+
+priv fn start(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
+{
     let f = try { lib.read_start(args)? } catch { lib.Pass {} => return passed("an option before the command") }
     let .Some(p) = plan(args.view_of()[f.at..]) else { if cleans(args.view_of()[f.at..]) { let _ = passed("an option of the command") }; return if cleans(args.view_of()[f.at..]) { bit.refuse.guard(args, true) } else { .Original } }
     // Whoever does the work: a clean-up never fetches what a partial clone lacks.
@@ -360,7 +412,8 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
     let odd: Option<str> = try { unusual(common, repo.config)? } catch { lib.Pass {} => .Some("a promisor setting of a remote") }
     if odd is .Some(why) { return passed(why) }
     if lib.named("$common/hooks/pre-auto-gc") { return passed("the hook pre-auto-gc") }
-    if p.auto && !needed(common, l) { return .Done { status: 0 } }
+    let need: Need = if p.auto { needed(common, l) } else { .All }
+    if need == .Nothing { return .Done { status: 0 } }
     // `maintenance` goes to the background only when told to, and is quiet without a terminal.
     let behind: bool = if p.detach is .Some(d) { d } else { p.auto && l.detach && !p.maintenance }
     let quiet: bool = if p.quiet is .Some(q) { q } else { p.maintenance && lib.ReadSys.isatty(2) == 0 }
@@ -385,9 +438,14 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
         if !child { return .Done { status: 0 } }
     }
     let k = bit.lock.Keeper.new()
-    if !p.maintenance { return collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, behind, mut k) }
+    let few: Option<transport.join.Choice> = if need == .Packs { small_packs(common, l, now) } else { .None }
+    if !p.maintenance {
+        if few is .Some(c) { if joined(common, c, opt.limit, mut k) is .Some(status) { return .Done { status } } }
+        return collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, behind, mut k)
+    }
     let lock: bit.lock.Lock = try { k.take("$common/objects/maintenance", 0o666)? } catch { bit.lock.Error.Held { .. } => return .Done { status: 0 }, bit.lock.Error.Failed { .. } => return passed("objects/maintenance.lock can't be made") }
-    let out: bit.Outcome = collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, false, mut k)
+    let quick: Option<u8> = if few is .Some(c) { joined(common, c, opt.limit, mut k) } else { .None }
+    let out: bit.Outcome = if quick is .Some(status) { .Done { status } } else { collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, false, mut k) }
     k.abandon(move lock)
     if out is .Done { status } && status != 0 {
         std.sys.Stdio.eprintln("error: task 'gc' failed")
@@ -477,7 +535,9 @@ priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees
         return .Done { status: 128 }
     }
     if empty && !quiet { try { std.sys.Stdio.write_out("Nothing new to pack.\n")? } catch { std.sys.IoError { .. } => {} } }
-    let ok: bool = refs_packed || original(repo.root, f.sets, ["pack-refs", "--all", "--prune"])
+    // Where others delete refs all the time they stay as they are until the next clean-up.
+    let busy: bool = (bit.refuse.age("$common/packed-refs.lock") ?? 10) < 10
+    let ok: bool = refs_packed || busy || original(repo.root, f.sets, ["pack-refs", "--all", "--prune"])
     // What servers without git's own protocol hand out. Git doesn't mind either when this fails.
     if repo.config.flag("repack", .None, "updateserverinfo", true) ?? true { let _ = original(repo.root, f.sets, ["update-server-info"]) }
     if held.is_empty() { match prune { .At { secs } => sweep(common, secs.to_i64()), .Now => sweep(common, std.i64.MAX), .Never => {} } }
@@ -485,6 +545,7 @@ priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees
     if lib.named("$common/rr-cache") { ok = original(repo.root, f.sets, ["rerere", "gc"]) && ok }
     ok = original(repo.root, f.sets, ["commit-graph", "write", "--reachable", "--no-progress"]) && ok
     if ok { drop_file("$common/gc.log") }
+    if ok && held.is_empty() { try { std.sys.write_text("$common/gc.last", "")? } catch { std.sys.IoError { .. } => {} } }
     drop_file("$common/gc.pid")
     if held.len() > 0 {
         let text: str = ""

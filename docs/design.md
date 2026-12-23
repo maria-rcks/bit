@@ -54,13 +54,14 @@ Options for changes: `-p`, `-U`, `--stat`, `--shortstat`, `--numstat`, `--summar
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`; no patterns |
 | `reset` | `--hard`, `--soft`, and `-q` for the index alone |
 | `init` | an ordinary or a bare repository |
-| `branch`, `tag` | making or deleting one name: `NAME [START]`, `-f`, and for tags `-a -m`, `-d`. `branch -d` goes to git in the normal build, where it is faster |
+| `branch`, `tag` | making or deleting one name: `NAME [START]`, `-f`, `-d`, and for tags `-a -m` |
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
 | `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
+| `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`. Paths, `-k`, `-a`, `-p`, `--staged`, `clear`, `list`, `show`, and `--index` where something was staged go to git |
 | `worktree add` | a new worktree with its files |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
 
-The normal build has no `checkout`, `switch`, `reset` and `merge`, and leaves `restore` of folders to git. Submodules, filters, line ends that need converting, rebases, SHA-256 and reftable go to the original.
+The normal build has no `reset`, and leaves `restore` and `checkout --` of folders, of `.` and of more than ten names to git. Submodules, filters, line ends that need converting, rebases, SHA-256 and reftable go to the original.
 
 ### Clean-up
 

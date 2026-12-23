@@ -1,0 +1,131 @@
+/// Diffs between many versions of one file. Every distinct line gets a number once, for all versions, and a version
+/// takes over the numbers of what it shares with the one read before it.
+namespace wlib
+
+/// A version of the file with its lines numbered.
+pub struct Numbered { pub data: Vec<u8>, starts: Vec<u64>, class: Vec<u32> }
+
+pub struct LineBook {
+    /// The distinct lines, one after the other, and where each starts and ends.
+    texts: Vec<u8>
+    at: Vec<u64>
+    end: Vec<u64>
+    hash: Vec<u64>
+    next: Vec<u32>
+    heads: Vec<u32>
+    /// How often each line is in the two files of a diff. All zero between diffs.
+    first: Vec<u32>
+    second: Vec<u32>
+}
+
+pub fn LineBook.new() -> LineBook { LineBook { texts: [], at: [], end: [], hash: [], next: [], heads: Vec.filled(4096, NONE), first: [], second: [] } }
+
+priv fn LineBook.number(mut b: LineBook, line: [u8]) -> u32 {
+    let h: u64 = line_hash(line)
+    let i: u32 = b.heads[h & (b.heads.len() - 1)]
+    while i != NONE {
+        let k: u64 = i.to_u64()
+        if b.hash[k] == h && std.bytes.eq(b.texts.view_of()[b.at[k]..b.end[k]], line) { return i }
+        i = b.next[k]
+    }
+    if b.hash.len() >= b.heads.len() {
+        b.heads = Vec.filled(b.heads.len() * 4, NONE)
+        for k in 0..b.hash.len() {
+            let slot: u64 = b.hash[k] & (b.heads.len() - 1)
+            b.next[k] = b.heads[slot]
+            b.heads[slot] = k.to_u32()
+        }
+    }
+    let id: u32 = b.hash.len().to_u32()
+    let slot: u64 = h & (b.heads.len() - 1)
+    b.next.push(b.heads[slot])
+    b.heads[slot] = id
+    b.hash.push(h)
+    b.at.push(b.texts.len())
+    b.texts.push_bytes(line)
+    b.end.push(b.texts.len())
+    b.first.push(0)
+    b.second.push(0)
+    id
+}
+
+pub fn Numbered.empty() -> Numbered { Numbered { data: [], starts: [0], class: [] } }
+
+/// Numbers the lines of `data`. `n` is a version that likely has most of them, or an empty one.
+pub fn LineBook.read(mut b: LineBook, move data: Vec<u8>, n: Numbered) -> Numbered {
+    let starts: Vec<u64> = []
+    let class: Vec<u32> = []
+    let d: [u8] = data.view_of()
+    let at: u64 = 0
+    // Lines at the end that `n` has too, and where they start in both.
+    let tail: u64 = 0
+    let stop: u64 = d.len
+    let e: [u8] = n.data.view_of()
+    let lines: u64 = n.class.len()
+    let same: u64 = std.bytes.common_prefix_len(d, e)
+    let head: u64 = 0
+    let high: u64 = lines
+    while head < high {
+        let mid: u64 = (head + high + 1) / 2
+        if n.starts[mid] <= same { head = mid } else { high = mid - 1 }
+    }
+    starts.reserve(lines + 16)
+    class.reserve(lines + 16)
+    for v in n.starts.view_of()[0..head] { starts.push(v) }
+    for v in n.class.view_of()[0..head] { class.push(v) }
+    at = n.starts[head]
+    let room: u64 = std.num.min(d.len - at, e.len - at)
+    let back: u64 = 0
+    while back + 1024 <= room && std.bytes.eq(d[d.len - back - 1024..d.len - back], e[e.len - back - 1024..e.len - back]) { back += 1024 }
+    while back < room && d[d.len - back - 1] == e[e.len - back - 1] { back += 1 }
+    while head + tail < lines && e.len - n.starts[lines - tail - 1] <= back { tail += 1 }
+    // The first of them must start a line here too.
+    while tail > 0 {
+        let from: u64 = d.len - (e.len - n.starts[lines - tail])
+        if from == at || d[from - 1] == '\n' { break }
+        tail -= 1
+    }
+    stop = d.len - (e.len - n.starts[lines - tail])
+    b.read_lines(d, at, stop, mut starts, mut class)
+    for k in lines - tail..lines { starts.push(n.starts[k] + stop - n.starts[lines - tail]) }
+    for v in n.class.view_of()[lines - tail..lines] { class.push(v) }
+    starts.push(d.len)
+    Numbered { data, starts, class }
+}
+
+priv fn LineBook.read_lines(mut b: LineBook, d: [u8], from: u64, stop: u64, mut starts: Vec<u64>, mut class: Vec<u32>) {
+    let at: u64 = from
+    while at < stop {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, stop, '\n') + 1, stop)
+        starts.push(at)
+        class.push(b.number(d[at..end]))
+        at = end
+    }
+}
+
+/// [[diff_lines]] of two numbered versions, without the equal end that git cuts off first where no context is shown.
+pub fn LineBook.changes(mut b: LineBook, old: Numbered, now: Numbered) -> Vec<Change> {
+    let cut: u64 = equal_end(old.data, now.data)
+    let x: Side = old.side(old.data.len() - cut)
+    let y: Side = now.side(now.data.len() - cut)
+    for k in x.class { b.first[k.to_u64()] += 1 }
+    for k in y.class { b.second[k.to_u64()] += 1 }
+    drop_ends_and_noise(mut x, mut y, b.first, b.second)
+    for k in x.class { b.first[k.to_u64()] = 0 }
+    for k in y.class { b.second[k.to_u64()] = 0 }
+    mark(mut x, mut y, false)
+    slide(mut x, mut y, old.data.view_of()[0..old.data.len() - cut])
+    slide(mut y, mut x, now.data.view_of()[0..now.data.len() - cut])
+    collect(x, y)
+}
+
+/// The first `size` bytes, which end with a line.
+priv fn Numbered.side(n: Numbered, size: u64) -> Side {
+    let lines: u64 = n.class.len()
+    let low: u64 = 0
+    while low < lines {
+        let mid: u64 = (low + lines) / 2
+        if n.starts[mid] < size { low = mid + 1 } else { lines = mid }
+    }
+    Side { starts: std.slice.to_vec(n.starts.view_of()[0..low + 1]), class: std.slice.to_vec(n.class.view_of()[0..low]), changed: Vec.filled(low + 2, 0), kept: [], kept_class: [] }
+}

@@ -1,154 +1,270 @@
 /// Renames as a merge looks for them. The steps are those of git's `diffcore_rename_extended` (GPL-2.0, Elijah
 /// Newren and the git authors): equal contents first, then files that kept their name, helped by where the
 /// rest of their folder went, then everything else by likeness. Unlike `find_renames` it only pairs deleted files
-/// the merge asks about, though the others take part in the first step. Where git's choice depends on the
-/// order in which it happens to visit equals, this raises `Pass`.
+/// the merge asks about, though the others take part in the first step. Between equals the order decides in which
+/// git visits them, its hash tables included, so callers list files in git's order.
 namespace wlib
 
 /// Beyond this many squared a merge doesn't compare everything with everything.
 priv const MOST_IN_MERGE: u64 = 7000
+priv const NO_FILE: u64 = 0xFFFFFFFFFFFFFFFF
 
-/// `c` lists the deleted files, `gone` of them, and then the new ones, both by path. Answers pairs of places in
-/// it. `wanted` says for every deleted file whether the merge asks, and `removed` which folders are no more.
-pub fn renames_for_merge(mut store: Store, c: Changes, gone: u64, wanted: Vec<bool>, removed: Set<Vec<u8>>) -> Vec<(u64, u64)> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    let out: Vec<(u64, u64)> = []
-    let used: Vec<bool> = Vec.filled(c.list.len(), false)
-    same_contents(c, gone, mut used, mut out)?
-    // Where most equal files of a folder went, for files whose name alone doesn't tell.
-    let went: Map<Vec<u8>, Map<Vec<u8>, u64>> = Map.new()
-    for (g, n) in out {
-        let dir: Vec<u8> = folder_of(c.old_name(g))
-        if !removed.contains(dir) { continue }
-        let counts: Map<Vec<u8>, u64> = went.remove(dir) ?? Map.new()
-        let to: Vec<u8> = folder_of(c.name(n))
-        counts.insert(to.clone(), (counts.lookup(to) ?? 0) + 1)
-        went.insert(dir, move counts)
+/// What a merge wants to know about a deleted file, or a folder that is gone on one side: nothing, or its new
+/// content (for a folder: only where a folder above went), or its new place (for a folder: where it went).
+pub const UNASKED: u8 = 0
+pub const CONTENT: u8 = 1
+pub const ABOVE: u8 = 1
+pub const PLACE: u8 = 2
+
+/// Numbers by name, visited in the order of git's `hashmap.c`: that of the buckets, the newest first in each.
+pub struct Ordered { pub keys: Vec<Vec<u8>>, pub values: Vec<u64>, at: Map<Vec<u8>, u64>, hashes: Vec<u64>, next: Vec<u64>, table: Vec<u64> }
+
+pub fn Ordered.new() -> Ordered { Ordered { keys: [], values: [], at: Map.new(), hashes: [], next: [], table: Vec.filled(64, NO_FILE) } }
+
+pub fn Ordered.get(o: Ordered, key: [u8]) -> u64 { if o.at.lookup(key.to_vec()) is .Some(i) { o.values[i] } else { 0 } }
+
+pub fn Ordered.set(mut o: Ordered, key: [u8], value: u64) {
+    if o.at.lookup(key.to_vec()) is .Some(i) { o.values[i] = value; return }
+    let h: u64 = 0x811c9dc5
+    for b in key { h = ((h * 0x01000193) & 0xFFFFFFFF) ^ b.to_u64() }
+    let i: u64 = o.keys.len()
+    o.at.insert(key.to_vec(), i)
+    o.keys.push(key.to_vec())
+    o.values.push(value)
+    o.hashes.push(h)
+    let b: u64 = h & (o.table.len() - 1)
+    o.next.push(o.table[b])
+    o.table[b] = i
+    if o.keys.len() <= o.table.len() * 80 / 100 { return }
+    let old: Vec<u64> = o.table.clone()
+    o.table = Vec.filled(old.len() * 4, NO_FILE)
+    for first in old {
+        let e: u64 = first
+        while e != NO_FILE {
+            let after: u64 = o.next[e]
+            let to: u64 = o.hashes[e] & (o.table.len() - 1)
+            o.next[e] = o.table[to]
+            o.table[to] = e
+            e = after
+        }
     }
-    let left: Vec<u64> = [k for k in 0..gone if !used[k]]
-    let open: Vec<u64> = [k for k in gone..c.list.len() if !used[k]]
-    let asked: bool = for k in left { if wanted[k] { break true } } else { false }
-    if !asked || open.len() == 0 { return out }
-    let all: Vec<u64> = left.clone()
-    for n in open { all.push(n) }
-    let pieces: Vec<Pieces> = cut_all(mut store, c, all)?
-    let at: Vec<u64> = Vec.filled(c.list.len(), 0)
-    for k in 0..all.len() { at[all[k]] = k }
-    kept_names(c, left, open, wanted, went, pieces, at, mut used, mut out)?
-    by_likeness(c, left, open, wanted, pieces, at, mut used, mut out)?
+}
+
+/// The places of all names in `keys`, as git visits them.
+pub fn Ordered.order(o: Ordered) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for first in o.table { let e: u64 = first; while e != NO_FILE { out.push(e); e = o.next[e] } }
     out
 }
 
-priv fn folder_of(name: [u8]) -> Vec<u8> {
-    let i: u64 = name.len
-    while i > 0 && name[i - 1] != '/' { i -= 1 }
-    if i == 0 { [] } else { name[0..i - 1].to_vec() }
+/// Where the files of folders went: for each folder in `from` how many into which.
+pub struct Travels { pub from: Vec<Vec<u8>>, pub to: Vec<Ordered>, at: Map<Vec<u8>, u64> }
+
+/// Pairs of places in the list, and what they say about folders.
+pub struct Moves { pub pairs: Vec<(u64, u64)>, pub travels: Travels }
+
+priv fn Travels.count(mut t: Travels, from: [u8], to: [u8]) {
+    let i: u64 = match t.at.lookup(from.to_vec()) { .Some(i) => i, .None => { t.at.insert(from.to_vec(), t.from.len()); t.from.push(from.to_vec()); t.to.push(Ordered.new()); t.from.len() - 1 } }
+    t.to[i].set(to, t.to[i].get(to) + 1)
+}
+
+/// The last slash before `end`, or 0.
+priv fn cut_at(name: [u8], end: u64) -> u64 {
+    let i: u64 = end
+    while i > 0 { i -= 1; if name[i] == '/' { return i } }
+    0
+}
+
+priv fn last_part(name: [u8], cut: u64, end: u64) -> [u8] { if name[cut] == '/' { name[cut + 1..end] } else { name[cut..end] } }
+
+/// Counts a rename for its folder, and for those above as long as the lower parts are the same.
+priv fn Travels.note(mut t: Travels, removed: Map<Vec<u8>, u8>, old: [u8], new: [u8]) {
+    let (a_end, b_end): (u64, u64) = (old.len, new.len)
+    let first: bool = true
+    loop {
+        let a: u64 = cut_at(old, a_end)
+        let .Some(flag) = removed.lookup(old[0..a].to_vec()) else { return }
+        let b: u64 = cut_at(new, b_end)
+        if !first && !std.bytes.eq(last_part(old, a, a_end), last_part(new, b, b_end)) { return }
+        if flag == PLACE || first { t.count(old[0..a], new[0..b]) }
+        first = false
+        if flag == UNASKED || a == 0 || b == 0 { return }
+        a_end = a
+        b_end = b
+    }
+}
+
+/// `c` lists the deleted files, `gone` of them, and then the new ones, both in git's order. `wanted` says what
+/// the merge asks about each deleted file, and `removed` about each folder that is no more; what turns out to
+/// be settled is taken back there.
+pub fn renames_for_merge(mut store: Store, c: Changes, gone: u64, wanted: Vec<u8>, mut removed: Map<Vec<u8>, u8>) -> Moves needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let out: Moves = Moves { pairs: [], travels: Travels { from: [], to: [], at: Map.new() } }
+    if gone == 0 || gone == c.list.len() { return out }
+    let used: Vec<bool> = Vec.filled(c.list.len(), false)
+    same_contents(c, gone, mut used, mut out.pairs)
+    // By new files, as git counts them.
+    let source: Vec<u64> = Vec.filled(c.list.len(), NO_FILE)
+    for (g, n) in out.pairs { source[n] = g }
+    for n in gone..c.list.len() { if source[n] != NO_FILE { out.travels.note(removed, c.old_name(source[n]), c.name(n)) } }
+    let left: Vec<u64> = [k for k in 0..gone if !used[k]]
+    let open: Vec<u64> = [k for k in gone..c.list.len() if !used[k]]
+    let asked: bool = for k in left { if wanted[k] != UNASKED { break true } } else { false }
+    if asked && open.len() > 0 {
+        let all: Vec<u64> = [k for k in left if wanted[k] != UNASKED]
+        for n in open { all.push(n) }
+        let pieces: Vec<Pieces> = cut_all(mut store, c, all, Map.new())?
+        let at: Vec<u64> = Vec.filled(c.list.len(), 0)
+        for k in 0..all.len() { at[all[k]] = k }
+        kept_names(c, left, open, wanted, removed, pieces, at, mut used, mut out)
+        let from: Vec<u64> = [g for g in left if wanted[g] != UNASKED && !used[g]]
+        from = still_asked(c, from, wanted, mut removed, mut out.travels)
+        by_likeness(c, from, [n for n in open if !used[n]], removed, pieces, at, mut used, mut out)?
+    }
+    // Only folders that are gone are of interest.
+    let keep: Travels = Travels { from: [], to: [], at: Map.new() }
+    for i in 0..out.travels.from.len() {
+        if (removed.lookup(out.travels.from[i]) ?? UNASKED) == UNASKED { continue }
+        keep.from.push(out.travels.from[i].clone())
+        keep.to.push(out.travels.to[i].clone())
+    }
+    out.travels = move keep
+    out
 }
 
 priv fn may_pair(a: Version, b: Version) -> bool { (a.mode & 0xF000 == 0x8000 && b.mode & 0xF000 == 0x8000) || a.mode == b.mode }
 
-priv fn same_contents(c: Changes, gone: u64, mut used: Vec<bool>, mut out: Vec<(u64, u64)>) fails { Pass } {
+priv fn same_contents(c: Changes, gone: u64, mut used: Vec<bool>, mut out: Vec<(u64, u64)>) {
     let sources: Map<Oid, Vec<u64>> = Map.new()
     for g in 0..gone { let list: Vec<u64> = sources.remove(c.list[g].old.id) ?? []; list.push(g); sources.insert(c.list[g].old.id, move list) }
-    let targets: Map<Oid, u64> = Map.new()
-    for n in gone..c.list.len() { targets.insert(c.list[n].new.id, (targets.lookup(c.list[n].new.id) ?? 0) + 1) }
     for n in gone..c.list.len() {
-        let id: Oid = c.list[n].new.id
-        let list: Vec<u64> = match sources.get_view(id) { .Some(some) => some.to_owned(), .None => continue }
-        let fits: Vec<u64> = [g for g in list if may_pair(c.list[g].old, c.list[n].new)]
-        if fits.len() == 0 { continue }
-        let one: u64 = fits[0]
-        if list.len() > 1 || (targets.lookup(id) ?? 0) > 1 {
-            // Among several equal files only the same name decides without regard to their order.
-            let named: Vec<u64> = [g for g in fits if std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n)))]
-            if named.len() != 1 { fail Pass {} }
-            one = named[0]
+        let list: Vec<u64> = match sources.get_view(c.list[n].new.id) { .Some(some) => some.to_owned(), .None => continue }
+        let best: u64 = NO_FILE
+        let seen: u64 = 0
+        for g in list {
+            if used[g] || !may_pair(c.list[g].old, c.list[n].new) { continue }
+            // The first that kept its name, or else the first, but git tires after a hundred.
+            if best == NO_FILE { best = g }
+            if std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n))) { best = g; break }
+            seen += 1
+            if seen == 100 { break }
         }
-        if used[one] { fail Pass {} }
-        used[one] = true
+        if best == NO_FILE { continue }
+        used[best] = true
         used[n] = true
-        out.push((one, n))
+        out.push((best, n))
     }
 }
 
 /// Pairs files that kept the last part of their name.
-priv fn kept_names(c: Changes, left: Vec<u64>, open: Vec<u64>, wanted: Vec<bool>, went: Map<Vec<u8>, Map<Vec<u8>, u64>>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Vec<(u64, u64)>) fails { Pass } {
+priv fn kept_names(c: Changes, left: Vec<u64>, open: Vec<u64>, wanted: Vec<u8>, removed: Map<Vec<u8>, u8>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Moves) {
+    // Where most equal files of a folder went, for files whose name alone doesn't tell.
+    let guess: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for i in 0..out.travels.from.len() {
+        let most: u64 = 0
+        let best: Vec<u8> = []
+        for k in out.travels.to[i].order() { if out.travels.to[i].values[k] > most { most = out.travels.to[i].values[k]; best = out.travels.to[i].keys[k].clone() } }
+        guess.insert(out.travels.from[i].clone(), move best)
+    }
+    // The only one with a name, or the largest number for several.
     let sources: Map<Vec<u8>, u64> = Map.new()
-    for g in left { let base: Vec<u8> = base_name(c.old_name(g)).to_vec(); sources.insert(base.clone(), (sources.lookup(base) ?? 0) + 1) }
-    // The only target of a name, or the largest number for several.
+    for g in left { let base: Vec<u8> = base_name(c.old_name(g)).to_vec(); let again: bool = sources.contains(base); sources.insert(move base, if again { NO_FILE } else { g }) }
     let targets: Map<Vec<u8>, u64> = Map.new()
     let paths: Map<Vec<u8>, u64> = Map.new()
     for n in open {
         let base: Vec<u8> = base_name(c.name(n)).to_vec()
-        targets.insert(base.clone(), if targets.contains(base) { std.u64.MAX } else { n })
+        let again: bool = targets.contains(base)
+        targets.insert(move base, if again { NO_FILE } else { n })
         paths.insert(c.name(n).to_vec(), n)
     }
     for g in left {
-        if !wanted[g] { continue }
-        let base: Vec<u8> = base_name(c.old_name(g)).to_vec()
+        if wanted[g] == UNASKED { continue }
+        let name: [u8] = c.old_name(g)
+        let base: Vec<u8> = base_name(name).to_vec()
         let .Some(n) = targets.lookup(base) else { continue }
-        if n == std.u64.MAX || (sources.lookup(base) ?? 0) > 1 {
-            let .Some(counts) = went.get_view(folder_of(c.old_name(g))) else { continue }
-            let best: Vec<u8> = []
-            let most: u64 = 0
-            let tie: bool = false
-            for to in counts.keys_view() {
-                let k: u64 = counts.lookup(to) ?? 0
-                if k > most { most = k; best = to.clone(); tie = false } else if k == most { tie = true }
-            }
-            if tie { fail Pass {} }
-            best.push('/')
-            for b in base { best.push(b) }
-            let .Some(guess) = paths.lookup(best) else { continue }
-            n = guess
+        if n == NO_FILE || (sources.lookup(base) ?? NO_FILE) == NO_FILE {
+            let to: Vec<u8> = match guess.get_view(name[0..cut_at(name, name.len)].to_vec()) { .Some(dir) => dir.to_owned(), .None => continue }
+            to.push('/')
+            for b in base { to.push(b) }
+            let .Some(there) = paths.lookup(to) else { continue }
+            n = there
         }
-        // Somebody else was faster: who comes first is a matter of order.
-        if used[n] { fail Pass {} }
-        if likeness(c, g, n, pieces[at[g]], pieces[at[n]], LEAST_SAME_NAME) < LEAST_SAME_NAME { continue }
+        if used[n] || likeness(c, g, n, pieces[at[g]], pieces[at[n]], LEAST_SAME_NAME) < LEAST_SAME_NAME { continue }
         used[g] = true
         used[n] = true
-        out.push((g, n))
+        out.pairs.push((g, n))
+        out.travels.note(removed, name, c.name(n))
     }
 }
+
+/// Leaves out files that are only asked about for their folder's sake, where the majority is clear already.
+priv fn still_asked(c: Changes, from: Vec<u64>, wanted: Vec<u8>, mut removed: Map<Vec<u8>, u8>, mut t: Travels) -> Vec<u64> {
+    for g in from {
+        let name: [u8] = c.old_name(g)
+        let end: u64 = cut_at(name, name.len)
+        // Who knows where it goes.
+        while end > 0 && (removed.lookup(name[0..end].to_vec()) ?? UNASKED) != UNASKED { t.count(name[0..end], b"/"); end = cut_at(name, end) }
+    }
+    for i in 0..t.from.len() {
+        if (removed.lookup(t.from[i]) ?? UNASKED) != PLACE { continue }
+        let (first, second): (u64, u64) = (0, 0)
+        for k in 0..t.to[i].keys.len() {
+            let n: u64 = t.to[i].values[k]
+            if std.bytes.eq(t.to[i].keys[k], b"/") { continue }
+            if n >= first { second = first; first = n } else if n >= second { second = n }
+        }
+        if first > second + t.to[i].get(b"/") { removed.insert(t.from[i].clone(), ABOVE) }
+    }
+    for i in 0..t.from.len() { t.to[i].set(b"/", 0) }
+    let out: Vec<u64> = []
+    for g in from {
+        let name: [u8] = c.old_name(g)
+        let end: u64 = cut_at(name, name.len)
+        let needed: bool = wanted[g] == CONTENT
+        while !needed {
+            let flag: u8 = removed.lookup(name[0..end].to_vec()) ?? UNASKED
+            if flag == UNASKED { break }
+            if flag == PLACE { needed = true }
+            end = cut_at(name, end)
+        }
+        if needed { out.push(g) }
+    }
+    out
+}
+
+/// A source for a new file. Without one it is `NO_FILE`.
+@derive(Copy)
+priv struct Rival { score: u64, named: bool, from: u64, to: u64 }
 
 /// Compares what is left with everything that is still new, and pairs the most alike first.
-priv fn by_likeness(c: Changes, left: Vec<u64>, open: Vec<u64>, wanted: Vec<bool>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Vec<(u64, u64)>) needs { std.tasks.Tasks } fails { Pass } {
-    let from: Vec<u64> = [g for g in left if wanted[g] && !used[g]]
-    let to: Vec<u64> = [n for n in open if !used[n]]
+priv fn by_likeness(c: Changes, from: Vec<u64>, to: Vec<u64>, removed: Map<Vec<u8>, u8>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Moves) needs { std.tasks.Tasks } fails { Pass } {
     if from.len() == 0 || to.len() == 0 { return }
     if from.len() * to.len() > MOST_IN_MERGE * MOST_IN_MERGE { fail Pass {} }
-    // For every new file its best sources, as (score, same name, source, target).
-    let best: Vec<Vec<(u64, bool, u64, u64)>> = std.tasks.par_map_dynamic(to, 1) { n =>
-        let some: Vec<(u64, bool, u64, u64)> = []
+    // git remembers four for each, and a better one takes the place of the worst.
+    let best: Vec<Vec<Rival>> = std.tasks.par_map_dynamic(to, 1) { n =>
+        let some: Vec<Rival> = []
         for g in from {
-            let score: u64 = likeness(c, g, n, pieces[at[g]], pieces[at[n]], LEAST)
-            if score >= LEAST { some.push((score, std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n))), g, n)) }
+            let one: Rival = Rival { score: likeness(c, g, n, pieces[at[g]], pieces[at[n]], LEAST), named: std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n))), from: g, to: n }
+            if some.len() < 4 { some.push(one); continue }
+            let worst: u64 = 0
+            for i in 1..4 { if better(some[worst], some[i]) is .Less { worst = i } }
+            if better(one, some[worst]) is .Less { some[worst] = one }
         }
-        some.sort_by { a, b => better(a, b) }
         some
     }
-    let all: Vec<(u64, bool, u64, u64)> = []
-    for some in best {
-        // git remembers four for each.
-        if some.len() > 4 && better(some[3], some[4]) is .Equal { fail Pass {} }
-        for k in 0..std.num.min(some.len(), 4) { all.push(some[k]) }
-    }
+    let all: Vec<Rival> = []
+    for some in best { for one in some { if one.score >= LEAST { all.push(one) } } }
     all.sort_by { a, b => better(a, b) }
-    for k in 0..all.len() {
-        let (_, _, g, n) = all[k]
-        if used[g] || used[n] { continue }
-        let i: u64 = k + 1
-        while i < all.len() && better(all[k], all[i]) is .Equal {
-            let (_, _, other_g, other_n) = all[i]
-            if !used[other_g] && !used[other_n] && (other_g == g || other_n == n) { fail Pass {} }
-            i += 1
-        }
-        used[g] = true
-        used[n] = true
-        out.push((g, n))
+    for one in all {
+        if used[one.from] || used[one.to] { continue }
+        used[one.from] = true
+        used[one.to] = true
+        out.pairs.push((one.from, one.to))
+        out.travels.note(removed, c.old_name(one.from), c.name(one.to))
     }
 }
 
-priv fn better(a: (u64, bool, u64, u64), b: (u64, bool, u64, u64)) -> std.Ordering {
-    if a.0 != b.0 { return std.Ord.cmp(b.0, a.0) }
-    std.Ord.cmp(b.1, a.1)
+/// `Less` when the first is the better one.
+priv fn better(a: Rival, b: Rival) -> std.Ordering {
+    if a.score != b.score { return std.Ord.cmp(b.score, a.score) }
+    std.Ord.cmp(b.named, a.named)
 }

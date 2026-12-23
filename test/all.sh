@@ -3,7 +3,7 @@
 cd "$(dirname "$0")";  s=${1:-45}; export BIT=${BIT:-$(realpath ../dist/git)} BLOOD_GIT_ORIGINAL=/opt/git-2.47.3/bin/git; o=$(mktemp -d); J=$(( $(nproc) / 8 + 1 ))
 r() { n=$1; shift; ( "$@" > "$o/$n" 2>&1; echo "exit $?" >> "$o/$n" ) & }
 for t in add commit checkout; do r $t python3 -I $t.py; done; wait
-for t in commit_tree read_tree renew hooks front partial links fsync init names worktree marks apply merge; do r $t python3 -I $t.py; done; r race python3 -I race.py 12; r packing python3 -I packing.py 12; r hash_object bash hash_object.sh; r index bash index.sh
+for t in commit_tree read_tree renew hooks front partial links fsync init names worktree marks apply merge merge_both stash; do r $t python3 -I $t.py; done; r race python3 -I race.py 12; r packing python3 -I packing.py 12; r hash_object bash hash_object.sh; r index bash index.sh
 for p in same race; do r write_tree-$p bash write_tree.sh $p; r update_ref-$p bash update_ref.sh $p; done; wait
 for t in read diff log status lists short; do r fuzz_$t python3 fuzz_$t.py "$BIT" "$s" $J; done; r fuzz_remote python3 -I fuzz_remote.py 1 "$s"; r packed_damage python3 packed_damage.py "$BIT"; r edge python3 -I edge.py "$BIT"; r shallow_write python3 -I shallow_write.py "$BIT" "$s"; wait
 r noproc env -u BLOOD_GIT_ORIGINAL bash noproc.sh "$BIT"; r ship env -u BLOOD_GIT_ORIGINAL bash ship.sh "$BIT"; wait

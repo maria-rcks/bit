@@ -1,0 +1,350 @@
+/// `git stash`: `push` with `-u`, `-q` and `-m`, `pop`, `apply` and `drop`. Paths, `--keep-index`, `--patch`,
+/// `--staged`, `--all`, and an index that `--index` would have to bring back go to the original, before
+/// anything has changed.
+namespace bit.write.stash
+
+enum Deed { Push, Pop, Apply, Drop }
+
+struct Ask { deed: Deed, quiet: bool = false, untracked: bool = false, message: Vec<u8> = [], which: u64 = 0, name: str = "refs/stash@{0}", index: bool = false }
+
+/// One stash: the commit it stands on, what was staged, and what was untracked. All are trees but `id`.
+struct Kept { id: wlib.Oid, base: wlib.Oid, staged: wlib.Oid, work: wlib.Oid, untracked: Option<wlib.Oid> }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+{
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let r: Result<u8, wlib.Pass> = try {
+        let q: Ask = parse(args)?
+        let repo: wlib.Repo = bit.env.open_shared()?
+        if repo.prefix.len() > 0 { wlib.ReadSys.chdir(wlib.c_path(repo.root)) catch { std.os.Errno { .. } => fail wlib.Pass {} } }
+        bit.write.checkout.ready(repo)?
+        bit.commits.check(repo)?
+        bit.env.plain_index(repo)?
+        for key in ["algorithm"] { if repo.config.find("diff", .None, key).is_some() { fail wlib.Pass {} } }
+        if repo.config.find("merge", .None, "renormalize").is_some() || wlib.named("${repo.common}/rr-cache") { fail wlib.Pass {} }
+        if bit.refs.linked("${repo.common}/refs/stash") || wlib.named("${repo.common}/refs/stash.lock") { fail wlib.Pass {} }
+        let store: wlib.Store = wlib.open_store(repo.common)?
+        let done: Result<u8, wlib.Pass> = try { match q.deed { .Push => push(q, repo, mut store)?, .Drop => { let k: Kept = kept(repo, mut store, q.which)?; drop(repo, q, k.id)? }, _ => apply(q, repo, mut store)? } }
+        wlib.close_store(move store)
+        done?
+    }
+    if r is .Ok(status) { return .Done { status } }
+    wlib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+    .Original
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { wlib.Pass } {
+    let q: Ask = Ask { deed: .Push }
+    let k: u64 = 1
+    if args.len() > 1 {
+        match wlib.text(args[1])? {
+            "push" => { k = 2 },
+            "pop" => { q.deed = .Pop; k = 2 },
+            "apply" => { q.deed = .Apply; k = 2 },
+            "drop" => { q.deed = .Drop; k = 2 },
+            _ => {},
+        }
+    }
+    let pushes: bool = q.deed is .Push
+    let named: bool = false
+    while k < args.len() {
+        let a: str = wlib.text(args[k])?
+        k += 1
+        if a == "-q" || a == "--quiet" { q.quiet = true }
+        else if pushes && (a == "-u" || a == "--include-untracked") { q.untracked = true }
+        else if pushes && (a == "-m" || a == "--message" || a == "-um") {
+            if k >= args.len() || args[k].len() == 0 { fail wlib.Pass {} }
+            if a == "-um" { q.untracked = true }
+            q.message = args[k].view_of().to_vec()
+            k += 1
+        }
+        else if a == "--index" && !pushes && !(q.deed is .Drop) { q.index = true }
+        else if !pushes && !named && !a.starts_with("-") {
+            named = true
+            let digits: str = if a.starts_with("stash@{") && a.ends_with("}") { q.name = a.clone(); a[7..a.len() - 1].clone() } else { q.name = "refs/stash@{$a}"; a.clone() }
+            if digits.len() == 0 || digits.len() > 6 { fail wlib.Pass {} }
+            q.which = std.num.parse_u64(digits) catch { _ => fail wlib.Pass {} }
+        }
+        else { fail wlib.Pass {} }
+    }
+    q
+}
+
+// Putting work away
+
+/// Who and when. Without a name `stash` calls itself one, as git does.
+priv fn person(repo: wlib.Repo, role: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { wlib.Pass } {
+    let upper: str = if role == "author" { "AUTHOR" } else { "COMMITTER" }
+    let set: bool = false
+    for (key, variable) in [("name", "NAME"), ("email", "EMAIL")] {
+        if std.os.env_bytes("GIT_${upper}_$variable").is_some() || repo.config.text(role, .None, key)?.is_some() || repo.config.text("user", .None, key)?.is_some() { set = true }
+    }
+    if set || std.os.env_bytes("EMAIL").is_some() { return bit.ident.identity(repo.config, role)? }
+    bit.ident.compose(b"git stash", b"git@stash", std.os.env_bytes("GIT_${upper}_DATE") ?? std.bytes.Bytes.new())?
+}
+
+priv fn push(q: Ask, repo: wlib.Repo, mut store: wlib.Store) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
+{
+    let path: str = bit.env.index_of(repo)?
+    if wlib.named("$path.lock") { fail wlib.Pass {} }
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail wlib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    if ix.extras.len() > 0 { fail wlib.Pass {} }
+    for e in ix.entries {
+        if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail wlib.Pass {} }
+        if wlib.text(ix.path(e))?.ends_with(".gitattributes") && !wlib.named(wlib.text(ix.path(e))?) { fail wlib.Pass {} }
+    }
+    let head: wlib.Oid = bit.names.one(repo, mut store, "HEAD")?
+    let commit: wlib.Commit = wlib.read_commit(mut store, head)?
+    let sync: bool = bit.settings.sync_of(repo.config)?.loose
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let items: Vec<bit.write.add.Item> = []
+    bit.write.add.scan_tracked(mut ix, [], mut gone, mut items)?
+    // git gives up on a file behind a link, and doesn't take one for deleted where an empty folder is.
+    let behind: std.bytes.Bytes = std.bytes.Bytes.new()
+    let folder: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..gone.len() { if gone[i] && (bit.write.add.through_link(ix.path(ix.entries[i]), mut behind) || std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut folder) == 0) { fail wlib.Pass {} } }
+    // What a commit left out of the index has, or the other way round, git looks at from the commit's side.
+    let (added, before): (Vec<bool>, Vec<bit.index.Put>) = bit.trees.changes(ix, mut store, commit.tree)?
+    for p in before {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        if ix.at(p.path).is_some() { continue }
+        if bit.write.add.through_link(p.path, mut behind) { fail wlib.Pass {} }
+        if std.os.lstat_bytes_code(p.path, mut st) != 0 { continue }
+        let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+        if kind != 0o100000u32 && kind != 0o120000u32 { fail wlib.Pass {} }
+        items.push(bit.write.add.Item { path: p.path.clone(), st })
+    }
+    let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync)?
+    puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let new: Vec<Vec<u8>> = []
+    let empty: Vec<Vec<u8>> = []
+    if q.untracked {
+        // It would be untracked itself, with its lock beside it.
+        if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail wlib.Pass {} }
+        let index: wlib.Index = wlib.open_index(path)?
+        let found: Result<Vec<Vec<u8>>, wlib.Pass> = try wlib.untracked_all(repo, index)
+        wlib.close_index(move index)
+        for n in found? { if n[n.len() - 1] == '/' { empty.push(n.clone()) } else { if bit.trees.risky_path(n) { fail wlib.Pass {} }; new.push(n.clone()) } }
+    }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync
+    let staged: wlib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
+    // A file touched but the same is no change.
+    let changed: bool = for p in puts { if ix.at(p.path) is .Some(i) { if ix.entries[i].mode != p.mode || ix.entries[i].id != p.id { break true } } } else { gone.contains(true) }
+    if staged.raw == commit.tree.raw && !changed && new.len() == 0 {
+        if !q.quiet { let _ = bit.sys.say("No local changes to save\n") }
+        return 0
+    }
+    let there: bool = wlib.named("${repo.common}/logs/refs/stash")
+    if !there { if stash_ref(repo)?.is_some() { fail wlib.Pass {} } }
+    let author: std.bytes.Bytes = person(repo, "author")?
+    let who: std.bytes.Bytes = person(repo, "committer")?
+    let branch: str = wlib.current_branch(repo)? ?? "(no branch)"
+    let digits: u64 = store.usual_length()?
+    let on: std.bytes.Bytes = std.bytes.Bytes.new()
+    on.push_str("$branch: ${head.hex()[0..store.unique_length(head, digits)?]} ")
+    let _ = wlib.put_subject(bit.messages.body_of(wlib.message_of(commit)), 0, mut on)
+    let first: wlib.Oid = record(mut store, mut w, staged, [head], author, who, b"index on ", on, true)?
+    let parents: Vec<wlib.Oid> = [head, first]
+    if q.untracked {
+        let other: bit.index.Index = bit.index.Index.new(.Sha1)
+        let list: Vec<bit.write.add.Item> = []
+        for n in new { list.push(bit.write.add.Item { path: n.clone(), st: std.os.lstat_bytes(n) catch { std.os.Errno { .. } => fail wlib.Pass {} } }) }
+        let files: Vec<bit.index.Put> = bit.write.add.store(repo, other, list, sync)?
+        files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        if !other.merge([], files) { fail wlib.Pass {} }
+        let tree: wlib.Oid = bit.trees.short(bit.trees.store_shared(mut other, mut store, mut w)?)?
+        parents.push(record(mut store, mut w, tree, [], author, who, b"untracked files on ", on, true)?)
+    }
+    let here: [u8] = std.bytes.of_str(repo.prefix)
+    let held: bool = for e in ix.entries { let p: [u8] = ix.path(e); if p.len > here.len && std.bytes.eq(p[0..here.len], here) { break true } } else { false }
+    for i in 0..gone.len() { if added[i] { gone[i] = false } }
+    if !ix.merge(gone, puts) { fail wlib.Pass {} }
+    let work: wlib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
+    let title: std.bytes.Bytes = std.bytes.Bytes.new()
+    if q.message.len() > 0 { title.push_str("On $branch: "); title.push_bytes(q.message) } else { title.push_str("WIP on "); title.push_bytes(on) }
+    let id: wlib.Oid = record(mut store, mut w, work, parents, author, who, b"", title, false)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    try { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "refs/stash", new: .Some(id), message: title.view_of().to_vec(), start_log: true }, who)? } catch {
+        bit.refs.Broken { .. } => { std.sys.Stdio.eprintln("Cannot save the current status"); return 1 },
+        wlib.Pass {} => fail wlib.Pass {},
+    }
+    // From here on everything is safe in the stash.
+    if !q.quiet { let _ = bit.sys.say("Saved working directory and index state "); let _ = bit.sys.say(title); let _ = bit.sys.say("\n") }
+    for e in empty { new.push(e.clone()) }
+    for text in bit.files.remove(new, std.bytes.of_str(repo.prefix)) { std.sys.Stdio.eprintln(text) }
+    // `clean` speaks up when it would have taken the folder the user is in, and it does so even with `-q`.
+    let inside: bool = for n in new { if n.len() >= here.len && std.bytes.eq(n.view_of()[0..here.len], here) { break here.len > 0 } } else { false }
+    if inside && !held {
+        let left: Result<std.os.DirListing, std.os.Errno> = try std.os.list_dir_lossless(repo.prefix)
+        if left is .Ok(l) { if l.entries.len() + l.invalid.len() == 0 { let _ = bit.sys.say("Refusing to remove current working directory\n") } }
+    }
+    let words: Vec<std.bytes.Bytes> = []
+    for one in ["reset", "--hard", "-q"] { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(one); words.push(b) }
+    match bit.write.checkout.run(.Reset, words) { .Done { status } => if status == 0 { 0 } else { 1 }, .Original => if bit.write.worktree.beside(["reset", "--hard", "-q", "--no-recurse-submodules"]) == 0 { 0 } else { 1 } }
+}
+
+/// Stores one of the commits.
+priv fn record(mut store: wlib.Store, mut w: bit.objects.Writer, tree: wlib.Oid, parents: Vec<wlib.Oid>, author: [u8], who: [u8], before: [u8], on: std.bytes.Bytes, close: bool) -> wlib.Oid needs { std.sys.Fs, std.os.Libc } fails { wlib.Pass } {
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_bytes(before)
+    text.push_bytes(on)
+    if close { text.push_byte('\n') }
+    bit.trees.short(w.put_shared(mut store, .Commit, bit.commits.body(tree, parents, author, who, text)) catch { _ => fail wlib.Pass {} })?
+}
+
+priv fn stash_ref(repo: wlib.Repo) -> Option<wlib.Oid> needs { std.os.Libc } fails { wlib.Pass } {
+    let packed: std.ReadMap = wlib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<wlib.Oid>, wlib.Pass> = try wlib.read_ref(repo, packed, "refs/stash")
+    wlib.unmap(move packed)
+    r?
+}
+
+// Taking it back
+
+/// The lines of the stash's reflog, oldest first, each `OLD NEW WHO TIME ZONE\tMESSAGE`.
+priv fn lines(repo: wlib.Repo) -> Vec<Vec<u8>> needs { std.os.Libc } fails { wlib.Pass } {
+    let .Some(d) = wlib.read_small("${repo.common}/logs/refs/stash", 268435456)? else { fail wlib.Pass {} }
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end: u64 = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() || end < at + 83 || d.byte(at + 40) != ' ' || d.byte(at + 81) != ' ' { fail wlib.Pass {} }
+        out.push(d.view_of()[at..end].to_vec())
+        at = end + 1
+    }
+    out
+}
+
+priv fn kept(repo: wlib.Repo, mut store: wlib.Store, which: u64) -> Kept needs { std.os.Libc } fails { wlib.Pass } {
+    let all: Vec<Vec<u8>> = lines(repo)?
+    if which >= all.len() || stash_ref(repo)?.is_none() { fail wlib.Pass {} }
+    let .Some(id) = wlib.Oid.from_hex(all[all.len() - 1 - which].view_of()[41..81]) else { fail wlib.Pass {} }
+    let c: wlib.Commit = wlib.read_commit(mut store, id)?
+    if c.parents.len() < 2 || c.parents.len() > 3 { fail wlib.Pass {} }
+    let base: wlib.Oid = wlib.read_commit(mut store, c.parents[0])?.tree
+    let staged: wlib.Oid = wlib.read_commit(mut store, c.parents[1])?.tree
+    let untracked: Option<wlib.Oid> = if c.parents.len() == 3 { .Some(wlib.read_commit(mut store, c.parents[2])?.tree) } else { .None }
+    Kept { id, base, staged, work: c.tree, untracked }
+}
+
+priv fn apply(q: Ask, repo: wlib.Repo, mut store: wlib.Store) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
+{
+    let k: Kept = kept(repo, mut store, q.which)?
+    let head: wlib.Oid = bit.names.one(repo, mut store, "HEAD")?
+    let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail wlib.Pass {} }
+    for e in ix.entries { if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail wlib.Pass {} } }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let now: wlib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
+    // What was staged only matters when it differs from the rest.
+    if q.index && k.base.raw != k.staged.raw && now.raw != k.staged.raw { fail wlib.Pass {} }
+    let extra: Vec<bit.files.Write> = if k.untracked is .Some(tree) { missing(repo, mut store, ix, tree)? } else { [] }
+    let places: Vec<wlib.Place> = bit.files.find(mut store, extra)?
+    let was: bit.index.Index = ix.clone()
+    let names: bit.ort.Names = bit.ort.Names { ours: if k.base.raw == now.raw { "Version stash was based on" } else { "Updated upstream" }, theirs: "Stashed changes", old: "Stash base" }
+    if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
+    let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, k.base, now, k.work, names)?
+    // Files the index knew stay unstaged; new ones stay added.
+    let back: Vec<bit.index.Put> = []
+    if m.clashes.len() == 0 {
+        for e in was.entries {
+            let equal: bool = if ix.at(was.path(e)) is .Some(i) { ix.entries[i].mode == e.mode && ix.entries[i].id == e.id } else { false }
+            if !equal { back.push(bit.index.Put { path: was.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() }) }
+        }
+    }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let state: u8 = bit.write.checkout.enter(repo, mut keeper, mut store, head, now, m.tree, m.clashes, back)?
+    if state > 1 { return 1 }
+    // git stops early when the stash holds nothing but untracked files, and says so even with `-q`.
+    if k.base.raw == k.work.raw { let _ = bit.sys.say("Already up to date.\n") }
+    else { let _ = try bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${m.tree.hex()}\n")) }
+    let _ = bit.sys.say(m.words)
+    let bad: bool = state != 0 || m.clashes.len() > 0
+    if bad && q.index { std.sys.Stdio.eprintln("Index was not unstashed.") }
+    let written: bit.files.Written = bit.files.write(store, extra, places)
+    for text in written.errors { std.sys.Stdio.eprintln(text) }
+    if written.errors.len() > 0 { std.sys.Stdio.eprintln("error: could not restore untracked files from stash"); bad = true }
+    if !q.quiet { show(repo) }
+    if q.deed is .Apply { return if bad { 1 } else { 0 } }
+    if bad { let _ = bit.sys.say("The stash entry is kept in case you need it again.\n"); return 1 }
+    drop(repo, q, k.id) catch { wlib.Pass {} => { std.sys.Stdio.eprintln("error: ${q.name}: Could not drop stash entry"); 1 } }
+}
+
+/// The untracked files of a stash. Raises `Pass` when one of them is there again, or would get other line ends.
+priv fn missing(repo: wlib.Repo, mut store: wlib.Store, ix: bit.index.Index, tree: wlib.Oid) -> Vec<bit.files.Write> needs { std.sys.Env, std.os.Libc } fails { wlib.Pass } {
+    let files: bit.index.Index = bit.index.Index.new(.Sha1)
+    bit.trees.read(mut files, mut store, tree)?
+    let out: Vec<bit.files.Write> = []
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    for e in files.entries {
+        let name: [u8] = files.path(e)
+        if std.os.lstat_bytes_code(name, mut st) != std.os.ENOENT || bit.write.add.through_link(name, mut known) || ix.at(name).is_some() { fail wlib.Pass {} }
+        out.push(bit.files.Write { path: name.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
+    }
+    if bit.outgoing.check(repo, ix, mut store, [o.path.clone() for o in out], [])?.contains(true) { fail wlib.Pass {} }
+    out
+}
+
+/// `status`, as git shows it afterwards.
+priv fn show(repo: wlib.Repo) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
+    let _ = try {
+        let c: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut c, "status")
+        c.cwd = "${repo.root}/${repo.prefix}"
+        c.stderr = .Inherit
+        if bit.sys.original_git().is_some() {
+            c.stdout = .Inherit
+            let _ = std.sys.Process.run_status(c)?
+        } else { for one in std.sys.run_capture_batch([c], 1)? { let _ = bit.sys.say(one.stdout) } }
+    }
+}
+
+/// Takes one entry out of the reflog, and the ref along when it was the last or the newest.
+priv fn drop(repo: wlib.Repo, q: Ask, id: wlib.Oid) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass }
+{
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let all: Vec<Vec<u8>> = lines(repo)?
+    let at: u64 = all.len() - 1 - q.which
+    if all.len() == 1 {
+        let who: std.bytes.Bytes = person(repo, "committer")?
+        try { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "refs/stash", new: .None, old: .Some(id) }, who)? } catch { bit.refs.Broken { .. } => fail wlib.Pass {}, wlib.Pass {} => fail wlib.Pass {} }
+        // It goes with the ref, but an older git may have left one.
+        std.os.unlink_bytes_quiet("${repo.common}/logs/refs/stash")
+    } else {
+        let l: bit.lock.Lock = keeper.take("${repo.common}/refs/stash", 0o666u32) catch { _ => fail wlib.Pass {} }
+        // Under the lock nobody adds one. What was read before may be old.
+        let now: Result<Vec<Vec<u8>>, wlib.Pass> = try lines(repo)
+        let same: bool = if now is .Ok(n) { n == all } else { false }
+        if !same { keeper.abandon(move l); fail wlib.Pass {} }
+        let text: Vec<u8> = []
+        let last: Vec<u8> = b"0000000000000000000000000000000000000000".to_vec()
+        for k in 0..all.len() {
+            if k == at { continue }
+            text.push_bytes(last)
+            text.push_bytes(all[k].view_of()[40..])
+            text.push('\n')
+            last = all[k].view_of()[41..81].to_vec()
+        }
+        last.push('\n')
+        let log: Result<bit.lock.Lock, bit.lock.Error> = try keeper.take("${repo.common}/logs/refs/stash", 0o666u32)
+        match move log {
+            .Err(_) => { keeper.abandon(move l); fail wlib.Pass {} },
+            .Ok(g) => {
+                let wrote: bool = (try g.write(text)).is_ok() && (try l.write(last)).is_ok()
+                if !wrote { keeper.abandon(move g); keeper.abandon(move l); fail wlib.Pass {} }
+                let moved: bool = (try keeper.commit(move g, false)).is_ok()
+                if !moved { keeper.abandon(move l); fail wlib.Pass {} }
+                if (try keeper.commit(move l, false)).is_err() { std.sys.Stdio.eprintln("error: ${q.name}: Could not drop stash entry"); return 1 }
+            },
+        }
+    }
+    if !q.quiet { let _ = bit.sys.say("Dropped ${q.name} (${id.hex()})\n") }
+    0
+}

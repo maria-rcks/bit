@@ -1,0 +1,543 @@
+/// A pack while it arrives from a server: its objects are named and its links checked with little memory.
+///
+/// [[Receiver.feed]] reads each entry once as it comes in and names the whole objects. [[Receiver.resolve]]
+/// then rebuilds the deltas on all cores, reading the pack back from its file. Both look at what commits,
+/// trees and tags point at. In the end [[Receiver.missing]] has what isn't in the pack.
+namespace transport.receive
+
+/// The pack isn't one, or is damaged. `at` is a byte in it.
+pub struct Bad { pub at: u64, pub why: str }
+
+priv const NONE: u32 = 0xffff_ffff
+priv const W: u64 = 20
+/// How much one task keeps of the objects it is building. What is over is built again when it's needed.
+priv const KEEP: u64 = 16_777_216
+
+/// Object names, and a table to find them.
+pub struct Names { pub oids: Vec<u8>, priv slots: Vec<u32>, priv used: u64 }
+
+pub fn Names.new() -> Names { Names { oids: [], slots: Vec.filled<u32>(1024, NONE), used: 0 } }
+
+priv fn Names.place(n: Names, oid: [u8]) -> u64 {
+    let mask: u64 = n.slots.len() - 1
+    let i: u64 = std.bytes.load_u64_be(oid, 8) & mask
+    while n.slots[i] != NONE {
+        let at: u64 = n.slots[i].to_u64() * W
+        if std.bytes.eq(n.oids.view_of()[at..at + W], oid) { break }
+        i = (i + 1) & mask
+    }
+    i
+}
+
+pub fn Names.find(n: Names, oid: [u8]) -> Option<u32> { let s: u32 = n.slots[n.place(oid)]; if s == NONE { .None } else { .Some(s) } }
+
+/// Makes the object at place `k` of `oids` findable. False when one of that name already is.
+priv fn Names.enter(mut n: Names, k: u32) -> bool {
+    if (n.used + 1) * 2 > n.slots.len() {
+        let old: Vec<u32> = std.mem.replace(mut n.slots, Vec.filled<u32>(n.slots.len() * 2, NONE))
+        for s in old { if s != NONE { let oid: Vec<u8> = n.oids.view_of()[s.to_u64() * W..(s.to_u64() + 1) * W].to_vec(); let p: u64 = n.place(oid); n.slots[p] = s } }
+    }
+    let oid: Vec<u8> = n.oids.view_of()[k.to_u64() * W..(k.to_u64() + 1) * W].to_vec()
+    let p: u64 = n.place(oid)
+    if n.slots[p] != NONE { return false }
+    n.slots[p] = k
+    n.used += 1
+    true
+}
+
+pub fn Names.len(n: Names) -> u64 { n.used }
+
+/// Adds a name in 40 digits.
+pub fn Names.put(mut n: Names, hex: str) {
+    let raw: Vec<u8> = []
+    for i in 0..hex.len() / 2 { raw.push((std.enc.hex_nibble(hex.byte(i * 2)) ?? 0) << 4 | (std.enc.hex_nibble(hex.byte(i * 2 + 1)) ?? 0)) }
+    if raw.len() == W { let _ = n.add(raw) }
+}
+
+/// Adds a name; false when it was there.
+pub fn Names.add(mut n: Names, oid: [u8]) -> bool {
+    if n.find(oid).is_some() { return false }
+    let k: u32 = (n.oids.len() / W).to_u32()
+    n.oids.push_bytes(oid)
+    n.enter(k)
+}
+
+/// What the caller knows about the history that comes.
+pub struct Rules {
+    /// Commits where a shallow clone ends: their parents don't count.
+    pub ends: Names
+    /// A partial clone: files may be missing.
+    pub lazy: bool
+}
+
+pub struct Tag { pub entry: u32, pub to: Vec<u8> }
+
+pub struct Receiver {
+    /// Said by the pack's head; more than have come so far.
+    pub count: u64
+    pub names: Names
+    pub crcs: Vec<u32>
+    pub offsets: Vec<u64>
+    pub kinds: Vec<u8>
+    /// Where the entries end, and the pack's own checksum.
+    pub end: u64
+    pub sum: Vec<u8>
+    pub tags: Vec<Tag>
+    /// Deltas may build on objects that aren't in the pack.
+    pub thin: bool
+    priv rules: Rules
+    /// By entry: its base, when it is a delta.
+    priv base: Vec<u32>
+    /// Deltas that name their base, with that name.
+    priv by_name: Vec<u32>
+    priv base_names: Vec<u8>
+    priv open: Names
+    /// What each of `open` has to be, as the link to it says: 1 to 4 as in a pack, 0 for anything.
+    priv wants: Vec<u8>
+    /// Bytes not used yet; the first stands at `at` in the pack. More than `enough` make another try worth it.
+    priv buf: std.bytes.Bytes
+    priv at: u64
+    priv enough: u64
+    priv hash: transport.hash.Hasher
+    priv scratch: std.compress.deflate.InflateScratch
+    priv data: Vec<u8>
+}
+
+pub fn Receiver.new(move rules: Rules) -> Receiver {
+    Receiver {
+        count: 0, names: Names.new(), crcs: [], offsets: [], kinds: [], end: 0, sum: [], tags: [], thin: false, rules, base: [], by_name: [], base_names: [], open: Names.new(), wants: [],
+        buf: std.bytes.Bytes.new(), at: 0, enough: 0, hash: transport.hash.Hasher.new(W), scratch: std.compress.deflate.InflateScratch.new(), data: [],
+    }
+}
+
+/// How many objects have come.
+pub fn Receiver.len(r: Receiver) -> u64 { r.offsets.len() }
+
+@derive(Copy)
+priv struct Head { kind: u8, size: u64, len: u64, back: u64 }
+
+/// Reads an entry's head; none when `d` ends inside it.
+priv fn head(d: [u8], at: u64) -> Option<Head> fails { Bad } {
+    let p: u64 = 0
+    if d.len() == 0 { return .None }
+    let b: u64 = d[0].to_u64()
+    p = 1
+    let h: Head = Head { kind: ((b >> 4) & 7).to_u8(), size: b & 15, len: 0, back: 0 }
+    let shift: u64 = 4
+    while b & 0x80 != 0 {
+        if p >= d.len() { return .None }
+        if shift > 53 { fail Bad { at, why: "an object of an impossible size" } }
+        b = d[p].to_u64()
+        p += 1
+        h.size = h.size | ((b & 0x7f) << shift)
+        shift += 7
+    }
+    if h.kind == 6 {
+        if p >= d.len() { return .None }
+        b = d[p].to_u64()
+        p += 1
+        h.back = b & 0x7f
+        while b & 0x80 != 0 {
+            if p >= d.len() { return .None }
+            if h.back > at { fail Bad { at, why: "a delta without its base" } }
+            b = d[p].to_u64()
+            p += 1
+            h.back = ((h.back + 1) << 7) | (b & 0x7f)
+        }
+        if h.back == 0 || h.back > at { fail Bad { at, why: "a delta without its base" } }
+    } else if h.kind == 7 {
+        if d.len() - p < W { return .None }
+        h.back = p
+        p += W
+    } else if h.kind == 0 || h.kind == 5 { fail Bad { at, why: "an object of an unknown kind" } }
+    h.len = p
+    .Some(h)
+}
+
+/// Takes the next bytes of the pack.
+pub fn Receiver.feed(mut r: Receiver, bytes: [u8]) fails { Bad } {
+    r.buf.push_bytes(bytes)
+    if r.at == 0 {
+        if r.buf.len() < 12 { return }
+        if std.bytes.load_u32_be(r.buf, 0) != 0x5041_434b { fail Bad { at: 0, why: "no pack" } }
+        let version: u32 = std.bytes.load_u32_be(r.buf, 4)
+        if version != 2 && version != 3 { fail Bad { at: 4, why: "a pack of an unknown version" } }
+        r.count = std.bytes.load_u32_be(r.buf, 8).to_u64()
+        r.hash.update(r.buf.view_range(0, 12))
+        r.buf.consume(12)
+        r.at = 12
+        r.end = 12
+    }
+    let from: u64 = 0
+    while r.offsets.len() < r.count {
+        if r.buf.len() - from <= r.enough { break }
+        let start: u64 = r.at + from
+        let rest: [u8] = r.buf.view_range(from, r.buf.len())
+        let .Some(h) = head(rest, start)? else { r.enough = rest.len(); break }
+        r.data.clear()
+        let opts = std.compress.deflate.Options { max_out: h.size, max_blocks: std.u64.MAX, size_hint: 0 }
+        let got: Result<u64, std.compress.deflate.Error> = try {
+            let x = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(rest[h.len..rest.len()], opts, mut r.scratch, mut r.data)?
+            if x.written != h.size { fail std.compress.deflate.Error.Malformed }
+            x.consumed
+        }
+        let used: u64 = match got {
+            .Ok(n) => h.len + n,
+            .Err(e) => {
+                if e != std.compress.deflate.Error.Truncated { fail Bad { at: start, why: "an object that can't be unpacked" } }
+                // The rest of it is still on its way. Trying at every piece would take for ever with a big one.
+                r.enough = rest.len() + rest.len() / 2
+                break
+            },
+        }
+        r.enough = 0
+        let k: u32 = r.offsets.len().to_u32()
+        r.offsets.push(start)
+        r.crcs.push(std.hash.crc32(rest[0..used]))
+        if h.kind <= 4 {
+            r.kinds.push(h.kind)
+            r.base.push(NONE)
+            transport.hash.object_into(W, h.kind, r.data, mut r.names.oids)
+            let _ = r.names.enter(k)
+            if h.kind != 3 {
+                let oid: Vec<u8> = r.names.oids.view_of()[k.to_u64() * W..(k.to_u64() + 1) * W].to_vec()
+                if !links(h.kind, r.data, oid, r.rules, r.names, r.kinds, mut r.open, mut r.wants) { fail Bad { at: start, why: "a ${transport.hash.kind_name(h.kind)} that makes no sense" } }
+                if h.kind == 4 { r.tags.push(Tag { entry: k, to: target(r.data) }) }
+            }
+        } else {
+            r.kinds.push(0)
+            r.names.oids.resize_u8(r.names.oids.len() + W, 0)
+            if h.kind == 6 {
+                let .Some(b) = transport.index_pack.find_offset(r.offsets, start - h.back) else { fail Bad { at: start, why: "a delta without its base" } }
+                r.base.push(b.to_u32())
+            } else {
+                r.base.push(NONE)
+                r.by_name.push(k)
+                r.base_names.push_bytes(rest[h.back..h.back + W])
+            }
+        }
+        from += used
+        r.end = start + used
+    }
+    if from > 0 { r.hash.update(r.buf.view_range(0, from)); r.buf.consume(from); r.at += from }
+}
+
+/// The pack has ended: checks that it is whole.
+pub fn Receiver.finish(mut r: Receiver) fails { Bad } {
+    // One more look at what waited for more.
+    r.enough = 0
+    let waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    if r.offsets.len() < r.count { r.feed(waiting)? }
+    if r.at == 0 || r.offsets.len() < r.count || r.buf.len() < W { fail Bad { at: r.at + r.buf.len(), why: "a pack cut short" } }
+    r.hash.finish_into(mut r.sum)
+    if r.buf.len() != W || !std.bytes.eq(r.sum, r.buf.view_range(0, W)) { fail Bad { at: r.at, why: "a pack that doesn't match its checksum" } }
+    r.buf = std.bytes.Bytes.new()
+    r.data = []
+}
+
+/// What a tag's first line names.
+priv fn target(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if body.len() < 47 { return out }
+    for i in 0..W { out.push((std.enc.hex_nibble(body[7 + i * 2]) ?? 0) << 4 | (std.enc.hex_nibble(body[8 + i * 2]) ?? 0)) }
+    out
+}
+
+/// Notes what `body` points at and isn't known yet. False when it isn't a valid object.
+priv fn links(kind: u8, body: [u8], oid: [u8], rules: Rules, known: Names, kinds: Vec<u8>, mut open: Names, mut wants: Vec<u8>) -> bool {
+    let n: u64 = body.len()
+    if kind == 2 {
+        let at: u64 = 0
+        while at < n {
+            let nul: u64 = std.bytes.find_byte(body, at, n, 0)
+            let space: u64 = std.bytes.find_byte(body, at, nul, ' ')
+            if space >= nul || nul >= n || W > n - nul - 1 || space == at || space + 1 == nul { return false }
+            let mode: u64 = 0
+            for b in body[at..space] { if b < '0' || b > '7' { return false }; mode = (mode << 3 | (b - '0').to_u64()) & 0xffff_ffff }
+            // As git sees it: what is neither a folder, a file nor a link is a submodule.
+            let form: u64 = mode & 0o170000
+            let folder: bool = form == 0o040000
+            let module: bool = !folder && form != 0o100000 && form != 0o120000
+            if !module && (folder || !rules.lazy) { if !note(body[nul + 1..nul + 1 + W], if folder { 2 } else { 3 }, known, kinds, mut open, mut wants) { return false } }
+            at = nul + 1 + W
+        }
+        return true
+    }
+    let last: bool = kind == 1 && rules.ends.find(oid).is_some()
+    let at: u64 = 0
+    let first: bool = true
+    let raw: Vec<u8> = []
+    while at < n && body[at] != '\n' {
+        let end: u64 = std.bytes.find_byte(body, at, n, '\n')
+        let line: [u8] = body[at..end]
+        let skip: u64 = if first && kind == 1 && std.bytes.starts_with(line, "tree ") { 5 } else if first && kind == 4 && std.bytes.starts_with(line, "object ") { 7 } else if !first && kind == 1 && std.bytes.starts_with(line, "parent ") { 7 } else { 0 }
+        if first && skip == 0 { return false }
+        if skip == 0 { break }
+        if line.len() < skip + W * 2 { return false }
+        raw.clear()
+        for i in 0..W {
+            let .Some(h) = std.enc.hex_nibble(line[skip + i * 2]) else { return false }
+            let .Some(l) = std.enc.hex_nibble(line[skip + i * 2 + 1]) else { return false }
+            raw.push((h << 4) | l)
+        }
+        if first || !last { if !note(raw, if kind == 4 { 0 } else if first { 2 } else { 1 }, known, kinds, mut open, mut wants) { return false } }
+        first = false
+        at = end + 1
+    }
+    !first
+}
+
+/// Notes a link to `oid`, which has to be of the kind `want`. False when it is known to be another.
+priv fn note(oid: [u8], want: u8, known: Names, kinds: Vec<u8>, mut open: Names, mut wants: Vec<u8>) -> bool {
+    if known.find(oid) is .Some(k) {
+        let is: u8 = kinds[k.to_u64()]
+        return want == 0 || is == 0 || is == want
+    }
+    if open.find(oid) is .Some(k) {
+        let other: u8 = wants[k.to_u64()]
+        if other == 0 { wants[k.to_u64()] = want }
+        return want == 0 || other == 0 || other == want
+    }
+    let _ = open.add(oid)
+    wants.push(want)
+    true
+}
+
+/// The deltas of each base: the first, and for each delta the next of the same base.
+priv struct Waiting { child: Vec<u32>, next: Vec<u32>, order: Vec<u32> }
+
+@derive(Copy)
+priv struct Named { at: u32, kind: u8 }
+priv struct Found { named: Vec<Named>, oids: Vec<u8>, open: Names, wants: Vec<u8>, tags: Vec<Tag>, bad: Option<Bad> }
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+/// An object that others are built on, and the next of them to build. `data` is empty when it was let go.
+priv struct Level { data: Vec<u8>, node: u32, child: u32, named: u64, oid: u64 }
+
+/// Buffers one task uses again and again.
+priv struct Desk { raw: Vec<u8>, delta: Vec<u8>, scratch: std.compress.deflate.InflateScratch, spare: Vec<Vec<u8>> }
+
+priv fn Desk.buffer(mut d: Desk) -> Vec<u8> { d.spare.pop() catch { _ => [] } }
+priv fn Desk.give(mut d: Desk, move v: Vec<u8>) { if d.spare.len() < 8 { v.clear(); d.spare.push(move v) } }
+
+/// Rebuilds all deltas and names them. `fd` is the pack's file. Answers how many there were.
+pub fn Receiver.resolve(mut r: Receiver, fd: std.os.Fd, mut bar: transport.progress.Bar) -> u64 needs { std.tasks.Tasks, std.os.Libc, std.sys.Stdio, transport.sys.SignalSys } fails { Bad } {
+    let n: u64 = r.offsets.len()
+    let w: Waiting = Waiting { child: Vec.filled<u32>(n, NONE), next: Vec.filled<u32>(n, NONE), order: [] }
+    let deltas: u64 = 0
+    for k in 0..n {
+        let i: u64 = n - 1 - k
+        if r.base[i] == NONE || r.kinds[i] != 0 { continue }
+        deltas += 1
+        let b: u64 = r.base[i].to_u64()
+        w.next[i] = w.child[b]
+        w.child[b] = i.to_u32()
+    }
+    for k in 0..r.by_name.len() { if r.kinds[r.by_name[k].to_u64()] == 0 { w.order.push(k.to_u32()); deltas += 1 } }
+    let raw: [u8] = r.base_names
+    w.order.sort_by({ (a: u32, b: u32) -> std.Ordering => std.bytes.cmp(raw[a.to_u64() * W..(a.to_u64() + 1) * W], raw[b.to_u64() * W..(b.to_u64() + 1) * W]) })
+    let roots: Vec<u32> = []
+    for i in 0..n { if r.kinds[i] != 0 && (w.child[i] != NONE || has_named(r, w, first_named(r, w, r.names.oids.view_of()[i * W..(i + 1) * W]), r.names.oids.view_of()[i * W..(i + 1) * W])) { roots.push(i.to_u32()) } }
+    // A task takes a handful of roots, and between batches the names found so far become known to all: a
+    // tree mostly points at what is known by then.
+    let step: u64 = std.num.max<u64>(1, std.num.min<u64>(256, roots.len() / 512))
+    let ranges: Vec<Range> = []
+    let at: u64 = 0
+    while at < roots.len() { ranges.push(Range { from: at, to: std.num.min<u64>(at + step, roots.len()) }); at += step }
+    let done: u64 = 0
+    at = 0
+    while at < ranges.len() {
+        if transport.sys.stopping() { fail Bad { at: 0, why: "stopped" } }
+        let some: [Range] = ranges.view_of()[at..std.num.min<u64>(at + 128, ranges.len())]
+        let found: Vec<Found> = std.tasks.par_map_dynamic<Range, Found>(some, 1) { x => build(r, w, roots.view_of()[x.from..x.to], fd) }
+        at += some.len()
+        for f in found {
+            if f.bad is .Some(b) { fail Bad { at: b.at, why: b.why.clone() } }
+            for i in 0..f.named.len() {
+                let k: u64 = f.named[i].at.to_u64()
+                r.kinds[k] = f.named[i].kind
+                for j in 0..W { r.names.oids[k * W + j] = f.oids[i * W + j] }
+            }
+        }
+        for f in found { for x in f.named { let _ = r.names.enter(x.at) } }
+        for f in found {
+            for i in 0..f.open.oids.len() / W { if !note(f.open.oids.view_of()[i * W..(i + 1) * W], f.wants[i], r.names, r.kinds, mut r.open, mut r.wants) { fail Bad { at: 0, why: "a tree or commit that takes an object for another kind" } } }
+            for t in f.tags { r.tags.push(Tag { entry: t.entry, to: t.to.clone() }) }
+            done += f.named.len()
+        }
+        bar.show(done, deltas)
+    }
+    for i in 0..r.open.oids.len() / W { if r.wants[i] != 0 { if r.names.find(r.open.oids.view_of()[i * W..(i + 1) * W]) is .Some(k) { let is: u8 = r.kinds[k.to_u64()]; if is != 0 && is != r.wants[i] { fail Bad { at: r.offsets[k.to_u64()], why: "a tree or commit that takes an object for another kind" } } } } }
+    // Left are those whose base isn't in the pack, and what is built on them.
+    let open: bool = for k in r.by_name { if r.kinds[k.to_u64()] == 0 { break true } } else { false }
+    for i in 0..n { if r.kinds[i] == 0 { if open && r.thin { return deltas }; fail Bad { at: r.offsets[i], why: "a delta without its base" } } }
+    for i in 0..r.by_name.len() { if r.names.find(r.base_names.view_of()[i * W..(i + 1) * W]) is .Some(b) { r.base[r.by_name[i].to_u64()] = b } }
+    deltas
+}
+
+/// The bases a thin pack leaves out, after [[Receiver.resolve]]. Some may still turn up in the pack.
+pub fn Receiver.bases(r: Receiver) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let seen: Names = Names.new()
+    for i in 0..r.by_name.len() {
+        let oid: [u8] = r.base_names.view_of()[i * W..(i + 1) * W]
+        if r.kinds[r.by_name[i].to_u64()] == 0 && r.names.find(oid).is_none() && seen.add(oid) { out.push(oid.to_vec()) }
+    }
+    out
+}
+
+/// Adds a base to the end of the pack. Answers the bytes that belong at [[Receiver.end]] as it was before.
+pub fn Receiver.append(mut r: Receiver, kind: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size: u64 = data.len()
+    let b: u64 = kind.to_u64() << 4 | (size & 15)
+    size = size >> 4
+    while size > 0 { out.push((b | 0x80).to_u8()); b = size & 0x7f; size = size >> 7 }
+    out.push(b.to_u8())
+    out.push_bytes(std.compress.deflate.deflate_zlib_level(data, 1))
+    let k: u32 = r.offsets.len().to_u32()
+    r.offsets.push(r.end)
+    r.crcs.push(std.hash.crc32(out))
+    r.kinds.push(kind)
+    r.base.push(NONE)
+    transport.hash.object_into(W, kind, data, mut r.names.oids)
+    let _ = r.names.enter(k)
+    r.end += out.len()
+    out
+}
+
+/// Whether an object is in the pack twice.
+pub fn Receiver.doubled(r: Receiver) -> bool { r.names.used < r.offsets.len() }
+
+/// Object `k` of a resolved pack: its kind and its content.
+pub fn Receiver.object(r: Receiver, fd: std.os.Fd, k: u64) -> (u8, Vec<u8>) needs { std.os.Libc } fails { Bad } {
+    let d: Desk = Desk { raw: [], delta: [], scratch: std.compress.deflate.InflateScratch.new(), spare: [] }
+    (r.kinds[k], rebuild(r, fd, k.to_u32(), mut d)?)
+}
+
+/// What objects of the pack point at and the pack doesn't have.
+pub fn Receiver.missing(r: Receiver) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..r.open.oids.len() / W { let oid: [u8] = r.open.oids.view_of()[i * W..(i + 1) * W]; if r.names.find(oid).is_none() { out.push_bytes(oid) } }
+    out
+}
+
+priv fn first_named(r: Receiver, w: Waiting, oid: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = w.order.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let b: u64 = w.order[mid].to_u64() * W
+        if std.bytes.cmp(r.base_names.view_of()[b..b + W], oid) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn has_named(r: Receiver, w: Waiting, at: u64, oid: [u8]) -> bool {
+    if at >= w.order.len() { return false }
+    let b: u64 = w.order[at].to_u64() * W
+    std.bytes.eq(r.base_names.view_of()[b..b + W], oid)
+}
+
+/// The content of entry `k` as stored: an object, or a delta.
+priv fn stored(r: Receiver, fd: std.os.Fd, k: u64, mut d: Desk, mut out: Vec<u8>) needs { std.os.Libc } fails { Bad } {
+    let from: u64 = r.offsets[k]
+    let size: u64 = (if k + 1 < r.offsets.len() { r.offsets[k + 1] } else { r.end }) - from
+    d.raw.resize_u8(size, 0)
+    let at: u64 = 0
+    while at < size {
+        let got: u64 = fd.pread(mut d.raw[at..size], from + at) catch { std.os.Errno { .. } => fail Bad { at: from, why: "a pack that can't be read back" } }
+        if got == 0 { fail Bad { at: from, why: "a pack that can't be read back" } }
+        at += got
+    }
+    let .Some(h) = head(d.raw, from)? else { fail Bad { at: from, why: "an object that can't be unpacked" } }
+    out.clear()
+    let opts = std.compress.deflate.Options { max_out: h.size, max_blocks: std.u64.MAX, size_hint: h.size }
+    let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(d.raw.view_of()[h.len..size], opts, mut d.scratch, mut out) catch { _ => fail Bad { at: from, why: "an object that can't be unpacked" } }
+}
+
+/// Entry `k` put together from its whole base on.
+priv fn rebuild(r: Receiver, fd: std.os.Fd, k: u32, mut d: Desk) -> Vec<u8> needs { std.os.Libc } fails { Bad } {
+    let chain: Vec<u32> = [k]
+    while r.base[chain[chain.len() - 1].to_u64()] != NONE { chain.push(r.base[chain[chain.len() - 1].to_u64()]) }
+    let data: Vec<u8> = d.buffer()
+    stored(r, fd, chain[chain.len() - 1].to_u64(), mut d, mut data)?
+    let delta: Vec<u8> = []
+    for x in 1..chain.len() {
+        stored(r, fd, chain[chain.len() - 1 - x].to_u64(), mut d, mut delta)?
+        let made: Vec<u8> = d.buffer()
+        transport.delta.apply(data, delta, std.u64.MAX, mut made) catch { _ => fail Bad { at: r.offsets[k.to_u64()], why: "a delta that doesn't fit" } }
+        d.give(std.mem.replace(mut data, move made))
+    }
+    data
+}
+
+priv fn build(r: Receiver, w: Waiting, roots: [u32], fd: std.os.Fd) -> Found needs { std.os.Libc } {
+    let f: Found = Found { named: [], oids: [], open: Names.new(), wants: [], tags: [], bad: .None }
+    let d: Desk = Desk { raw: [], delta: [], scratch: std.compress.deflate.InflateScratch.new(), spare: [] }
+    try { for root in roots { build_on(r, w, root, fd, mut d, mut f)? } } catch { Bad { at, why } => { f.bad = .Some(Bad { at, why }) } }
+    f
+}
+
+/// Builds everything that hangs on one whole object.
+priv fn build_on(r: Receiver, w: Waiting, root: u32, fd: std.os.Fd, mut d: Desk, mut f: Found) needs { std.os.Libc } fails { Bad } {
+    let kind: u8 = r.kinds[root.to_u64()]
+    let first: [u8] = r.names.oids.view_of()[root.to_u64() * W..(root.to_u64() + 1) * W]
+    // A base known by its name alone can't be found again from its delta, so nothing is let go then.
+    let sparing: bool = r.by_name.is_empty()
+    let data: Vec<u8> = d.buffer()
+    stored(r, fd, root.to_u64(), mut d, mut data)?
+    let held: u64 = data.len()
+    let stack: Vec<Level> = []
+    stack.push(Level { data: move data, node: root, child: w.child[root.to_u64()], named: if sparing { 0 } else { first_named(r, w, first) }, oid: NONE.to_u64() })
+    let delta: Vec<u8> = std.mem.take(mut d.delta)
+    while stack.len() > 0 {
+        let top: u64 = stack.len() - 1
+        let next: u32 = NONE
+        if stack[top].child != NONE {
+            next = stack[top].child
+            stack[top].child = w.next[next.to_u64()]
+        } else if !sparing {
+            let mine: [u8] = if stack[top].oid == NONE.to_u64() { first } else { f.oids.view_of()[stack[top].oid..stack[top].oid + W] }
+            if has_named(r, w, stack[top].named, mine) { next = r.by_name[w.order[stack[top].named].to_u64()]; stack[top].named += 1 }
+        }
+        if next == NONE {
+            let l: Level = stack.pop() catch { _ => break }
+            held -= l.data.len()
+            d.give(move l.data)
+            continue
+        }
+        if stack[top].data.is_empty() && sparing { let again: Vec<u8> = rebuild(r, fd, stack[top].node, mut d)?; held += again.len(); stack[top].data = move again }
+        stored(r, fd, next.to_u64(), mut d, mut delta)?
+        let made: Vec<u8> = d.buffer()
+        transport.delta.apply(stack[top].data, delta, std.u64.MAX, mut made) catch { _ => fail Bad { at: r.offsets[next.to_u64()], why: "a delta that doesn't fit" } }
+        let at: u64 = f.oids.len()
+        transport.hash.object_into(W, kind, made, mut f.oids)
+        f.named.push(Named { at: next, kind })
+        let oid: Vec<u8> = f.oids.view_of()[at..at + W].to_vec()
+        if kind != 3 {
+            if !links(kind, made, oid, r.rules, r.names, r.kinds, mut f.open, mut f.wants) { fail Bad { at: r.offsets[next.to_u64()], why: "a ${transport.hash.kind_name(kind)} that makes no sense" } }
+            if kind == 4 { f.tags.push(Tag { entry: next, to: target(made) }) }
+        }
+        // The last of a base's deltas: the base isn't needed any more, so a long chain takes little.
+        if sparing && stack[top].child == NONE {
+            let l: Level = stack.pop() catch { _ => break }
+            held -= l.data.len()
+            d.give(move l.data)
+        }
+        let kids: u32 = w.child[next.to_u64()]
+        let named: u64 = if sparing { 0 } else { first_named(r, w, oid) }
+        if kids != NONE || (!sparing && has_named(r, w, named, oid)) {
+            held += made.len()
+            stack.push(Level { data: move made, node: next, child: kids, named, oid: at })
+            // The lowest go first: they are needed last.
+            let low: u64 = 0
+            while sparing && held > KEEP && low + 1 < stack.len() {
+                held -= stack[low].data.len()
+                stack[low].data = []
+                low += 1
+            }
+        } else { d.give(move made) }
+    }
+    d.delta = move delta
+}

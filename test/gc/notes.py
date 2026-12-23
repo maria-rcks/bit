@@ -23,14 +23,19 @@ for i in range(6): open(S + '/d/f%d' % i, 'w').write('%d\n' % i); open(S + '/g',
 for k in ('uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant'): g(S, 'config', k, 'true')
 for f in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_HEAD', 'AUTO_MERGE', 'rebase-merge/orig-head', 'rebase-merge/autostash'):
     for tree in (False, True):
-        for what in ('gone', 'here', 'half', 'odd'):
+        for what in ('gone', 'here', 'half', 'odd', 'folder'):
             d = f'{T}/{f.replace("/", "_")}-{tree:d}-{what}'; shutil.copytree(S, d); at = d + '/.git'; hard = '/' in f
             if tree: g(d, 'worktree', 'add', '-q', '--detach', '../' + os.path.basename(d) + '-tree'); at += '/worktrees/' + os.listdir(at + '/worktrees')[0]
             blob = g(d, 'hash-object', '-w', '--stdin', inp='only ' + f); t = g(d, 'mktree', '--missing', inp=f'100644 blob {blob}\ta\n' + (f'100644 blob {NONE}\tb\n' if what == 'half' else '')); c = g(d, 'commit-tree', t, '-m', 'x')
-            text = {'gone': NONE + '\n', 'odd': 'nothing\n'}.get(what, (t if f == 'AUTO_MERGE' else c) + '\n'); os.makedirs(os.path.dirname(at + '/' + f), exist_ok=True); open(at + '/' + f, 'w').write(text)
+            text = {'gone': NONE + '\n', 'odd': 'nothing\n'}.get(what, (t if f == 'AUTO_MERGE' else c) + '\n'); os.makedirs(os.path.dirname(at + '/' + f), exist_ok=True); os.mkdir(at + '/' + f) if what == 'folder' else open(at + '/' + f, 'w').write(text)
             code, said = both((f, tree, what), d, [t, blob] if what in ('here', 'half') and not hard else [], same=not hard)
             if not hard: check((f, tree, what), (what == 'gone' and f not in ('AUTO_MERGE', 'BISECT_HEAD')) == (f in said and NONE in said and len(said.splitlines()) == 1), said)
+            if what == 'folder' and hard: continue
             if hard and what == 'gone': check((f, tree), code and NONE in said, code, said)
+# Log entries without a message, which git's gc ends with a tab even when none of them goes.
+d = T + '/logs'; shutil.copytree(S, d); now = '%d +0000' % (time.time() - 5); [g(d, 'update-ref', '--create-reflog', 'refs/heads/y', x, GIT_COMMITTER_DATE=now) for x in ('HEAD', 'HEAD~1', 'HEAD~2')]; g(d, 'update-ref', '-m', 'said', 'refs/heads/y', 'HEAD', GIT_COMMITTER_DATE=now); got = []
+for w, p in (('git', G), ('ours', O)): e = d + '-' + w; shutil.copytree(d, e); run(e, 'gc', '--quiet', p=p); got.append(open(e + '/.git/logs/refs/heads/y').read())
+check('logs without messages', got[0] == got[1] and got[0].count('\t') == 4, got)
 # A tree of our own that names a file nobody promised, and one that names a file only the server has.
 for what in ('lost', 'lost and packed', 'promised', 'promised and packed', 'made up', 'made up and packed'):
     d = T + '/t-' + what.replace(' ', '-'); g(T, 'clone', '-q', '--no-local', *(['--filter=blob:none', '--no-checkout'] if 'lost' not in what else []), 'file://' + S, d)

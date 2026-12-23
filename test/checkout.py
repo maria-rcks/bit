@@ -6,7 +6,7 @@ d = tempfile.mkdtemp(prefix='sw-', dir='/dev/shm'); hand = d + '/handoff'; open(
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand, 'GIT_AUTHOR_NAME': 'A', 'GIT_AUTHOR_EMAIL': 'a@b', 'GIT_AUTHOR_DATE': '1700000000 +0100', 'GIT_COMMITTER_NAME': 'C O', 'GIT_COMMITTER_EMAIL': 'c@d', 'GIT_COMMITTER_DATE': '1700000001 -0930'}
 # FRONT=1 runs every command as a program does: from elsewhere, with `-C` and settings in front.
 FRONT = ['-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=fsync', '-c', 'core.fsmonitor=false', '-c', 'sparse.expectFilesOutsideOfPatterns=false'] if os.environ.get('FRONT') else []
-def git(*a, cwd, exe=R, env={}): r = subprocess.run([exe, *(["-C", cwd, *FRONT] if FRONT else []), *a], cwd="/" if FRONT else cwd, env={**base, **env}, capture_output=True, stdin=subprocess.DEVNULL); return r.returncode, r.stdout, r.stderr
+def git(*a, cwd, exe=R, env={}, one=False): r = subprocess.run([exe, *(["-C", cwd, *FRONT] if FRONT else []), *a], cwd="/" if FRONT else cwd, env={**base, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if one else subprocess.PIPE, stdin=subprocess.DEVNULL); return r.returncode, r.stdout, r.stderr
 def read(p): return open(p, 'rb').read() if os.path.exists(p) else None
 def entries(g):
     p = f'{g}/.git/index'; out = []
@@ -59,7 +59,7 @@ def edit(r, g, n, wild=True):
             elif wild and os.path.isdir(f'{g}/d') and not os.path.islink(f'{g}/d'): open(f'{g}/d/extra', 'w').write('untracked')
         except OSError: pass
 def command(r):
-    at = r.choice(['main', 'one', 'two', 'HEAD', 'HEAD~', 'v0', 'v1', 'v2', 'v3', 'main~2', 'one^{commit}', 'side/x', 'nothing', '@', '-', 'v1^{tree}', 'far', 'origin/far']); q = r.choice([[], ['-q']]); f = r.choice([[], [], ['-f']]); p = [r.choice(NAMES + ['.', 'e', 'e/f', './a', 'd/', 'gone', '*.txt']) for _ in range(r.choice([1, 1, 2]))]; new = r.choice(['fresh', 'one', 'main', 'side', 'side/x', 'bad..name', 'x/y'])
+    at = r.choice(['main', 'one', 'two', 'HEAD', 'HEAD~', 'v0', 'v1', 'v2', 'v3', 'main~2', 'one^{commit}', 'side/x', 'nothing', '@', '-', 'v1^{tree}', 'far', 'origin/far']); q = r.choice([[], ['-q']]); f = r.choice([[], [], ['-f']]); p = [r.choice(NAMES + ['.', 'e', 'e/f', './a', 'd/', 'gone', '*.txt']) for _ in range(r.choice([1, 1, 2]))]; new = r.choice(['fresh', 'one', 'two', 'main', 'side', 'side/x', 'bad..name', 'x/y'])
     return r.choice([['checkout', *q, *f, at], ['checkout', *q, *f, '--detach', at], ['checkout', *f, *q, at, '--'], ['checkout', *q, '-b', new], ['checkout', *q, '-b', new, at], ['checkout', *q, *f, '-B', new, at], ['checkout', '--', *p], ['checkout', *q, *p], ['checkout', *q, at, '--', *p], ['checkout', at, *p], ['checkout', '--no-track', '-b', new, at], ['checkout', '-f', *q], ['checkout', '--detach'],
         ['reset', *q, '--hard', at], ['reset', '--hard', *q], ['reset', *q, '--soft', at], ['reset', '-q', at], ['reset', '-q'], ['reset', '-q', '--mixed', at], ['reset', *q, *p],
         ['switch', *q, at], ['switch', *q, *f, '--detach', at], ['switch', *q, '-c', new], ['switch', '-c', new, at], ['switch', *q, '-C', new, at], ['switch', '--discard-changes', at], ['restore', *p], ['restore', *q, '--', *p], ['restore', '--worktree', '--', *p], ['restore', f'--source={at}', '--', *p], ['restore', '--source', at, '--staged', '--worktree', *p], ['restore', '--staged', *p], ['restore', '-SW', '-s', at, *p], ['restore', '--source', at, '--staged', '--', *p]])
@@ -85,7 +85,7 @@ def case(seed):
         if k == 2 and r.random() < .5: git('checkout', '-q', '-b', 'side/x', 'v0', cwd=m)
     git('branch', 'two', 'v2', cwd=m); git('update-ref', 'refs/remotes/origin/far', 'v1', cwd=m); git('config', 'remote.origin.url', 'x', cwd=m); git('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*', cwd=m)
     if r.random() < .2: git('branch', '--set-upstream-to=origin/far', 'one', cwd=m)
-    if r.random() < .15: git('worktree', 'add', '-q', w + '/wt', 'two', cwd=m)
+    if r.random() < .15: git('worktree', 'add', '-q', w + '/wt', 'two', cwd=m); r.random() < .5 and git('update-ref', '-d', 'refs/heads/two', cwd=m)
     if r.random() < .2: git('config', *r.choice([('core.logAllRefUpdates', 'always'), ('core.quotepath', 'false'), ('advice.detachedHead', 'false'), ('core.trustctime', 'false'), ('core.checkStat', 'minimal'), ('branch.autoSetupMerge', 'always'), ('core.abbrev', '12'), ('core.preferSymlinkRefs', 'true'), ('core.hooksPath', '.none')]), cwd=m)
     if r.random() < .3: git('gc', '-q', cwd=m)
     if r.random() < .04: os.unlink(m + '/.git/HEAD'); os.symlink('refs/heads/main', m + '/.git/HEAD')
@@ -100,7 +100,7 @@ def case(seed):
         for t in (g, o):
             shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True)
             if fresh: git('update-index', '-q', '--refresh', cwd=t)
-        x_, y_ = git(*a, cwd=g, env=e), git(*a, cwd=o, exe=O, env=e); s, t = shape(g), shape(o)
+        x_, y_ = git(*a, cwd=g, env=e, one=step % 2), git(*a, cwd=o, exe=O, env=e, one=step % 2); s, t = shape(g), shape(o)
         if x_ != y_ or s != t: out.append(tell(f'DIFF seed {seed} step {step} {a} fresh {fresh}:', x_, y_, s, t))
         elif os.environ.get('WHY'): out.append('WHY ' + ('error ' if x_[0] else 'ok ') + ('handed ' if git(*a, cwd=m, exe=O, env={**e, 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': '/bin/false'})[0] else 'ours ') + ' '.join(k if k.startswith('-') or k in ('checkout', 'switch', 'restore', 'reset') else 'X' for k in a))
         shutil.rmtree(m); os.rename(g, m); os.path.exists(m + '/.git/MERGE_HEAD') and git('merge', '--abort', cwd=m)

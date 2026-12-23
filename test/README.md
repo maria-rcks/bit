@@ -17,7 +17,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `edge.py`, `shallow_write.py` | reading and writing where the history ends early: shallow clones of every depth, replaced and grafted parents |
 | `add.py`, `commit.py`, `checkout.py`, `read_tree.py`, `commit_tree.py`, `hash_object.sh`, `write_tree.sh`, `update_ref.sh`, `index.sh` | one command each: files, index, refs, reflogs, output, status |
 | `front.py`, `hooks.py`, `fsync.py`, `renew.py`, `partial.py`, `links.py` | `-C` and `-c`, hooks, what is flushed, old objects used again, partial clones, refs that are links |
-| `apply.py`, `marks.py`, `merge.py`, `merge_both.py`, `merge_file.py` | random patches, branches and tags, merges |
+| `apply.py`, `marks.py`, `merge.py`, `merge_both.py`, `merge_file.py`, `stash.py` | random patches, branches and tags, merges, stashes |
 | `live.sh BIN` | which calls the normal build answers itself, and which go to git |
 | `populate.py` | filling an empty working tree, for `clone`, which isn't here yet; `all.sh` leaves it out |
 | `init.py`, `worktree.py`, `names.py` | new repositories and worktrees, the length of short names; `init.py` also works on a machine without git |
