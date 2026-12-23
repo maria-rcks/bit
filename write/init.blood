@@ -1,0 +1,217 @@
+/// `git init`: a new repository. Making an existing one again, sharing, other formats and a separate
+/// git folder go to the original.
+namespace bit.write.init
+
+struct Ask { quiet: bool = false, bare: bool = false, branch: Option<str> = .None, folder: Option<str> = .None }
+
+/// What goes in from the templates: folders first, then files as `(from, to, mode)`.
+struct Templates { folders: Vec<str>, files: Vec<(str, str, u32)> }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+{
+    try { .Done { status: answer(parse(args)?)? } } catch { lib.Pass {} => .Original }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if a == "-q" || a == "--quiet" { q.quiet = true }
+        else if a == "--bare" { q.bare = true }
+        else if a == "-b" || a == "--initial-branch" {
+            if k >= args.len() { fail lib.Pass {} }
+            q.branch = .Some(lib.text(args[k])?)
+            k += 1
+        } else if a.starts_with("--initial-branch=") { q.branch = .Some(a[17..].clone()) }
+        else if a.starts_with("-") || a.len() == 0 || q.folder.is_some() { fail lib.Pass {} }
+        else { q.folder = .Some(a) }
+    }
+    q
+}
+
+/// Raises `Pass` before anything is created.
+priv fn answer(q: Ask) -> u8
+    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    // A Mac's file system folds names, which takes more settings.
+    if std.os.target() is .MacOs || bit.env.overrides_repository() { fail lib.Pass {} }
+    for name in ["GIT_DEFAULT_HASH", "GIT_DEFAULT_REF_FORMAT", "GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME", "GIT_CEILING_DIRECTORIES"] { if std.os.env_bytes(name).is_some() { fail lib.Pass {} } }
+    let here: str = lib.cwd()?
+    let top: str = match q.folder { .None => here.clone(), .Some(f) => place(here, f)? }
+    let home: str = if q.bare { top.clone() } else if top == "/" { "/.git" } else { "$top/.git" }
+    // Whatever is there already is for the original to judge.
+    if !q.bare && exists(home) { fail lib.Pass {} }
+    if q.bare { for name in ["HEAD", "config", "objects", "refs", ".git"] { if exists("$home/$name") { fail lib.Pass {} } } }
+    let config: lib.Config = lib.user_config(home)?
+    for s in config.settings {
+        let section: [u8] = config.section(s)
+        let key: [u8] = config.key(s)
+        let is_init: bool = section.len == 4 && std.bytes.eq_ignore_ascii_case(section, 0, 4, "init")
+        if is_init && !(key.len == 13 && std.bytes.eq_ignore_ascii_case(key, 0, 13, "defaultbranch")) { fail lib.Pass {} }
+        if lib.ReadSys.isatty(2) != 0 && section.len == 5 && std.bytes.eq_ignore_ascii_case(section, 0, 5, "color") { fail lib.Pass {} }
+        if section.len == 10 && std.bytes.eq_ignore_ascii_case(section, 0, 10, "extensions") { fail lib.Pass {} }
+    }
+    for key in ["sharedrepository", "bare", "worktree", "logallrefupdates", "repositoryformatversion", "symlinks", "filemode", "ignorecase"] { if config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+    let hint: bool = false
+    let branch: str = match q.branch {
+        .Some(b) => b.clone(),
+        .None => match config.text("init", .None, "defaultbranch")? { .Some(b) => lib.text(b)?, .None => { hint = !q.quiet; "master" } },
+    }
+    if !lib.plain_name("refs/heads/$branch") || branch.starts_with("-") { fail lib.Pass {} }
+    let t: Templates = templates()?
+    if q.folder.is_some() && !exists(top) { if !make_all(top) { fail lib.Pass {} } }
+    let made: Result<(), std.os.Errno> = try { fill(q.bare, home, branch, t)? }
+    if made is .Err(e) { std.sys.Stdio.eprintln("fatal: cannot create a repository in '$home': ${std.sys.io_of(e.code, "").kind.message()}"); return 128 }
+    if hint { advise(branch) }
+    if !q.quiet { std.sys.Stdio.write_out("Initialized empty Git repository in $home/\n") catch { std.sys.IoError { .. } => return 128 } }
+    0
+}
+
+/// Makes a repository for other commands, `clone` first of all: `home` is the git folder itself, as a full
+/// path whose parent exists; for a bare one it exists too and is empty. `branch` is what `HEAD` names, and
+/// may not exist yet. Raises `Pass` before anything is created, or fails halfway like any program that
+/// writes files; whoever calls cleans up then.
+pub fn create(home: str, bare: bool, branch: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { lib.Pass, std.os.Errno } {
+    if std.os.target() is .MacOs || !lib.plain_name("refs/heads/$branch") { fail lib.Pass {} }
+    let t: Templates = templates()?
+    fill(bare, home, branch, t)?
+}
+
+/// The folder typed, as a full path without links.
+priv fn place(here: str, typed: str) -> str needs { std.os.Libc, std.sys.Fs } fails { lib.Pass } {
+    let full: str = if typed.starts_with("/") { typed.clone() } else if here == "/" { "/$typed" } else { "$here/$typed" }
+    while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+    for part in full.split("/") { if part == ".." || part == "." { if typed == "." { return here.clone() }; fail lib.Pass {} } }
+    if full.contains("//") { fail lib.Pass {} }
+    // Every folder on the way that exists has to be a real one.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for k in 1..full.len() + 1 {
+        if k < full.len() && full.byte(k) != '/' { continue }
+        if std.os.lstat_bytes_code(full[0..k], mut st) != 0 { break }
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { fail lib.Pass {} }
+    }
+    full
+}
+
+priv fn exists(path: str) -> bool needs { std.os.Libc } { let st: std.sys.CStat = std.sys.zero_stat(); std.os.lstat_bytes_code(path, mut st) == 0 }
+
+priv fn make_all(path: str) -> bool needs { std.os.Libc } {
+    for k in 1..path.len() + 1 {
+        if k < path.len() && path.byte(k) != '/' { continue }
+        if exists(path[0..k].clone()) { continue }
+        let r: Result<(), std.os.Errno> = try std.os.mkdir_bytes(path[0..k], 0o777u32)
+        if r is .Err(e) { if e.code != std.os.EEXIST { return false } }
+    }
+    true
+}
+
+/// The original's templates, or none on a machine without it. `GIT_TEMPLATE_DIR` names others.
+priv fn templates() -> Templates needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { lib.Pass } {
+    let t: Templates = Templates { folders: [], files: [] }
+    let set: Option<std.bytes.Bytes> = std.os.env_bytes("GIT_TEMPLATE_DIR")
+    let dir: str = ""
+    if set is .Some(raw) {
+        dir = lib.text(raw)?
+        if dir.len() == 0 { return t }
+        if !exists(dir) { fail lib.Pass {} }
+    } else {
+        let .Some(original) = bit.sys.original_git() else { return plain() }
+        let parts: Vec<str> = original.split("/")
+        if parts.len() < 3 || parts[parts.len() - 2] != "bin" { fail lib.Pass {} }
+        dir = "${original[0..original.len() - parts[parts.len() - 1].len() - 5]}/share/git-core/templates"
+        if !exists(dir) { fail lib.Pass {} }
+    }
+    collect(dir, "", 0, mut t)?
+    for (_, to, _) in t.files { if to == "config" || to == "HEAD" { fail lib.Pass {} } }
+    t
+}
+
+/// What a repository has without any templates.
+priv fn plain() -> Templates { Templates { folders: ["branches", "hooks", "info"], files: [("", "description", 0o666u32), ("", "info/exclude", 0o666u32)] } }
+
+priv fn collect(dir: str, below: str, depth: u64, mut t: Templates) needs { std.os.Libc } fails { lib.Pass } {
+    if depth > 20 { fail lib.Pass {} }
+    let listing: std.os.DirListing = std.os.list_dir_lossless(dir) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if listing.invalid.len() > 0 { fail lib.Pass {} }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for e in listing.entries {
+        if e.name.starts_with(".") { continue }
+        let from: str = "$dir/${e.name}"
+        let to: str = "$below${e.name}"
+        if std.os.lstat_bytes_code(from, mut st) != 0 { fail lib.Pass {} }
+        let mode: u32 = std.sys.stat_mode(st).to_u32()
+        match mode & 0o170000u32 {
+            0o040000u32 => { t.folders.push(to.clone()); collect(from, "$to/", depth + 1, mut t)? },
+            0o100000u32 => t.files.push((from.clone(), to.clone(), if (mode & 0o111u32) != 0 { 0o777u32 } else { 0o666u32 })),
+            _ => fail lib.Pass {},
+        }
+    }
+}
+
+priv fn put(path: str, mode: u32, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, mode)?
+    let r: Result<(), std.os.Errno> = try std.os.write_all(fd, data)
+    std.os.close(move fd)?
+    r?
+}
+
+/// `HEAD` comes last: only with it is a folder a repository, so one cut short is none.
+priv fn fill(bare: bool, home: str, branch: str, t: Templates) needs { std.os.Libc } fails { std.os.Errno } {
+    if !bare { std.os.mkdir_bytes(home, 0o777u32)? }
+    for f in t.folders { make(home, f)? }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (from, to, mode) in t.files {
+        raw.clear()
+        if from.len() > 0 { std.os.read_file_bytes(from, mut raw)? }
+        else if to == "description" { raw.push_str("Unnamed repository; edit this file 'description' to name the repository.\n") }
+        else { raw.push_str("# Files named here are ignored in this repository only.\n") }
+        put("$home/$to", mode, raw)?
+    }
+    for f in ["refs", "refs/heads", "refs/tags", "objects", "objects/pack", "objects/info"] { make(home, f)? }
+    let modes: bool = trusts_modes("$home/config")
+    let links: bool = has_links("$home/tmp-link")
+    let c: str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = $modes\n\tbare = $bare\n"
+    if !bare { c = "$c\tlogallrefupdates = true\n" }
+    if !links { c = "$c\tsymlinks = false\n" }
+    if exists("$home/InFo") { c = "$c\tignorecase = true\n" }
+    put("$home/config", 0o666u32, std.bytes.of_str(c))?
+    put("$home/HEAD", 0o666u32, std.bytes.of_str("ref: refs/heads/$branch\n"))?
+}
+
+priv fn make(home: str, folder: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let r: Result<(), std.os.Errno> = try std.os.mkdir_bytes("$home/$folder", 0o777u32)
+    if r is .Err(e) { if e.code != std.os.EEXIST { fail std.os.Errno { code: e.code } } }
+}
+
+/// Whether the file system keeps the bit that makes a file a program.
+priv fn trusts_modes(path: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let made: Result<(), std.os.Errno> = try put(path, 0o777u32, b"")
+    if made is .Err(_) { return true }
+    let on: bool = std.os.lstat_bytes_code(path, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o100u32) != 0
+    std.os.unlink_bytes_quiet(path)
+    let _ = try put(path, 0o666u32, b"")
+    let off: bool = std.os.lstat_bytes_code(path, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o100u32) == 0
+    std.os.unlink_bytes_quiet(path)
+    on && off
+}
+
+priv fn has_links(path: str) -> bool needs { std.os.Libc } {
+    let made: Result<(), std.os.Errno> = try std.os.symlink("testing", path)
+    let there: bool = made.is_ok() && bit.refs.linked(path)
+    std.os.unlink_bytes_quiet(path)
+    there
+}
+
+/// git's words about the name it picked, in its color for hints on a terminal.
+priv fn advise(branch: str) needs { std.sys.Env, std.sys.Stdio, lib.ReadSys } {
+    let color: bool = lib.ReadSys.isatty(2) != 0 && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"
+    let text: str = "Using '$branch' as the name for the initial branch. This default branch name\nis subject to change. To configure the initial branch name to use in all\nof your new repositories, which will suppress this warning, call:\n\n\tgit config --global init.defaultBranch <name>\n\nNames commonly chosen instead of 'master' are 'main', 'trunk' and\n'development'. The just-created branch can be renamed via this command:\n\n\tgit branch -m <name>"
+    for line in text.split("\n") {
+        let gap: str = if line.len() == 0 { "" } else { " " }
+        std.sys.Stdio.eprintln(if color { "\u{1b}[33mhint:$gap$line\u{1b}[m" } else { "hint:$gap$line" })
+    }
+}

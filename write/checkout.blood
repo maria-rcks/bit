@@ -1,0 +1,865 @@
+/// `git checkout`, `git switch`, `git restore` and `git reset`: moving to a branch or commit, and
+/// bringing files back from the index or a commit.
+///
+/// All checks come before the first change. Whenever something of the user's could be lost, or git
+/// would refuse, ask or explain, the original does the whole call on an untouched working tree.
+namespace bit.write.checkout
+
+@derive(Copy)
+pub enum Command { Checkout, Switch, Restore, Reset }
+
+/// What `reset` changes besides the branch: nothing, the index, or the files too.
+@derive(Copy)
+enum Reach { Soft, Mixed, Hard }
+
+struct Ask {
+    command: Command
+    quiet: bool = false
+    force: bool = false
+    detach: bool = false
+    /// `-b` or `-B`: the new branch's name.
+    create: Option<str> = .None
+    reset: bool = false
+    no_track: bool = false
+    source: Option<str> = .None
+    staged: bool = false
+    worktree: bool = false
+    /// Words that aren't options, and how many came before `--`.
+    words: Vec<std.bytes.Bytes> = []
+    before: Option<u64> = .None
+    /// `checkout -b NAME` as such, or `switch` without a start: files and index aren't looked at.
+    stay: bool = false
+    reach: Reach = .Mixed
+}
+
+/// Where a switch leads.
+struct Target { name: str, id: lib.Oid, tree: lib.Oid, branch: Option<str> }
+
+/// Where `HEAD` was.
+struct Old { branch: Option<str>, id: Option<lib.Oid>, tree: Option<lib.Oid> }
+
+pub fn run(command: Command, args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+{
+    try {
+        let q: Ask = if command is .Reset { parse_reset(args)? } else { parse(command, args)? }
+        let repo: lib.Repo = bit.env.open_shared()?
+        if repo.prefix.len() > 0 { fail lib.Pass {} }
+        check(repo)?
+        let store: lib.Store = lib.open_store(repo.common)?
+        let r: Result<u8, lib.Pass> = try {
+            let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+            let done: Result<u8, lib.Pass> = try answer(q, repo, packed, mut store)
+            lib.unmap(move packed)
+            done?
+        }
+        lib.close_store(move store)
+        bit.Outcome.Done { status: r? }
+    } catch { lib.Pass {} => .Original }
+}
+
+priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask { command }
+    let split: bool = false
+    let k: u64 = 1
+    let checkout: bool = command is .Checkout
+    let switch: bool = command is .Switch
+    let restore: bool = command is .Restore
+    while k < args.len() {
+        let a: [u8] = args[k]
+        k += 1
+        if split || a.len < 2 || a[0] != '-' { q.words.push(args[k - 1].clone()); continue }
+        if std.bytes.eq(a, b"--") {
+            q.before = .Some(q.words.len())
+            split = true
+            continue
+        }
+        if a[1] != '-' {
+            let i: u64 = 1
+            while i < a.len {
+                let c: u8 = a[i]
+                i += 1
+                if c == 'q' { q.quiet = true }
+                else if c == 'f' && !restore { q.force = true }
+                else if c == 'd' && !restore { q.detach = true }
+                else if c == 'S' && restore { q.staged = true }
+                else if c == 'W' && restore { q.worktree = true }
+                else if (checkout && (c == 'b' || c == 'B')) || (switch && (c == 'c' || c == 'C')) || (restore && c == 's') {
+                    let value: str = if i < a.len { lib.text(a[i..])? } else {
+                        if k >= args.len() { fail lib.Pass {} }
+                        k += 1
+                        lib.text(args[k - 1])?
+                    }
+                    i = a.len
+                    if restore { q.source = .Some(value) } else {
+                        if q.create.is_some() { fail lib.Pass {} }
+                        q.create = .Some(value)
+                        q.reset = c == 'B' || c == 'C'
+                    }
+                } else { fail lib.Pass {} }
+            }
+            continue
+        }
+        let word: str = lib.text(a)?
+        if word == "--quiet" { q.quiet = true }
+        // `--discard-changes` isn't the same: git still protects untracked files then.
+        else if word == "--force" && !restore { q.force = true }
+        else if word == "--detach" && !restore { q.detach = true }
+        else if word == "--no-track" && !restore { q.no_track = true }
+        else if word == "--staged" && restore { q.staged = true }
+        else if word == "--worktree" && restore { q.worktree = true }
+        else if word.starts_with("--source=") && restore { q.source = .Some(word[9..].clone()) }
+        else if (word == "--source" && restore) || (word == "--create" && switch) {
+            if k >= args.len() { fail lib.Pass {} }
+            let value: str = lib.text(args[k])?
+            k += 1
+            if restore { q.source = .Some(value) } else { if q.create.is_some() { fail lib.Pass {} }; q.create = .Some(value) }
+        } else { fail lib.Pass {} }
+    }
+    q.stay = q.words.len() == 0 && (switch || (checkout && args.len() == 3 && std.bytes.eq(args[1].view_of(), std.bytes.of_str("-b"))))
+    q
+}
+
+/// Settings, hooks and states that make this a call for the original.
+priv fn check(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    bit.env.plain_index(repo)?
+    bit.settings.files(repo.config)?
+    bit.settings.objects(repo.config)?
+    let _ = bit.settings.sync_of(repo.config)?
+    bit.refs.movable(repo)?
+    for hook in ["post-checkout", "reference-transaction"] { if bit.env.has_hook(repo, hook)? { fail lib.Pass {} } }
+    for s in repo.config.settings {
+        let section: [u8] = repo.config.section(s)
+        for one in ["checkout", "submodule", "diff"] { if std.bytes.eq_ignore_ascii_case(section, 0, section.len, one) { fail lib.Pass {} } }
+    }
+    // How long the names in messages are.
+    if repo.config.find("core", .None, "abbrev").is_some() { fail lib.Pass {} }
+    for name in ["GIT_PRINT_SHA1_ELLIPSIS", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_NOGLOB_PATHSPECS"] { if std.sys.Env.var(name).is_some() { fail lib.Pass {} } }
+    // git shows its progress on a terminal after a while.
+    if lib.ReadSys.isatty(2) != 0 { fail lib.Pass {} }
+}
+
+priv fn answer(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    if q.command is .Reset { return reset(q, repo, packed, mut store)? }
+    if q.command is .Restore {
+        if q.words.len() == 0 { fail lib.Pass {} }
+        let from: Option<str> = if q.source is .Some(s) { .Some(s.clone()) } else if q.staged { .Some("HEAD") } else { .None }
+        let tree: Option<lib.Oid> = match from { .Some(word) => .Some(tree_of(repo, mut store, word)?), .None => .None }
+        return paths(q, repo, mut store, tree, q.words, q.worktree || !q.staged, q.staged || tree.is_none(), false)?
+    }
+    if q.command is .Switch {
+        if q.words.len() > 1 || q.before.is_some() { fail lib.Pass {} }
+        return switch(q, repo, packed, mut store, if q.words.len() == 1 { .Some(lib.text(q.words[0])?) } else { .None })?
+    }
+    if q.before is .Some(n) {
+        if n == 0 {
+            // `checkout -- PATHS`
+            if q.create.is_some() || q.detach || q.words.len() == 0 { fail lib.Pass {} }
+            return paths(q, repo, mut store, .None, q.words, true, true, false)?
+        }
+        if n > 1 { fail lib.Pass {} }
+        let word: str = lib.text(q.words[0])?
+        if q.words.len() == 1 { return switch(q, repo, packed, mut store, .Some(word))? }
+        if q.create.is_some() || q.detach { fail lib.Pass {} }
+        let tree: lib.Oid = tree_of(repo, mut store, word)?
+        return paths(q, repo, mut store, .Some(tree), rest(q.words), true, true, false)?
+    }
+    if q.words.len() == 0 { return switch(q, repo, packed, mut store, .None)? }
+    let word: str = lib.text(q.words[0])?
+    if q.create.is_some() || q.detach {
+        if q.words.len() > 1 { fail lib.Pass {} }
+        return switch(q, repo, packed, mut store, .Some(word))?
+    }
+    let commit: bool = is_commit(repo, packed, word)?
+    if commit {
+        if q.words.len() == 1 { return switch(q, repo, packed, mut store, .Some(word))? }
+        let tree: lib.Oid = tree_of(repo, mut store, word)?
+        return paths(q, repo, mut store, .Some(tree), rest(q.words), true, true, !q.quiet)?
+    }
+    // A single word could also be the short name of a remote's branch.
+    if q.words.len() == 1 {
+        let remote: lib.Refs = lib.list_refs(repo, packed, "refs/remotes/")?
+        let tail: str = "/$word"
+        for i in 0..remote.list.len() { if std.text.from_utf8_lossy(remote.name(i)).ends_with(tail) { fail lib.Pass {} } }
+    }
+    paths(q, repo, mut store, .None, q.words, true, true, !q.quiet)?
+}
+
+priv fn rest(words: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> { [words[k].clone() for k in 1..words.len()] }
+
+/// Whether a word names a commit or a file. Raises `Pass` when it could be both, or neither.
+priv fn is_commit(repo: lib.Repo, packed: std.ReadMap, word: str) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let marked: bool = word.contains("~") || word.contains("^")
+    if marked { if lib.named(word) { fail lib.Pass {} }; return true }
+    if word == "." || word.starts_with("./") || word.starts_with("/") { return false }
+    lib.names_commit(repo, packed, word)?
+}
+
+priv fn tree_of(repo: lib.Repo, mut store: lib.Store, word: str) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    if word == "-" || word.contains("...") || word.len() == 0 { fail lib.Pass {} }
+    bit.names.tree(repo, mut store, if word == "@" { "HEAD" } else { word })?
+}
+
+/// Whether the file still is what the entry says, content included when times leave a doubt.
+priv fn intact(ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes) -> bool needs { std.os.Libc, lib.ReadSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code(ix.path(e), mut st) != 0 || !ix.same_facts(e, st) { return false }
+    if !ix.doubtful(e) { return true }
+    if (e.mode & 0o170000u32) == 0o120000u32 {
+        let to: Result<std.bytes.Bytes, std.os.Errno> = try bit.sys.read_link(ix.path(e))
+        return if to is .Ok(t) { git.Oid.hash_object(.Sha1, .Blob, t) == e.id } else { false }
+    }
+    bit.write.add.load(ix.path(e), st, .None, mut raw) && git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
+}
+
+/// Raises `Pass` when a folder on the way to `path` is a link or a file. git would replace it.
+priv fn clear_way(path: [u8], mut known: std.bytes.Bytes, gone: Set<Vec<u8>>) needs { std.os.Libc } fails { lib.Pass } {
+    let end: u64 = 0
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let last: u64 = path.len
+    while last > 0 && path[last - 1] != '/' { last -= 1 }
+    if last == 0 || std.bytes.eq(known, path[0..last]) { return }
+    while end < last {
+        end = std.bytes.find_byte(path, end, last, '/')
+        if std.os.lstat_bytes_code(path[0..end], mut st) != 0 { break }
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 {
+            // Fine when it is a file this very checkout removes.
+            if !gone.contains(path[0..end].to_vec()) { fail lib.Pass {} }
+            break
+        }
+        end += 1
+    }
+    known.clear()
+    known.push_bytes(path[0..last])
+}
+
+/// Whether a folder holds nothing but files that are about to go.
+priv fn only_gone(dir: str, gone: Set<Vec<u8>>, depth: u64) -> bool needs { std.os.Libc } {
+    if depth > 200 { return false }
+    let listing: Result<std.os.DirListing, std.os.Errno> = try std.os.list_dir_lossless(dir)
+    let .Ok(l) = move listing else { return false }
+    // Only folders that lose a file are cleared away, so an empty one would stay in the way.
+    if l.invalid.len() > 0 || l.entries.len() == 0 { return false }
+    for e in l.entries {
+        let path: str = "$dir/${e.name}"
+        if e.kind is .Dir { if e.name == ".git" || !only_gone(path, gone, depth + 1) { return false } }
+        else if !gone.contains(std.bytes.of_str(path)) { return false }
+    }
+    true
+}
+
+/// Files from the index or a tree.
+priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, typed: Vec<std.bytes.Bytes>, to_disk: bool, to_index: bool, tell: bool) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    // `-f` only says to skip unmerged paths then.
+    if q.force { fail lib.Pass {} }
+    let specs: Vec<lib.Spec> = []
+    for t in typed {
+        let s: lib.Spec = lib.spec_of(repo.root, t)?
+        if s.exclude || s.fixed < s.text.len() { fail lib.Pass {} }
+        specs.push(s)
+    }
+    let from: str = if !tell { "" } else if tree is .Some(t) { short(repo, t)? } else { "the index" }
+    let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let plan: Result<Restore, lib.Pass> = try plan_paths(q, repo, mut store, tree, specs, path, to_disk)
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(p) => {
+            // From here on files change.
+            let errors: Vec<str> = bit.files.remove(p.gone)
+            let count: u64 = p.writes.len()
+            let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
+            let failed: bool = false
+            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
+            for e in w.errors { errors.push(e.clone()); failed = true }
+            for e in errors { std.sys.Stdio.eprintln(e) }
+            if tell {
+                let s: str = if count == 1 { "" } else { "s" }
+                std.sys.Stdio.eprintln("Updated $count path$s from $from")
+            }
+            if !to_index { keeper.abandon(move l); return if failed { 1 } else { 0 } }
+            save(repo, keeper, move l, mut p.ix, p.fresh, sync.index, failed)
+        },
+    }
+}
+
+/// What restoring files takes: the new index, files to write and files to delete.
+struct Restore { ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64> }
+
+/// Saving compares files changed right before the index was written, byte by byte. Where a filter or
+/// line endings come in between that isn't enough, and it has to be known before files change.
+priv fn judge_racy(repo: lib.Repo, ix: bit.index.Index) needs { std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    let knows: bool = ix.fresh.len() == ix.entries.len()
+    let any: bool = for i in 0..ix.entries.len() { if ix.doubtful(ix.entries[i]) && !(knows && ix.fresh[i]) { break true } } else { false }
+    if !any { return }
+    let trial: bit.index.Index = ix.clone()
+    bit.write.add.unconverted(repo, trial.smudge_racy(repo.root, []))?
+}
+
+/// Says for every write whether it gets CRLF line ends. Raises `Pass` when a rule converts one otherwise.
+priv fn mark_ends(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, mut writes: Vec<bit.files.Write>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let ends: Vec<bool> = bit.outgoing.check(repo, ix, mut store, [w.path.clone() for w in writes])?
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for k in 0..writes.len() {
+        if !ends[k] || (writes[k].mode & 0o170000u32) != 0o100000u32 { continue }
+        // It seemed changed because its bytes differ from the object's, which they should. When its times
+        // are the recorded ones, whether it really did is for git to say.
+        if std.os.lstat_bytes_code(writes[k].path, mut st) == 0 { if ix.at(writes[k].path) is .Some(i) { if ix.same_facts(ix.entries[i], st) { fail lib.Pass {} } } }
+        writes[k].crlf = true
+    }
+}
+
+priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, specs: Vec<lib.Spec>, path: str, to_disk: bool) -> Restore
+    needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    for e in ix.entries {
+        if !lib.covers(specs, ix.path(e)) { continue }
+        if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+    }
+    let gone: Vec<Vec<u8>> = []
+    let chosen: Vec<bool> = []
+    if tree is .Some(id) {
+        let from: bit.index.Index = bit.index.Index.new(.Sha1)
+        let whole: bool = for s in specs { if s.text.len() == 0 { break true } } else { false }
+        if whole { bit.trees.read_beside(mut from, mut store, id, ix)? } else { bit.trees.read_covered(mut from, mut store, id, specs)? }
+        let puts: Vec<bit.index.Put> = []
+        for e in from.entries {
+            let name: [u8] = from.path(e)
+            if !lib.covers(specs, name) { continue }
+            if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+            // An equal entry stays, with what it knows about its file.
+            if ix.at(name) is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
+            puts.push(bit.index.Put { path: name.to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() })
+        }
+        let drop: Vec<bool> = Vec.filled(ix.entries.len(), false)
+        let hits: Vec<bool> = Vec.filled(specs.len(), false)
+        for i in 0..ix.entries.len() {
+            let name: [u8] = ix.path(ix.entries[i])
+            if !lib.covers(specs, name) || from.at(name).is_some() { continue }
+            // `restore` makes the files equal the tree; `checkout` leaves others alone.
+            if q.command is .Restore {
+                drop[i] = true
+                gone.push(name.to_vec())
+            }
+        }
+        for s in 0..specs.len() {
+            let one: Vec<lib.Spec> = [specs[s].clone()]
+            for e in from.entries { if lib.covers(one, from.path(e)) { hits[s] = true; break } }
+            if !hits[s] { for g in gone { if lib.covers(one, g) { hits[s] = true; break } } }
+            if !hits[s] { fail lib.Pass {} }
+        }
+        if !ix.merge(drop, puts) { fail lib.Pass {} }
+        if to_disk { for e in ix.entries { chosen.push(lib.covers(specs, ix.path(e)) && from.at(ix.path(e)).is_some()) } }
+    } else {
+        for s in specs {
+            let one: Vec<lib.Spec> = [s.clone()]
+            let hit: bool = for e in ix.entries { if lib.covers(one, ix.path(e)) { break true } } else { false }
+            if !hit { fail lib.Pass {} }
+        }
+        for e in ix.entries { chosen.push(lib.covers(specs, ix.path(e))) }
+    }
+    let writes: Vec<bit.files.Write> = []
+    let fresh: Vec<u64> = []
+    judge_racy(repo, ix)?
+    if !to_disk { return Restore { ix: move ix, writes, places: [], gone: [], fresh } }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    let leaving: Set<Vec<u8>> = Set.new()
+    for g in gone { leaving.insert(g.clone()) }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..ix.entries.len() {
+        if !chosen[i] { continue }
+        let e: bit.index.Entry = ix.entries[i]
+        clear_way(ix.path(e), mut known, leaving)?
+        if intact(ix, e, mut raw) { fresh.push(i); continue }
+        // git would delete a whole folder to make room for a file.
+        if std.os.lstat_bytes_code(ix.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { fail lib.Pass {} }
+        writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
+    }
+    mark_ends(repo, ix, mut store, mut writes)?
+    let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
+    Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh }
+}
+
+/// Saves the index after files changed. Nothing can go back now, so failures are reported.
+priv fn save(repo: lib.Repo, keeper: bit.lock.Keeper, move l: bit.lock.Lock, mut ix: bit.index.Index, fresh: Vec<u64>, sync: bool, failed: bool) -> u8 needs { std.sys.Stdio, std.os.Libc, lib.ReadSys } {
+    if ix.fresh.len() != ix.entries.len() { ix.fresh = Vec.filled(ix.entries.len(), false) }
+    for i in fresh { ix.fresh[i] = true }
+    let _ = ix.smudge_racy(repo.root, [])
+    let wrote: Result<(), bit.lock.Error> = try l.write(ix.to_bytes())
+    let done: bool = if wrote is .Err(_) { keeper.abandon(move l); false } else { (try keeper.commit(move l, sync)).is_ok() }
+    if !done { std.sys.Stdio.eprintln("fatal: unable to write new index file"); return 128 }
+    if failed { 1 } else { 0 }
+}
+
+/// A short name for messages. Raises `Pass` when git's length can't be told, so ask before files change.
+priv fn short(repo: lib.Repo, id: lib.Oid) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let full: str = id.hex()
+    let r: Result<u64, lib.Pass> = try {
+        let store: lib.Store = lib.open_store(repo.common)?
+        let n: Result<u64, lib.Pass> = try { let usual: u64 = store.usual_length()?; store.unique_length(id, usual)? }
+        lib.close_store(move store)
+        n?
+    }
+    full[0..r?].clone()
+}
+
+priv fn describe(repo: lib.Repo, mut store: lib.Store, before: str, id: lib.Oid) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let c: lib.Commit = lib.read_commit(mut store, id)?
+    let subject: std.bytes.Bytes = std.bytes.Bytes.new()
+    let text: [u8] = lib.message_of(c)
+    let _ = lib.put_subject(bit.messages.body_of(text), 0, mut subject)
+    "$before ${short(repo, id)?} ${lib.text(subject)?}"
+}
+
+/// Whether another worktree has the branch, or something under way that could.
+priv fn in_use(repo: lib.Repo, branch: str) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let homes: Vec<str> = [repo.common.clone()]
+    if lib.named("${repo.common}/worktrees") {
+        let listing: std.os.DirListing = std.os.list_dir_lossless("${repo.common}/worktrees") catch { std.os.Errno { .. } => fail lib.Pass {} }
+        for e in listing.entries { homes.push("${repo.common}/worktrees/${e.name}") }
+    }
+    for h in homes {
+        if h == repo.git_dir { continue }
+        for f in ["rebase-merge", "rebase-apply", "BISECT_LOG"] { if lib.named("$h/$f") { return true } }
+        // As a link it names its branch in another way.
+        if bit.refs.linked("$h/HEAD") { return true }
+        if lib.read_small("$h/HEAD", 8192)? is .Some(d) { if std.bytes.eq(d, std.bytes.of_str("ref: refs/heads/$branch\n")) { return true } }
+    }
+    false
+}
+
+/// Whether some ref still leads to a commit `HEAD` is about to leave.
+priv fn reachable(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, old: lib.Oid, new: lib.Oid) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+    for r in refs.list { if r.id == old { return true } }
+    let h: lib.History = lib.open_history(repo)?
+    let w: lib.Walk = lib.Walk.new()
+    w.start(mut store, mut h, old, false)?
+    w.start(mut store, mut h, new, true)?
+    let seen: Set<lib.Oid> = Set.new()
+    for r in refs.list {
+        if !seen.insert(r.id) { continue }
+        // A tag can name something without a history.
+        let commit: lib.Oid = lib.peel_to_commit(mut store, r.id) catch { lib.Pass {} => continue }
+        w.start(mut store, mut h, commit, true)?
+    }
+    w.step(mut store, mut h)?.is_none()
+}
+
+/// Raises `Pass` while a merge, rebase or the like is under way.
+priv fn calm(repo: lib.Repo) needs { lib.StatSys } fails { lib.Pass } {
+    for file in ["MERGE_HEAD", "MERGE_MSG", "MERGE_RR", "MERGE_MODE", "MERGE_AUTOSTASH", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
+        if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} }
+    }
+}
+
+/// Moves to a branch or commit.
+priv fn switch(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    calm(repo)?
+    let branch: Option<str> = lib.current_branch(repo)?
+    let head: Option<lib.Oid> = lib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })?
+    // A branch without a commit has rules of its own.
+    let .Some(was) = head else { fail lib.Pass {} }
+    let old: Old = Old { branch: branch.clone(), id: head, tree: .Some(lib.read_commit(mut store, was)?.tree) }
+    let to: Target = target(q, repo, packed, mut store, word, was)?
+    if q.create is .Some(name) {
+        if q.detach { fail lib.Pass {} }
+        check_new(q, repo, packed, name, to)?
+    } else if !q.detach {
+        // Without a branch `switch` refuses, and plain `HEAD` means to stay.
+        if to.branch is .None { if q.command is .Switch || word.is_none() || to.name == "HEAD" { fail lib.Pass {} } }
+        if to.branch is .Some(b) {
+            if in_use(repo, b)? { fail lib.Pass {} }
+            // What to say about the upstream takes a count of commits.
+            if !q.quiet && lib.upstream_of(repo, b)?.is_some() { fail lib.Pass {} }
+        }
+    }
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let lines: Vec<str> = []
+    if !q.quiet && old.branch.is_none() && was.raw != to.id.raw {
+        // No threads here: the guardian of the locks may still have to be forked.
+        let stays: bool = provide { std.tasks.Tasks.Deterministic } { reachable(repo, packed, mut store, was, to.id)? }
+        if !stays { fail lib.Pass {} }
+        lines.push(describe(repo, mut store, "Previous HEAD position was", was)?)
+    }
+    let after: Option<str> = if q.quiet || q.create.is_some() || (!q.detach && to.branch.is_some()) { .None } else { .Some(describe(repo, mut store, "HEAD is now at", to.id)?) }
+    let advice: bool = !q.quiet && !q.detach && to.branch.is_none() && q.create.is_none() && old.branch.is_some() && repo.config.flag("advice", .None, "detachedhead", true)?
+
+    let existed: bool = if q.create is .Some(name) { lib.read_ref(repo, packed, "refs/heads/$name")?.is_some() } else { false }
+
+    let state: u8 = if q.stay { 0 } else { move_files(q, repo, mut store, old, to)? }
+    if state > 1 { return state }
+    for line in lines { std.sys.Stdio.eprintln(line) }
+    let moved: Result<(), bit.refs.Broken> = try {
+        try { move_refs(q, repo, old, to, was, who)? } catch {
+            bit.refs.Broken { text } => fail bit.refs.Broken { text },
+            // The files are there already, so this can't be left to the original any more.
+            lib.Pass {} => fail bit.refs.Broken { text: "unable to update HEAD" },
+        }
+    }
+    if moved is .Err(b) { std.sys.Stdio.eprintln("fatal: ${b.text}"); return 128 }
+    if advice { std.sys.Stdio.eprintln(note(to.name)) }
+    if after is .Some(line) { std.sys.Stdio.eprintln(line) }
+    if !q.quiet {
+        if q.create is .Some(name) {
+            let same: bool = if old.branch is .Some(b) { b == name } else { false }
+            std.sys.Stdio.eprintln(if same { "Reset branch '$name'" } else if existed { "Switched to and reset branch '$name'" } else { "Switched to a new branch '$name'" })
+        } else if !q.detach { if to.branch is .Some(b) {
+            let same: bool = if old.branch is .Some(o) { o == b } else { false }
+            std.sys.Stdio.eprintln(if same { "Already on '$b'" } else { "Switched to branch '$b'" })
+        } }
+    }
+    state
+}
+
+priv fn note(name: str) -> str {
+    "Note: switching to '$name'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n"
+}
+
+priv fn target(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>, head: lib.Oid) -> Target needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(raw) = word else { return Target { name: "HEAD", id: head, tree: lib.read_commit(mut store, head)?.tree, branch: .None } }
+    if raw == "-" || raw.len() == 0 || raw.contains("...") || raw.contains("@{") { fail lib.Pass {} }
+    let name: str = if raw == "@" { "HEAD" } else { raw.clone() }
+    if lib.plain_name("refs/heads/$name") {
+        if lib.read_ref(repo, packed, "refs/heads/$name")? is .Some(id) {
+            // The same word can name a tag or an object too, and git warns about that.
+            if lib.read_ref(repo, packed, "refs/tags/$name")?.is_some() || lib.Oid.from_hex(name).is_some() { fail lib.Pass {} }
+            return Target { name: name.clone(), id, tree: lib.read_commit(mut store, id)?.tree, branch: .Some(name) }
+        }
+    }
+    if q.command is .Switch && !q.detach && q.create.is_none() { fail lib.Pass {} }
+    let id: lib.Oid = lib.peel_to_commit(mut store, bit.names.one(repo, mut store, name)?)?
+    Target { name, id, tree: lib.read_commit(mut store, id)?.tree, branch: .None }
+}
+
+/// Raises `Pass` when the new branch can't be made, or would follow another one.
+priv fn check_new(q: Ask, repo: lib.Repo, packed: std.ReadMap, name: str, to: Target) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if name == "HEAD" || name.starts_with("-") || !lib.plain_name("refs/heads/$name") || name.contains("@{") { fail lib.Pass {} }
+    let there: bool = lib.read_ref(repo, packed, "refs/heads/$name")?.is_some()
+    if there && !q.reset { fail lib.Pass {} }
+    if there { if in_use(repo, name)? { fail lib.Pass {} } }
+    // `a` and `a/b` can't both be branches. Better to know before files move.
+    if !there {
+        if lib.list_refs(repo, packed, "refs/heads/$name/")?.list.len() > 0 { fail lib.Pass {} }
+        for k in 0..name.len() { if name.byte(k) == '/' && lib.read_ref(repo, packed, "refs/heads/${name[0..k]}")?.is_some() { fail lib.Pass {} } }
+    }
+    for key in ["autosetupmerge", "autosetuprebase"] { if repo.config.find("branch", .None, key).is_some() { fail lib.Pass {} } }
+    // Starting from a remote's branch sets up tracking.
+    if !q.no_track && to.name != "HEAD" && to.branch.is_none() {
+        for full in [to.name.clone(), "refs/${to.name}", "refs/remotes/${to.name}", "refs/remotes/${to.name}/HEAD"] {
+            if full.starts_with("refs/remotes/") && lib.plain_name(full) { if lib.read_ref(repo, packed, full)?.is_some() { fail lib.Pass {} } }
+        }
+    }
+    // git tells how far a branch is from its upstream, which takes a count of commits.
+    if !q.quiet && lib.upstream_of(repo, name)?.is_some() { fail lib.Pass {} }
+}
+
+priv fn move_refs(q: Ask, repo: lib.Repo, old: Old, to: Target, was: lib.Oid, who: [u8])
+    needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, bit.refs.Broken }
+{
+    let name: str = to.name.clone()
+    if q.create is .Some(b) {
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let there: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, packed, "refs/heads/$b")
+        lib.unmap(move packed)
+        let exists: bool = there?.is_some()
+        let c: bit.refs.Change = bit.refs.Change { name: "refs/heads/$b", new: .Some(to.id), old: if q.reset { .None } else { .Some(bit.refs.ZERO) }, itself: true, message: std.bytes.of_str(if exists { "branch: Reset to ${to.name}" } else { "branch: Created from ${to.name}" }) }
+        bit.refs.apply(repo, c, who)?
+        name = b.clone()
+    }
+    let from: str = if old.branch is .Some(b) { b.clone() } else { was.hex() }
+    let message: Vec<u8> = match std.os.env_bytes("GIT_REFLOG_ACTION") { .Some(v) => v.view_of().to_vec(), .None => std.bytes.of_str("checkout: moving from $from to $name") }
+    let onto: Option<str> = if q.create.is_some() { .Some(name.clone()) } else if q.detach { .None } else { to.branch.clone() }
+    if onto is .Some(b) { bit.refs.point_head(repo, b, message, who)? } else {
+        bit.refs.apply(repo, bit.refs.Change { name: "HEAD", new: .Some(to.id), itself: true, message }, who)?
+    }
+}
+
+/// `reset [--hard | --soft | -q] [COMMIT]`. With paths, or a list of changes to print, it's the original's.
+priv fn parse_reset(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask { command: .Reset, force: true }
+    for k in 1..args.len() {
+        let word: str = lib.text(args[k])?
+        if word == "--hard" { q.reach = .Hard } else if word == "--soft" { q.reach = .Soft } else if word == "--mixed" { q.reach = .Mixed }
+        else if word == "-q" || word == "--quiet" { q.quiet = true }
+        else if word.starts_with("-") || word.len() == 0 { fail lib.Pass {} } else { q.words.push(args[k].clone()) }
+    }
+    if q.words.len() > 1 || (q.reach is .Mixed && !q.quiet) { fail lib.Pass {} }
+    q
+}
+
+/// Moves the branch to a commit, and index and files with it as far as asked.
+priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    calm(repo)?
+    let word: str = if q.words.len() == 1 { lib.text(q.words[0])? } else { "HEAD" }
+    if word == "@" { word = "HEAD" }
+    // A word that is a file as well is for git to refuse.
+    if word == "-" || word.contains("...") || word.contains("@{") || lib.named(word) { fail lib.Pass {} }
+    let branch: Option<str> = lib.current_branch(repo)?
+    let .Some(was) = lib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })? else { fail lib.Pass {} }
+    let id: lib.Oid = lib.peel_to_commit(mut store, bit.names.one(repo, mut store, word)?)?
+    let to: Target = Target { name: word.clone(), id, tree: lib.read_commit(mut store, id)?.tree, branch: .None }
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let line: str = if q.reach is .Hard && !q.quiet { describe(repo, mut store, "HEAD is now at", id)? } else { "" }
+    let note: (Vec<u8>, Vec<u8>) = reset_notes(word)
+    if lib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
+    match q.reach {
+        .Soft => {
+            let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+            for e in ix.entries { if e.stage() != 0 { fail lib.Pass {} } }
+        },
+        .Mixed => { if mix(repo, mut store, to)? != 0 { return 128 } },
+        .Hard => {
+            let old: Old = Old { branch, id: .Some(was), tree: .None }
+            if move_files(q, repo, mut store, old, to)? != 0 {
+                std.sys.Stdio.eprintln("fatal: Could not reset index file to revision '$word'.")
+                return 128
+            }
+        },
+    }
+    let broken: Option<str> = try {
+        bit.refs.apply(repo, bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: note.0.clone() }, who)?
+        bit.refs.apply(repo, bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(was), message: note.1.clone() }, who)?
+        .None
+    } catch {
+        bit.refs.Broken { text } => .Some(text.clone()),
+        // Once index and files are there, this can't be left to the original any more.
+        lib.Pass {} => { if q.reach is .Soft { fail lib.Pass {} }; .Some("update_ref failed for ref 'HEAD'") },
+    }
+    if broken is .Some(text) { std.sys.Stdio.eprintln("error: $text"); return 1 }
+    if line.len() > 0 { std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 128 } }
+    0
+}
+
+/// Fills the working tree and the index from the commit `HEAD` names, and touches no ref or reflog: the last
+/// step of `clone`. The current folder is the top one. Files in the way are replaced, so the caller makes
+/// sure that there are none. Answers 0, or 1 when some file couldn't be written, which has been said then.
+/// Raises `Pass` before the first file for submodules, filters and what else [[mark_ends]] can't do.
+pub fn populate(repo: lib.Repo) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    check(repo)?
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u8, lib.Pass> = try {
+        let id: lib.Oid = lib.peel_to_commit(mut store, bit.names.one(repo, mut store, "HEAD")?)?
+        let to: Target = Target { name: "HEAD", id, tree: lib.read_commit(mut store, id)?.tree, branch: .None }
+        let q: Ask = Ask { command: .Reset, force: true, quiet: true }
+        move_files(q, repo, mut store, Old { branch: .None, id: .Some(id), tree: .None }, to)?
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// The reflog's words for `ORIG_HEAD` and for `HEAD`.
+priv fn reset_notes(word: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Env } {
+    match std.os.env_bytes("GIT_REFLOG_ACTION") {
+        .Some(v) => {
+            let a: Vec<u8> = v.view_of().to_vec()
+            let b: Vec<u8> = a.clone()
+            for c in b": updating ORIG_HEAD" { a.push(c) }
+            for c in b": updating HEAD" { b.push(c) }
+            (move a, move b)
+        },
+        .None => (std.bytes.of_str("reset: updating ORIG_HEAD"), std.bytes.of_str("reset: moving to $word")),
+    }
+}
+
+/// Makes the index equal a commit and leaves the files alone.
+priv fn mix(repo: lib.Repo, mut store: lib.Store, to: Target) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let sync: bool = bit.settings.sync_of(repo.config)?.index
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let plan: Result<bit.index.Index, lib.Pass> = try {
+        let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+        bit.settings.facts(repo.config, mut ix)?
+        if ix.extras.len() > 0 { fail lib.Pass {} }
+        for e in ix.entries { if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        let next: bit.index.Index = bit.index.Index.new(.Sha1)
+        // Nothing is staged when the index knows this very tree as its own.
+        let same: bool = ix.tree.len() > 0 && ix.tree[0].count == ix.entries.len().to_i64() && bit.trees.short(ix.tree[0].id)?.raw == to.tree.raw
+        if !same {
+            next.expect(ix.entries.len() + 64)
+            bit.trees.read_beside(mut next, mut store, to.tree, ix)?
+        }
+        let gone: Vec<bool> = []
+        let puts: Vec<bit.index.Put> = []
+        let k: u64 = 0
+        for e in next.entries {
+            if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+            while k < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[k]), next.path(e)) is .Less { gone.push(true); k += 1 }
+            let there: bool = k < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[k]), next.path(e))
+            if there { gone.push(false); k += 1; if ix.entries[k - 1].mode == e.mode && ix.entries[k - 1].id == e.id { continue } }
+            puts.push(bit.index.Put { path: next.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() })
+        }
+        while gone.len() < ix.entries.len() { gone.push(true) }
+        if !same { if !ix.merge(gone, puts) { fail lib.Pass {} } }
+        let _ = ix.refresh(repo)?
+        judge_racy(repo, ix)?
+        ix
+    }
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(ix) => save(repo, keeper, move l, mut ix, [], sync, false),
+    }
+}
+
+/// Brings index and files to the new tree. Answers 0, or 1 when some file couldn't be written.
+priv fn move_files(q: Ask, repo: lib.Repo, mut store: lib.Store, old: Old, to: Target) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let sync: bool = bit.settings.sync_of(repo.config)?.index
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path)? } else { plan_switch(repo, mut store, old, to, path)? } }
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(p) => {
+            let errors: Vec<str> = []
+            for e in bit.files.remove(p.gone) { errors.push(e.clone()) }
+            let failed: bool = false
+            let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
+            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
+            for e in w.errors { errors.push(e.clone()); failed = true }
+            for e in errors { std.sys.Stdio.eprintln(e) }
+            let status: u8 = save(repo, keeper, move l, mut p.ix, p.fresh, sync, failed)
+            if status < 128 && !q.force && !q.quiet { tell_changes(repo, p.ix) }
+            status
+        },
+    }
+}
+
+/// Lists files that differ from the new commit, as git does after a switch.
+priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index) needs { std.sys.Stdio, std.os.Libc } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let high: bool = repo.config.flag("core", .None, "quotepath", true) ?? true
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..ix.entries.len() {
+        if ix.fresh[i] { continue }
+        let name: [u8] = ix.path(ix.entries[i])
+        out.push_str(if std.os.lstat_bytes_code(name, mut st) != 0 { "D\t" } else { "M\t" })
+        lib.put_name("", name, high, mut out)
+        out.push_byte('\n')
+    }
+    if out.len() > 0 { let _ = try std.sys.Stdio.write_out(out) }
+}
+
+/// A switch that keeps local changes: only files that differ between the two commits move, and each
+/// of them has to be as the old commit left it.
+priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str) -> Restore
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let .Some(from) = old.tree else { fail lib.Pass {} }
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    for e in ix.entries { if e.flags != 0 || e.ext != 0 { fail lib.Pass {} } }
+    let _ = ix.refresh(repo)?
+    // Staged changes stay in place only when both commits agree on them; git sorts that out.
+    if bit.trees.short(bit.trees.plan(ix).root)?.raw != from.raw { fail lib.Pass {} }
+    let next: bit.index.Index = bit.index.Index.new(.Sha1)
+    next.expect(ix.entries.len() + 64)
+    bit.trees.read_beside(mut next, mut store, to.tree, ix)?
+    for e in next.entries { if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    if !next.inherit(ix) { fail lib.Pass {} }
+    // A file changed to another kind has a letter of its own in the list of changes.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..ix.entries.len() {
+        if ix.fresh[i] { continue }
+        if std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (ix.entries[i].mode & 0o170000u32) { fail lib.Pass {} }
+    }
+    let gone: Vec<Vec<u8>> = []
+    let leaving: Set<Vec<u8>> = Set.new()
+    let writes: Vec<bit.files.Write> = []
+    if from.raw != to.tree.raw {
+        let k: u64 = 0
+        for i in 0..ix.entries.len() {
+            let name: [u8] = ix.path(ix.entries[i])
+            while k < next.entries.len() && std.bytes.cmp(next.path(next.entries[k]), name) is .Less { k += 1 }
+            let stays: bool = k < next.entries.len() && std.bytes.eq(next.path(next.entries[k]), name)
+            if stays && next.entries[k].mode == ix.entries[i].mode && next.entries[k].id == ix.entries[i].id { continue }
+            // It changes or goes: local work on it must not be lost. A missing file loses nothing.
+            if !ix.fresh[i] && std.os.lstat_bytes_code(name, mut st) != std.os.ENOENT { fail lib.Pass {} }
+            if !stays { gone.push(name.to_vec()); leaving.insert(name.to_vec()) }
+        }
+        let known: std.bytes.Bytes = std.bytes.Bytes.new()
+        let m: u64 = 0
+        for e in next.entries {
+            let name: [u8] = next.path(e)
+            while m < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[m]), name) is .Less { m += 1 }
+            let was: Option<u64> = if m < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[m]), name) { .Some(m) } else { .None }
+            if was is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
+            clear_way(name, mut known, leaving)?
+            if was.is_none() && std.os.lstat_bytes_code(name, mut st) == 0 {
+                // Something untracked is where a new file goes. Only what is ignored may be replaced.
+                let dir: bool = (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32
+                if dir { if !only_gone(lib.text(name)?, leaving, 0) { fail lib.Pass {} } } else if !lib.ignored(repo, name, false)? { fail lib.Pass {} }
+            }
+            writes.push(bit.files.Write { path: name.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
+        }
+        mark_ends(repo, next, mut store, mut writes)?
+    }
+    judge_racy(repo, next)?
+    let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
+    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: [] }
+}
+
+/// A forced switch: every tracked file becomes what the new commit has.
+priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str) -> Restore
+    needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || e.ext != 0 || e.stage() != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let next: bit.index.Index = bit.index.Index.new(.Sha1)
+    next.expect(ix.entries.len() + 64)
+    bit.trees.read(mut next, mut store, to.tree)?
+    if !next.inherit(ix) { fail lib.Pass {} }
+    let gone: Vec<Vec<u8>> = []
+    let leaving: Set<Vec<u8>> = Set.new()
+    for e in ix.entries { if next.at(ix.path(e)).is_none() { gone.push(ix.path(e).to_vec()); leaving.insert(ix.path(e).to_vec()) } }
+    let good: Vec<bool> = Vec.filled(next.entries.len(), false)
+    std.tasks.par_for_chunks_mut(mut good, 512) { part, mut chunk =>
+        let st: std.sys.CStat = std.sys.zero_stat()
+        for k in 0..chunk.len {
+            let e: bit.index.Entry = next.entries[part * 512 + k]
+            chunk[k] = std.os.lstat_bytes_code(next.path(e), mut st) == 0 && next.same_facts(e, st) && !next.doubtful(e)
+        }
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    let writes: Vec<bit.files.Write> = []
+    let fresh: Vec<u64> = []
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..next.entries.len() {
+        let e: bit.index.Entry = next.entries[i]
+        if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+        clear_way(next.path(e), mut known, leaving)?
+        if good[i] || intact(next, e, mut raw) { fresh.push(i); continue }
+        // git deletes a whole folder that is in the way, whatever is in it.
+        if std.os.lstat_bytes_code(next.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !only_gone(lib.text(next.path(e))?, leaving, 0) { fail lib.Pass {} }
+        writes.push(bit.files.Write { path: next.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
+    }
+    mark_ends(repo, next, mut store, mut writes)?
+    let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
+    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: move fresh }
+}

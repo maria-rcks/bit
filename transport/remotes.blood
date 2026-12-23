@@ -1,0 +1,119 @@
+/// The remotes in a repository's config, with `insteadOf` applied as git does.
+namespace transport.remotes
+
+pub struct Remote {
+    pub name: std.bytes.Bytes
+    pub urls: Vec<std.bytes.Bytes>
+    /// Only what `pushurl` and `pushInsteadOf` give. Empty means that `urls` are used to push too.
+    pub push_urls: Vec<std.bytes.Bytes>
+    /// `partialclonefilter`.
+    pub filter: Option<std.bytes.Bytes>
+    /// Whether the repository's own config has it. `get-url` doesn't know the others.
+    pub in_repo: bool
+}
+
+/// Where a push goes.
+pub fn Remote.push_to(r: Remote) -> Vec<std.bytes.Bytes> from { r } { if r.push_urls.is_empty() { r.urls.clone() } else { r.push_urls.clone() } }
+
+/// `url.<base>.insteadOf` values of one base.
+priv struct Rewrite { base: std.bytes.Bytes, from: Vec<std.bytes.Bytes> }
+
+priv fn add_rewrite(mut all: Vec<Rewrite>, base: std.bytes.Bytes, move from: std.bytes.Bytes) {
+    for i in 0..all.len() { if std.bytes.eq(all[i].base, base) { all[i].from.push(move from); return } }
+    all.push(Rewrite { base: base.clone(), from: [from] })
+}
+
+/// The url with its longest matching prefix replaced, or `None` when nothing matches.
+priv fn rewritten(all: Vec<Rewrite>, url: [u8]) -> Option<std.bytes.Bytes> {
+    let best: u64 = 0
+    let out: Option<std.bytes.Bytes> = .None
+    for r in all {
+        for f in r.from {
+            if f.len() <= best && out.is_some() { continue }
+            if !std.bytes.starts_with(url, f) { continue }
+            best = f.len()
+            let made = r.base.clone()
+            made.push_bytes(url[f.len()..])
+            out = .Some(made)
+        }
+    }
+    out
+}
+
+/// A refspec of the shape that clones write. Git refuses some others, and says so itself.
+priv fn plain_refspec(v: [u8]) -> bool {
+    let from: u64 = if v.len() > 0 && v[0] == '+' { 1 } else { 0 }
+    let colon: u64 = std.bytes.find_byte(v, 0, v.len(), ':')
+    if colon >= v.len() { return false }
+    let left: [u8] = v[from..colon]
+    let right: [u8] = v[colon + 1..]
+    let stars: u64 = 0
+    for side in 0..2 {
+        let s: [u8] = if side == 0 { left } else { right }
+        if !std.bytes.starts_with(s, "refs/") || s[s.len() - 1] == '/' { return false }
+        for i in 0..s.len() {
+            let c: u8 = s[i]
+            if c == '*' { stars += 1; if i + 1 != s.len() || s[i - 1] != '/' { return false }; continue }
+            let fine: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/' || c == '.'
+            if !fine { return false }
+            // Dots and slashes have rules of their own.
+            if (c == '.' || c == '/') && i > 0 && (s[i - 1] == '.' || s[i - 1] == '/') { return false }
+        }
+        if std.bytes.ends_with(s, ".lock") || s[s.len() - 1] == '.' { return false }
+    }
+    stars == 0 || stars == 2
+}
+
+/// Every configured remote, in the order the config names them. Raises [[lib.Pass]] for settings
+/// that git refuses or that need more than this.
+pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
+    let out: Vec<Remote> = []
+    let rewrites: Vec<Rewrite> = []
+    let push_rewrites: Vec<Rewrite> = []
+    for s in c.settings {
+        let section: [u8] = c.section(s)
+        let is_url: bool = std.bytes.eq_ignore_ascii_case(section, 0, section.len(), "url")
+        let is_remote: bool = std.bytes.eq_ignore_ascii_case(section, 0, section.len(), "remote")
+        if !s.has_sub || !(is_url || is_remote) { continue }
+        let sub: std.bytes.Bytes = c.sub(s)
+        let key: [u8] = c.key(s)
+        let .Some(value) = c.value(s) else { fail lib.Pass {} }
+        if is_url {
+            if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "insteadof") { add_rewrite(mut rewrites, sub, value) }
+            else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "pushinsteadof") { add_rewrite(mut push_rewrites, sub, value) }
+            continue
+        }
+        if sub.len() == 0 || sub.view_of()[0] == '/' { fail lib.Pass {} }
+        let at: u64 = for i in 0..out.len() { if std.bytes.eq(out[i].name, sub) { break i } } else { out.len() }
+        if at == out.len() { out.push(Remote { name: sub, urls: [], push_urls: [], filter: .None, in_repo: false }) }
+        if s.level is .Local | .Worktree { out[at].in_repo = true }
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "url") {
+            // An empty one clears the list.
+            if value.len() == 0 { fail lib.Pass {} }
+            out[at].urls.push(value)
+        } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "pushurl") {
+            if value.len() == 0 { fail lib.Pass {} }
+            out[at].push_urls.push(value)
+        } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "partialclonefilter") {
+            out[at].filter = .Some(value)
+        } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "fetch") || std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "push") {
+            if !plain_refspec(value) { fail lib.Pass {} }
+        } else {
+            for odd in ["mirror", "skipdefaultupdate", "skipfetchall", "prune", "prunetags"] {
+                if !std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { continue }
+                if !std.bytes.eq(value, "true") && !std.bytes.eq(value, "false") { fail lib.Pass {} }
+            }
+            for odd in ["receivepack", "uploadpack", "vcs"] { if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { fail lib.Pass {} } }
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].urls.is_empty() { fail lib.Pass {} }
+        let had: bool = !out[i].push_urls.is_empty()
+        for k in 0..out[i].push_urls.len() { if rewritten(rewrites, out[i].push_urls[k]) is .Some(u) { out[i].push_urls[k] = u.clone() } }
+        for k in 0..out[i].urls.len() {
+            if !had { if rewritten(push_rewrites, out[i].urls[k]) is .Some(u) { out[i].push_urls.push(u.clone()) } }
+            if rewritten(rewrites, out[i].urls[k]) is .Some(u) { out[i].urls[k] = u.clone() }
+        }
+    }
+    out
+}

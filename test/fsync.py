@@ -1,0 +1,25 @@
+"""core.fsync: for each value, our commands flush as many files as git does, and the same kinds."""
+import collections, os, re, shutil, subprocess, tempfile
+home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='fs-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
+env = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand, **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
+def run(*a, cwd): return subprocess.run(a, cwd=cwd, env=env, capture_output=True, text=True)
+b = d + '/b'; os.mkdir(b); run(R, 'init', '-q', '-b', 'main', cwd=b); open(b + '/a', 'w').write('1'); run(R, 'add', '-A', cwd=b); run(R, 'commit', '-qm', '1', cwd=b); run(R, 'branch', 'gone', cwd=b); run(R, 'pack-refs', '--all', cwd=b)
+for i in range(3): open(f'{b}/n{i}', 'w').write(f'new {i}')
+tree = run(R, 'rev-parse', 'HEAD^{tree}', cwd=b).stdout.strip()
+def kinds(log):
+    out = collections.Counter()
+    for l in open(log, errors='replace'):
+        m = re.search(r'(?:fsync|fdatasync|sync_file_range)\((\d+)<([^>]*)>', l)
+        if m: p = m[2].split('/.git/')[-1]; out['object' if p.startswith('objects/') else 'packed-refs' if p.startswith('packed-refs') else 'ref' if p.startswith('refs/') or p.startswith('HEAD') else 'index'] += 1
+    return out
+bad = n = 0
+for value in (None, 'objects,reference', 'all', 'none', 'loose-object', 'index', 'added', 'committed,-loose-object', '-reference, all', 'reference', 'obj', 'all,none', 'bogus', ''):
+    for method in (None, 'fsync', 'writeout-only'):
+        for cmd in (['add', '-A'], ['write-tree'], ['commit-tree', tree, '-m', 'x'], ['update-ref', 'refs/x', 'main'], ['update-ref', '-d', 'refs/heads/gone'], ['read-tree', '--reset', 'HEAD']):
+            got = []; n += 1
+            for exe in (R, O):
+                w = d + '/w'; shutil.rmtree(w, ignore_errors=True); shutil.copytree(b, w); cmd[0] == 'write-tree' and run(R, 'add', 'n0', cwd=w)
+                for k, v in (('core.fsync', value), ('core.fsyncMethod', method)): v is not None and run(R, 'config', k, v, cwd=w)
+                r = run('strace', '-y', '-f', '-o', d + '/log', exe, *cmd, cwd=w); got.append((r.returncode, r.stdout, r.stderr, kinds(d + '/log')))
+            if got[0] != got[1]: bad += 1; print('DIFF', value, method, cmd, got)
+print(f'same: {n} fsync cases, {bad} differences; {len(open(hand).read().splitlines())} handed to the original'); shutil.rmtree(d)

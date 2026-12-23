@@ -1,0 +1,388 @@
+/// Which files git doesn't know and wants to mention: ignore rules and the search for untracked files.
+namespace lib
+
+/// git's shell patterns. With `pathname`, only `**` crosses a slash. `fold` ignores ASCII case.
+pub fn wildmatch(p: [u8], s: [u8], pathname: bool, fold: bool) -> bool { wild_from(p, 0, s, 0, pathname, fold) }
+
+priv fn low(b: u8, fold: bool) -> u8 { if fold && b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn wild_from(p: [u8], start: u64, s: [u8], from: u64, pathname: bool, fold: bool) -> bool {
+    let i: u64 = start
+    let j: u64 = from
+    while i < p.len {
+        let c: u8 = p[i]
+        if c == '*' {
+            let first: u64 = i
+            while i < p.len && p[i] == '*' { i += 1 }
+            let cross: bool = !pathname
+            if pathname && i - first > 1 {
+                let opens: bool = first == start || p[first - 1] == '/'
+                let closes: bool = i == p.len || p[i] == '/' || (p[i] == '\\' && i + 1 < p.len && p[i + 1] == '/')
+                if opens && closes {
+                    // `**/` also stands for no folder at all.
+                    if i < p.len && p[i] == '/' && wild_from(p, i + 1, s, j, pathname, fold) { return true }
+                    cross = true
+                }
+            }
+            if i == p.len { return cross || std.bytes.find_byte(s, j, s.len, '/') == s.len }
+            while true {
+                if wild_from(p, i, s, j, pathname, fold) { return true }
+                if j >= s.len || (!cross && s[j] == '/') { return false }
+                j += 1
+            }
+        }
+        if j >= s.len { return false }
+        let t: u8 = low(s[j], fold)
+        if c == '?' {
+            if pathname && t == '/' { return false }
+        } else if c == '[' {
+            let .Some(next) = bracket_matches(p, i, t, fold) else { return false }
+            if !next.0 || (pathname && t == '/') { return false }
+            i = next.1
+            j += 1
+            continue
+        } else {
+            if c == '\\' {
+                i += 1
+                if i >= p.len { return false }
+                c = p[i]
+            }
+            if low(c, fold) != t { return false }
+        }
+        i += 1
+        j += 1
+    }
+    j == s.len
+}
+
+/// Whether the bracket at `at` matches `t`, and where it ends. `None` when it never ends.
+priv fn bracket_matches(p: [u8], at: u64, t: u8, fold: bool) -> Option<(bool, u64)> {
+    let i: u64 = at + 1
+    let negated: bool = i < p.len && (p[i] == '!' || p[i] == '^')
+    if negated { i += 1 }
+    let hit: bool = false
+    let first: bool = true
+    let before: u8 = 0
+    while true {
+        if i >= p.len { return .None }
+        let c: u8 = p[i]
+        if c == ']' && !first { break }
+        first = false
+        if c == '\\' {
+            i += 1
+            if i >= p.len { return .None }
+            c = p[i]
+            if c == t { hit = true }
+        } else if c == '-' && before != 0 && i + 1 < p.len && p[i + 1] != ']' {
+            i += 1
+            let to: u8 = p[i]
+            if to == '\\' {
+                i += 1
+                if i >= p.len { return .None }
+                to = p[i]
+            }
+            if t >= before && t <= to { hit = true }
+            if fold && t >= 'a' && t <= 'z' && t - 32 >= before && t - 32 <= to { hit = true }
+            c = 0
+        } else if c == '[' && i + 1 < p.len && p[i + 1] == ':' {
+            let end: u64 = std.bytes.find_byte(p, i + 2, p.len, ']')
+            if end >= p.len { return .None }
+            if end < i + 3 || p[end - 1] != ':' {
+                if t == '[' { hit = true }
+            } else {
+                let .Some(member) = in_class(p[i + 2..end - 1], t, fold) else { return .None }
+                if member { hit = true }
+                i = end
+                c = 0
+            }
+        } else if c == t { hit = true }
+        before = c
+        i += 1
+    }
+    .Some((hit != negated, i + 1))
+}
+
+priv fn in_class(name: [u8], t: u8, fold: bool) -> Option<bool> {
+    let lower: bool = t >= 'a' && t <= 'z'
+    let upper: bool = t >= 'A' && t <= 'Z'
+    let digit: bool = t >= '0' && t <= '9'
+    let graph: bool = t > ' ' && t < 127
+    if std.bytes.eq(name, b"alnum") { return .Some(lower || upper || digit) }
+    if std.bytes.eq(name, b"alpha") { return .Some(lower || upper) }
+    if std.bytes.eq(name, b"digit") { return .Some(digit) }
+    if std.bytes.eq(name, b"lower") { return .Some(lower) }
+    if std.bytes.eq(name, b"upper") { return .Some(upper || (fold && lower)) }
+    if std.bytes.eq(name, b"space") { return .Some(is_space(t)) }
+    if std.bytes.eq(name, b"blank") { return .Some(t == ' ' || t == '\t') }
+    if std.bytes.eq(name, b"punct") { return .Some(graph && !lower && !upper && !digit) }
+    if std.bytes.eq(name, b"graph") { return .Some(graph) }
+    if std.bytes.eq(name, b"print") { return .Some(graph || t == ' ') }
+    if std.bytes.eq(name, b"cntrl") { return .Some(t < ' ' || t == 127) }
+    if std.bytes.eq(name, b"xdigit") { return .Some(digit || (t >= 'a' && t <= 'f') || (t >= 'A' && t <= 'F')) }
+    .None
+}
+
+priv struct Rule { text: Vec<u8>, negated: bool, folder: bool, base_only: bool, wild: bool }
+
+/// The rules of one file, for paths below `base`, which is empty or ends in a slash.
+pub struct Rules { base: Vec<u8>, list: Vec<Rule> }
+
+pub fn parse_rules(d: [u8], base: [u8]) -> Rules {
+    let rules: Rules = Rules { base: std.slice.to_vec(base), list: [] }
+    let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let line: [u8] = d[at..end]
+        at = end + 1
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[0..line.len - 1] }
+        if line.len == 0 || line[0] == '#' { continue }
+        // Spaces at the end count only after a backslash.
+        let solid: u64 = 0
+        let i: u64 = 0
+        while i < line.len {
+            if line[i] == '\\' {
+                i += 2
+                solid = std.num.min(i, line.len)
+            } else {
+                i += 1
+                if line[i - 1] != ' ' { solid = i }
+            }
+        }
+        line = line[0..solid]
+        let negated: bool = line.len > 0 && line[0] == '!'
+        if negated { line = line[1..] }
+        let folder: bool = line.len > 0 && line[line.len - 1] == '/'
+        if folder { line = line[0..line.len - 1] }
+        let base_only: bool = std.bytes.find_byte(line, 0, line.len, '/') == line.len
+        if line.len > 0 && line[0] == '/' { line = line[1..] }
+        let wild: bool = for b in line { if b == '*' || b == '?' || b == '[' || b == '\\' { break true } } else { false }
+        rules.list.push(Rule { text: std.slice.to_vec(line), negated, folder, base_only, wild })
+    }
+    rules
+}
+
+/// What the rules say about `path`: `true` to ignore it, `false` to keep it, `None` for nothing.
+pub fn Rules.judge(r: Rules, path: [u8], folder: bool, fold: bool) -> Option<bool> {
+    let base: u64 = r.base.len()
+    if path.len <= base { return .None }
+    let below: [u8] = path[base..]
+    let last: u64 = below.len
+    while last > 0 && below[last - 1] != '/' { last -= 1 }
+    let i: u64 = r.list.len()
+    while i > 0 {
+        i -= 1
+        if r.list[i].folder && !folder { continue }
+        let rule: [u8] = r.list[i].text.view_of()
+        let subject: [u8] = if r.list[i].base_only { below[last..] } else { below }
+        let hit: bool = if r.list[i].wild { wildmatch(rule, subject, !r.list[i].base_only, fold) }
+            else if fold { wildmatch(rule, subject, false, true) }
+            else { std.bytes.eq(rule, subject) }
+        if hit { return .Some(!r.list[i].negated) }
+    }
+    .None
+}
+
+/// The rules in force for one folder: its own files' and those of the folders above.
+priv struct RuleLevel { rules: Option<Rules>, above: Option<u64> }
+
+priv struct Scan { levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool }
+
+priv fn Scan.ignores(scan: Scan, own: Option<Rules>, above: Option<u64>, path: [u8], folder: bool) -> bool {
+    if own is .Some(rules) && rules.judge(path, folder, scan.fold) is .Some(verdict) { return verdict }
+    let at: Option<u64> = above
+    while at is .Some(i) {
+        if scan.levels[i].rules is .Some(rules) && rules.judge(path, folder, scan.fold) is .Some(verdict) { return verdict }
+        at = scan.levels[i].above
+    }
+    let k: u64 = scan.shared.len()
+    while k > 0 {
+        k -= 1
+        if scan.shared[k].judge(path, folder, scan.fold) is .Some(verdict) { return verdict }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Folder { at: u64, to: u64, above: Option<u64> }
+
+priv struct Seen { rules: Option<Rules>, unknown: Vec<Vec<u8>>, folders: Vec<Vec<u8>>, bad: bool }
+
+/// Lists untracked files and folders below the current folder, sorted. A folder with nothing
+/// tracked is one entry that ends in a slash, unless `every` asks for each file.
+pub fn untracked(repo: Repo, index: Index, every: bool) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    untracked_in(repo, index, every, b"")?
+}
+
+/// The rules that count everywhere: the user's and the repository's own.
+priv fn new_scan(repo: Repo, every: bool) -> Scan needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    let scan: Scan = Scan { levels: [], shared: [], fold: repo.config.flag("core", .None, "ignorecase", false)?, every }
+    // Git then also takes names in the index that differ only in case for the same.
+    if scan.fold { fail Pass {} }
+    if repo.config.find("core", .None, "excludesfile").is_some() { fail Pass {} }
+    let user: str = text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
+    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
+        .Some(value) if value.len() > 0 => text(value)?,
+        _ => "$user/.config",
+    }
+    for file in ["$xdg/git/ignore", "${repo.common}/info/exclude"] {
+        if read_small(file, 16777216)? is .Some(data) { scan.shared.push(parse_rules(data, b"")) }
+    }
+    scan
+}
+
+/// Loads the rules of the folders above `path` and answers the innermost level, or `None` in the
+/// first place when one of those folders is ignored. Raises [[Pass]] inside another repository.
+priv fn enter(mut scan: Scan, path: [u8]) -> (bool, Option<u64>) needs { std.os.Libc, StatSys } fails { Pass } {
+    let above: Option<u64> = .None
+    let at: u64 = 0
+    while true {
+        let end: u64 = std.bytes.find_byte(path, at, path.len, '/')
+        if end == path.len { return (true, above) }
+        let rules: Option<Rules> = read_rules(path[0..at])?
+        if scan.ignores(rules, above, path[0..end], true) { return (false, .None) }
+        if rules is .Some(found) {
+            scan.levels.push(RuleLevel { rules: .Some(found.clone()), above })
+            above = .Some(scan.levels.len() - 1)
+        }
+        if named("${text(path[0..end])?}/.git") { fail Pass {} }
+        at = end + 1
+    }
+    fail Pass {}
+}
+
+/// Whether the rules ignore one file or folder.
+pub fn ignored(repo: Repo, path: [u8], folder: bool) -> bool needs { std.sys.Env, std.os.Libc, StatSys } fails { Pass } {
+    let scan: Scan = new_scan(repo, true)?
+    let (open, above): (bool, Option<u64>) = enter(mut scan, path)?
+    if !open { return true }
+    let cut: u64 = path.len
+    while cut > 0 && path[cut - 1] != '/' { cut -= 1 }
+    scan.ignores(read_rules(path[0..cut])?, above, path, folder)
+}
+
+/// [[untracked]] below one folder, whose name ends in a slash. Nothing when the folder is ignored.
+pub fn untracked_in(repo: Repo, index: Index, every: bool, start: [u8]) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let scan: Scan = new_scan(repo, every)?
+    let (open, first): (bool, Option<u64>) = enter(mut scan, start)?
+    if !open { return [] }
+    let found: Vec<Vec<u8>> = []
+    let level: Vec<(Vec<u8>, Option<u64>)> = [(std.slice.to_vec(start), first)]
+    while level.len() > 0 {
+        let seen: Vec<Seen> = std.tasks.par_map_dynamic(level, 4) { job => look_into(scan, index, job.0, job.1) }
+        let next: Vec<(Vec<u8>, Option<u64>)> = []
+        for k in 0..seen.len() {
+            if seen[k].bad { fail Pass {} }
+            let above: Option<u64> = level[k].1
+            if seen[k].rules is .Some(rules) {
+                scan.levels.push(RuleLevel { rules: .Some(rules.clone()), above })
+                above = .Some(scan.levels.len() - 1)
+            }
+            for name in seen[k].unknown { found.push(name.clone()) }
+            for folder in seen[k].folders { next.push((folder.clone(), above)) }
+        }
+        level = move next
+    }
+    found.sort_by { a, b => std.bytes.cmp(a, b) }
+    found
+}
+
+/// Whether the index has anything in the folder `path`, which ends in a slash.
+pub fn has_tracked(index: Index, path: [u8]) -> bool {
+    let (i, _) = index.search(path)
+    i < index.entries.len() && starts(index.name(i), path)
+}
+
+priv fn read_rules(folder: [u8]) -> Option<Rules> needs { std.os.Libc } fails { Pass } {
+    let file: str = "${text(folder)?}.gitignore"
+    // git doesn't follow a link here. It warns, and nothing in that file counts.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code(file, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o120000u32 { fail Pass {} }
+    let .Some(data) = read_small(file, 16777216)? else { return .None }
+    .Some(parse_rules(data, folder))
+}
+
+priv fn list_folder(folder: [u8]) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { Pass } {
+    let path: str = if folder.len == 0 { "." } else { text(folder)? }
+    let listing: std.os.DirListing = try { std.os.list_dir_lossless(path)? } catch { std.os.Errno { .. } => fail Pass {} }
+    if listing.invalid.len() > 0 { fail Pass {} }
+    listing.entries
+}
+
+priv fn has_entry(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
+    // A disk that ignores case finds the file under other spellings too.
+    for e in entries { if e.name.len() == name.len() && std.bytes.eq_ignore_ascii_case(e.name, 0, name.len(), name) { return true } }
+    false
+}
+
+/// Reads one folder that has tracked files.
+priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>) -> Seen needs { std.os.Libc, StatSys } {
+    let seen: Seen = Seen { rules: .None, unknown: [], folders: [], bad: false }
+    let good: bool = try {
+        let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
+        if has_entry(entries, ".gitignore") { seen.rules = read_rules(folder)? }
+        for entry in entries {
+            if entry.name.eq(".git") { continue }
+            let path: Vec<u8> = std.slice.to_vec(folder)
+            path.push_bytes(entry.name)
+            match entry.kind {
+                .Dir => {
+                    let slashed: Vec<u8> = path.clone()
+                    slashed.push('/')
+                    let (at, known) = index.search(path)
+                    // A submodule speaks for itself.
+                    if known && index.entries[at].mode & 0xF000 == 0xE000 { continue }
+                    let tracked: bool = has_tracked(index, slashed)
+                    // Below an ignored folder everything is ignored, tracked files or not.
+                    if scan.ignores(seen.rules, above, path, true) { continue }
+                    if tracked {
+                        seen.folders.push(slashed)
+                        continue
+                    }
+                    if known { fail Pass {} }
+                    if scan.every {
+                        // Another repository, or something that looks like one.
+                        if named("${text(slashed)?}.git") { fail Pass {} }
+                        seen.folders.push(slashed)
+                    }
+                    else if holds_unknown(scan, slashed, seen.rules, above, [])? { seen.unknown.push(slashed) }
+                }
+                .File | .Symlink => {
+                    if !index.search(path).1 && !scan.ignores(seen.rules, above, path, false) { seen.unknown.push(path) }
+                }
+                _ => {}
+            }
+        }
+        true
+    } catch { Pass {} => false }
+    if !good { seen.bad = true }
+    seen
+}
+
+/// Whether an untracked folder has anything in it that isn't ignored.
+priv fn holds_unknown(scan: Scan, folder: [u8], first: Option<Rules>, above: Option<u64>, chain: Vec<Rules>) -> bool needs { std.os.Libc, StatSys } fails { Pass } {
+    let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
+    // Another repository, or something that looks like one.
+    if has_entry(entries, ".git") { fail Pass {} }
+    let own: Option<Rules> = if has_entry(entries, ".gitignore") { read_rules(folder)? } else { .None }
+    let deeper: Vec<Rules> = chain.clone()
+    if own is .Some(rules) { deeper.push(rules.clone()) }
+    let inside: Vec<Vec<u8>> = []
+    for entry in entries {
+        let is_folder: bool = entry.kind is .Dir
+        if !is_folder && !(entry.kind is .File) && !(entry.kind is .Symlink) { continue }
+        let path: Vec<u8> = std.slice.to_vec(folder)
+        path.push_bytes(entry.name)
+        let verdict: Option<bool> = .None
+        let k: u64 = deeper.len()
+        while k > 0 && verdict.is_none() {
+            k -= 1
+            verdict = deeper[k].judge(path, is_folder, scan.fold)
+        }
+        if verdict ?? scan.ignores(first, above, path, is_folder) { continue }
+        if !is_folder { return true }
+        path.push('/')
+        inside.push(path)
+    }
+    for path in inside { if holds_unknown(scan, path, first, above, deeper)? { return true } }
+    false
+}

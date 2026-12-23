@@ -1,0 +1,164 @@
+/// Attributes that change a file on its way from an object into the working tree. Only files no
+/// such rule names are written here; the rest is for the original.
+namespace bit.outgoing
+
+/// `forced` are the rules that can convert line ends whatever the index holds: neither `text=auto`,
+/// which looks there first, nor `-text`, which never converts.
+/// `lines` are all that say something about line ends or other conversions, the weakest first; `top` come
+/// after them, from `info/attributes`.
+priv struct Source { rules: Vec<lib.Rules>, forced: Vec<lib.Rules>, lines: Vec<Line>, top: Vec<Line> }
+
+/// What one line says. `odd` is anything but `text` and `eol` with their usual values.
+priv struct Line { base: Vec<u8>, rules: lib.Rules, text: Word, eol: Word, odd: bool }
+
+@derive(Copy)
+priv enum Word { Silent, Set, Unset, Auto, None, Lf, Crlf }
+
+/// Collects the patterns of lines that convert: filters, `ident`, encodings and CRLF endings.
+priv fn read(d: [u8], base: [u8], top: bool, mut out: Source) fails { lib.Pass } {
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        let from: u64 = 0
+        while from < l.len && lib.is_space(l[from]) { from += 1 }
+        if from == l.len || l[from] == '#' { continue }
+        // Quoted patterns and macros can say anything.
+        if l[from] == '"' || l[from] == '[' && lib.starts(l[from..], b"[attr]") || l[from] == '!' { fail lib.Pass {} }
+        let stop: u64 = from
+        while stop < l.len && !lib.is_space(l[stop]) { stop += 1 }
+        let converts: bool = false
+        let ends: bool = false
+        let auto: bool = false
+        let line: Line = Line { base: base.to_vec(), rules: lib.parse_rules(l[from..stop], base), text: .Silent, eol: .Silent, odd: false }
+        let k: u64 = stop
+        while k < l.len {
+            while k < l.len && lib.is_space(l[k]) { k += 1 }
+            let w: u64 = k
+            while k < l.len && !lib.is_space(l[k]) { k += 1 }
+            let word: [u8] = l[w..k]
+            line.hear(word)
+            for one in ["filter", "ident", "working-tree-encoding", "crlf", "eol=crlf"] { if lib.starts(word, std.bytes.of_str(one)) { converts = true } }
+            if std.bytes.eq(word, b"text=auto") { auto = true } else { for one in ["text", "!text", "eol", "-eol", "!eol", "crlf", "!crlf"] { if lib.starts(word, std.bytes.of_str(one)) { ends = true } } }
+        }
+        if line.odd || !(line.text is .Silent) || !(line.eol is .Silent) { if top { out.top.push(line) } else { out.lines.push(line) } }
+        if ends && !auto { out.forced.push(lib.parse_rules(l[from..stop], base)) }
+        if converts { out.rules.push(lib.parse_rules(l[from..stop], base)) }
+    }
+}
+
+priv fn Line.hear(mut l: Line, word: [u8]) {
+    for one in ["filter", "-filter", "!filter", "ident", "-ident", "!ident", "working-tree-encoding", "-working-tree-encoding", "!working-tree-encoding", "crlf", "-crlf", "!crlf"] {
+        if lib.starts(word, std.bytes.of_str(one)) && (word.len == one.len() || word[one.len()] == '=') { l.odd = true }
+    }
+    if std.bytes.eq(word, b"text") { l.text = .Set }
+    else if std.bytes.eq(word, b"-text") { l.text = .Unset }
+    else if std.bytes.eq(word, b"binary") { l.text = .Unset }
+    else if std.bytes.eq(word, b"!text") { l.text = .None }
+    else if std.bytes.eq(word, b"text=auto") { l.text = .Auto }
+    else if std.bytes.eq(word, b"eol=lf") { l.eol = .Lf }
+    else if std.bytes.eq(word, b"eol=crlf") { l.eol = .Crlf }
+    else if std.bytes.eq(word, b"!eol") { l.eol = .None }
+    else if std.bytes.eq(word, b"-eol") { l.eol = .None }
+    else if lib.starts(word, b"text=") || lib.starts(word, b"eol") || std.bytes.eq(word, b"-binary") || std.bytes.eq(word, b"!binary") { l.odd = true }
+}
+
+/// Whether one file gets CRLF line ends. The last line that speaks about a word wins. Raises `Pass` for
+/// other conversions, and for `text=auto eol=crlf`, where the content has a say.
+priv fn gets_crlf(s: Source, path: [u8]) -> bool fails { lib.Pass } {
+    let text: Word = .Silent
+    let eol: Word = .Silent
+    for part in [s.lines.view_of(), s.top.view_of()] {
+        for l in part {
+            // A file's rules hold below its folder only, and `judge` takes that for granted.
+            if !lib.starts(path, l.base) || !(l.rules.judge(path, false, false) is .Some(true)) { continue }
+            if l.odd { fail lib.Pass {} }
+            if !(l.text is .Silent) { text = l.text }
+            if !(l.eol is .Silent) { eol = l.eol }
+        }
+    }
+    if text is .Unset || !(eol is .Crlf) { return false }
+    if text is .Auto { fail lib.Pass {} }
+    true
+}
+
+/// Which of `paths` get CRLF line ends in the working tree; `Pass` when a rule converts one in another way.
+/// Attributes files come from the index about to be used, as git reads them during a checkout, and from
+/// the working tree where it has none.
+pub fn check(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, paths: Vec<Vec<u8>>) -> Vec<bool> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    if paths.len() == 0 { return [] }
+    let s: Source = everywhere(repo)?
+    let seen: Set<Vec<u8>> = Set.new()
+    for p in paths {
+        let end: u64 = 0
+        loop {
+            let base: Vec<u8> = p.view_of()[0..end].to_vec()
+            if seen.insert(base.clone()) {
+                let file: Vec<u8> = base.clone()
+                file.push_str(".gitattributes")
+                if ix.at(file) is .Some(i) {
+                    if (ix.entries[i].mode & 0o170000u32) != 0o100000u32 { fail lib.Pass {} }
+                    let o: lib.Object = lib.read_object(mut store, bit.trees.short(ix.entries[i].id)?)?
+                    read(o.data, base, false, mut s)?
+                } else if lib.read_small(lib.text(file)?, 1048576)? is .Some(data) { read(data, base, false, mut s)? }
+            }
+            let next: u64 = std.bytes.find_byte(p, end, p.len(), '/')
+            if next == p.len() { break }
+            end = next + 1
+        }
+    }
+    let out: Vec<bool> = []
+    for p in paths { out.push(gets_crlf(s, p)?) }
+    out
+}
+
+/// The same for files on their way in, where git reads the attributes files of the working tree.
+/// A file with plain line ends is stored as it is, but git warns when a rule gives it CRLF later.
+pub fn entering(repo: lib.Repo, paths: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } { judge(inward(repo, paths)?, paths)? }
+
+/// Raises `Pass` when a rule settles the line ends of one of `paths`. Under `text=auto` alone, or no
+/// rule at all, git leaves a file as it is when the index has the same content, carriage returns included.
+pub fn settled_ends(repo: lib.Repo, paths: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    if paths.len() == 0 { return }
+    let s: Source = inward(repo, paths)?
+    for p in paths { for r in s.forced { if r.judge(p, false, false) is .Some(true) { fail lib.Pass {} } } }
+}
+
+/// The rules of the working tree's attributes files that could speak for `paths`.
+priv fn inward(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let s: Source = everywhere(repo)?
+    if paths.len() == 0 { return s }
+    let seen: Set<Vec<u8>> = Set.new()
+    for p in paths {
+        let end: u64 = 0
+        loop {
+            let base: Vec<u8> = p.view_of()[0..end].to_vec()
+            if seen.insert(base.clone()) {
+                let file: Vec<u8> = base.clone()
+                file.push_str(".gitattributes")
+                if lib.read_small(lib.text(file)?, 1048576)? is .Some(data) { read(data, base, false, mut s)? }
+            }
+            let next: u64 = std.bytes.find_byte(p, end, p.len(), '/')
+            if next == p.len() { break }
+            end = next + 1
+        }
+    }
+    s
+}
+
+/// The rules that hold for every folder.
+priv fn everywhere(repo: lib.Repo) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let s: Source = Source { rules: [], forced: [], lines: [], top: [] }
+    let user: str = lib.text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
+    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") { .Some(v) if v.len() > 0 => lib.text(v)?, _ => "$user/.config" }
+    for f in ["/etc/gitattributes", "$xdg/git/attributes", "${repo.common}/info/attributes"] {
+        if lib.read_small(f, 1048576)? is .Some(data) { read(data, b"", f.ends_with("/info/attributes"), mut s)? }
+    }
+    s
+}
+
+priv fn judge(s: Source, paths: Vec<Vec<u8>>) fails { lib.Pass } {
+    if s.rules.len() == 0 { return }
+    for p in paths { for r in s.rules { if r.judge(p, false, false) is .Some(true) { fail lib.Pass {} } } }
+}

@@ -1,0 +1,177 @@
+/// Loose object writer: hash, compress, write to a temporary file in the object's own directory,
+/// then link or rename it into place, as git does. A crash leaves at most a `tmp_obj_*` file,
+/// which `git gc` removes.
+namespace bit.objects
+
+/// `<kind> <len>\0`, the bytes hashed and stored ahead of the content.
+pub fn header(kind: git.ObjectKind, len: u64) -> std.bytes.Bytes {
+    let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    h.push_str(kind.name())
+    h.push_byte(' ')
+    h.push_u64(len)
+    h.push_byte(0u8)
+    h
+}
+
+/// The name of an object with this content, without storing it.
+pub fn name_of(fmt: git.ObjectFormat, kind: git.ObjectKind, content: [u8]) -> git.Oid {
+    git.Oid.hash_object(fmt, kind, content)
+}
+
+/// Why an object could not be stored.
+pub enum WriteError {
+    /// The objects directory refused a new file (`EACCES`).
+    NotAllowed
+    /// The temporary file could not be created, for `code`.
+    NoTemp { code: i32 }
+    /// Writing or placing `path` failed with `code`.
+    Failed { path: str, code: i32 }
+}
+
+/// git's words after `error: `. `shown` is the objects folder as git names it.
+pub fn WriteError.text(e: WriteError, shown: str) -> str {
+    match e {
+        .NotAllowed => "insufficient permission for adding an object to repository database $shown",
+        .NoTemp { code } => "unable to create temporary file: ${std.sys.io_of(code, "").kind.message()}",
+        .Failed { path, code } => "unable to write file $path: ${std.sys.io_of(code, "").kind.message()}",
+    }
+}
+
+/// Stores loose objects of one repository. `sync` follows `core.fsync`: git leaves loose objects
+/// unsynced by default.
+pub struct Writer {
+    pub dir: str
+    pub fmt: git.ObjectFormat
+    pub level: u8 = 1
+    pub sync: bool = false
+    priv seq: u64 = 0
+    /// Tells the temporary names of writers in one process apart.
+    pub part: u64 = 0
+    /// Packs asked about so far, by number, and whether what they hold is safe.
+    priv packs: Map<u64, bool> = Map.new()
+}
+
+/// A writer for an objects folder.
+pub fn Writer.at(dir: str, fmt: git.ObjectFormat) -> Writer { Writer { dir: dir.clone(), fmt } }
+
+/// Stores `content` and answers its name. An object that exists already only gets a new age.
+pub fn Writer.put_shared(mut w: Writer, mut store: lib.Store, kind: git.ObjectKind, content: [u8]) -> git.Oid
+    needs { std.sys.Fs, std.os.Libc } fails { WriteError }
+{
+    let id: git.Oid = name_of(w.fmt, kind, content)
+    if w.has_loose(id) { return id }
+    if lib.Oid.from_hex(id.to_hex()) is .Some(short) {
+        let known: Option<lib.Place> = lib.place(mut store, short) catch { lib.Pass {} => .None }
+        if known is .Some(p) { if w.renew(store, p) { return id } }
+    }
+    w.put_named(id, kind, content)?
+    id
+}
+
+/// Stores an object whose name is known, unless it is there as a file already.
+pub fn Writer.put_named(mut w: Writer, id: git.Oid, kind: git.ObjectKind, content: [u8]) needs { std.sys.Fs, std.os.Libc } fails { WriteError } {
+    if w.has_loose(id) { return }
+    let hex: str = id.to_hex()
+    let dir: str = "${w.dir}/${hex[0..2]}"
+    let raw: std.bytes.Bytes = header(kind, content.len)
+    raw.push_bytes(content)
+    let packed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw, w.level)
+    w.place(dir, "$dir/${hex[2..]}", packed)?
+}
+
+/// Makes an object that is in a pack already safe to use again, and answers whether it is. git deletes
+/// what nothing refers to by the age of its pack, and a clean-up may be running right now, so the pack
+/// becomes new. One with a list of ages of its own (`.mtimes`) can't: then a new copy is needed.
+pub fn Writer.renew(mut w: Writer, store: lib.Store, p: lib.Place) -> bool needs { std.sys.Fs } {
+    if w.packs.lookup(p.pack) is .Some(safe) { return safe }
+    let base: str = "${store.dir}/pack/${store.packs[p.pack].base}"
+    let safe: bool = !(std.sys.Fs.exists("$base.mtimes") ?? true) && refresh("$base.pack")
+    w.packs.insert(p.pack, safe)
+    safe
+}
+
+/// What one thread reuses from object to object. Without it every object maps and unmaps memory,
+/// and threads that do that spend their time waiting for each other.
+pub struct Press { press: std.compress.deflate.CompressScratch, out: Vec<u8> }
+
+pub fn Press.new() -> Press { Press { press: std.compress.deflate.CompressScratch.new(), out: [] } }
+
+pub fn Writer.has_loose(w: Writer, id: git.Oid) -> bool needs { std.sys.Fs } {
+    let hex: str = id.to_hex()
+    refresh("${w.dir}/${hex[0..2]}/${hex[2..]}")
+}
+
+/// Stores an object whose name is known and that exists nowhere yet. `raw` starts with its header.
+/// Safe from several threads at once, each with a `part` of its own.
+pub fn Writer.put_raw(mut w: Writer, id: git.Oid, raw: [u8], mut p: Press) needs { std.os.Libc } fails { WriteError } {
+    let hex: str = id.to_hex()
+    let dir: str = "${w.dir}/${hex[0..2]}"
+    p.out.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, w.level, mut p.press, mut p.out)
+    w.place(dir, "$dir/${hex[2..]}", p.out)?
+}
+
+/// Sets a file's times to now; `false` when it isn't there.
+priv fn refresh(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.set_times(path, .Now, .Now)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn Writer.place(mut w: Writer, dir: str, path: str, bytes: [u8]) needs { std.os.Libc } fails { WriteError } {
+    let made_dir: bool = false
+    let tries: u64 = 0
+    loop {
+        w.seq += 1
+        let tmp: str = "$dir/tmp_obj_${bit.sys.pid()}_${w.part}_${w.seq}"
+        let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o444u32)
+        match move opened {
+            .Ok(fd) => {
+                w.fill(move fd, tmp, bytes)?
+                settle(tmp, path)?
+                return
+            },
+            .Err(e) => {
+                if e.code == std.os.ENOENT && !made_dir {
+                    made_dir = true
+                    try { std.os.mkdir_bytes(dir, 0o777u32)? } catch {
+                        std.os.Errno { code } => {
+                            if code == std.os.EACCES { fail WriteError.NotAllowed }
+                            if code != std.os.EEXIST { fail WriteError.NoTemp { code } }
+                        },
+                    }
+                    continue
+                }
+                if e.code == std.os.EEXIST && tries < 1000 { tries += 1; continue }
+                if e.code == std.os.EACCES { fail WriteError.NotAllowed }
+                fail WriteError.NoTemp { code: e.code }
+            },
+        }
+    }
+}
+
+priv fn Writer.fill(w: Writer, move fd: std.os.Fd, tmp: str, bytes: [u8]) needs { std.os.Libc } fails { WriteError } {
+    let wrote: Result<(), std.os.Errno> = try {
+        std.os.write_all(fd, bytes)?
+        if w.sync { std.os.sync(fd)? }
+    }
+    let closed: Result<(), std.os.Errno> = try std.os.close(move fd)
+    let code: i32 = if wrote is .Err(e) { e.code } else if closed is .Err(e) { e.code } else { 0 }
+    if code != 0 {
+        std.os.unlink_bytes_quiet(tmp)
+        fail WriteError.Failed { path: tmp.clone(), code }
+    }
+}
+
+/// Moves a finished temporary file to its name: a hard link first, so an object another process
+/// stored meanwhile is never replaced, and a rename where links don't work.
+priv fn settle(tmp: str, path: str) needs { std.os.Libc } fails { WriteError } {
+    let linked: i32 = try { std.os.link_bytes(tmp, path)?; 0 } catch { std.os.Errno { code } => code }
+    if linked == 0 || linked == std.os.EEXIST {
+        std.os.unlink_bytes_quiet(tmp)
+        return
+    }
+    let moved: i32 = try { std.os.rename_bytes(tmp, path)?; 0 } catch { std.os.Errno { code } => code }
+    if moved != 0 {
+        std.os.unlink_bytes_quiet(tmp)
+        fail WriteError.Failed { path: path.clone(), code: moved }
+    }
+}

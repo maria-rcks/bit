@@ -1,0 +1,79 @@
+/// System calls that std doesn't offer and maintenance needs.
+namespace transport.sys
+
+pub shareable extern service DirSys {
+    fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir";
+}
+
+/// Removes the folder at `path` if it is empty.
+pub fn remove_empty(path: str) needs { DirSys } {
+    provide { std.mem.Arena } {
+        try { let _ = DirSys.rmdir(std.ffi.CStr.from_str(path)?)? } catch { std.os.Errno { .. } => {}, std.Malformed { .. } => {} }
+    }
+}
+
+/// A `sigset_t`. Signal `n` is bit `n - 1` of the first word on Linux and macOS.
+@derive(Copy)
+@repr(C)
+pub struct Signals { words: [u64; 16] }
+
+pub shareable extern service SignalSys {
+    fn sigprocmask(how: i32, mut set: Signals, mut old: Signals) -> i32 = "sigprocmask";
+    fn sigpending(mut set: Signals) -> i32 = "sigpending";
+}
+
+/// Hangup, interrupt, quit and terminate: what stops a program politely.
+priv const POLITE: u64 = 0x4007
+
+/// Holds back the polite signals, in this thread and in every thread it starts later. Call it
+/// before the first task, then ask [[stopping]] at points where stopping is safe.
+pub fn hold_signals() needs { SignalSys } { change_mask(if std.os.target() is .Linux { 0 } else { 1 }) }
+
+/// Lets them through again: one that came meanwhile ends the process now.
+pub fn release_signals() needs { SignalSys } { change_mask(if std.os.target() is .Linux { 1 } else { 2 }) }
+
+priv fn change_mask(how: i32) needs { SignalSys } {
+    let set = Signals { words: [0; 16] }
+    let old = Signals { words: [0; 16] }
+    set.words[0] = POLITE
+    let _ = SignalSys.sigprocmask(how, mut set, mut old)
+}
+
+/// Whether one of the held signals has come.
+pub fn stopping() -> bool needs { SignalSys } {
+    let set = Signals { words: [0; 16] }
+    let _ = SignalSys.sigpending(mut set)
+    set.words[0] & POLITE != 0
+}
+
+/// When to give up, on the clock of [[std.perf.now_ns]]. 0 is never.
+@derive(Copy)
+pub struct Limit { pub at: u64 = 0 }
+
+pub fn Limit.over(l: Limit) -> bool { l.at != 0 && std.perf.now_ns() > l.at }
+
+pub extern service DetachSys {
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn gethostname(mut name: [u8]) -> i32 = "gethostname";
+}
+
+/// Goes on in the background, away from the terminal. Returns whether this is the process that
+/// was started for it; the caller of the other one should finish at once. Call it before any
+/// thread starts.
+pub fn detach() -> bool needs { DetachSys, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if DetachSys.fork()? != 0 { return false }
+    let _ = DetachSys.setsid()?
+    let null: std.os.Fd = std.sys.Fs.open("/dev/null", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move null)
+    for to in 0i32..3i32 { let _ = DetachSys.dup2(null.borrow().raw_fd(), to)? }
+    true
+}
+
+/// This machine's name, as git writes it in `gc.pid`.
+pub fn host_name() -> str needs { DetachSys } {
+    let raw: [u8; 257] = [0; 257]
+    if DetachSys.gethostname(mut raw[0..256]) != 0 { return "unknown" }
+    std.text.from_utf8_lossy(raw[0..std.bytes.find_byte(raw, 0, 257, 0)])
+}

@@ -1,0 +1,202 @@
+/// Git's delta format: copy and insert instructions that turn a base into a target.
+namespace transport.delta
+
+/// The input is not a delta for this base. `at` is the offset in the delta.
+@derive(Copy, Show)
+pub struct Bad { pub at: u64 }
+
+priv const BLOCK: u64 = 16
+/// The longest copy one instruction can hold in a version 2 pack.
+priv const MAX_COPY: u64 = 0x10000
+priv const MAX_INSERT: u64 = 127
+/// How many earlier blocks with the same hash are tried for one position.
+priv const MAX_CHAIN: u64 = 32
+priv const NONE: u32 = 0xffff_ffff
+
+/// Blocks of one base, by hash. Reuse one for every target tried against that base.
+pub struct Index {
+    priv heads: Vec<u32>
+    priv next: Vec<u32>
+    priv mask: u64
+    priv base_len: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn block_hash(d: [u8], at: u64) -> u64 {
+    let a: u64 = std.bytes.load_u64_le(d, at)
+    let b: u64 = std.bytes.load_u64_le(d, at + 8)
+    let h: u64 = (a * 0x9E37_79B9_7F4A_7C15) ^ (b * 0xC2B2_AE3D_27D4_EB4F)
+    h ^ (h >> 29)
+}
+
+/// Indexes every 16-byte block of `base`. A base of 4 GiB or more gets no blocks, because an
+/// instruction can only reach 32 bits.
+pub fn Index.new(base: [u8]) -> Index {
+    let blocks: u64 = if base.len() >= 0xffff_ffff { 0 } else { base.len() / BLOCK }
+    let size: u64 = 16
+    while size < blocks { size = size * 2 }
+    let heads: Vec<u32> = Vec.with_capacity<u32>(size)
+    for _i in 0..size { heads.push(NONE) }
+    let next: Vec<u32> = Vec.with_capacity<u32>(blocks)
+    for _i in 0..blocks { next.push(NONE) }
+    // From the end, so that a chain starts with the earliest block.
+    let i: u64 = blocks
+    while i > 0 {
+        i -= 1
+        let slot: u64 = block_hash(base, i * BLOCK) & (size - 1)
+        next[i] = heads[slot]
+        heads[slot] = i.to_u32()
+    }
+    Index { heads, next, mask: size - 1, base_len: base.len() }
+}
+
+priv fn push_size(mut out: Vec<u8>, size: u64) {
+    let n: u64 = size
+    while n >= 0x80 {
+        out.push(((n & 0x7f) | 0x80).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+priv fn push_copy(mut out: Vec<u8>, from: u64, len: u64) {
+    let at: u64 = out.len()
+    out.push(0)
+    let op: u64 = 0x80
+    for i in 0..4 {
+        let b: u64 = (from >> (i * 8)) & 0xff
+        if b != 0 {
+            out.push(b.to_u8())
+            op = op | (1 << i)
+        }
+    }
+    if len != MAX_COPY {
+        for i in 0..2 {
+            let b: u64 = (len >> (i * 8)) & 0xff
+            if b != 0 {
+                out.push(b.to_u8())
+                op = op | (0x10 << i)
+            }
+        }
+    }
+    out[at] = op.to_u8()
+}
+
+priv fn push_insert(mut out: Vec<u8>, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: u64 = std.num.min<u64>(bytes.len() - at, MAX_INSERT)
+        out.push(n.to_u8())
+        out.push_bytes(bytes[at..at + n])
+        at += n
+    }
+}
+
+/// Writes the delta from `base` to `target` into `out`, which is cleared first. Gives up and
+/// returns false once the delta is longer than `limit`. `ix` must come from this `base`.
+pub fn make(ix: Index, base: [u8], target: [u8], limit: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    if ix.base_len != base.len() { return false }
+    push_size(mut out, base.len())
+    push_size(mut out, target.len())
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at + BLOCK <= target.len() {
+        if out.len() + (at - kept) > limit { return false }
+        let best: u64 = 0
+        let best_from: u64 = 0
+        let tries: u64 = 0
+        let c: u32 = if ix.next.is_empty() { NONE } else { ix.heads[block_hash(target, at) & ix.mask] }
+        while c != NONE && tries < MAX_CHAIN {
+            let from: u64 = c.to_u64() * BLOCK
+            let n: u64 = std.bytes.common_prefix_len(base[from..], target[at..])
+            if n > best {
+                best = n
+                best_from = from
+            }
+            if at + best == target.len() { break }
+            c = ix.next[c.to_u64()]
+            tries += 1
+        }
+        if best < BLOCK {
+            at += 1
+            continue
+        }
+        // The match may start before the block that found it.
+        while at > kept && best_from > 0 && base[best_from - 1] == target[at - 1] {
+            at -= 1
+            best_from -= 1
+            best += 1
+        }
+        push_insert(mut out, target[kept..at])
+        let left: u64 = best
+        while left > 0 {
+            let n: u64 = std.num.min<u64>(left, MAX_COPY)
+            push_copy(mut out, best_from, n)
+            best_from += n
+            left -= n
+        }
+        at += best
+        kept = at
+    }
+    push_insert(mut out, target[kept..])
+    out.len() <= limit
+}
+
+priv fn read_size(delta: [u8], mut at: u64) -> u64 fails { Bad } {
+    let size: u64 = 0
+    let shift: u64 = 0
+    loop () {
+        if at >= delta.len() || shift > 56 { fail Bad { at } }
+        let b: u64 = delta[at].to_u64()
+        at += 1
+        size = size | ((b & 0x7f) << shift)
+        if b & 0x80 == 0 { break size }
+        shift += 7
+        continue()
+    }
+}
+
+/// The length of the target that `delta` makes.
+pub fn target_len(delta: [u8]) -> u64 fails { Bad } {
+    let at: u64 = 0
+    let _ = read_size(delta, mut at)?
+    read_size(delta, mut at)?
+}
+
+/// Applies `delta` to `base` and appends the target to `out`. Refuses a target over `max`.
+pub fn apply(base: [u8], delta: [u8], max: u64, mut out: Vec<u8>) fails { Bad } {
+    let at: u64 = 0
+    if read_size(delta, mut at)? != base.len() { fail Bad { at } }
+    let want: u64 = read_size(delta, mut at)?
+    if want > max { fail Bad { at } }
+    let left: u64 = want
+    while at < delta.len() {
+        let op: u64 = delta[at].to_u64()
+        at += 1
+        if op == 0 { fail Bad { at } }
+        if op & 0x80 == 0 {
+            if op > delta.len() - at || op > left { fail Bad { at } }
+            out.push_bytes(delta[at..at + op])
+            at += op
+            left -= op
+            continue
+        }
+        let from: u64 = 0
+        let len: u64 = 0
+        for i in 0..7 {
+            if op & (1 << i) != 0 {
+                if at >= delta.len() { fail Bad { at } }
+                let b: u64 = delta[at].to_u64()
+                at += 1
+                if i < 4 { from = from | (b << (i * 8)) } else { len = len | (b << ((i - 4) * 8)) }
+            }
+        }
+        if len == 0 { len = MAX_COPY }
+        if from > base.len() || len > base.len() - from || len > left { fail Bad { at } }
+        out.push_bytes(base[from..from + len])
+        left -= len
+    }
+    if left != 0 { fail Bad { at } }
+}

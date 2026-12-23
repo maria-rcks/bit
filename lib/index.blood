@@ -1,0 +1,272 @@
+/// The index as git stores it, versions 2 to 4, read only. `index_write.blood` has the model for
+/// editing.
+namespace lib
+
+/// One entry. Its path is `name(i)`.
+@derive(Copy)
+pub struct IndexEntry {
+    pub ctime: u64
+    pub ctime_ns: u64
+    pub mtime: u64
+    pub mtime_ns: u64
+    pub dev: u64
+    pub ino: u64
+    pub mode: u64
+    pub uid: u64
+    pub gid: u64
+    pub size: u64
+    pub id: Oid
+    /// 0, or 1 to 3 for the sides of a conflict.
+    pub stage: u64
+    pub assume_valid: bool
+    pub skip_worktree: bool
+    pub intent_to_add: bool
+    at: u64
+    to: u64
+}
+
+/// An extension's four letters and where its data is.
+@derive(Copy)
+pub struct Extension { pub name: u64, pub from: u64, pub to: u64 }
+
+pub linear struct Index {
+    map: std.ReadMap
+    /// The names of version 4, which stores each as its difference from the one before. Otherwise empty.
+    names: Vec<u8>
+    pub version: u64
+    pub entries: Vec<IndexEntry>
+    pub extensions: Vec<Extension>
+    /// When the file was last written, for [[Index.unchanged]].
+    pub mtime: u64
+    pub mtime_ns: u64
+}
+
+/// Reads `git_dir/index`. A missing one is empty. Raises [[Pass]] for a split or sparse index, or damage.
+pub fn open_index(path: str) -> Index needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let there: bool = StatSys.stat(c_path(path), mut st) == 0
+    let map: std.ReadMap = map_file(path)? ?? std.ReadMap.empty()
+    let when: std.os.Timespec = std.sys.stat_mtime(st)
+    let index: Index = Index {
+        map, names: [], version: 2, entries: [], extensions: [],
+        mtime: if there { when.sec.to_u64() } else { 0 }, mtime_ns: if there { when.nsec.to_u64() } else { 0 },
+    }
+    let good: bool = try { fill_index(mut index)?; true } catch { Pass {} => false }
+    if !good {
+        close_index(move index)
+        fail Pass {}
+    }
+    index
+}
+
+pub fn close_index(move index: Index) {
+    let Index { map, names: _, version: _, entries: _, extensions: _, mtime: _, mtime_ns: _ } = index
+    unmap(move map)
+}
+
+priv fn fill_index(mut index: Index) fails { Pass } {
+    let entries: Vec<IndexEntry> = []
+    let extensions: Vec<Extension> = []
+    let names: Vec<u8> = []
+    let version: u64 = parse_index(index.map.view_of(), mut entries, mut extensions, mut names)?
+    index.names = move names
+    index.version = version
+    index.entries = move entries
+    index.extensions = move extensions
+}
+
+/// Reads index bytes, which end in their SHA-1. Fuzz this one.
+pub fn parse_index(d: [u8], mut entries: Vec<IndexEntry>, mut extensions: Vec<Extension>, mut names: Vec<u8>) -> u64 fails { Pass } {
+    if d.len == 0 { return 2 }
+    if d.len < 32 || !std.bytes.eq(d[0..4], b"DIRC") { fail Pass {} }
+    let version: u64 = be32(d, 4)?
+    if version < 2 || version > 4 { fail Pass {} }
+    let count: u64 = be32(d, 8)?
+    if count > d.len / 62 { fail Pass {} }
+    entries.reserve(count)
+    let end: u64 = d.len - 20
+    let at: u64 = 12
+    let path: Vec<u8> = []
+    for _i in 0..count {
+        if at + 62 > end { fail Pass {} }
+        let row: u64 = at
+        let flags: u64 = (d[at + 60].to_u64() << 8) | d[at + 61].to_u64()
+        let more: u64 = 0
+        let from: u64 = at + 62
+        if flags & 0x4000 != 0 {
+            if version < 3 || from + 2 > end { fail Pass {} }
+            more = (d[from].to_u64() << 8) | d[from + 1].to_u64()
+            from += 2
+        }
+        if version == 4 {
+            at = next_name(d, from, end, mut path)?
+            let start: u64 = names.len()
+            if entries.len() > 0 { check_order(names.view_of()[entries[entries.len() - 1].at..start], path, entries, flags)? }
+            names.push_bytes(path)
+            add_entry(d, row, flags, more, start, names.len(), mut entries)?
+            continue
+        }
+        // The low bits hold the length, unless it is too long for them.
+        let length: u64 = flags & 0xFFF
+        let to: u64 = if length < 0xFFF { from + length } else { std.bytes.find_byte(d, from, end, 0) }
+        if to >= end || d[to] != 0 { fail Pass {} }
+        if entries.len() > 0 { check_order(d[entries[entries.len() - 1].at..entries[entries.len() - 1].to], d[from..to], entries, flags)? }
+        add_entry(d, row, flags, more, from, to, mut entries)?
+        at += (to - at + 8) / 8 * 8
+    }
+    while at + 8 <= end {
+        let size: u64 = be32(d, at + 4)?
+        // Extensions in capitals are optional to understand. The others split or fold the index.
+        if d[at] < 'A' || d[at] > 'Z' || size > end - at - 8 { fail Pass {} }
+        extensions.push(Extension { name: be32(d, at)?, from: at + 8, to: at + 8 + size })
+        at += 8 + size
+    }
+    if at != end { fail Pass {} }
+    version
+}
+
+/// Sorted, and no name twice, or the file is broken.
+priv fn check_order(before: [u8], name: [u8], entries: Vec<IndexEntry>, flags: u64) fails { Pass } {
+    match std.bytes.cmp(before, name) {
+        .Less => {}
+        .Equal if entries[entries.len() - 1].stage < (flags >> 12) & 3 => {}
+        _ => fail Pass {},
+    }
+}
+
+priv fn add_entry(d: [u8], at: u64, flags: u64, more: u64, from: u64, to: u64, mut entries: Vec<IndexEntry>) fails { Pass } {
+    entries.push(IndexEntry {
+        ctime: be32(d, at)?, ctime_ns: be32(d, at + 4)?, mtime: be32(d, at + 8)?, mtime_ns: be32(d, at + 12)?,
+        dev: be32(d, at + 16)?, ino: be32(d, at + 20)?, mode: be32(d, at + 24)?, uid: be32(d, at + 28)?,
+        gid: be32(d, at + 32)?, size: be32(d, at + 36)?, id: Oid.at(d, at + 40)?, stage: (flags >> 12) & 3,
+        assume_valid: flags & 0x8000 != 0, skip_worktree: more & 0x4000 != 0, intent_to_add: more & 0x2000 != 0,
+        at: from, to,
+    })
+}
+
+/// Turns `path` into the next name of version 4: how many bytes to cut off its end, then what follows
+/// instead, up to a NUL. Answers where the next entry starts.
+fn next_name(d: [u8], from: u64, end: u64, mut path: Vec<u8>) -> u64 fails { Pass } {
+    let at: u64 = from
+    let cut: u64 = 0
+    let first: bool = true
+    while true {
+        if at >= end || cut > 0xFFFFFF { fail Pass {} }
+        let b: u8 = d[at]
+        at += 1
+        cut = (if first { 0 } else { (cut + 1) << 7 }) | (b & 127).to_u64()
+        first = false
+        if b < 128 { break }
+    }
+    let to: u64 = std.bytes.find_byte(d, at, end, 0)
+    if to >= end || cut > path.len() || path.len() - cut + (to - at) == 0 { fail Pass {} }
+    path.truncate(path.len() - cut)
+    path.push_bytes(d[at..to])
+    to + 1
+}
+
+pub fn Index.name(index: Index, i: u64) -> [u8] from { index } {
+    if index.version == 4 { return index.names.view_of()[index.entries[i].at..index.entries[i].to] }
+    index.map.view_of()[index.entries[i].at..index.entries[i].to]
+}
+
+/// The bytes of an extension, by its letters: `index.extension(b"TREE")`.
+pub fn Index.extension(index: Index, name: [u8]) -> Option<(u64, u64)> {
+    for e in index.extensions {
+        if name.len == 4 && e.name == std.bytes.load_u32_be(name, 0).to_u64() { return .Some((e.from, e.to)) }
+    }
+    .None
+}
+
+/// Where a path is, or where it would go. Finds stage 0 or the first side of a conflict.
+pub fn Index.search(index: Index, path: [u8]) -> (u64, bool) {
+    let low: u64 = 0
+    let high: u64 = index.entries.len()
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if std.bytes.cmp(index.name(mid), path) is .Less { low = mid + 1 } else { high = mid }
+    }
+    (low, low < index.entries.len() && std.bytes.eq(index.name(low), path))
+}
+
+/// Whether a file's facts still equal the entry's and its content can't have changed. An entry from
+/// the second the index was written in could have changed after it, so someone has to look. Git counts
+/// in whole seconds here too: two changes within one tick of the clock have equal times.
+pub fn Index.unchanged(index: Index, e: IndexEntry, st: std.sys.CStat) -> bool {
+    index.same_facts(e, st) && e.mtime < index.mtime
+}
+
+/// Whether a file's facts equal the entry's.
+pub fn Index.same_facts(_index: Index, e: IndexEntry, st: std.sys.CStat) -> bool {
+    let m: std.os.Timespec = std.sys.stat_mtime(st)
+    let c: std.os.Timespec = std.sys.stat_ctime(st)
+    let mask: u64 = 0xFFFFFFFF
+    let mode: u64 = std.sys.stat_mode(st).to_u64()
+    let same_kind: bool = if e.mode == 0o120000 { mode & 0xF000 == 0xA000 }
+        else { mode & 0xF000 == 0x8000 && (mode & 0o100 != 0) == (e.mode & 0o100 != 0) }
+    same_kind
+        && m.sec.to_u64() & mask == e.mtime && m.nsec.to_u64() == e.mtime_ns
+        && c.sec.to_u64() & mask == e.ctime && c.nsec.to_u64() == e.ctime_ns
+        && std.sys.stat_ino(st) & mask == e.ino && std.sys.stat_uid(st).to_u64() == e.uid && std.sys.stat_gid(st).to_u64() == e.gid
+        && std.sys.stat_size(st).to_u64() & mask == e.size
+}
+
+/// The folders whose entries equal a tree the index remembers, by path with a slash at the end: how many
+/// entries each has, and its tree. Changing an entry makes git forget the folders above it.
+pub fn Index.folders(index: Index) -> Map<Vec<u8>, (u64, Oid)> fails { Pass } {
+    let out: Map<Vec<u8>, (u64, Oid)> = Map.new()
+    let .Some((from, to)) = index.extension(b"TREE") else { return out }
+    let d: [u8] = index.map.view_of()[from..to]
+    let at: u64 = 0
+    // The folders being read, each with how many of its own are still to come.
+    let open: Vec<(u64, u64)> = []
+    let path: Vec<u8> = []
+    while at < d.len {
+        let name: u64 = std.bytes.find_byte(d, at, d.len, 0)
+        let end: u64 = std.bytes.find_byte(d, name, d.len, '\n')
+        let gap: u64 = std.bytes.find_byte(d, name, end, ' ')
+        if end >= d.len || gap >= end { fail Pass {} }
+        while open.len() > 0 && open[open.len() - 1].1 == 0 { open.truncate(open.len() - 1) }
+        // Only the first record is the top folder, which has no name.
+        if (open.len() == 0) != (at == 0) || (name == at) != (at == 0) { fail Pass {} }
+        if open.len() > 0 {
+            let last: u64 = open.len() - 1
+            open[last] = (open[last].0, open[last].1 - 1)
+            path.truncate(open[last].0)
+            path.push_bytes(d[at..name])
+            path.push('/')
+        }
+        let below: u64 = digits(d[gap + 1..end])?
+        open.push((path.len(), below))
+        let known: bool = d[name + 1] != '-'
+        if known {
+            if end + 21 > d.len { fail Pass {} }
+            out.insert(path.clone(), (digits(d[name + 1..gap])?, Oid.at(d, end + 1)?))
+        }
+        at = end + (if known { 21 } else { 1 })
+    }
+    out
+}
+
+priv fn digits(d: [u8]) -> u64 fails { Pass } {
+    if d.len == 0 || d.len > 10 { fail Pass {} }
+    let n: u64 = 0
+    for b in d {
+        if b < '0' || b > '9' { fail Pass {} }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+/// The tree the whole index was last known to equal, from the `TREE` extension.
+pub fn Index.root_tree(index: Index) -> Option<Oid> fails { Pass } {
+    let .Some((from, to)) = index.extension(b"TREE") else { return .None }
+    let d: [u8] = index.map.view_of()[from..to]
+    // An empty path, then the number of entries, or -1 when something changed since.
+    if d.len < 4 || d[0] != 0 { fail Pass {} }
+    let end: u64 = std.bytes.find_byte(d, 0, d.len, '\n')
+    if d[1] == '-' || end + 21 > d.len { return .None }
+    let gap: u64 = std.bytes.find_byte(d, 1, end, ' ')
+    if !std.bytes.eq(d[1..gap], "${index.entries.len()}") { return .None }
+    .Some(Oid.at(d, end + 1)?)
+}

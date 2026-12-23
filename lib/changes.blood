@@ -1,0 +1,312 @@
+/// What differs between two trees, a tree and the index, or either and the working tree.
+namespace lib
+
+/// One side of a changed file. `mode` is 0 when the file isn't there.
+@derive(Copy)
+pub struct Version {
+    pub mode: u32
+    pub id: Oid
+    /// The content is in the working tree and `id` isn't known.
+    pub on_disk: bool
+}
+
+/// A file that differs. The name is `changes.name(i)`, and `changes.old_name(i)` before a rename.
+@derive(Copy)
+pub struct Changed {
+    at: u64
+    to: u64
+    old_at: u64
+    old_to: u64
+    pub old: Version
+    pub new: Version
+    /// How alike the two are, up to [[FULL_SCORE]], for a rename. Otherwise 0.
+    pub score: u64
+}
+
+pub struct Changes { names: std.bytes.Bytes, pub list: Vec<Changed> }
+
+pub const NOTHING: Version = Version { mode: 0, id: Oid { raw: [0; 20] }, on_disk: false }
+
+pub fn Changes.new() -> Changes { Changes { names: std.bytes.Bytes.new(), list: [] } }
+
+pub fn Changes.name(c: Changes, i: u64) -> [u8] from { c } { c.names.view_range(c.list[i].at, c.list[i].to) }
+
+pub fn Changes.old_name(c: Changes, i: u64) -> [u8] from { c } { c.names.view_range(c.list[i].old_at, c.list[i].old_to) }
+
+pub fn Changes.add(mut c: Changes, name: [u8], old: Version, new: Version) {
+    let at: u64 = c.names.len()
+    c.names.push_bytes(name)
+    c.list.push(Changed { at, to: c.names.len(), old_at: at, old_to: c.names.len(), old, new, score: 0 })
+}
+
+/// Every name that takes part, for asking about attributes.
+pub fn Changes.touched(c: Changes) -> Vec<str> fails { Pass } {
+    let names: Vec<str> = []
+    for i in 0..c.list.len() {
+        names.push(text(c.name(i))?)
+        if c.list[i].score > 0 { names.push(text(c.old_name(i))?) }
+    }
+    names
+}
+
+/// Git's order of tree entries: a folder sorts as if its name ended in a slash.
+priv fn order(a: [u8], a_folder: bool, b: [u8], b_folder: bool) -> std.Ordering {
+    let n: u64 = std.num.min(a.len, b.len)
+    match std.bytes.cmp(a[0..n], b[0..n]) {
+        .Equal => {
+            let x: u8 = if a.len > n { a[n] } else if a_folder { '/' } else { 0 }
+            let y: u8 = if b.len > n { b[n] } else if b_folder { '/' } else { 0 }
+            std.Ord.cmp(x, y)
+        }
+        other => other,
+    }
+}
+
+/// Compares two trees below `folder`, which is empty or ends in a slash. `.None` is an empty tree.
+pub fn compare_trees(mut store: Store, old: Option<Oid>, new: Option<Oid>, folder: [u8], specs: Vec<Spec>, mut out: Changes) needs { std.os.Libc } fails { Pass } {
+    check_depth(folder)?
+    let a: Vec<u8> = load_tree(mut store, old)?
+    let b: Vec<u8> = load_tree(mut store, new)?
+    let i: u64 = 0
+    let j: u64 = 0
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    let x: Option<Entry> = next_entry(a, mut i)?
+    let y: Option<Entry> = next_entry(b, mut j)?
+    while x.is_some() || y.is_some() {
+        let side: std.Ordering = match x {
+            .None => std.Ordering.Greater,
+            .Some(e) => match y {
+                .None => std.Ordering.Less,
+                .Some(f) => order(a[e.from..e.to], e.mode == 0x4000, b[f.from..f.to], f.mode == 0x4000),
+            }
+        }
+        let was: Option<Entry> = if side is .Greater { .None } else { x }
+        let is_now: Option<Entry> = if side is .Less { .None } else { y }
+        path.clear()
+        path.push_bytes(folder)
+        if was is .Some(e) { path.push_bytes(a[e.from..e.to]) } else if is_now is .Some(f) { path.push_bytes(b[f.from..f.to]) }
+        if !same_entry(was, is_now) { entry_changed(mut store, was, is_now, path, specs, mut out)? }
+        if was.is_some() { x = next_entry(a, mut i)? }
+        if is_now.is_some() { y = next_entry(b, mut j)? }
+    }
+}
+
+priv fn same_entry(a: Option<Entry>, b: Option<Entry>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    x.mode == y.mode && x.id == y.id
+}
+
+priv fn load_tree(mut store: Store, id: Option<Oid>) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
+    let .Some(tree) = id else { return [] }
+    store.tree(tree)?
+}
+
+priv fn entry_changed(mut store: Store, was: Option<Entry>, is_now: Option<Entry>, path: [u8], specs: Vec<Spec>, mut out: Changes) needs { std.os.Libc } fails { Pass } {
+    let folder: bool = (was is .Some(e) && e.mode == 0x4000) || (is_now is .Some(f) && f.mode == 0x4000)
+    if folder {
+        if !enters(specs, path) { return }
+        let below: std.bytes.Bytes = std.bytes.Bytes.new()
+        below.push_bytes(path)
+        below.push_byte('/')
+        let old: Option<Oid> = if was is .Some(e) { .Some(e.id) } else { .None }
+        let new: Option<Oid> = if is_now is .Some(f) { .Some(f.id) } else { .None }
+        compare_trees(mut store, old, new, below, specs, mut out)?
+        return
+    }
+    // A slash after a submodule's name means the submodule itself.
+    if ((was is .Some(e) && e.mode == 0xE000) || (is_now is .Some(f) && f.mode == 0xE000)) && enters(specs, path) { fail Pass {} }
+    if !covers(specs, path) { return }
+    out.add(path, version_of(was)?, version_of(is_now)?)
+}
+
+priv fn version_of(e: Option<Entry>) -> Version fails { Pass } {
+    let .Some(entry) = e else { return NOTHING }
+    let kind: u32 = entry.mode & 0xF000
+    // Submodules print differently.
+    if kind != 0x8000 && kind != 0xA000 { fail Pass {} }
+    Version { mode: entry.mode, id: entry.id, on_disk: false }
+}
+
+/// Compares the index with the working tree in the current folder, on a few threads.
+pub fn compare_disk(index: Index, specs: Vec<Spec>, mut out: Changes) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let states: Vec<u8> = disk_states(index, specs)?
+    for i in 0..states.len() {
+        let e: IndexEntry = index.entries[i]
+        let old: Version = Version { mode: e.mode.to_u32(), id: e.id, on_disk: false }
+        if states[i] == SAME { continue }
+        if states[i] == GONE {
+            out.add(index.name(i), old, NOTHING)
+        } else {
+            let mode: u32 = if states[i] == RUNS { 0x81ED } else { 0x81A4 }
+            out.add(index.name(i), old, Version { mode, id: NOTHING.id, on_disk: true })
+        }
+    }
+}
+
+pub const SAME: u8 = 0
+pub const GONE: u8 = 1
+/// Changed, and executable.
+pub const RUNS: u8 = 2
+/// Changed, and not executable.
+pub const PLAIN: u8 = 3
+priv const DOUBT: u8 = 4
+/// The content is the same, but the index remembers other times. Git then updates the index.
+priv const TOUCHED: u8 = 5
+
+/// Looks at every entry's file. An entry whose file has other facts than the index remembers is
+/// compared by content.
+pub fn disk_states(index: Index, specs: Vec<Spec>) -> Vec<u8> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let states: Vec<u8> = Vec.filled(index.entries.len(), SAME)
+    for e in index.entries {
+        if e.stage != 0 || e.assume_valid || e.skip_worktree || e.intent_to_add { fail Pass {} }
+    }
+    std.tasks.par_for_chunks_mut(mut states, 512) { part, mut chunk =>
+        // The folder of the file before, once it is known to be a real one.
+        let folder: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in 0..chunk.len { chunk[k] = disk_state(index, specs, part * 512 + k, mut folder) }
+    }
+    let locks: bool = locks_wanted()
+    for i in 0..states.len() {
+        if states[i] == DOUBT || (states[i] == TOUCHED && locks) { fail Pass {} }
+        if states[i] == TOUCHED { states[i] = SAME }
+    }
+    states
+}
+
+priv fn disk_state(index: Index, specs: Vec<Spec>, i: u64, mut folder: std.bytes.Bytes) -> u8 needs { std.os.Libc, StatSys } {
+    let name: [u8] = index.name(i)
+    if !covers(specs, name) { return SAME }
+    let e: IndexEntry = index.entries[i]
+    let path: str = try { text(name)? } catch { Pass {} => return DOUBT }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if StatSys.lstat(c_path(path), mut st) != 0 {
+        // Any other reason than a missing file is an error to report.
+        return if named(path) { DOUBT } else { GONE }
+    }
+    // A file seen through a link where its folder used to be is gone.
+    let end: u64 = name.len
+    while end > 0 && name[end - 1] != '/' { end -= 1 }
+    if end > 0 && !std.bytes.eq(name[0..end - 1], folder) {
+        if behind_link(name[0..end - 1], folder) { return GONE }
+        folder.clear()
+        folder.push_bytes(name[0..end - 1])
+    }
+    if e.mode & 0xF000 != 0xE000 && index.unchanged(e, st) { return SAME }
+    // A submodule that isn't checked out always counts as unchanged. In one that is, git runs itself.
+    if e.mode & 0xF000 == 0xE000 {
+        return if std.sys.stat_mode(st) & 0xF000 == 0x4000 && !named("$path/.git") { SAME } else { DOUBT }
+    }
+    // A link that is as new as the index. Its content is where it points.
+    if e.mode & 0xF000 == 0xA000 && index.same_facts(e, st) && e.size < 4096 {
+        let to: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096)
+        let got: i64 = StatSys.target(c_path(path), mut to.slice_mut(0, 4096))
+        return if got >= 0 && got < 4096 && hash_blob(to.view_range(0, got.to_u64())) == e.id { SAME } else { DOUBT }
+    }
+    // Other links, and files that turned into something else.
+    if e.mode & 0xF000 != 0x8000 || std.sys.stat_mode(st) & 0xF000 != 0x8000 { return DOUBT }
+    let runs: bool = std.sys.stat_mode(st) & 0x40 != 0
+    let changed: u8 = if runs { RUNS } else { PLAIN }
+    if runs != (e.mode & 0x40 != 0) { return changed }
+    let data: std.bytes.Bytes = try { read_small(path, 268435456)? ?? { return DOUBT } } catch { Pass {} => return DOUBT }
+    // Line ends may be converted on the way in.
+    if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { return DOUBT }
+    if hash_blob(data) != e.id { return changed }
+    if index.same_facts(e, st) { SAME } else { TOUCHED }
+}
+
+/// Whether any part of `folder` is a link. `known` is a folder without one.
+priv fn behind_link(folder: [u8], known: [u8]) -> bool needs { StatSys } {
+    let end: u64 = folder.len
+    while end > 0 {
+        if known.len >= end && std.bytes.eq(known[0..end], folder[0..end]) && (known.len == end || known[end] == '/') { return false }
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let path: str = try { text(folder[0..end])? } catch { Pass {} => return false }
+        if StatSys.lstat(c_path(path), mut st) == 0 && std.sys.stat_mode(st) & 0xF000 == 0xA000 { return true }
+        while end > 0 && folder[end - 1] != '/' { end -= 1 }
+        if end > 0 { end -= 1 }
+    }
+    false
+}
+
+pub fn hash_blob(data: [u8]) -> Oid {
+    let whole: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + 32)
+    whole.push_str("blob ${data.len}")
+    whole.push_byte(0)
+    whole.push_bytes(data)
+    Oid { raw: std.crypto.sha1(whole) }
+}
+
+/// Compares a tree with the index.
+pub fn compare_index(mut store: Store, tree: Object, index: Index, specs: Vec<Spec>, mut out: Changes) needs { std.os.Libc } fails { Pass } {
+    let files: Files = Files { names: std.bytes.Bytes.new(), list: [] }
+    let equal: Vec<Vec<u8>> = []
+    let known: Map<Vec<u8>, (u64, Oid)> = index.folders()?
+    tree_entries(mut store, tree, b"", specs, known, mut equal, mut files)?
+    // The runs of entries in folders that are equal, in the index's order.
+    let runs: Vec<(u64, u64)> = []
+    for folder in equal {
+        let (from, _): (u64, bool) = index.search(folder)
+        let to: u64 = from + (known.lookup(folder) ?? (0, NO_ID)).0
+        if to == from || to > index.entries.len() || !starts(index.name(from), folder) || !starts(index.name(to - 1), folder) || (to < index.entries.len() && starts(index.name(to), folder)) { fail Pass {} }
+        runs.push((from, to))
+    }
+    runs.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let run: u64 = 0
+    // A broken tree can hold a name twice.
+    for k in 1..files.list.len() { if !(std.bytes.cmp(files.name(k - 1), files.name(k)) is .Less) { fail Pass {} } }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < files.list.len() || j < index.entries.len() {
+        if run < runs.len() && j == runs[run].0 {
+            j = runs[run].1
+            run += 1
+            continue
+        }
+        if j < index.entries.len() && !covers(specs, index.name(j)) {
+            if index.entries[j].mode & 0xF000 == 0xE000 && enters(specs, index.name(j)) { fail Pass {} }
+            j += 1
+            continue
+        }
+        let side: std.Ordering = if i >= files.list.len() { .Greater } else if j >= index.entries.len() { .Less }
+            else { std.bytes.cmp(files.name(i), index.name(j)) }
+        let old: Version = if side is .Greater { NOTHING } else { Version { mode: files.list[i].rev.to_u32(), id: files.list[i].id, on_disk: false } }
+        let new: Version = if side is .Less { NOTHING } else { Version { mode: index.entries[j].mode.to_u32(), id: index.entries[j].id, on_disk: false } }
+        if !(side is .Less) && (index.entries[j].stage != 0 || index.entries[j].intent_to_add) { fail Pass {} }
+        if old.mode != new.mode || old.id != new.id {
+            for v in [old, new] { if v.mode & 0xF000 == 0xE000 { fail Pass {} } }
+            if side is .Greater { out.add(index.name(j), old, new) } else { out.add(files.name(i), old, new) }
+        }
+        if !(side is .Greater) { i += 1 }
+        if !(side is .Less) { j += 1 }
+    }
+}
+
+/// Lists all entries but folders of a tree, sorted by whole path, with the mode in `rev`.
+priv fn tree_entries(mut store: Store, tree: Object, folder: [u8], specs: Vec<Spec>, known: Map<Vec<u8>, (u64, Oid)>, mut equal: Vec<Vec<u8>>, mut files: Files) needs { std.os.Libc } fails { Pass } {
+    check_depth(folder)?
+    let d: [u8] = tree.data.view_of()
+    let at: u64 = 0
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    while next_entry(d, mut at)? is .Some(entry) {
+        path.clear()
+        path.push_bytes(folder)
+        path.push_bytes(d[entry.from..entry.to])
+        if entry.mode == 0x4000 {
+            if !enters(specs, path) { continue }
+            path.push_byte('/')
+            let whole: Vec<u8> = std.slice.to_vec(path.view_of())
+            if known.get_view(whole) is .Some(folder_) && folder_.1 == entry.id && folder_.0 > 0 {
+                equal.push(move whole)
+                continue
+            }
+            let below: Object = read_object(mut store, entry.id)?
+            if !(below.kind is .Tree) { fail Pass {} }
+            tree_entries(mut store, below, path, specs, known, mut equal, mut files)?
+        } else if covers(specs, path) {
+            let start: u64 = files.names.len()
+            files.names.push_bytes(path)
+            files.list.push(File { at: start, to: files.names.len(), id: entry.id, rev: entry.mode.to_u64() })
+        }
+    }
+}

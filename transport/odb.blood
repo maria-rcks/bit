@@ -1,0 +1,406 @@
+/// Every object of one repository in one table: all packs and all loose objects, sorted by name.
+/// Objects are numbered by their place in it.
+namespace transport.odb
+
+/// No object, no pack.
+pub const NONE: u32 = 0xffff_ffff
+/// The pack number of a loose object.
+pub const LOOSE: u32 = 0xffff_fffe
+
+pub enum Error {
+    /// A file is damaged, or not what its name says.
+    Damaged { path: str, what: str }
+    /// A reachable object points at one that isn't there.
+    Missing { oid: str }
+    /// The system wouldn't let us read this. What it holds is unknown, so nothing may be deleted.
+    Unreadable { path: str }
+    /// A file went away while we read it: another process is repacking.
+    Vanished { path: str }
+    /// A signal came or the time was up, while we did what `during` says.
+    Halted { during: str }
+}
+
+/// One pack with its index, both mapped. `base` is the path without `.pack`.
+pub linear struct Pack {
+    pub base: str
+    pub idx: std.ReadMap
+    pub data: std.ReadMap
+    pub count: u64
+    /// Modification time of the `.pack` in nanoseconds.
+    pub mtime: i64
+    pub keep: bool
+    /// Came from a promisor remote (`.promisor`): what its objects point at may be missing.
+    pub promisor: bool
+    /// The bytes of `.mtimes`, for a cruft pack.
+    pub mtimes: Vec<u8>
+}
+
+/// A loose object's file time, seconds.
+@derive(Copy)
+pub struct Seen { pub object: u32, pub secs: u32 }
+
+pub linear struct Table {
+    pub width: u64
+    pub dir: str
+    pub packs: Vec<Pack>
+    pub oids: Vec<u8>
+    /// `fan[b]..fan[b + 1]` are the objects whose first byte is `b`.
+    pub fan: Vec<u32>
+    /// Which copy is used: a pack's number or `LOOSE`, and the offset in that pack.
+    pub pack: Vec<u32>
+    pub offset: Vec<u64>
+    /// The newest time any copy was written, seconds.
+    pub secs: Vec<u32>
+    /// Whether some copy is in a pack with `.keep`.
+    pub kept: Vec<bool>
+    /// Whether some copy is in a promisor pack.
+    pub promised: Vec<bool>
+    /// Every object that also has, or only has, a loose file.
+    pub loose: Vec<Seen>
+    /// Which of the 256 folders for loose objects were there.
+    pub folders: Vec<bool>
+}
+
+pub fn Table.len(t: Table) -> u64 { t.pack.len() }
+pub fn Table.oid(t: Table, i: u64) -> [u8] from { t } { t.oids.view_of()[i * t.width..(i + 1) * t.width] }
+
+/// The number of the object named `oid`, or `NONE`.
+pub fn Table.find(t: Table, oid: [u8]) -> u32 {
+    let b: u64 = oid[0].to_u64()
+    let lo: u64 = t.fan[b].to_u64()
+    let hi: u64 = t.fan[b + 1].to_u64()
+    let key: u64 = std.bytes.load_u64_be(oid, 0)
+    let raw: [u8] = t.oids
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let k: u64 = std.bytes.load_u64_be(raw, mid * t.width)
+        if k < key { lo = mid + 1; continue }
+        if k > key { hi = mid; continue }
+        match std.bytes.cmp(raw[mid * t.width..(mid + 1) * t.width], oid) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => return mid.to_u32()
+        }
+    }
+    NONE
+}
+
+/// Where the names start in an `.idx` version 2.
+priv const NAMES: u64 = 1032
+
+pub fn Pack.oid(p: Pack, width: u64, nth: u64) -> [u8] from { p } {
+    p.idx.view_of()[NAMES + nth * width..NAMES + (nth + 1) * width]
+}
+
+pub fn Pack.crc(p: Pack, width: u64, nth: u64) -> u32 {
+    std.bytes.load_u32_be(p.idx.view_of(), NAMES + p.count * width + nth * 4)
+}
+
+/// The offset of the `nth` object by name. `open` checked that it lies in the pack.
+pub fn Pack.offset(p: Pack, width: u64, nth: u64) -> u64 {
+    let raw: [u8] = p.idx.view_of()
+    let small: u64 = NAMES + p.count * (width + 4)
+    let v: u64 = std.bytes.load_u32_be(raw, small + nth * 4).to_u64()
+    if v < 0x8000_0000 { return v }
+    std.bytes.load_u64_be(raw, small + p.count * 4 + (v & 0x7fff_ffff) * 8)
+}
+
+/// The place of `oid` in the pack's index.
+pub fn Pack.find(p: Pack, width: u64, oid: [u8]) -> Option<u64> {
+    let raw: [u8] = p.idx.view_of()
+    let b: u64 = oid[0].to_u64()
+    let lo: u64 = if b == 0 { 0 } else { std.bytes.load_u32_be(raw, 8 + (b - 1) * 4).to_u64() }
+    let hi: u64 = std.bytes.load_u32_be(raw, 8 + b * 4).to_u64()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        match std.bytes.cmp(p.oid(width, mid), oid) { .Less => { lo = mid + 1 }, .Greater => { hi = mid }, .Equal => return .Some(mid) }
+    }
+    .None
+}
+
+/// Checks everything later code relies on, so that no index or offset can reach outside a file.
+priv fn check_idx(raw: [u8], data: [u8], width: u64) -> Option<u64> {
+    if raw.len() < NAMES + 2 * width || data.len() < 12 + width { return .None }
+    if std.bytes.load_u32_be(raw, 0) != 0xff74_4f63 || std.bytes.load_u32_be(raw, 4) != 2 { return .None }
+    let last: u32 = 0
+    for i in 0..256 {
+        let v: u32 = std.bytes.load_u32_be(raw, 8 + i * 4)
+        if v < last { return .None }
+        last = v
+    }
+    let n: u64 = last.to_u64()
+    let fixed: u64 = NAMES + n * (width + 8) + 2 * width
+    if raw.len() < fixed || (raw.len() - fixed) % 8 != 0 { return .None }
+    let large: u64 = (raw.len() - fixed) / 8
+    if std.bytes.load_u32_be(data, 0) != 0x5041_434b || std.bytes.load_u32_be(data, 8).to_u64() != n { return .None }
+    // The index must belong to this pack.
+    if std.bytes.cmp(raw[raw.len() - 2 * width..raw.len() - width], data[data.len() - width..]) is .Equal {} else { return .None }
+    let end: u64 = data.len() - width
+    let small: u64 = NAMES + n * (width + 4)
+    for i in 0..n {
+        let v: u64 = std.bytes.load_u32_be(raw, small + i * 4).to_u64()
+        if v >= 0x8000_0000 {
+            let slot: u64 = v & 0x7fff_ffff
+            if slot >= large { return .None }
+            v = std.bytes.load_u64_be(raw, small + n * 4 + slot * 8)
+        }
+        if v < 12 || v >= end { return .None }
+    }
+    .Some(n)
+}
+
+priv fn io_fault(path: str, kind: std.sys.IoKind) -> Error {
+    if kind is .NotFound { Error.Vanished { path: path.clone() } } else { Error.Unreadable { path: path.clone() } }
+}
+
+/// Whether there is something at `path`. Only a clear "no such file" is a no.
+pub fn there(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { false } else { fail Error.Unreadable { path: path.clone() } } } }
+}
+
+/// The entries of `dir`, or none when it doesn't exist.
+priv fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.list_lossless(dir)?.entries } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { return [] }; fail Error.Unreadable { path: dir.clone() } } }
+}
+
+priv fn map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { kind, .. } => fail io_fault(path, kind) }
+}
+
+priv fn open_pack(base: str, width: u64) -> Pack needs { std.sys.Fs } fails { Error } {
+    let path: str = "$base.pack"
+    let mtime: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { kind, .. } => fail io_fault(path, kind) }
+    let mtimes: Vec<u8> = if there("$base.mtimes")? {
+        try { std.sys.Fs.read("$base.mtimes")? } catch { std.sys.IoError { kind, .. } => fail io_fault("$base.mtimes", kind) }
+    } else { [] }
+    let keep: bool = there("$base.keep")?
+    let promisor: bool = there("$base.promisor")?
+    let idx = map("$base.idx")?
+    ahead(idx)
+    errdefer close_map(move idx)
+    let data = map(path)?
+    errdefer close_map(move data)
+    let .Some(count) = check_idx(idx.view_of(), data.view_of(), width) else {
+        fail Error.Damaged { path: "$base.idx", what: "is not a valid index for its pack" }
+    }
+    if !mtimes.is_empty() && mtimes.len() != 12 + count * 4 + 2 * width {
+        fail Error.Damaged { path: "$base.mtimes", what: "has the wrong size" }
+    }
+    Pack { base: base.clone(), idx, data, count, mtime, keep, promisor, mtimes }
+}
+
+/// Asks the system to read all of a file now, in one go. Page by page, each as we get to it, a disk
+/// that is busy or slow takes a hundred times as long.
+pub fn ahead(m: std.ReadMap) { try { m.advise(.WillNeed)? } catch { std.os.Errno { .. } => {} } }
+
+priv fn close_map(move m: std.ReadMap) { try { std.ReadMap.close(move m)? } catch { std.os.Errno { .. } => {} } }
+
+/// By name in `oids`: whether the object is here now, though the table doesn't have it.
+pub fn arrived(t: Table, oids: Vec<u8>) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
+    let n: u64 = oids.len() / t.width
+    let out: Vec<bool> = Vec.with_capacity<bool>(n)
+    let left: u64 = 0
+    for i in 0..n {
+        let here: bool = there(loose_path(t.dir, oids.view_of()[i * t.width..(i + 1) * t.width]))?
+        out.push(here)
+        if !here { left += 1 }
+    }
+    if left == 0 { return out }
+    let known: Set<str> = Set.new<str>()
+    for p in t.packs { let _ = known.insert(p.base.clone()) }
+    for f in entries("${t.dir}/pack")? {
+        if !f.name.starts_with("pack-") || !f.name.ends_with(".idx") { continue }
+        let base: str = "${t.dir}/pack/${f.name[0..f.name.len() - 4]}"
+        if known.contains(base) { continue }
+        let p: Pack = open_pack(base, t.width)?
+        for i in 0..n { if !out[i] && p.find(t.width, oids.view_of()[i * t.width..(i + 1) * t.width]) is .Some(_) { out[i] = true } }
+        let Pack { idx, data, .. } = move p
+        close_map(move idx)
+        close_map(move data)
+    }
+    out
+}
+
+pub fn Table.close(move t: Table) {
+    let Table { packs, .. } = move t
+    Vec.drain_with(move packs) { move p =>
+        let Pack { idx, data, .. } = move p
+        close_map(move idx)
+        close_map(move data)
+    }
+}
+
+/// One copy of an object, while the table is built.
+@derive(Copy)
+priv struct Copy { hi: u64, pack: u32, nth: u32 }
+/// The table's part for one first byte.
+priv struct Part { oids: Vec<u8>, pack: Vec<u32>, offset: Vec<u64>, secs: Vec<u32>, kept: Vec<bool>, promised: Vec<bool>, loose: Vec<Seen>, bad: Option<Error> }
+
+priv fn hex_byte(a: u8, b: u8) -> Option<u8> {
+    let .Some(h) = std.enc.hex_nibble(a) else { return .None }
+    let .Some(l) = std.enc.hex_nibble(b) else { return .None }
+    .Some((h << 4) | l)
+}
+
+/// The loose objects under one of the 256 folders: names, and file times in seconds.
+priv fn list_loose(dir: str, width: u64, first: u64, mut names: Vec<u8>, mut secs: Vec<u32>) -> bool needs { std.sys.Fs } fails { Error } {
+    let hex: str = "0123456789abcdef"
+    let sub: str = "$dir/${hex[first / 16..first / 16 + 1]}${hex[first % 16..first % 16 + 1]}"
+    let all = try { std.sys.Fs.list_lossless(sub)?.entries } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { return false }; fail Error.Unreadable { path: sub } } }
+    for f in all {
+        let n: [u8] = f.name
+        if n.len() != width * 2 - 2 { continue }
+        let at: u64 = names.len()
+        names.push(first.to_u8())
+        for i in 0..width - 1 {
+            let .Some(b) = hex_byte(n[i * 2], n[i * 2 + 1]) else { break }
+            names.push(b)
+        }
+        if names.len() != at + width { names.truncate(at); continue }
+        let ns: i64 = try { std.sys.Fs.stat("$sub/${f.name}")?.modified.ns } catch {
+            // Gone since we listed it: git packed it. Any other answer means we don't know.
+            std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { fail Error.Unreadable { path: "$sub/${f.name}" } }; names.truncate(at); continue }
+        }
+        secs.push(if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u32() })
+    }
+    true
+}
+
+/// The loose objects of one folder.
+priv struct Loose { there: bool, names: Vec<u8>, times: Vec<u32>, bad: Option<Error> }
+
+priv fn read_folder(dir: str, width: u64, first: u64) -> Loose needs { std.sys.Fs } {
+    let out = Loose { there: false, names: [], times: [], bad: .None }
+    try { out.there = list_loose(dir, width, first, mut out.names, mut out.times)? } catch { e => { out.bad = .Some(e) } }
+    out
+}
+
+priv fn build_part(width: u64, packs: Vec<Pack>, first: u64, found: Loose) -> Part {
+    let part = Part { oids: [], pack: [], offset: [], secs: [], kept: [], promised: [], loose: [], bad: .None }
+    let names: [u8] = found.names
+    let times: Vec<u32> = found.times.clone()
+    let copies: Vec<Copy> = []
+    for i in 0..times.len() { copies.push(Copy { hi: std.bytes.load_u64_be(names, i * width), pack: LOOSE, nth: i.to_u32() }) }
+    for p in 0..packs.len() {
+        let raw: [u8] = packs[p].idx.view_of()
+        let from: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(raw, 8 + (first - 1) * 4).to_u64() }
+        let to: u64 = std.bytes.load_u32_be(raw, 8 + first * 4).to_u64()
+        for i in from..to { copies.push(Copy { hi: std.bytes.load_u64_be(raw, NAMES + i * width), pack: p.to_u32(), nth: i.to_u32() }) }
+    }
+    copies.sort_unstable_by({ (a: Copy, b: Copy) -> std.Ordering =>
+        if a.hi != b.hi { return a.hi.cmp(b.hi) }
+        let x: [u8] = if a.pack == LOOSE { names[a.nth.to_u64() * width..(a.nth.to_u64() + 1) * width] } else { packs[a.pack.to_u64()].oid(width, a.nth.to_u64()) }
+        let y: [u8] = if b.pack == LOOSE { names[b.nth.to_u64() * width..(b.nth.to_u64() + 1) * width] } else { packs[b.pack.to_u64()].oid(width, b.nth.to_u64()) }
+        match std.bytes.cmp(x, y) { .Equal => a.pack.cmp(b.pack), o => o }
+    })
+    for c in copies {
+        let nth: u64 = c.nth.to_u64()
+        let is_loose: bool = c.pack == LOOSE
+        let oid: [u8] = if is_loose { names[nth * width..(nth + 1) * width] } else { packs[c.pack.to_u64()].oid(width, nth) }
+        let n: u64 = part.pack.len()
+        let again: bool = n > 0 && std.bytes.cmp(part.oids.view_of()[(n - 1) * width..n * width], oid) is .Equal
+        let at: u64 = if again { n - 1 } else { n }
+        if !again {
+            part.oids.push_bytes(oid)
+            part.pack.push(NONE)
+            part.offset.push(0)
+            part.secs.push(0)
+            part.kept.push(false)
+            part.promised.push(false)
+        }
+        if is_loose {
+            // Loose copies sort last, so a packed copy was already chosen if there is one.
+            if part.pack[at] == NONE { part.pack[at] = LOOSE }
+            part.secs[at] = std.num.max<u32>(part.secs[at], times[nth])
+            part.loose.push(Seen { object: at.to_u32(), secs: times[nth] })
+            continue
+        }
+        let p: u64 = c.pack.to_u64()
+        let off: u64 = packs[p].offset(width, nth)
+        let kind: u8 = (packs[p].data.view_of()[off] >> 4) & 7
+        // The first copy wins, unless it is whole and this one is a delta.
+        let have: u32 = part.pack[at]
+        let better: bool = have == NONE || (kind >= 6 && (packs[have.to_u64()].data.view_of()[part.offset[at]] >> 4) & 7 < 6)
+        if better {
+            part.pack[at] = c.pack
+            part.offset[at] = off
+        }
+        let secs: u32 = if packs[p].mtimes.is_empty() { (packs[p].mtime / 1_000_000_000).to_u32() } else { std.bytes.load_u32_be(packs[p].mtimes, 12 + nth * 4) }
+        part.secs[at] = std.num.max<u32>(part.secs[at], secs)
+        if packs[p].keep { part.kept[at] = true }
+        if packs[p].promisor { part.promised[at] = true }
+    }
+    part
+}
+
+/// Reads the table of the objects folder `dir`. Alternates aren't followed.
+pub fn open(dir: str, width: u64, limit: transport.sys.Limit) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    // Loose files first: another git may move them into a pack at this moment, and then deletes them.
+    let firsts: Vec<u64> = Vec.from_fn<u64>(256, { i => i })
+    let loose = std.tasks.par_map_dynamic<u64, Loose>(firsts, 1) { first => read_folder(dir, width, first) }
+    for l in loose { if l.bad is .Some(e) { fail e.clone() } }
+    let packs: Vec<Pack> = Vec.new_linear<Pack>()
+    errdefer Vec.drain_with(move packs) { move p =>
+        let Pack { idx, data, .. } = move p
+        close_map(move idx)
+        close_map(move data)
+    }
+    let files: Vec<std.sys.DirEntry> = entries("$dir/pack")?
+    let bases: Vec<str> = []
+    for f in files { if f.name.starts_with("pack-") && f.name.ends_with(".idx") { bases.push("$dir/pack/${f.name[0..f.name.len() - 4]}") } }
+    bases.sort()
+    for b in bases { packs.push_linear(open_pack(b, width)?) }
+    if limit.over() { fail Error.Halted { during: "opening packs" } }
+    let parts: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(firsts, 1) { first => build_part(width, packs, first, loose[first]) }
+    for p in parts { if p.bad is .Some(e) { fail e.clone() } }
+    let t = Table { width, dir: dir.clone(), packs, oids: [], fan: [0], pack: [], offset: [], secs: [], kept: [], promised: [], loose: [], folders: [l.there for l in loose] }
+    for p in parts {
+        let from: u32 = t.pack.len().to_u32()
+        t.oids.push_bytes(p.oids)
+        for i in 0..p.pack.len() {
+            t.pack.push(p.pack[i])
+            t.offset.push(p.offset[i])
+            t.secs.push(p.secs[i])
+            t.kept.push(p.kept[i])
+            t.promised.push(p.promised[i])
+        }
+        for s in p.loose { t.loose.push(Seen { object: s.object + from, secs: s.secs }) }
+        t.fan.push(t.pack.len().to_u32())
+    }
+    t
+}
+
+pub fn hex(oid: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(oid.len() * 2)
+    let digits: [u8] = "0123456789abcdef"
+    for b in oid {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn loose_path(dir: str, oid: [u8]) -> str {
+    let h: str = hex(oid)
+    "$dir/${h[0..2]}/${h[2..]}"
+}
+
+/// Reads a loose object into `body` and returns its type code. Checks its name.
+pub fn read_loose(t: Table, i: u64, mut scratch: std.compress.deflate.InflateScratch, mut body: Vec<u8>) -> u8 needs { std.sys.Fs } fails { Error } {
+    let path: str = loose_path(t.dir, t.oid(i))
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail io_fault(path, kind) }
+    let all: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: 0 }
+    try { let _ = std.compress.deflate.inflate_zlib_with_scratch_into(raw, opts, mut scratch, mut all)? } catch {
+        _ => fail Error.Damaged { path, what: "is corrupt" }
+    }
+    let name: Vec<u8> = []
+    transport.hash.sum_into(t.width, [], all, mut name)
+    if std.bytes.cmp(name, t.oid(i)) is .Equal {} else { fail Error.Damaged { path, what: "does not match its name" } }
+    let nul: u64 = std.bytes.find_byte(all, 0, all.len(), 0)
+    let kind: u8 = if std.bytes.starts_with(all, "blob ") { 3 } else if std.bytes.starts_with(all, "tree ") { 2 } else if std.bytes.starts_with(all, "commit ") { 1 } else if std.bytes.starts_with(all, "tag ") { 4 } else { 0 }
+    if kind == 0 || nul >= all.len() { fail Error.Damaged { path, what: "has no valid header" } }
+    body.clear()
+    body.push_bytes(all.view_of()[nul + 1..])
+    kind
+}

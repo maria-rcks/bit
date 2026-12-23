@@ -1,0 +1,379 @@
+/// Changes one ref the way git's files backend does: lock, check under the lock, reflog, rename.
+///
+/// Every check happens before the first change. When one fails the locks are dropped and `Pass` is
+/// raised, so the original git runs on an untouched repository and words the error itself.
+namespace bit.refs
+
+pub struct Change {
+    pub name: str
+    /// The new value, or `None` to delete the ref.
+    pub new: Option<lib.Oid>
+    /// What the ref must hold now. All zeros: it must not exist.
+    pub old: Option<lib.Oid> = .None
+    /// Change `name` itself, even when it points to another ref.
+    pub itself: bool = false
+    pub message: Vec<u8> = []
+    /// Start a reflog where git by default keeps none.
+    pub start_log: bool = false
+}
+
+/// A change that broke off halfway, with git's words for it.
+pub struct Broken { pub text: str }
+
+pub const ZERO: lib.Oid = lib.Oid { raw: [0u8; 20] }
+
+/// One ref to lock. `value` is false for a ref that only gets a reflog entry.
+struct Step { name: str, value: bool, before: lib.Oid, log: Option<str>, write: bool }
+
+priv fn is_zero(id: lib.Oid) -> bool { for b in id.raw { if b != 0 { return false } }; true }
+
+priv fn folder(repo: lib.Repo, name: str) -> str {
+    if lib.own_to_worktree(name) { repo.git_dir.clone() } else { repo.common.clone() }
+}
+
+/// Whether the file itself is a link, wherever it leads.
+pub fn linked(file: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    std.os.lstat_bytes_code(file, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o120000u32
+}
+
+/// Where a symbolic ref points, or `None` for a plain or missing one.
+priv fn target(repo: lib.Repo, name: str) -> Option<str> needs { std.os.Libc } fails { lib.Pass } {
+    let file: str = "${folder(repo, name)}/$name"
+    // Old repositories may point one ref at another with a link. Read through it, `HEAD` would look
+    // detached, and writing would make that true.
+    if linked(file) { fail lib.Pass {} }
+    let .Some(data) = lib.read_small(file, 8192)? else { return .None }
+    let s: str = lib.text(data)?
+    if !s.starts_with("ref: ") { return .None }
+    .Some(s[5..].trim().clone())
+}
+
+/// Settings and hooks that change how refs are written.
+priv fn check(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    for key in ["sharedrepository", "prefersymlinkrefs", "filesreflocktimeout", "packedrefstimeout"] {
+        if repo.config.find("core", .None, key).is_some() { fail lib.Pass {} }
+    }
+    if repo.config.find("extensions", .None, "refstorage").is_some() { fail lib.Pass {} }
+    if bit.env.has_hook(repo, "reference-transaction")? { fail lib.Pass {} }
+    let _ = bit.settings.sync_of(repo.config)?
+}
+
+/// The reflog to append to, if this ref has or gets one.
+priv fn log_of(repo: lib.Repo, name: str, start: bool) -> Option<str> needs { lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let path: str = "${folder(repo, name)}/logs/$name"
+    let kind: lib.Kind = lib.look(path).kind
+    if kind is .File { return .Some(path) }
+    // An empty folder left by deleted refs, or something stranger.
+    if !(kind is .Missing) { fail lib.Pass {} }
+    let always: bool = false
+    let on: bool = true
+    if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) {
+        always = v.len() == 6 && std.bytes.eq_ignore_ascii_case(v, 0, 6, "always")
+        if !always { on = repo.config.flag("core", .None, "logallrefupdates", true)? }
+    }
+    let usual: bool = name == "HEAD" || name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") || name.starts_with("refs/notes/")
+    if start || always || (on && usual) { .Some(path) } else { .None }
+}
+
+/// git's one-line form of a reflog message.
+priv fn one_line(d: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let space: bool = true
+    for c in d {
+        let blank: bool = lib.is_space(c)
+        if blank && space { continue }
+        space = blank
+        out.push_byte(if blank { ' ' } else { c })
+    }
+    if space && out.len() > 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn make_parents(path: str) needs { std.os.Libc } fails { lib.Pass } {
+    let d: [u8] = path
+    let cut: u64 = 0
+    for i in 0..d.len { if d[i] == '/' { cut = i } }
+    if cut == 0 { return }
+    let dir: str = path[0..cut].clone()
+    let got: Result<(), std.os.Errno> = try std.os.mkdir_bytes(dir, 0o777u32)
+    if got is .Err(e) {
+        if e.code == std.os.EEXIST { return }
+        if e.code != std.os.ENOENT { fail lib.Pass {} }
+        make_parents(dir)?
+        let again: Result<(), std.os.Errno> = try std.os.mkdir_bytes(dir, 0o777u32)
+        if again is .Err(f) { if f.code != std.os.EEXIST { fail lib.Pass {} } }
+    }
+}
+
+/// Removes folders left empty by a deleted ref, up to the first two levels (`refs/heads`).
+priv fn drop_parents(base: str, name: str) needs { std.os.Libc } {
+    let d: [u8] = name
+    let keep: u64 = 0
+    let seen: u64 = 0
+    for i in 0..d.len { if d[i] == '/' && seen < 2 { seen += 1; keep = i } }
+    if seen < 2 { return }
+    let end: u64 = d.len
+    while end > keep {
+        end -= 1
+        if d[end] != '/' || end <= keep { continue }
+        let gone: Result<(), std.os.Errno> = try std.os.rmdir_bytes("$base/${name[0..end]}")
+        if gone is .Err(_) { return }
+    }
+}
+
+/// Makes the change. Raises `Pass` with nothing changed, or `Broken` when it could not be finished.
+pub fn apply(repo: lib.Repo, c: Change, who: [u8]) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
+    if !lib.plain_name(c.name) || !(c.name == "HEAD" || c.name == "ORIG_HEAD" || c.name.starts_with("refs/")) { fail lib.Pass {} }
+    check(repo)?
+    let steps: Vec<Step> = plan(repo, c)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let locks: Vec<bit.lock.Lock> = Vec.new_linear<bit.lock.Lock>()
+    let ready: Result<Option<std.bytes.Bytes>, lib.Pass> = try hold(repo, c, mut steps, mut keeper, mut locks)
+    let broken: Option<str> = .None
+    let pass: bool = false
+    match move ready {
+        .Err(_) => pass = true,
+        .Ok(packed) => {
+            let done: Result<(), Broken> = try finish(repo, c, steps, keeper, packed, who, mut locks)
+            if done is .Err(b) { broken = .Some(b.text.clone()) }
+        },
+    }
+    Vec.drain_with(move locks) { move l => keeper.abandon(move l) }
+    for s in steps { if s.value && (c.new.is_none() || pass) { drop_parents(folder(repo, s.name), s.name) } }
+    if pass { fail lib.Pass {} }
+    if broken is .Some(text) { fail Broken { text: text.clone() } }
+}
+
+/// Raises `Pass` when `HEAD` can't be moved by [[point_head]] or [[apply]]. A checkout asks before it
+/// touches the first file, because afterwards it's too late for the original.
+pub fn movable(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    check(repo)?
+    if lib.named("${repo.git_dir}/HEAD.lock") { fail lib.Pass {} }
+    let _ = target(repo, "HEAD")?
+    let _ = log_of(repo, "HEAD", false)?
+}
+
+/// Points `HEAD` at a branch, and records the move in `HEAD`'s reflog. Raises `Pass` with nothing
+/// changed, or `Broken`.
+pub fn point_head(repo: lib.Repo, branch: str, message: [u8], who: [u8]) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
+    let to: str = "refs/heads/$branch"
+    if !lib.plain_name(to) { fail lib.Pass {} }
+    check(repo)?
+    let sync: bool = bit.settings.sync_of(repo.config)?.refs
+    let log: Option<str> = log_of(repo, "HEAD", false)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take("${repo.git_dir}/HEAD", 0o666u32) catch { _ => fail lib.Pass {} }
+    let ids: Result<(lib.Oid, Option<lib.Oid>), lib.Pass> = try {
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let r: Result<(lib.Oid, Option<lib.Oid>), lib.Pass> = try {
+            let was: Option<str> = target(repo, "HEAD")?
+            let before: Option<lib.Oid> = lib.read_ref(repo, packed, if was is .Some(b) { b } else { "HEAD" })?
+            (before ?? ZERO, lib.read_ref(repo, packed, to)?)
+        }
+        lib.unmap(move packed)
+        r?
+    }
+    let bad: Option<str> = .None
+    match ids {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok((before, after)) => {
+            let wrote: Result<(), bit.lock.Error> = try { l.write("ref: $to\n")?; if sync { l.flush()? } }
+            if wrote is .Err(_) { keeper.abandon(move l); fail lib.Pass {} }
+            // A branch without a commit leaves no trace, as in git.
+            if after is .Some(id) { if log is .Some(path) {
+                let logged: Result<(), Broken> = try append_log(path, before, id, who, message)
+                if logged is .Err(b) { bad = .Some(b.text.clone()) }
+            } }
+            if bad is .Some(text) { keeper.abandon(move l); fail Broken { text: text.clone() } }
+            keeper.commit(move l, false) catch { _ => fail Broken { text: "unable to update HEAD" } }
+        },
+    }
+}
+
+/// Which refs are locked, in git's order.
+priv fn plan(repo: lib.Repo, c: Change) -> Vec<Step> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let steps: Vec<Step> = []
+    let name: str = c.name.clone()
+    if !c.itself {
+        for hop in 0..6 {
+            let .Some(next) = target(repo, name)? else { break }
+            if hop == 5 || !lib.plain_name(next) || !next.starts_with("refs/") { fail lib.Pass {} }
+            steps.push(Step { name: name.clone(), value: false, before: ZERO, log: log_of(repo, name, c.start_log)?, write: true })
+            name = next.clone()
+        }
+    } else if target(repo, name)?.is_some() && c.new.is_none() && name == "HEAD" { fail lib.Pass {} }
+    steps.push(Step { name: name.clone(), value: true, before: ZERO, log: log_of(repo, name, c.start_log)?, write: true })
+    // A branch changed directly while `HEAD` points to it: `HEAD`'s reflog records that too.
+    if c.name != "HEAD" {
+        if target(repo, "HEAD")? is .Some(at) {
+            if at == name { steps.push(Step { name: "HEAD", value: false, before: ZERO, log: log_of(repo, "HEAD", c.start_log)?, write: true }) }
+        }
+    }
+    steps
+}
+
+/// Takes every lock and checks every condition. Answers the new `packed-refs`, if it changes.
+priv fn hold(repo: lib.Repo, c: Change, mut steps: Vec<Step>, mut keeper: bit.lock.Keeper, mut locks: Vec<bit.lock.Lock>) -> Option<std.bytes.Bytes>
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    for i in 0..steps.len() {
+        let path: str = "${folder(repo, steps[i].name)}/${steps[i].name}"
+        make_parents(path)?
+        locks.push_linear(try { keeper.take(path, 0o666u32)? } catch { _ => fail lib.Pass {} })
+    }
+    // Only now can nobody else change them.
+    let .Some(map) = lib.map_file("${repo.common}/packed-refs")? else {
+        check_values(repo, c, mut steps, b"")?
+        if c.new.is_none() { locks.push_linear(lock_packed(repo, mut keeper)?) }
+        return .None
+    }
+    let got: Result<Option<std.bytes.Bytes>, lib.Pass> = try {
+        check_values(repo, c, mut steps, map.view_of())?
+        if c.new.is_none() { locks.push_linear(lock_packed(repo, mut keeper)?) }
+        .None
+    }
+    lib.unmap(move map)
+    if got is .Err(_) { fail lib.Pass {} }
+    if c.new.is_some() { return .None }
+    // Read again under its own lock.
+    let .Some(now) = lib.map_file("${repo.common}/packed-refs")? else { return .None }
+    let cut: Result<Option<std.bytes.Bytes>, lib.Pass> = try without(now.view_of(), value_name(steps))
+    lib.unmap(move now)
+    cut?
+}
+
+priv fn value_name(steps: Vec<Step>) -> str { for s in steps { if s.value { return s.name.clone() } }; "" }
+
+priv fn lock_packed(repo: lib.Repo, mut keeper: bit.lock.Keeper) -> bit.lock.Lock
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc } fails { lib.Pass }
+{
+    try { keeper.take("${repo.common}/packed-refs", 0o666u32)? } catch { _ => fail lib.Pass {} }
+}
+
+priv fn packed_value(d: [u8], name: str) -> Option<lib.Oid> fails { lib.Pass } {
+    let at: u64 = lib.first_from(d, name)?
+    if at >= d.len { return .None }
+    let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+    if !std.bytes.eq(d[at + 41..end], name) { return .None }
+    let .Some(id) = lib.Oid.from_hex(d[at..at + 40]) else { fail lib.Pass {} }
+    .Some(id)
+}
+
+priv fn check_values(repo: lib.Repo, c: Change, mut steps: Vec<Step>, packed: [u8]) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let name: str = value_name(steps)
+    let path: str = "${folder(repo, name)}/$name"
+    let held: Option<lib.Oid> = .None
+    let pointer: bool = false
+    match lib.look(path).kind {
+        .File => {
+            let .Some(data) = lib.read_small(path, 8192)? else { fail lib.Pass {} }
+            let d: [u8] = data.view_of()
+            if d.len > 5 && std.bytes.eq(d[0..5], b"ref: ") {
+                // It became symbolic after we looked, unless that is what `itself` is for.
+                if !c.itself || c.new.is_none() { fail lib.Pass {} }
+                pointer = true
+                let to: str = lib.text(d[5..])?.trim().clone()
+                held = match lib.read_small("${folder(repo, to)}/$to", 8192)? {
+                    .Some(v) => if v.len() == 41 { lib.Oid.from_hex(v.view_range(0, 40)) } else { fail lib.Pass {} },
+                    .None => packed_value(packed, to)?,
+                }
+            } else {
+                if d.len != 41 || d[40] != '\n' { fail lib.Pass {} }
+                held = lib.Oid.from_hex(d[0..40])
+                if held.is_none() { fail lib.Pass {} }
+            }
+        },
+        .Missing => {
+            held = packed_value(packed, name)?
+            if held.is_none() {
+                // Another ref may use this name as a folder, or one of its folders as a name.
+                let n: [u8] = name
+                for i in 0..n.len { if n[i] == '/' && packed_value(packed, name[0..i])?.is_some() { fail lib.Pass {} } }
+                let below: str = "$name/"
+                let at: u64 = lib.first_from(packed, below)?
+                if at + 41 + below.len() < packed.len && std.bytes.eq(packed[at + 41..at + 41 + below.len()], below) { fail lib.Pass {} }
+            }
+        },
+        // A folder: other refs, or what deleted ones left.
+        _ => fail lib.Pass {},
+    }
+    let before: lib.Oid = held ?? ZERO
+    if c.old is .Some(want) { if !(want.raw == before.raw) { fail lib.Pass {} } }
+    // The steps were planned without locks; the symbolic ones must still lead here.
+    for i in 0..steps.len() {
+        if !steps[i].value {
+            let .Some(to) = target(repo, steps[i].name)? else { fail lib.Pass {} }
+            let next: str = if i + 1 < steps.len() { steps[i + 1].name.clone() } else { name.clone() }
+            if to != next { fail lib.Pass {} }
+        }
+        steps[i].before = before
+    }
+    if c.new is .Some(new) {
+        for s in mut steps { if s.value && !pointer && new.raw == before.raw { s.write = false } }
+    }
+}
+
+/// `packed-refs` without one ref, or `None` when it isn't in there.
+priv fn without(d: [u8], name: str) -> Option<std.bytes.Bytes> fails { lib.Pass } {
+    if packed_value(d, name)?.is_none() { return .None }
+    let head: [u8] = b"# pack-refs with: peeled fully-peeled sorted \n"
+    if d.len < head.len || !std.bytes.eq(d[0..head.len], head) { fail lib.Pass {} }
+    let at: u64 = lib.first_from(d, name)?
+    let end: u64 = std.bytes.find_byte(d, at, d.len, '\n') + 1
+    if end < d.len && d[end] == '^' { end = std.bytes.find_byte(d, end, d.len, '\n') + 1 }
+    if end > d.len { fail lib.Pass {} }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
+    out.push_bytes(d[0..at])
+    out.push_bytes(d[end..])
+    .Some(out)
+}
+
+priv fn append_log(path: str, before: lib.Oid, after: lib.Oid, who: [u8], message: [u8]) needs { std.os.Libc } fails { Broken } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    line.push_str("${before.hex()} ${after.hex()} ")
+    line.push_bytes(who)
+    let text: std.bytes.Bytes = one_line(message)
+    if text.len() > 0 { line.push_byte('\t'); line.push_bytes(text) }
+    line.push_byte('\n')
+    let code: i32 = try {
+        make_parents(path) catch { lib.Pass {} => fail std.os.Errno { code: std.os.ENOTDIR } }
+        let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o666u32)?
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, line)
+        std.os.close(move fd)?
+        if wrote is .Err(e) { e.code } else { 0 }
+    } catch { std.os.Errno { code } => code }
+    if code != 0 { fail Broken { text: "unable to append to '$path': ${std.sys.io_of(code, "").kind.message()}" } }
+}
+
+priv fn finish(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Keeper, packed: Option<std.bytes.Bytes>, who: [u8], mut locks: Vec<bit.lock.Lock>)
+    needs { std.os.Libc } fails { Broken }
+{
+    let after: lib.Oid = c.new ?? ZERO
+    let name: str = value_name(steps)
+    let sync: bool = (bit.settings.sync_of(repo.config) ?? bit.settings.Sync { loose: false, index: false, refs: true }).refs
+    for i in 0..steps.len() {
+        let s: view Step = steps[i]
+        if s.value && c.new.is_none() { continue }
+        if !s.write { continue }
+        if s.log is .Some(path) {
+            append_log(path, s.before, after, who, c.message) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } }
+        }
+        if !s.value { continue }
+        locks[i].write("${after.hex()}\n") catch { _ => fail Broken { text: "couldn't write '$name'" } }
+        if sync { locks[i].flush() catch { _ => fail Broken { text: "couldn't write '$name'" } } }
+        keeper.publish(mut locks[i]) catch { _ => fail Broken { text: "couldn't set '$name'" } }
+    }
+    if c.new.is_some() { return }
+    let base: str = folder(repo, name)
+    // The reflog goes first: a ref without one is a smaller fault than one without a ref.
+    std.os.unlink_bytes_quiet("$base/logs/$name")
+    drop_parents("$base/logs", name)
+    if packed is .Some(bytes) {
+        keeper.replace("${repo.common}/packed-refs", "${repo.common}/packed-refs.new", bytes, sync) catch {
+            std.os.Errno { code } => fail Broken { text: "unable to write packed-refs: ${std.sys.io_of(code, "").kind.message()}" },
+        }
+    }
+    let gone: Result<(), std.os.Errno> = try std.os.unlink_bytes("$base/$name")
+    if gone is .Err(e) { if e.code != std.os.ENOENT { fail Broken { text: "unable to unlink '$base/$name': ${std.sys.io_of(e.code, "").kind.message()}" } } }
+}

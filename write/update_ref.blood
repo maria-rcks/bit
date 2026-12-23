@@ -1,0 +1,75 @@
+/// `git update-ref [-m MSG] [--no-deref] [--create-reflog] REF NEW [OLD]` and `-d REF [OLD]`.
+namespace bit.write.update_ref
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+{
+    try { answer(args)? } catch { lib.Pass {} => .Original }
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    let words: Vec<str> = []
+    let gone: bool = false
+    let c: bit.refs.Change = bit.refs.Change { name: "", new: .None }
+    let i: u64 = 1
+    while i < args.len() {
+        let a: str = lib.text(args[i])?
+        match a {
+            "-d" => { gone = true },
+            "--no-deref" => { c.itself = true },
+            "--create-reflog" => { c.start_log = true },
+            "-m" => {
+                i += 1
+                if i >= args.len() { fail lib.Pass {} }
+                c.message = args[i].view_of().to_vec()
+                if c.message.len() == 0 { fail lib.Pass {} }
+            },
+            _ => {
+                if a.starts_with("-") { fail lib.Pass {} }
+                words.push(a)
+            },
+        }
+        i += 1
+    }
+    let least: u64 = if gone { 1 } else { 2 }
+    if words.len() < least || words.len() > least + 1 { fail lib.Pass {} }
+    c.name = words[0].clone()
+
+    let repo: lib.Repo = bit.env.open_shared()?
+    if !gone { c.new = .Some(value(repo, c.name, words[1])?) }
+    if words.len() > least {
+        // Full names only: an old value is checked, never looked up, in the forms agents use.
+        let .Some(old) = lib.Oid.from_hex(words[least]) else { fail lib.Pass {} }
+        if words[least].len() != 40 { fail lib.Pass {} }
+        // Deleting takes all zeros for "whatever it is".
+        if !(gone && old.raw == bit.refs.ZERO.raw) { c.old = .Some(old) }
+    }
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    try { bit.refs.apply(repo, c, who)?; bit.Outcome.Done { status: 0 } } catch {
+        bit.refs.Broken { text } => {
+            if gone { std.sys.Stdio.eprintln("error: $text"); bit.Outcome.Done { status: 1 } } else {
+                std.sys.Stdio.eprintln("fatal: update_ref failed for ref '${c.name}': $text")
+                bit.Outcome.Done { status: 128 }
+            }
+        },
+        lib.Pass {} => fail lib.Pass {},
+    }
+}
+
+/// The object a new value names. It has to exist, and a branch has to hold a commit.
+priv fn value(repo: lib.Repo, name: str, word: str) -> lib.Oid needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let got: Result<lib.Oid, lib.Pass> = try {
+        let id: lib.Oid = bit.names.one(repo, mut store, word)?
+        // All zeros deletes the ref; git words that case.
+        if id.raw == bit.refs.ZERO.raw { fail lib.Pass {} }
+        let kind: lib.Type = lib.read_object(mut store, id)?.kind
+        let branch: bool = name == "HEAD" || name.starts_with("refs/heads/")
+        if branch && !(kind is .Commit) { fail lib.Pass {} }
+        id
+    }
+    lib.close_store(move store)
+    match got { .Ok(id) => id, .Err(_) => fail lib.Pass {} }
+}

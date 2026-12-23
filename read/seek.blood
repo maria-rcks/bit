@@ -1,0 +1,214 @@
+/// Which commits `log` shows: by message, author, date, and by what their changes contain.
+namespace read
+
+pub struct Seek {
+    greps: Vec<str>
+    authors: Vec<str>
+    committers: Vec<str>
+    fold: bool
+    syntax: Syntax
+    since: Option<str>
+    until: Option<str>
+    /// The text of `-S`, or empty.
+    needle: Vec<u8>
+}
+
+pub fn Seek.new() -> Seek { Seek { greps: [], authors: [], committers: [], fold: false, syntax: .Basic, since: .None, until: .None, needle: [] } }
+
+pub fn Seek.any(s: Seek) -> bool { s.greps.len() + s.authors.len() + s.committers.len() + s.needle.len() > 0 || s.since.is_some() || s.until.is_some() }
+
+/// Takes one option. `next` is the word after it, which it may use up by setting `both`.
+pub fn Seek.take(mut s: Seek, a: str, next: Option<str>, mut both: bool) -> bool fails { lib.Pass } {
+    if a.eq("-i") || a.eq("--regexp-ignore-case") { s.fold = true; return true }
+    if a.eq("-E") || a.eq("--extended-regexp") { s.syntax = .Extended; return true }
+    if a.eq("-F") || a.eq("--fixed-strings") { s.syntax = .Fixed; return true }
+    if a.eq("--basic-regexp") { s.syntax = .Basic; return true }
+    if a.starts_with("-S") {
+        if a.len() > 2 { s.needle = std.bytes.of_str(a[2..]) } else {
+            let .Some(text) = next else { fail lib.Pass {} }
+            s.needle = std.bytes.of_str(text)
+            both = true
+        }
+        if s.needle.len() == 0 { fail lib.Pass {} }
+        return true
+    }
+    for name in ["--grep", "--author", "--committer", "--since", "--after", "--until", "--before"] {
+        if !a.starts_with(name) || (a.len() > name.len() && a.byte(name.len()) != '=') { continue }
+        let value: str = ""
+        if a.len() > name.len() { value = a[name.len() + 1..].clone() } else {
+            let .Some(text) = next else { fail lib.Pass {} }
+            value = text.clone()
+            both = true
+        }
+        if name.eq("--grep") { s.greps.push(move value) }
+        else if name.eq("--author") { s.authors.push(move value) }
+        else if name.eq("--committer") { s.committers.push(move value) }
+        else if name.eq("--since") || name.eq("--after") { s.since = .Some(move value) }
+        else { s.until = .Some(move value) }
+        return true
+    }
+    false
+}
+
+/// A pattern to look for in some lines, read strictly and loosely as in [[Pattern]].
+priv struct Finder { strict: regex.Matcher, loose: Option<regex.Matcher>, fold: bool }
+
+/// [[Seek]] made ready.
+pub struct Ready { greps: Vec<Finder>, authors: Vec<Finder>, committers: Vec<Finder>, pub since: u64, pub until: u64 }
+
+pub fn Seek.ready(s: Seek, now: u64, utc: bool) -> Ready needs { std.sys.Env } fails { lib.Pass } {
+    if s.fold && s.needle.len() > 0 { fail lib.Pass {} }
+    Ready {
+        greps: finders(s, s.greps)?, authors: finders(s, s.authors)?, committers: finders(s, s.committers)?,
+        since: if s.since is .Some(text) { lib.parse_when(text, now, utc)? } else { 0 },
+        until: if s.until is .Some(text) { lib.parse_when(text, now, utc)? } else { std.u64.MAX },
+    }
+}
+
+priv fn finders(s: Seek, patterns: Vec<str>) -> Vec<Finder> needs { std.sys.Env } fails { lib.Pass } {
+    let out: Vec<Finder> = []
+    for p in patterns {
+        // A lone parenthesis is grouping to git.
+        if p.eq("(") || p.eq(")") { fail lib.Pass {} }
+        let pattern: Pattern = translate(p, s.syntax, s.fold, false)?
+        let options: regex.CompileOptions = regex.CompileOptions { budget: .Runtime, unicode: pattern.plain || utf8_locale()? }
+        let f: Finder = try {
+            Finder { strict: regex.Matcher.compile(pattern.strict, options)?, loose: if pattern.classes { .Some(regex.Matcher.compile(pattern.loose, options)?) } else { .None }, fold: s.fold }
+        } catch { regex.Refused { .. } => fail lib.Pass {} }
+        if regex.is_match(f.strict, "") || (f.loose is .Some(wide) && regex.is_match(wide, "")) { fail lib.Pass {} }
+        out.push(move f)
+    }
+    out
+}
+
+/// Whether any line of `d` matches. Raises [[lib.Pass]] when the two readings differ.
+priv fn Finder.hits(f: Finder, d: [u8]) -> bool fails { lib.Pass } {
+    if !std.bytes.is_valid_utf8(d) || (f.fold && has_odd_folds(d)) { fail lib.Pass {} }
+    let a: bool = next_line(f.strict, d, 0).is_some()
+    if f.loose is .Some(wide) && !std.bytes.is_ascii(d) && next_line(wide, d, 0).is_some() != a { fail lib.Pass {} }
+    a
+}
+
+priv fn some_hits(list: Vec<Finder>, d: [u8]) -> bool fails { lib.Pass } {
+    for f in list { if f.hits(d)? { return true } }
+    list.len() == 0
+}
+
+pub fn Ready.reads_text(r: Ready) -> bool { r.greps.len() + r.authors.len() + r.committers.len() > 0 }
+
+/// Whether a commit's text is what was asked for.
+priv fn Ready.accepts(r: Ready, c: lib.Commit) -> bool fails { lib.Pass } {
+    if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
+    person_hits(c, b"author ", r.authors)? && person_hits(c, b"committer ", r.committers)? && some_hits(r.greps, lib.message_of(c))?
+}
+
+priv fn person_hits(c: lib.Commit, key: [u8], list: Vec<Finder>) -> bool fails { lib.Pass } {
+    if list.len() == 0 { return true }
+    let .Some(line) = lib.header_line(c, key) else { fail lib.Pass {} }
+    let p: lib.Person = lib.person(line)?
+    some_hits(list, line[0..p.mail_to + 1])?
+}
+
+/// How often `needle` is in `d`, without overlaps.
+priv fn count_of(d: [u8], needle: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + needle.len <= d.len {
+        at = std.bytes.find(d, at, d.len, needle)
+        if at >= d.len { break }
+        n += 1
+        at += needle.len
+    }
+    n
+}
+
+/// How often the needle is in one version of a file, remembered by the file's name.
+priv fn count_in(mut store: lib.Store, v: lib.Version, needle: [u8], mut counts: Map<lib.Oid, u64>) -> u64 needs { std.os.Libc } fails { lib.Pass } {
+    if v.mode == 0 { return 0 }
+    if counts.lookup(v.id) is .Some(n) { return n }
+    let n: u64 = 0
+    if store.kept.on && store.hold(v.id)? is .Some(held) { n = count_of(store.kept.view(held), needle) } else {
+        let object: lib.Object = lib.read_object(mut store, v.id)?
+        n = count_of(object.data, needle)
+    }
+    counts.insert(v.id, n)
+    n
+}
+
+/// Keeps only the changes in which `needle` became more or less frequent.
+pub fn keep_seeking(mut store: lib.Store, mut c: lib.Changes, needle: [u8], mut counts: Map<lib.Oid, u64>) needs { std.os.Libc } fails { lib.Pass } {
+    let list: Vec<lib.Changed> = []
+    for e in c.list {
+        if e.old.id == e.new.id && e.old.mode != 0 && e.new.mode != 0 { continue }
+        if count_in(mut store, e.old, needle, mut counts)? != count_in(mut store, e.new, needle, mut counts)? { list.push(e) }
+    }
+    c.list = move list
+}
+
+/// What a lane says about a commit.
+priv const NO: u8 = 0
+/// Its text is right, but its changes can't be.
+priv const TEXT_ONLY: u8 = 1
+priv const MAYBE: u8 = 2
+priv const UNSURE: u8 = 3
+
+/// A commit to judge: its name, its tree and its first parent's. A merge or a commit whose changes nobody
+/// asks about has none.
+@derive(Copy)
+pub struct Case { pub id: lib.Oid, pub tree: lib.Oid, pub before: Option<lib.Oid>, pub changes: bool }
+
+/// Judges many commits on all cores, or a few on this one. Renames are left to the caller, so `MAYBE` can
+/// turn out wrong, but `NO` never does.
+pub fn judge(common: str, mut store: lib.Store, cases: Vec<Case>, ready: Ready, needle: Vec<u8>, filter: str, specs: Vec<lib.Spec>, mut counts: Map<lib.Oid, u64>) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks } {
+    if cases.len() <= 128 {
+        let few: Vec<u8> = []
+        for one in cases { few.push(try { judge_one(mut store, one, ready, needle, filter, specs, mut counts)? } catch { lib.Pass {} => UNSURE }) }
+        return few
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let lanes: Vec<u64> = []
+    let step: u64 = std.num.clamp(cases.len() / 256, 4, 64)
+    for i in 0..16u64 { lanes.push(i) }
+    let found: Vec<Vec<(u64, u8)>> = std.tasks.par_map(lanes) { _ =>
+        let said: Vec<(u64, u8)> = []
+        let opened: Option<lib.Store> = try { .Some(lib.open_store(common)?) } catch { lib.Pass {} => .None }
+        match move opened {
+            .None => said.push((0, UNSURE)),
+            .Some(mine) => {
+                mine.kept.on = true
+                let seen: Map<lib.Oid, u64> = Map.new()
+                while true {
+                    let from: u64 = next.fetch_add(step, .Relaxed)
+                    if from >= cases.len() { break }
+                    for i in from..std.num.min(from + step, cases.len()) {
+                        said.push((i, try { judge_one(mut mine, cases[i], ready, needle, filter, specs, mut seen)? } catch { lib.Pass {} => UNSURE }))
+                    }
+                }
+                lib.close_store(move mine)
+            }
+        }
+        said
+    }
+    let out: Vec<u8> = Vec.filled(cases.len(), UNSURE)
+    for lane in found { for (i, code) in lane { out[i] = code } }
+    out
+}
+
+priv fn judge_one(mut store: lib.Store, one: Case, ready: Ready, needle: Vec<u8>, filter: str, specs: Vec<lib.Spec>, mut counts: Map<lib.Oid, u64>) -> u8 needs { std.os.Libc } fails { lib.Pass } {
+    if ready.reads_text() && !ready.accepts(lib.read_commit(mut store, one.id)?)? { return NO }
+    if needle.len() == 0 && filter.len() == 0 { return MAYBE }
+    if !one.changes { return TEXT_ONLY }
+    let c: lib.Changes = lib.Changes.new()
+    lib.compare_trees(mut store, one.before, .Some(one.tree), b"", specs, mut c)?
+    if filter.len() > 0 {
+        let come: bool = for e in c.list { if e.old.mode == 0 { break true } } else { false }
+        let gone: bool = for e in c.list { if e.new.mode == 0 { break true } } else { false }
+        if come && gone { return MAYBE }
+        c.only(filter)
+    }
+    for e in c.list {
+        if e.old.id == e.new.id && e.old.mode != 0 && e.new.mode != 0 { continue }
+        if needle.len() == 0 || count_in(mut store, e.old, needle, mut counts)? != count_in(mut store, e.new, needle, mut counts)? { return MAYBE }
+    }
+    TEXT_ONLY
+}

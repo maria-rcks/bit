@@ -1,0 +1,111 @@
+/// Paths as typed in, and shown for, the folder a command was started in.
+namespace lib
+
+/// Opens the repository for a command that reads, and goes to its top folder. Whoever calls this has
+/// to return to the first folder before the original can take over.
+pub fn open_work(start: Start) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    let repo: Repo = open_repo_with(start)?
+    if repo.prefix.len() > 0 { try { ReadSys.chdir(c_path(repo.root))? } catch { std.os.Errno { .. } => fail Pass {} } }
+    repo
+}
+
+/// A typed path seen from the top folder, without `.` and `..`. A slash at the end stays, and folders
+/// typed as `.` or `..` get one. The top folder itself is empty.
+pub fn Repo.path(repo: Repo, typed: [u8]) -> Vec<u8> fails { Pass } {
+    let r: [u8] = repo.root
+    let d: [u8] = typed
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if std.bytes.eq(typed, r) { return [] }
+    if typed.len > r.len && starts(typed, r) && typed[r.len] == '/' {
+        d = typed[r.len + 1..]
+    } else {
+        if typed.len == 0 || typed[0] == '/' { fail Pass {} }
+        out.push_str(repo.prefix)
+    }
+    let at: u64 = 0
+    while at < d.len {
+        let to: u64 = std.bytes.find_byte(d, at, d.len, '/')
+        let part: [u8] = d[at..to]
+        at = to + 1
+        if part.len == 0 { fail Pass {} }
+        if std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") {
+            if out.len() == 0 { fail Pass {} }
+            let end: u64 = out.len() - 1
+            while end > 0 && out.byte(end - 1) != '/' { end -= 1 }
+            out.truncate(end)
+            continue
+        }
+        out.push_bytes(part)
+        if to < d.len { out.push_byte('/') }
+    }
+    std.slice.to_vec(out.view_of())
+}
+
+/// Whether a word names a file, seen from where the command was started. Needs [[open_work]].
+pub fn Repo.has(repo: Repo, word: str) -> bool needs { StatSys } {
+    if repo.prefix.len() == 0 || word.starts_with("/") { named(word) } else { named("${repo.prefix}$word") }
+}
+
+/// Reads a typed pathspec.
+pub fn Repo.spec(repo: Repo, typed: [u8]) -> Spec fails { Pass } {
+    let exclude: bool = typed.len > 2 && typed[0] == ':' && (typed[1] == '!' || typed[1] == '^')
+    let d: [u8] = if exclude { typed[2..] } else { typed }
+    let top: bool = d.len > 2 && d[0] == ':' && d[1] == '/' && !exclude
+    if top { d = d[2..] }
+    if d.len == 0 || d[0] == ':' { fail Pass {} }
+    if !top && has_wildcards(repo.prefix) { fail Pass {} }
+    let full: Vec<u8> = if top { std.slice.to_vec(d) } else { repo.path(d)? }
+    if full.len() == 0 { return Spec { text: [], fixed: 0, folder: false, exclude } }
+    let spec: Spec = spec_of(repo.root, full)?
+    if spec.exclude || full[0] == ':' { fail Pass {} }
+    spec.exclude = exclude
+    spec
+}
+
+pub fn has_wildcards(d: [u8]) -> bool {
+    for b in d { if b == '*' || b == '?' || b == '[' || b == '\\' { return true } }
+    false
+}
+
+/// The path in `REV:PATH`: from the top, unless it starts with `./` or `../`.
+pub fn Repo.tree_path(repo: Repo, path: str) -> str fails { Pass } {
+    if path.starts_with("/") { fail Pass {} }
+    if !path.starts_with("./") && !path.starts_with("../") { return path.clone() }
+    let full: str = text(repo.path(path)?)?
+    if full.len() == 0 || full.ends_with("/") { fail Pass {} }
+    full
+}
+
+/// Writes `name` as seen from the folder `prefix`, the way git does.
+pub fn put_relative(name: [u8], prefix: [u8], mut out: std.bytes.Bytes) {
+    if prefix.len == 0 {
+        out.push_bytes(name)
+        return
+    }
+    let i: u64 = 0
+    // Where the last common folder ends in each.
+    let a: u64 = 0
+    let b: u64 = 0
+    while i < name.len && i < prefix.len && name[i] == prefix[i] {
+        i += 1
+        if name[i - 1] == '/' {
+            a = i
+            b = i
+        }
+    }
+    if i == name.len && i < prefix.len && prefix[i] == '/' {
+        a = i
+        b = i + 1
+    }
+    let ups: u64 = std.bytes.count_byte(prefix[b..], '/')
+    for _k in 0..ups { out.push_str("../") }
+    if ups == 0 && a == name.len { out.push_str("./") }
+    out.push_bytes(name[a..])
+}
+
+pub fn relative(name: [u8], prefix: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len)
+    put_relative(name, prefix, mut out)
+    out
+}

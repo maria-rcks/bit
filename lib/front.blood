@@ -1,0 +1,89 @@
+/// What stands before a writing command. `-C` changes the folder and `-c` goes into the environment,
+/// as in git, so every part of a command and every program it starts sees the same.
+namespace bit.front
+
+priv const COMMANDS: [str; 13] = ["worktree", "init", "hash-object", "checkout", "switch", "restore", "reset", "commit", "add", "read-tree", "commit-tree", "update-ref", "write-tree"]
+
+/// Whether this is a call of a writing command, with options before it or without.
+pub fn writes(args: Vec<std.bytes.Bytes>) -> bool {
+    let at: u64 = 0
+    while at < args.len() && args[at].len() > 0 && args[at].byte(0) == '-' {
+        // `-C` and `-c` have a value of their own.
+        at += if args[at].len() == 2 && (args[at].byte(1) == 'C' || args[at].byte(1) == 'c') { 2 } else { 1 }
+    }
+    if at >= args.len() { return false }
+    // The other forms of this one read, or aren't ours.
+    if std.bytes.eq(args[at], b"worktree") { return at + 1 < args.len() && std.bytes.eq(args[at + 1], b"add") }
+    for one in COMMANDS { if std.bytes.eq(args[at], std.bytes.of_str(one)) { return true } }
+    false
+}
+
+/// Runs it. When the original has to do it after all, folder and environment are as we found them.
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+    if args[0].byte(0) != '-' { return pick(args) }
+    let start: lib.Start = lib.read_start(args) catch { lib.Pass {} => return .Original }
+    let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let old: Option<str> = std.sys.Env.var("GIT_CONFIG_COUNT")
+    let ready: Result<(), lib.Pass> = try { start.enter()?; publish(start, old)? }
+    let done: bit.Outcome = if ready is .Ok(_) {
+        let rest: Vec<std.bytes.Bytes> = []
+        for k in start.at..args.len() { rest.push(args[k].clone()) }
+        pick(rest)
+    } else { .Original }
+    if done is .Original {
+        lib.ReadSys.fchdir(back) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+        if start.sets.len() > 0 { withdraw(start, old) }
+    }
+    done
+}
+
+priv fn count_of(old: Option<str>) -> u64 fails { lib.Pass } {
+    let .Some(raw) = old else { return 0 }
+    if raw.len() == 0 { return 0 }
+    let n: u64 = std.num.parse_u64(raw) catch { _ => fail lib.Pass {} }
+    if n > 1000 { fail lib.Pass {} }
+    n
+}
+
+/// Adds the settings of `-c` behind those of `GIT_CONFIG_COUNT`: later ones win.
+priv fn publish(start: lib.Start, old: Option<str>) needs { lib.ReadSys } fails { lib.Pass } {
+    if start.sets.len() == 0 { return }
+    let n: u64 = count_of(old)?
+    for one in start.sets {
+        let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+        // A key alone means true, which has no form in the environment.
+        if cut == one.len() { fail lib.Pass {} }
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_KEY_$n"), lib.c_path(one[0..cut]), 1)
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_VALUE_$n"), lib.c_path(one[cut + 1..]), 1)
+        n += 1
+    }
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_COUNT"), lib.c_path("$n"), 1)
+}
+
+priv fn withdraw(start: lib.Start, old: Option<str>) needs { bit.sys.ProcSys, lib.ReadSys } {
+    let n: u64 = count_of(old) catch { lib.Pass {} => return }
+    for k in 0..start.sets.len() {
+        let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_CONFIG_KEY_${n + k}"))
+        let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_CONFIG_VALUE_${n + k}"))
+    }
+    if old is .Some(v) { let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_COUNT"), lib.c_path(v), 1) } else { let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_CONFIG_COUNT")) }
+}
+
+priv fn pick(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+    match args[0].to_str() ?? "" {
+        "hash-object" => bit.write.hash_object.run(args),
+        "checkout" => bit.write.checkout.run(.Checkout, args),
+        "switch" => bit.write.checkout.run(.Switch, args),
+        "restore" => bit.write.checkout.run(.Restore, args),
+        "worktree" => bit.write.worktree.run(args),
+        "init" => bit.write.init.run(args),
+        "reset" => bit.write.checkout.run(.Reset, args),
+        "commit" => bit.write.commit.run(args),
+        "add" => bit.write.add.run(args),
+        "read-tree" => bit.write.read_tree.run(args),
+        "commit-tree" => bit.write.commit_tree.run(args),
+        "update-ref" => bit.write.update_ref.run(args),
+        "write-tree" => bit.write.write_tree.run(args),
+        _ => .Original,
+    }
+}

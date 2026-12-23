@@ -1,0 +1,630 @@
+/// The index as something to edit and write back. Every stat word, flag and extension survives a
+/// read and a write, so an index this program saves equals the one git would save. Split and
+/// sparse indexes are refused with `Unsupported`; the caller then runs the original git.
+namespace bit.index
+
+pub enum Error {
+    /// Not an index, or cut short.
+    Corrupt { at: u64 }
+    /// A split index, a sparse index, or a required extension this program doesn't know.
+    Unsupported
+}
+
+pub const ASSUME_VALID: u16 = 0x8000
+pub const EXTENDED: u16 = 0x4000
+pub const SKIP_WORKTREE: u16 = 0x4000
+pub const INTENT_TO_ADD: u16 = 0x2000
+
+/// One entry. `flags` holds the assume-valid bit and the stage; the name length and the extended
+/// bit are worked out on writing.
+@derive(Copy)
+pub struct Entry {
+    pub ctime_s: u32
+    pub ctime_ns: u32
+    pub mtime_s: u32
+    pub mtime_ns: u32
+    pub dev: u32
+    pub ino: u32
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub size: u32
+    pub id: git.Oid
+    pub flags: u16
+    pub ext: u16
+    priv path_off: u32
+    priv path_len: u32
+}
+
+pub fn Entry.stage(e: Entry) -> u16 { (e.flags >> 12) & 3 }
+
+/// A folder of the cached tree. `count` is how many entries it covers, or -1 when it is stale.
+/// `subs` children follow it, each with its own children.
+pub struct Node {
+    pub name: Vec<u8>
+    pub count: i64
+    pub subs: u64
+    pub id: git.Oid
+}
+
+/// An extension kept as it was read.
+pub struct Extra { pub tag: [u8; 4], pub data: Vec<u8> }
+
+pub struct Index {
+    pub version: u32
+    pub fmt: git.ObjectFormat
+    pub entries: Vec<Entry>
+    priv paths: Vec<u8>
+    /// The cached tree in depth-first order; empty when there is none.
+    pub tree: Vec<Node>
+    pub extras: Vec<Extra>
+    /// When the file read was last written; 0 seconds when there was none. Entries changed at or
+    /// after this moment can't be trusted by their times alone.
+    pub stamp_s: u32 = 0
+    pub stamp_ns: u32 = 0
+    /// Entries just compared with their files, which need no second look on saving. Empty, or one each.
+    pub fresh: Vec<bool> = []
+    /// `core.trustctime` and `core.checkStat`: which facts tell that a file changed.
+    pub by_ctime: bool = true
+    pub by_owner: bool = true
+}
+
+pub fn Index.new(fmt: git.ObjectFormat) -> Index {
+    Index { version: 2, fmt, entries: [], paths: [], tree: [], extras: [] }
+}
+
+pub fn Index.path(ix: Index, e: Entry) -> [u8] {
+    let slab: [u8] = ix.paths.view_of()
+    let off: u64 = e.path_off.to_u64()
+    slab[off..off + e.path_len.to_u64()]
+}
+
+/// Adds an entry at the end, with no file times yet. The caller keeps the paths in order.
+pub fn Index.append(mut ix: Index, mode: u32, id: git.Oid, path: [u8]) {
+    let off: u64 = ix.paths.len()
+    ix.paths.push_bytes(path)
+    ix.entries.push(Entry {
+        ctime_s: 0, ctime_ns: 0, mtime_s: 0, mtime_ns: 0, dev: 0, ino: 0, mode, uid: 0, gid: 0, size: 0,
+        id, flags: 0, ext: 0, path_off: off.to_u32(), path_len: path.len.to_u32(),
+    })
+}
+
+priv fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+priv fn be16(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
+
+priv fn digest(fmt: git.ObjectFormat, d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if fmt is .Sha256 {
+        let sum: [u8; 32] = std.crypto.sha256(d)
+        out.push_bytes(sum)
+    } else {
+        let sum: [u8; 20] = std.crypto.sha1(d)
+        out.push_bytes(sum)
+    }
+    out
+}
+
+pub fn parse(fmt: git.ObjectFormat, d: [u8]) -> Index fails { Error } {
+    let width: u64 = fmt.hash_len()
+    if d.len < 12 + width || !std.bytes.eq(d[0..4], b"DIRC") { fail Error.Corrupt { at: 0 } }
+    let version: u32 = be32(d, 4)
+    if version < 2 || version > 4 { fail Error.Unsupported }
+    let end: u64 = d.len - width
+    // The checksum is left to `git fsck`, as git does: hashing would double the time of a read.
+    let count: u64 = be32(d, 8).to_u64()
+    let least: u64 = 40 + width + 2 + 1
+    if count > (end - 12) / least { fail Error.Corrupt { at: 8 } }
+    let ix: Index = Index.new(fmt)
+    ix.version = version
+    ix.entries.reserve(count)
+    ix.paths.reserve(end - 12)
+    let at: u64 = 12
+    let last: Vec<u8> = []
+    for _ in 0..count {
+        let start: u64 = at
+        if end - at < least { fail Error.Corrupt { at } }
+        let raw: u16 = be16(d, at + 40 + width)
+        let ext: u16 = 0
+        let .Some(id) = git.Oid.try_from_bytes(fmt, d[at + 40..at + 40 + width]) else { fail Error.Corrupt { at } }
+        let p: u64 = at + 42 + width
+        if (raw & EXTENDED) != 0 {
+            if version < 3 { fail Error.Corrupt { at } }
+            ext = be16(d, p)
+            if (ext & ~(SKIP_WORKTREE | INTENT_TO_ADD)) != 0 { fail Error.Unsupported }
+            p += 2
+        }
+        let off: u64 = ix.paths.len()
+        if version == 4 {
+            // How many bytes of the previous path to drop, then the new tail.
+            let drop: u64 = 0
+            let more: bool = true
+            let first: bool = true
+            while more {
+                if p >= end || drop > 0xFFFFFF { fail Error.Corrupt { at: p } }
+                let b: u8 = d[p]
+                p += 1
+                if !first { drop += 1 }
+                drop = (drop << 7) | (b & 0x7F).to_u64()
+                more = (b & 0x80) != 0
+                first = false
+            }
+            if drop > last.len() { fail Error.Corrupt { at: p } }
+            let nul: u64 = std.bytes.find_byte(d, p, end, 0u8)
+            if nul == end { fail Error.Corrupt { at: p } }
+            last.truncate(last.len() - drop)
+            last.push_bytes(d[p..nul])
+            ix.paths.push_bytes(last)
+            at = nul + 1
+        } else {
+            let nul: u64 = std.bytes.find_byte(d, p, end, 0u8)
+            if nul == end { fail Error.Corrupt { at: p } }
+            ix.paths.push_bytes(d[p..nul])
+            at = start + ((nul - start + 8) & ~7u64)
+            if at > end { fail Error.Corrupt { at: start } }
+        }
+        let len: u64 = ix.paths.len() - off
+        let mode: u32 = be32(d, start + 24)
+        // Only a split index leaves names out: they live in the shared file.
+        if len == 0 { fail Error.Unsupported }
+        if mode == 0o040000u32 { fail Error.Unsupported }
+        ix.entries.push(Entry {
+            ctime_s: be32(d, start), ctime_ns: be32(d, start + 4), mtime_s: be32(d, start + 8), mtime_ns: be32(d, start + 12),
+            dev: be32(d, start + 16), ino: be32(d, start + 20), mode, uid: be32(d, start + 28), gid: be32(d, start + 32),
+            size: be32(d, start + 36), id, flags: raw & 0xB000, ext, path_off: off.to_u32(), path_len: len.to_u32(),
+        })
+    }
+    while at < end {
+        if end - at < 8 { fail Error.Corrupt { at } }
+        let size: u64 = be32(d, at + 4).to_u64()
+        if size > end - at - 8 { fail Error.Corrupt { at } }
+        let data: [u8] = d[at + 8..at + 8 + size]
+        let tag: [u8] = d[at..at + 4]
+        if std.bytes.eq(tag, b"TREE") {
+            // A damaged cached tree only costs speed, so it is dropped.
+            let pos: u64 = 0
+            if !read_node(fmt, data, mut pos, 0, mut ix.tree) || pos != data.len { ix.tree.clear() }
+        } else if std.bytes.eq(tag, b"EOIE") || std.bytes.eq(tag, b"IEOT") {
+            // Offsets into the old file; git leaves them out by default.
+        } else if tag[0] < 'A' || tag[0] > 'Z' {
+            fail Error.Unsupported
+        } else {
+            ix.extras.push(Extra { tag: [tag[0], tag[1], tag[2], tag[3]], data: data.to_vec() })
+        }
+        at += 8 + size
+    }
+    ix
+}
+
+priv fn number(d: [u8], mut pos: u64, stop: u8) -> Option<i64> {
+    let to: u64 = std.bytes.find_byte(d, pos, d.len, stop)
+    if to == d.len || to - pos > 11 { return .None }
+    let text: str = d[pos..to].to_str() ?? ""
+    pos = to + 1
+    try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+}
+
+priv fn read_node(fmt: git.ObjectFormat, d: [u8], mut pos: u64, depth: u64, mut out: Vec<Node>) -> bool {
+    if depth > 2048 { return false }
+    let nul: u64 = std.bytes.find_byte(d, pos, d.len, 0u8)
+    if nul == d.len { return false }
+    let name: Vec<u8> = d[pos..nul].to_vec()
+    pos = nul + 1
+    let .Some(count) = number(d, mut pos, ' ') else { return false }
+    let .Some(subs) = number(d, mut pos, '\n') else { return false }
+    if subs < 0 || subs.to_u64() > d.len - pos { return false }
+    let id: git.Oid = git.Oid.zero(fmt)
+    if count >= 0 {
+        let width: u64 = fmt.hash_len()
+        if d.len - pos < width { return false }
+        let .Some(read) = git.Oid.try_from_bytes(fmt, d[pos..pos + width]) else { return false }
+        id = read
+        pos += width
+    }
+    out.push(Node { name: move name, count, subs: subs.to_u64(), id })
+    for _ in 0..subs.to_u64() { if !read_node(fmt, d, mut pos, depth + 1, mut out) { return false } }
+    true
+}
+
+priv fn put_id(mut out: std.bytes.Bytes, id: git.Oid) { for i in 0..id.raw_len() { out.push_byte(id.byte(i)) } }
+
+/// The bytes to save. Version 2 or 3 is chosen by need, as git does; 4 stays 4.
+pub fn Index.to_bytes(ix: Index) -> std.bytes.Bytes {
+    let width: u64 = ix.fmt.hash_len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ix.paths.len() + ix.entries.len() * (52 + width) + 4096)
+    let version: u32 = ix.version
+    if version != 4 {
+        version = 2
+        for e in ix.entries { if e.ext != 0 { version = 3; break } }
+    }
+    out.push_str("DIRC")
+    out.push_u32_be(version)
+    out.push_u32_be(ix.entries.len().to_u32())
+    let before: Option<Entry> = .None
+    for e in ix.entries {
+        let start: u64 = out.len()
+        for word in [e.ctime_s, e.ctime_ns, e.mtime_s, e.mtime_ns, e.dev, e.ino, e.mode, e.uid, e.gid, e.size] { out.push_u32_be(word) }
+        put_id(mut out, e.id)
+        let name: [u8] = ix.path(e)
+        let short: u16 = if name.len >= 0xFFF { 0xFFF } else { name.len.to_u16() }
+        out.push_u16_be(e.flags | short | (if e.ext != 0 { EXTENDED } else { 0 }))
+        if e.ext != 0 { out.push_u16_be(e.ext) }
+        if version == 4 {
+            let same: u64 = 0
+            let drop: u64 = 0
+            if before is .Some(b) {
+                let old: [u8] = ix.path(b)
+                same = std.bytes.common_prefix_len(old, name)
+                drop = old.len - same
+            }
+            put_varint(mut out, drop)
+            out.push_bytes(name[same..])
+            out.push_byte(0u8)
+            before = .Some(e)
+        } else {
+            out.push_bytes(name)
+            let pad: u64 = 8 - ((out.len() - start) & 7)
+            for _ in 0..pad { out.push_byte(0u8) }
+        }
+    }
+    if ix.tree.len() > 0 {
+        out.push_str("TREE")
+        let size_at: u64 = out.len()
+        out.push_u32_be(0)
+        for n in ix.tree {
+            out.push_bytes(n.name)
+            out.push_byte(0u8)
+            out.push_i64(n.count)
+            out.push_byte(' ')
+            out.push_u64(n.subs)
+            out.push_byte('\n')
+            if n.count >= 0 { put_id(mut out, n.id) }
+        }
+        out.put_u32_be(size_at, (out.len() - size_at - 4).to_u32())
+    }
+    for x in ix.extras {
+        out.push_bytes(x.tag)
+        out.push_u32_be(x.data.len().to_u32())
+        out.push_bytes(x.data)
+    }
+    let sum: Vec<u8> = digest(ix.fmt, out)
+    out.push_bytes(sum)
+    out
+}
+
+/// git's offset encoding: seven bits a byte, highest first, each continuation counting one more.
+priv fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    let buf: [u8; 10] = [0u8; 10]
+    let i: u64 = 9
+    let v: u64 = value
+    buf[i] = (v & 127).to_u8()
+    v = v >> 7
+    while v != 0 {
+        v -= 1
+        i -= 1
+        buf[i] = 128 | (v & 127).to_u8()
+        v = v >> 7
+    }
+    out.push_bytes(buf[i..])
+}
+
+/// Reads the index file; a missing one is an empty index.
+pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } {
+    // Stat first: if the file is replaced in between, the older time only makes us more careful.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let missing: bool = try { st = std.os.stat_bytes(path)?; false } catch {
+        std.os.Errno { code } => { if code != std.os.ENOENT { fail std.os.Errno { code } }; true },
+    }
+    if missing { return Index.new(fmt) }
+    let map: std.ReadMap = std.os.mmap_ro_bytes(path)?
+    let got: Result<Index, Error> = try parse(fmt, map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    match move got {
+        .Err(e) => fail e,
+        .Ok(ix) => {
+            let t: std.os.Timespec = std.sys.stat_mtime(st)
+            ix.stamp_s = (t.sec & 0xFFFFFFFF).to_u32()
+            ix.stamp_ns = t.nsec.to_u32()
+            ix
+        },
+    }
+}
+
+/// How many entries an index file declares, to size memory by. A guess: 0 when it can't be read, and
+/// never more than the file could hold.
+pub fn count_in(path: str) -> u64 needs { std.os.Libc } {
+    let opened: Result<std.ReadMap, std.os.Errno> = try std.os.mmap_ro_bytes(path)
+    match move opened {
+        .Err(_) => 0,
+        .Ok(map) => {
+            let d: [u8] = map.view_of()
+            let n: u64 = if d.len >= 12 && std.bytes.eq(d[0..4], b"DIRC") { std.num.min(be32(d, 8).to_u64(), d.len / 63) } else { 0 }
+            let _ = try std.ReadMap.close(move map)
+            n
+        },
+    }
+}
+
+/// Makes room for entries about to be appended.
+pub fn Index.expect(mut ix: Index, entries: u64) {
+    ix.entries.reserve(entries)
+    ix.paths.reserve(entries * 40)
+}
+
+/// Only the cached tree of an index file, without decoding its entries: empty when there is none,
+/// or when finding it takes the full reader.
+pub fn load_tree(fmt: git.ObjectFormat, path: str) -> Vec<Node> needs { std.os.Libc } {
+    let opened: Result<std.ReadMap, std.os.Errno> = try std.os.mmap_ro_bytes(path)
+    match move opened {
+        .Err(_) => [],
+        .Ok(map) => {
+            let tree: Vec<Node> = find_tree(fmt, map.view_of())
+            let _ = try std.ReadMap.close(move map)
+            tree
+        },
+    }
+}
+
+priv fn find_tree(fmt: git.ObjectFormat, d: [u8]) -> Vec<Node> {
+    let width: u64 = fmt.hash_len()
+    if d.len < 12 + width || !std.bytes.eq(d[0..4], b"DIRC") { return [] }
+    let version: u32 = be32(d, 4)
+    if version != 2 && version != 3 { return [] }
+    let end: u64 = d.len - width
+    let at: u64 = 12
+    for _ in 0..be32(d, 8).to_u64() {
+        let p: u64 = at + 40 + width
+        if p + 4 > end { return [] }
+        let raw: u16 = be16(d, p)
+        let len: u64 = (raw & 0xFFF).to_u64()
+        // Long names, unmerged entries and missing names need the full reader.
+        if len == 0xFFF || len == 0 || (raw & 0x3000) != 0 { return [] }
+        at += (42 + width + (if (raw & EXTENDED) != 0 { 2 } else { 0 }) + len + 8) & ~7u64
+    }
+    let tree: Vec<Node> = []
+    while at + 8 <= end {
+        let size: u64 = be32(d, at + 4).to_u64()
+        if size > end - at - 8 { return [] }
+        let tag: [u8] = d[at..at + 4]
+        if tag[0] < 'A' || tag[0] > 'Z' || std.bytes.eq(tag, b"link") { return [] }
+        if std.bytes.eq(tag, b"TREE") {
+            let pos: u64 = 0
+            if !read_node(fmt, d[at + 8..at + 8 + size], mut pos, 0, mut tree) || pos != size { return [] }
+        }
+        at += 8 + size
+    }
+    if at != end { return [] }
+    tree
+}
+
+/// Files compared with the index byte by byte. Rules about line ends can only matter for the `odd`
+/// ones, which differ or hold a carriage return; a filter can matter for all.
+pub struct Racy { pub odd: Vec<Vec<u8>>, pub same: Vec<Vec<u8>> }
+
+/// Marks entries whose file changed in the same instant the index was written: their recorded
+/// size becomes 0, so every git looks at the content next time. Call before saving. Entries about to
+/// be replaced by `puts`, sorted by path, are left out. Bytes are compared as they are; only the caller
+/// can tell whether a filter or converted line ends make that wrong, so it gets the names.
+pub fn Index.smudge_racy(mut ix: Index, root: str, puts: Vec<Put>) -> Racy needs { std.os.Libc, lib.ReadSys } {
+    let seen: Racy = Racy { odd: [], same: [] }
+    if ix.stamp_s == 0 { return seen }
+    let next: u64 = 0
+    for i in 0..ix.entries.len() {
+        let e: Entry = ix.entries[i]
+        while next < puts.len() && std.bytes.cmp(puts[next].path, ix.path(e)) is .Less { next += 1 }
+        if next < puts.len() && std.bytes.eq(puts[next].path, ix.path(e)) { continue }
+        if !ix.doubtful(e) || (ix.fresh.len() == ix.entries.len() && ix.fresh[i]) { continue }
+        if (e.mode & 0o170000u32) == 0o160000u32 { continue }
+        let full: std.bytes.Bytes = std.bytes.Bytes.new()
+        full.push_str(root)
+        full.push_byte('/')
+        full.push_bytes(ix.path(e))
+        let st: Result<std.sys.CStat, std.os.Errno> = try std.os.lstat_bytes(full)
+        if st is .Ok(s) {
+            // A difference that shows needs no mark.
+            if !ix.same_facts(e, s) { continue }
+            if (e.mode & 0o170000u32) != 0o100000u32 {
+                let to: Result<std.bytes.Bytes, std.os.Errno> = try bit.sys.read_link(full)
+                if to is .Ok(target) { if git.Oid.hash_object(ix.fmt, .Blob, target) == e.id { continue } }
+                ix.entries[i].size = 0
+                continue
+            }
+            let now: std.bytes.Bytes = std.bytes.Bytes.new()
+            let read: Result<(), std.os.Errno> = try std.os.read_file_bytes(full, mut now)
+            if read is .Err(_) { continue }
+            let equal: bool = git.Oid.hash_object(ix.fmt, .Blob, now) == e.id
+            if !equal { ix.entries[i].size = 0 }
+            if equal && std.bytes.find_byte(now, 0, now.len(), '\r') == now.len() { seen.same.push(ix.path(e).to_vec()) } else { seen.odd.push(ix.path(e).to_vec()) }
+        }
+    }
+    seen
+}
+
+/// Records a file's facts in an entry, as `git add` does.
+pub fn Entry.note(mut e: Entry, st: std.sys.CStat) {
+    let c: std.os.Timespec = std.sys.stat_ctime(st)
+    let m: std.os.Timespec = std.sys.stat_mtime(st)
+    e.ctime_s = (c.sec & 0xFFFFFFFF).to_u32()
+    e.ctime_ns = c.nsec.to_u32()
+    e.mtime_s = (m.sec & 0xFFFFFFFF).to_u32()
+    e.mtime_ns = m.nsec.to_u32()
+    e.dev = (std.sys.stat_dev(st) & 0xFFFFFFFF).to_u32()
+    e.ino = (std.sys.stat_ino(st) & 0xFFFFFFFF).to_u32()
+    e.uid = std.sys.stat_uid(st)
+    e.gid = std.sys.stat_gid(st)
+    e.size = (std.sys.stat_size(st) & 0xFFFFFFFF).to_u32()
+}
+
+/// Whether nothing about the file has changed since it was recorded, and it can't have changed
+/// within the instant the index was written.
+pub fn Index.settled(ix: Index, e: Entry, st: std.sys.CStat) -> bool { ix.same_facts(e, st) && !ix.doubtful(e) }
+
+/// Whether a file's kind, mode, times, owner and size are the recorded ones.
+pub fn Index.same_facts(ix: Index, e: Entry, st: std.sys.CStat) -> bool {
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    if (mode & 0o170000u32) != (e.mode & 0o170000u32) { return false }
+    if (mode & 0o170000u32) == 0o100000u32 && ((mode ^ e.mode) & 0o100u32) != 0 { return false }
+    let now: Entry = e
+    now.note(st)
+    if now.mtime_s != e.mtime_s || now.size != e.size { return false }
+    if ix.by_ctime && ix.by_owner && now.ctime_s != e.ctime_s { return false }
+    if ix.by_owner && (now.ino != e.ino || now.uid != e.uid || now.gid != e.gid) { return false }
+    e.size != 0 || e.id == git.Oid.hash_object(ix.fmt, .Blob, b"")
+}
+
+/// Whether the file could have changed again without its recorded time showing it. git compares
+/// whole seconds unless it was built with `USE_NSEC`, which no usual build is. Every program that
+/// shares an index has to follow the coarsest rule, or one of them misses a change.
+pub fn Index.doubtful(ix: Index, e: Entry) -> bool { ix.stamp_s != 0 && ix.stamp_s <= e.mtime_s }
+
+/// Takes over facts and flags from `old` for every entry with the same path, mode and object, and its
+/// version and age. `false` when an entry was only announced (`git add -N`), which git treats apart.
+pub fn Index.inherit(mut ix: Index, old: Index) -> bool {
+    let k: u64 = 0
+    let fresh: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    for i in 0..ix.entries.len() {
+        let e: Entry = ix.entries[i]
+        while k < old.entries.len() && std.bytes.cmp(old.path(old.entries[k]), ix.path(e)) is .Less { k += 1 }
+        if k >= old.entries.len() { break }
+        let was: Entry = old.entries[k]
+        if was.stage() != 0 || !std.bytes.eq(old.path(was), ix.path(e)) { continue }
+        if was.mode != e.mode || was.id != e.id {
+            // A file left out of the working tree stays out, whatever its new content.
+            ix.entries[i].ext = was.ext & SKIP_WORKTREE
+            continue
+        }
+        ix.entries[i] = Entry { path_off: e.path_off, path_len: e.path_len, ..was }
+        if old.fresh.len() == old.entries.len() { fresh[i] = old.fresh[k] }
+    }
+    for e in old.entries { if (e.ext & INTENT_TO_ADD) != 0 { return false } }
+    ix.version = old.version
+    ix.stamp_s = old.stamp_s
+    ix.stamp_ns = old.stamp_ns
+    ix.by_ctime = old.by_ctime
+    ix.by_owner = old.by_owner
+    ix.fresh = move fresh
+    true
+}
+
+/// Where a path's settled entry is.
+pub fn Index.at(ix: Index, path: [u8]) -> Option<u64> {
+    let low: u64 = 0
+    let high: u64 = ix.entries.len()
+    while low < high {
+        let mid: u64 = low + (high - low) / 2
+        match std.bytes.cmp(ix.path(ix.entries[mid]), path) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return if ix.entries[mid].stage() == 0 { .Some(mid) } else { .None },
+        }
+    }
+    .None
+}
+
+/// A new or changed file for [[Index.merge]].
+pub struct Put { pub path: Vec<u8>, pub mode: u32, pub id: git.Oid, pub st: std.sys.CStat }
+
+/// Applies removals (`gone[i]` for entry `i`) and `puts`, sorted by path, in one pass, and marks the
+/// cached tree stale where they happened. Answers `false`, changing nothing, when a name would be a
+/// file and a folder at once.
+pub fn Index.merge(mut ix: Index, gone: Vec<bool>, puts: Vec<Put>) -> bool {
+    let next: Vec<Entry> = Vec.with_capacity(ix.entries.len() + puts.len())
+    // What is known about the entries that stay.
+    let knows: bool = ix.fresh.len() == ix.entries.len()
+    let fresh: Vec<bool> = []
+    let stale: Vec<Vec<u8>> = []
+    let kept_paths: u64 = ix.paths.len()
+    let i: u64 = 0
+    for p in puts {
+        while i < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[i]), p.path) is .Less {
+            if gone[i] { stale.push(ix.path(ix.entries[i]).to_vec()) } else { next.push(ix.entries[i]); fresh.push(knows && ix.fresh[i]) }
+            i += 1
+        }
+        stale.push(p.path.clone())
+        let e: Entry = Entry {
+            ctime_s: 0, ctime_ns: 0, mtime_s: 0, mtime_ns: 0, dev: 0, ino: 0, mode: p.mode, uid: 0, gid: 0, size: 0,
+            id: p.id, flags: 0, ext: 0, path_off: ix.paths.len().to_u32(), path_len: p.path.len().to_u32(),
+        }
+        if i < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[i]), p.path) {
+            e.path_off = ix.entries[i].path_off
+            i += 1
+        } else { ix.paths.push_bytes(p.path) }
+        e.note(p.st)
+        next.push(e)
+        fresh.push(false)
+    }
+    while i < ix.entries.len() {
+        if gone[i] { stale.push(ix.path(ix.entries[i]).to_vec()) } else { next.push(ix.entries[i]); fresh.push(knows && ix.fresh[i]) }
+        i += 1
+    }
+    // A file's own name, then `name/...` somewhere after it: only names sorting between can part them.
+    for p in puts {
+        let below: Vec<u8> = p.path.clone()
+        below.push('/')
+        let low: u64 = 0
+        let high: u64 = next.len()
+        while low < high {
+            let mid: u64 = low + (high - low) / 2
+            if std.bytes.cmp(ix.path(next[mid]), below) is .Less { low = mid + 1 } else { high = mid }
+        }
+        let clash: bool = low < next.len() && ix.path(next[low]).len > below.len() && std.bytes.eq(ix.path(next[low])[0..below.len()], below)
+        let folder: bool = false
+        for k in 0..p.path.len() {
+            if p.path[k] != '/' { continue }
+            if holds(ix, next, p.path.view_of()[0..k]) { folder = true }
+        }
+        if clash || folder { ix.paths.truncate(kept_paths); return false }
+    }
+    ix.entries = move next
+    ix.fresh = if knows { move fresh } else { [] }
+    if ix.tree.len() > 0 { for path in stale { ix.forget(path) } }
+    true
+}
+
+priv fn holds(ix: Index, list: Vec<Entry>, path: [u8]) -> bool {
+    let low: u64 = 0
+    let high: u64 = list.len()
+    while low < high {
+        let mid: u64 = low + (high - low) / 2
+        match std.bytes.cmp(ix.path(list[mid]), path) { .Less => low = mid + 1, .Greater => high = mid, .Equal => return true }
+    }
+    false
+}
+
+priv fn past(tree: Vec<Node>, at: u64) -> u64 {
+    let next: u64 = at + 1
+    for _ in 0..tree[at].subs { next = past(tree, next) }
+    next
+}
+
+/// Marks every cached folder on the way to `path` stale. A cached folder with the file's own name is
+/// dropped.
+priv fn Index.forget(mut ix: Index, path: [u8]) {
+    let at: u64 = 0
+    let from: u64 = 0
+    while true {
+        ix.tree[at].count = -1
+        let end: u64 = std.bytes.find_byte(path, from, path.len, '/')
+        let child: u64 = at + 1
+        let found: bool = false
+        for _ in 0..ix.tree[at].subs {
+            if std.bytes.eq(ix.tree[child].name, path[from..end]) { found = true; break }
+            child = past(ix.tree, child)
+        }
+        if !found { return }
+        if end == path.len {
+            let stop: u64 = past(ix.tree, child)
+            let left: Vec<Node> = []
+            let k: u64 = 0
+            let old: Vec<Node> = std.mem.take(mut ix.tree)
+            for n in move old { if k < child || k >= stop { left.push(n) }; k += 1 }
+            ix.tree = move left
+            ix.tree[at].subs -= 1
+            return
+        }
+        at = child
+        from = end + 1
+    }
+}

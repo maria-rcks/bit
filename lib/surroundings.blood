@@ -1,0 +1,86 @@
+/// What around the process could change git's answer.
+namespace lib
+
+/// `GIT_*` variables that don't change what reading commands print.
+priv const HARMLESS: [str; 36] = [
+    // `Start.apply` and `open_repo_with` read these. Repositories with replaced objects are refused anyway.
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT",
+    "GIT_NO_LAZY_FETCH", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE", "GIT_PAGER", "GIT_MERGE_AUTOEDIT", "GIT_MERGE_VERBOSITY",
+    "GIT_TEMPLATE_DIR", "GIT_EXEC_PATH", "GIT_TRACE_BARE", "GIT_TRACE2_EVENT_NESTING",
+    "GIT_DEFAULT_HASH", "GIT_DEFAULT_REF_FORMAT", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM",
+    "GIT_CEILING_DIRECTORIES", "GIT_TEST_INSTALLED", "GIT_TEST_CHECK_CACHE_TREE", "GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME",
+    "GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS", "GIT_TEST_FSYNC", "GIT_TEST_MAINT_SCHEDULER", "GIT_TEST_MERGE_ALGORITHM",
+]
+
+/// Raises [[Pass]] when the environment or the terminal could change git's answer.
+pub fn check_surroundings() needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, ReadSys, StatSys } fails { Pass } {
+    for entry in std.os.environ_bytes() {
+        let d: [u8] = entry.view_of()
+        if d.len < 4 { continue }
+        let name: [u8] = d[0..std.bytes.find_byte(d, 0, d.len, '=')]
+        if std.bytes.eq(name, b"DEVELOPER_DIR") { fail Pass {} }
+        if std.bytes.eq(d[0..4], b"GIT_") {
+            let known: bool = for one in HARMLESS {
+                if std.bytes.eq(name, one) { break true }
+            } else { starts(name, b"GIT_CONFIG_KEY_") || starts(name, b"GIT_CONFIG_VALUE_") }
+            if !known { fail Pass {} }
+        }
+    }
+    // git pages and colours for a terminal, and reports a closed output or an ignored SIGPIPE.
+    if ReadSys.isatty(1) != 0 || !default_sigpipe() { fail Pass {} }
+    let _ = try { std.os.Libc.fcntl(1, std.os.F_GETFL, 0)? } catch { std.os.Errno { .. } => fail Pass {} }
+}
+
+priv fn default_sigpipe() -> bool needs { std.sys.ProcSys } {
+        try {
+            if std.os.target() is .Linux {
+                let now: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0, mask: [0; 16], flags: 0, pad: 0, restorer: 0 }
+                std.sys.ProcSys.linux_sigaction(std.os.SIGPIPE, .None, mut now)?
+                return now.handler == 0
+            }
+            let now: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+            std.sys.ProcSys.darwin_sigaction(std.os.SIGPIPE, .None, mut now)?
+            now.handler == 0
+        } catch { std.os.Errno { .. } => false }
+}
+
+
+/// Whether a reading command may bring the index up to date on the side.
+pub fn locks_wanted() -> bool needs { std.sys.Env } {
+    match std.os.env_bytes("GIT_OPTIONAL_LOCKS") {
+        .Some(value) => !std.bytes.eq(value, b"0"),
+        .None => true,
+    }
+}
+
+/// Raises [[Pass]] for a form whose answer is right but takes longer here than in git. The checks set
+/// `BLOOD_GIT_SLOW=1` to get it anyway.
+pub fn leave_slow() needs { std.sys.Env } fails { Pass } {
+    if std.os.env_bytes("BLOOD_GIT_SLOW") is .Some(value) && std.bytes.eq(value, b"1") { return }
+    fail Pass {}
+}
+
+/// Below this many files git is as fast at looking at the working tree: 440 to 3,000 gained nothing, 22,000 did.
+priv const MANY_FILES: u64 = 10000
+
+/// [[leave_slow]] for a small working tree, by the count at the start of the index.
+pub fn leave_small_tree(repo: Repo) needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    let fd: i32 = try { std.os.Libc.open("${repo.git_dir}/index", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail Pass {} }
+    let head: std.bytes.Bytes = std.bytes.Bytes.zeroed(12)
+    let got: i64 = try { std.os.Libc.read(fd, mut head.slice_mut(0, 12))? } catch { std.os.Errno { .. } => 0 }
+    std.os.close_quiet(std.os.from_raw(fd))
+    if got != 12 { fail Pass {} }
+    if std.bytes.load_u32_be(head, 8).to_u64() < MANY_FILES { leave_slow()? }
+}
+
+/// Whether a yes or no variable is set to yes. Raises [[Pass]] for a value that is neither.
+pub fn env_flag(name: str) -> bool needs { std.sys.Env } fails { Pass } {
+    let .Some(value) = std.os.env_bytes(name) else { return false }
+    let v: str = text(value)?
+    if v.eq("1") || v.eq("true") || v.eq("yes") || v.eq("on") { return true }
+    if v.eq("") || v.eq("0") || v.eq("false") || v.eq("no") || v.eq("off") { return false }
+    fail Pass {}
+}

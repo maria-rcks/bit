@@ -1,0 +1,664 @@
+/// Puts every object of a repository into one pack, and what nothing points at into another. In a
+/// partial clone all that came from promisor remotes goes into a promisor pack of its own.
+///
+/// Nothing is deleted before the new packs are on disk, synced and visible, and only files read
+/// at the start are ever deleted, so objects other processes add meanwhile stay. A crash at any
+/// point leaves the old packs, the new ones, or both.
+namespace transport.repack
+
+pub struct Options {
+    pub window: u64 = 10
+    pub depth: u64 = 50
+    pub level: u8 = 6
+    /// Unreachable objects that aren't newer than this are dropped, seconds since 1970. 0 keeps all.
+    pub expire: u32 = 0
+    /// Drops every unreachable object whatever its age.
+    pub expire_all: bool = false
+    /// Packs even while refs are locked. Then every reflog entry and every object stays.
+    pub past_locks: bool = false
+    pub limit: transport.sys.Limit
+    /// Whether this is a partial clone, which may lack files.
+    pub lazy: bool = false
+    /// Whether to do with [[transport.graph.Graph.late]], instead of failing with `Vanished`.
+    pub late_ok: bool = false
+    /// Which reflog entries go.
+    pub logs: transport.reflog.Rules
+    /// Blobs of this size and more are never delta candidates.
+    pub big: u64 = 536_870_912
+}
+
+/// What was done, for the caller's messages.
+pub struct Report { pub held: Vec<transport.roots.Taken>, pub promised: u64, pub packed: u64, pub cruft: u64, pub dropped: u64, pub refs_packed: bool, pub reused: u64, pub deltas: u64, pub bytes: u64 }
+
+pub enum Error {
+    Db { e: transport.odb.Error }
+    Roots { e: transport.roots.Error }
+    Write { path: str, kind: std.sys.IoKind }
+    /// A signal asked us to stop. Nothing was deleted.
+    Stopped
+    /// The time was up while we did what `during` says. Nothing was deleted.
+    Late { during: str }
+}
+priv struct Stop { late: bool, during: str }
+
+priv fn check_stop(limit: transport.sys.Limit, during: str) needs { transport.sys.SignalSys } fails { Stop } {
+    if transport.sys.stopping() { fail Stop { late: false, during: during.clone() } }
+    if limit.over() { fail Stop { late: true, during: during.clone() } }
+}
+
+priv const NONE: u32 = 0xffff_ffff
+/// Git tries no delta for anything smaller.
+priv const SMALL: u64 = 50
+
+/// How one object goes into the new pack.
+@derive(Copy, Eq)
+priv enum How {
+    /// Not in this pack.
+    Out
+    /// The stored bytes are copied: a whole object, or a delta whose base is in this pack too.
+    Copy
+    /// It has to be compressed again, whole.
+    Fresh
+    /// A new delta was found for it.
+    Delta
+}
+
+priv struct Plan {
+    how: Vec<How>
+    base: Vec<u32>
+    depth: Vec<u32>
+    /// Length of the longest chain of copied deltas on top of each object.
+    height: Vec<u32>
+    /// By object, for `How.Delta`: which task made it, and where in that task's list.
+    task: Vec<u32>
+    slot: Vec<u32>
+}
+
+/// Reuses every stored delta whose base goes into the same pack, unless that makes a loop or a
+/// chain longer than `depth`. Loops happen because copies come from different packs.
+priv fn plan(g: transport.graph.Graph, t: transport.odb.Table, order: Vec<u32>, depth: u64) -> Plan {
+    let n: u64 = t.len()
+    let p = Plan { how: Vec.filled<How>(n, .Out), base: Vec.filled<u32>(n, NONE), depth: Vec.filled<u32>(n, 0), height: Vec.filled<u32>(n, 0), task: Vec.filled<u32>(n, 0), slot: Vec.filled<u32>(n, 0) }
+    for o in order {
+        let i: u64 = o.to_u64()
+        p.how[i] = if t.pack[i] == transport.odb.LOOSE { .Fresh } else { .Copy }
+        p.base[i] = g.info[i].base
+    }
+    // 0 not seen, 1 on the current chain, 2 settled.
+    let state: Vec<u8> = Vec.filled<u8>(n, 0)
+    let chain: Vec<u32> = []
+    for o in order {
+        chain.clear()
+        let c: u32 = o
+        while c != NONE && state[c.to_u64()] == 0 {
+            let i: u64 = c.to_u64()
+            state[i] = 1
+            chain.push(c)
+            let b: u32 = p.base[i]
+            if b != NONE && (p.how[b.to_u64()] == .Out || state[b.to_u64()] == 1) {
+                p.base[i] = NONE
+                p.how[i] = .Fresh
+                b = NONE
+            }
+            c = b
+        }
+        while chain.len() > 0 {
+            let i: u64 = chain[chain.len() - 1].to_u64()
+            chain.truncate(chain.len() - 1)
+            state[i] = 2
+            let b: u32 = p.base[i]
+            if b == NONE { continue }
+            let d: u32 = p.depth[b.to_u64()] + 1
+            if d.to_u64() > depth {
+                p.base[i] = NONE
+                p.how[i] = .Fresh
+            } else {
+                p.depth[i] = d
+            }
+        }
+    }
+    // Deepest first, so that each height is final before its base takes it.
+    let deep: Vec<u32> = []
+    for o in order { if p.base[o.to_u64()] != NONE { deep.push(o) } }
+    deep.sort_unstable_by({ (a: u32, b: u32) -> std.Ordering => p.depth[b.to_u64()].cmp(p.depth[a.to_u64()]) })
+    for o in deep {
+        let b: u64 = p.base[o.to_u64()].to_u64()
+        p.height[b] = std.num.max<u32>(p.height[b], p.height[o.to_u64()] + 1)
+    }
+    p
+}
+
+/// The content of an object, from the copy the table chose.
+priv fn content(t: transport.odb.Table, o: u32, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) needs { std.sys.Fs } fails { transport.odb.Error } {
+    let i: u64 = o.to_u64()
+    if t.pack[i] == transport.odb.LOOSE {
+        let _ = transport.odb.read_loose(t, i, mut scratch, mut out)?
+        return
+    }
+    let number: u64 = t.pack[i].to_u64()
+    let pack: [u8] = t.packs[number].data.view_of()
+    let end: u64 = pack.len() - t.width
+    let deltas: Vec<Vec<u8>> = []
+    let at: u64 = t.offset[i]
+    let bad: bool = false
+    try {
+        while true {
+            let h = transport.index_pack.head_at(pack[0..end], t.width, at)?
+            let _ = transport.index_pack.inflate_at(pack, end, h, mut scratch, mut out)?
+            if h.kind <= 4 { break }
+            // A chain can't be longer than the pack has objects.
+            if deltas.len() > t.packs[number].count { bad = true; break }
+            deltas.push(out.clone())
+            if h.kind == 6 { at = h.base; continue }
+            let .Some(nth) = t.packs[number].find(t.width, pack[h.base..h.base + t.width]) else { bad = true; break }
+            at = t.packs[number].offset(t.width, nth)
+        }
+        let k: u64 = deltas.len()
+        while k > 0 && !bad {
+            k -= 1
+            let made: Vec<u8> = []
+            transport.delta.apply(out, deltas[k], std.u64.MAX, mut made)?
+            out = made
+        }
+    } catch {
+        transport.index_pack.Bad { .. } => { bad = true }
+        transport.delta.Bad { .. } => { bad = true }
+    }
+    if bad { fail transport.odb.Error.Damaged { path: "${t.packs[number].base}.pack", what: "has a bad object" } }
+}
+
+@derive(Copy)
+priv struct Candidate { object: u32, kind: u8, name: u32, size: u64, rank: u32 }
+/// A delta found by one task, compressed and ready to be written.
+priv struct Made { object: u32, base: u32, depth: u32, size: u64, data: Vec<u8> }
+priv struct Search { made: Vec<Made>, bad: Option<transport.odb.Error> }
+priv struct Slot { c: Candidate, depth: u32, data: Vec<u8>, index: Option<transport.delta.Index> }
+
+/// How many candidates one task searches.
+priv const TASK: u64 = 1024
+/// Contents one task keeps in its window at most, bytes.
+priv const WINDOW_BYTES: u64 = 268_435_456
+
+priv fn search(t: transport.odb.Table, p: Plan, list: [Candidate], opt: Options) -> Search needs { std.sys.Fs, transport.sys.SignalSys } {
+    let out = Search { made: [], bad: .None }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let press = std.compress.deflate.CompressScratch.new()
+    let win: Vec<Slot> = []
+    let held: u64 = 0
+    let trial: Vec<u8> = []
+    let best: Vec<u8> = []
+    try {
+        for c in list {
+            // The caller asks again and gives up; what this task found no longer matters.
+            if transport.sys.stopping() || opt.limit.over() { return out }
+            let i: u64 = c.object.to_u64()
+            let limit: u64 = if p.height[i].to_u64() >= opt.depth { 0 } else { opt.depth - p.height[i].to_u64() }
+            let me = Slot { c, depth: 0, data: [], index: .None }
+            content(t, c.object, mut scratch, mut me.data)?
+            let found: Option<u64> = .None
+            let k: u64 = win.len()
+            while k > 0 {
+                k -= 1
+                if win[k].c.kind != c.kind { break }
+                let from: u64 = win[k].c.object.to_u64()
+                // Two whole objects of one pack were tried when that pack was made.
+                if t.pack[i] != transport.odb.LOOSE && t.pack[i] == t.pack[from] && p.how[i] == .Copy && p.how[from] == .Copy { continue }
+                if win[k].depth.to_u64() >= limit { continue }
+                let left: u64 = limit - win[k].depth.to_u64()
+                let max: u64 = if found is .None {
+                    let half: u64 = c.size / 2
+                    if half <= t.width { continue }
+                    (half - t.width) * left / limit
+                } else {
+                    best.len() * left / (limit + 1 - std.num.min<u64>(me.depth.to_u64(), limit))
+                }
+                if max == 0 { continue }
+                let have: u64 = win[k].c.size
+                if c.size > have && c.size - have >= max { continue }
+                if c.size < have / 32 { continue }
+                if win[k].index is .None { win[k].index = .Some(transport.delta.Index.new(win[k].data)) }
+                if win[k].index is .Some(ix) {
+                    if !transport.delta.make(ix, win[k].data, me.data, max - 1, mut trial) { continue }
+                }
+                if found is .Some(_) && trial.len() == best.len() && win[k].depth + 1 >= me.depth { continue }
+                std.mem.swap(mut best, mut trial)
+                me.depth = win[k].depth + 1
+                found = .Some(k)
+            }
+            if found is .Some(at) {
+                let data: Vec<u8> = []
+                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(best, opt.level, mut press, mut data)
+                out.made.push(Made { object: c.object, base: win[at].c.object, depth: me.depth, size: best.len(), data })
+                // A good base is likely to be good again: keep it longest.
+                let s: Slot = try { win.remove(at)? } catch { std.NotFound { .. } => return out }
+                win.push(move s)
+            }
+            held += c.size
+            win.push(move me)
+            while win.len() > opt.window || (held > WINDOW_BYTES && win.len() > 1) {
+                held -= win[0].c.size
+                try { let _ = win.remove(0)? } catch { std.NotFound { .. } => return out }
+            }
+        }
+    } catch { e => { out.bad = .Some(e) } }
+    out
+}
+
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+priv fn ranges(n: u64, step: u64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let at: u64 = 0
+    while at < n {
+        out.push(Range { from: at, to: std.num.min<u64>(at + step, n) })
+        at += step
+    }
+    out
+}
+
+/// Looks for deltas for everything that is stored whole, and enters them in `p`.
+priv fn find_deltas(t: transport.odb.Table, g: transport.graph.Graph, r: transport.graph.Reached, order: Vec<u32>, mut p: Plan, opt: Options) -> Vec<Search>
+    needs { std.sys.Fs, std.tasks.Tasks, transport.sys.SignalSys } fails { transport.odb.Error, Stop }
+{
+    let list: Vec<Candidate> = []
+    for k in 0..order.len() {
+        let i: u64 = order[k].to_u64()
+        if p.base[i] != NONE { continue }
+        // The stored size is the object's own only when it is stored whole.
+        let size: u64 = if g.info[i].base == NONE { g.info[i].size } else { delta_size(t, i) }
+        if size < SMALL || size >= opt.big { continue }
+        list.push(Candidate { object: order[k], kind: g.info[i].kind, name: r.name[i], size, rank: k.to_u32() })
+    }
+    list.sort_unstable_by({ (a: Candidate, b: Candidate) -> std.Ordering =>
+        if a.kind != b.kind { return a.kind.cmp(b.kind) }
+        if a.name != b.name { return a.name.cmp(b.name) }
+        if a.size != b.size { return b.size.cmp(a.size) }
+        a.rank.cmp(b.rank)
+    })
+    // Neighbours that all come whole from one pack have nothing new to try.
+    let useful: Vec<Candidate> = []
+    let from: u64 = 0
+    while from < list.len() {
+        let to: u64 = from + 1
+        let first: u64 = list[from].object.to_u64()
+        let mixed: bool = p.how[first] != .Copy
+        while to < list.len() && list[to].kind == list[from].kind && list[to].name == list[from].name {
+            let i: u64 = list[to].object.to_u64()
+            if p.how[i] != .Copy || t.pack[i] != t.pack[first] { mixed = true }
+            to += 1
+        }
+        if mixed { for k in from..to { useful.push(list[k]) } }
+        from = to
+    }
+    let found = std.tasks.par_map_dynamic<Range, Search>(ranges(useful.len(), TASK), 1) { s => search(t, p, useful.view_of()[s.from..s.to], opt) }
+    check_stop(opt.limit, "looking for deltas")?
+    for k in 0..found.len() {
+        if found[k].bad is .Some(e) { fail e.clone() }
+        for m in 0..found[k].made.len() {
+            let i: u64 = found[k].made[m].object.to_u64()
+            p.how[i] = .Delta
+            p.base[i] = found[k].made[m].base
+            p.task[i] = k.to_u32()
+            p.slot[i] = m.to_u32()
+        }
+    }
+    found
+}
+
+/// The size of the object that a stored delta makes, read from the delta's first bytes.
+priv fn delta_size(t: transport.odb.Table, i: u64) -> u64 {
+    let pack: [u8] = t.packs[t.pack[i].to_u64()].data.view_of()
+    let end: u64 = pack.len() - t.width
+    try {
+        let h = transport.index_pack.head_at(pack[0..end], t.width, t.offset[i])?
+        let out: Vec<u8> = []
+        let opts = std.compress.deflate.Options { max_out: 32, max_blocks: std.u64.MAX, size_hint: 32 }
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(pack[h.data..end], opts, mut out)?
+        transport.delta.target_len(out)?
+    } catch { _ => 0 }
+}
+
+/// `order` with every base ahead of its deltas.
+priv fn bases_first(p: Plan, order: Vec<u32>) -> Vec<u32> {
+    let done: Vec<bool> = Vec.filled<bool>(p.how.len(), false)
+    let out: Vec<u32> = Vec.with_capacity<u32>(order.len())
+    let chain: Vec<u32> = []
+    for o in order {
+        let c: u32 = o
+        while c != NONE && !done[c.to_u64()] {
+            done[c.to_u64()] = true
+            chain.push(c)
+            c = p.base[c.to_u64()]
+        }
+        while chain.len() > 0 {
+            out.push(chain[chain.len() - 1])
+            chain.truncate(chain.len() - 1)
+        }
+    }
+    out
+}
+
+priv fn push_head(mut out: Vec<u8>, kind: u8, size: u64) {
+    let b: u64 = (kind.to_u64() << 4) | (size & 15)
+    let left: u64 = size >> 4
+    while left != 0 {
+        out.push((b | 0x80).to_u8())
+        b = left & 0x7f
+        left = left >> 7
+    }
+    out.push(b.to_u8())
+}
+
+priv fn push_back(mut out: Vec<u8>, distance: u64) {
+    let raw: [u8; 10] = [0; 10]
+    let at: u64 = 9
+    let n: u64 = distance
+    raw[at] = (n & 0x7f).to_u8()
+    n = n >> 7
+    while n != 0 {
+        n -= 1
+        at -= 1
+        raw[at] = (0x80 | (n & 0x7f)).to_u8()
+        n = n >> 7
+    }
+    out.push_bytes(raw[at..10])
+}
+
+/// One object's bytes for the pack when they had to be made: empty when they are copied.
+priv struct Body { data: Vec<u8>, size: u64, bad: Option<transport.odb.Error> }
+
+priv fn body(t: transport.odb.Table, p: Plan, o: u32, stop: u64, level: u8) -> Body needs { std.sys.Fs } {
+    let i: u64 = o.to_u64()
+    let out = Body { data: [], size: 0, bad: .None }
+    if p.how[i] == .Copy {
+        // Copied bytes are checked against the pack's index, so damage can't spread.
+        let number: u64 = t.pack[i].to_u64()
+        let pack: [u8] = t.packs[number].data.view_of()
+        let .Some(nth) = t.packs[number].find(t.width, t.oid(i)) else { return out }
+        let end: u64 = stop
+        if std.hash.crc32(pack[t.offset[i]..end]) != t.packs[number].crc(t.width, nth) {
+            out.bad = .Some(transport.odb.Error.Damaged { path: "${t.packs[number].base}.pack", what: "has a bad object" })
+        }
+        return out
+    }
+    if p.how[i] == .Fresh {
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let raw: Vec<u8> = []
+        try { content(t, o, mut scratch, mut raw)? } catch { e => { out.bad = .Some(e); return out } }
+        out.size = raw.len()
+        let _ = std.compress.deflate.deflate_zlib_level_into(raw, level, mut out.data)
+    }
+    out
+}
+
+/// A temporary file of one new pack. Git reads every `*.idx` in the folder whatever it starts with,
+/// so the kind goes in front: `git prune` removes old files named `tmp_*` and nothing reads them.
+priv fn temp(dir: str, kind: str, tag: str) -> str { "$dir/pack/tmp_${kind}_$tag" }
+
+/// A finished pack under temporary names.
+priv struct Pack { dir: str, tag: str, base: str, count: u64, bytes: u64, sort: Sort }
+
+/// What the objects of a new pack have in common.
+@derive(Copy, Eq)
+priv enum Sort { Promised, Live, Cruft }
+
+/// Objects made ready at once. Bounds the memory for compressed data.
+priv const BATCH: u64 = 4096
+priv const FLUSH: u64 = 8_388_608
+
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o444)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn write_pack(t: transport.odb.Table, g: transport.graph.Graph, p: Plan, found: Vec<Search>, order: Vec<u32>, sort: Sort, tag: str, opt: Options) -> Pack
+    needs { std.sys.Fs, std.tasks.Tasks, transport.sys.SignalSys } fails { transport.odb.Error, std.sys.IoError, Stop }
+{
+    let seq: Vec<u32> = bases_first(p, order)
+    let where: Vec<u64> = Vec.filled<u64>(t.len(), 0)
+    let e = transport.idx.Entries.new(t.width)
+    let h = transport.hash.Hasher.new(t.width)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp(t.dir, "pack", tag)), .CreateNew, 0o444)?
+    defer std.sys.Fs.close(move fd)?
+    let buf: Vec<u8> = Vec.with_capacity<u8>(FLUSH + 1_048_576)
+    buf.push_u32_be(0x5041_434b)
+    buf.push_u32_be(2)
+    buf.push_u32_be(seq.len().to_u32())
+    let at: u64 = 0
+    for b in ranges(seq.len(), BATCH) {
+        check_stop(opt.limit, "writing the new pack")?
+        let bodies = std.tasks.par_map_dynamic<u32, Body>(seq.view_of()[b.from..b.to], 16) { o => body(t, p, o, g.info[o.to_u64()].end, opt.level) }
+        for k in 0..bodies.len() {
+            if bodies[k].bad is .Some(x) { fail x.clone() }
+            let o: u32 = seq[b.from + k]
+            let i: u64 = o.to_u64()
+            let start: u64 = buf.len()
+            where[i] = at + start
+            let base: u32 = p.base[i]
+            let kind: u8 = if base == NONE { g.info[i].kind } else { 6 }
+            let size: u64 = match p.how[i] { .Copy => g.info[i].size, .Delta => found[p.task[i].to_u64()].made[p.slot[i].to_u64()].size, _ => bodies[k].size }
+            push_head(mut buf, kind, size)
+            if base != NONE { push_back(mut buf, where[i] - where[base.to_u64()]) }
+            match p.how[i] {
+                .Copy => buf.push_bytes(t.packs[t.pack[i].to_u64()].data.view_of()[g.info[i].data..g.info[i].end])
+                .Delta => buf.push_bytes(found[p.task[i].to_u64()].made[p.slot[i].to_u64()].data)
+                _ => buf.push_bytes(bodies[k].data)
+            }
+            e.offsets.push(at + start)
+            e.crcs.push(std.hash.crc32(buf.view_of()[start..]))
+            e.oids.push_bytes(t.oid(i))
+            if buf.len() >= FLUSH {
+                h.update(buf)
+                std.sys.Fs.write_all(fd, buf)?
+                at += buf.len()
+                buf.clear()
+            }
+        }
+    }
+    h.update(buf)
+    let sum: Vec<u8> = []
+    h.finish_into(mut sum)
+    buf.push_bytes(sum)
+    std.sys.Fs.write_all(fd, buf)?
+    at += buf.len()
+    std.sys.Fs.sync(fd, .Stable)?
+
+    let by_oid: Vec<u32> = e.by_oid()
+    save(temp(t.dir, "idx", tag), transport.idx.idx_bytes(e, by_oid, sum))?
+    save(temp(t.dir, "rev", tag), transport.idx.rev_bytes(e, by_oid, sum))?
+    if sort == .Promised { save(temp(t.dir, "promisor", tag), [])? }
+    if sort == .Cruft {
+        let m: Vec<u8> = []
+        m.push_u32_be(0x4d54_4d45)
+        m.push_u32_be(1)
+        m.push_u32_be(if t.width == 32 { 2 } else { 1 })
+        // An old object stays only because a recent one needs it. Git gives it the limit as its time.
+        for x in by_oid { m.push_u32_be(std.num.max<u32>(t.secs[seq[x.to_u64()].to_u64()], opt.expire)) }
+        m.push_bytes(sum)
+        let own: Vec<u8> = []
+        transport.hash.sum_into(t.width, [], m, mut own)
+        m.push_bytes(own)
+        save(temp(t.dir, "mtimes", tag), m)?
+    }
+    Pack { dir: t.dir.clone(), tag: tag.clone(), base: "${t.dir}/pack/pack-${transport.odb.hex(sum)}", count: seq.len(), bytes: at, sort }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+priv fn remove(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+
+/// Gives a finished pack its name. The index comes last: git sees a pack only once it has one.
+priv fn publish(p: Pack) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let same: bool = exists("${p.base}.idx") && exists("${p.base}.pack")
+    if same {
+        // Only what tells the sort of pack can be new: the same objects may have been cruft before.
+        for ext in ["pack", "rev", "idx"] { remove(temp(p.dir, ext, p.tag)) }
+        if p.sort != .Cruft { remove("${p.base}.mtimes") } else { std.sys.Fs.rename(temp(p.dir, "mtimes", p.tag), "${p.base}.mtimes")? }
+        if p.sort == .Promised { if exists("${p.base}.promisor") { remove(temp(p.dir, "promisor", p.tag)) } else { std.sys.Fs.rename(temp(p.dir, "promisor", p.tag), "${p.base}.promisor")? } }
+        return
+    }
+    std.sys.Fs.rename(temp(p.dir, "pack", p.tag), "${p.base}.pack")?
+    std.sys.Fs.rename(temp(p.dir, "rev", p.tag), "${p.base}.rev")?
+    if p.sort == .Cruft { std.sys.Fs.rename(temp(p.dir, "mtimes", p.tag), "${p.base}.mtimes")? }
+    if p.sort == .Promised { std.sys.Fs.rename(temp(p.dir, "promisor", p.tag), "${p.base}.promisor")? }
+    std.sys.Fs.rename(temp(p.dir, "idx", p.tag), "${p.base}.idx")?
+}
+
+priv fn discard(dir: str, tag: str) needs { std.sys.Fs } { for ext in ["pack", "rev", "mtimes", "promisor", "idx"] { remove(temp(dir, ext, tag)) } }
+
+/// Whether git knows this object without storing it: the empty tree and the empty blob. An index
+/// names the second for a file that is only announced (`add -N`).
+priv fn built_in(oid: [u8]) -> bool {
+    let h: str = transport.odb.hex(oid)
+    for one in ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"] { if h == one { return true } }
+    false
+}
+
+/// Numbers of the objects named in `raw`. With `strict`, one that is neither here nor promised is an error.
+priv fn numbers(t: transport.odb.Table, g: transport.graph.Graph, raw: Vec<u8>, strict: bool, mut out: Vec<u32>) fails { transport.odb.Error } {
+    let i: u64 = 0
+    while i < raw.len() {
+        let oid: [u8] = raw.view_of()[i..i + t.width]
+        let o: u32 = t.find(oid)
+        if o != NONE { out.push(o) } else if strict && !g.is_promised(oid) && !built_in(oid) { fail transport.odb.Error.Missing { oid: transport.odb.hex(oid) } }
+        i += t.width
+    }
+}
+
+/// Repacks the repository whose common folder is `common`. `tag` makes temporary names unique:
+/// the caller's process number. The caller holds `gc.pid`, taken with `k` before any thread started.
+pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.Keeper) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } fails { Error }
+{
+    // Unique even when a process number comes back after a crash.
+    let mark: str = "${tag}_${std.sys.Clock.wall().ns}"
+    try {
+        // The refs are read first, so everything they name is in the table, and once more after it,
+        // for refs that others moved to older objects meanwhile. What such a ref names and we don't
+        // know is new, and new files are never deleted.
+        let before = transport.roots.read(common, width)?
+        let t = transport.odb.open("$common/objects", width, wanted.limit)?
+        defer transport.odb.Table.close(move t)
+        let after = transport.roots.read(common, width)?
+        let held: Vec<transport.roots.Taken> = []
+        for h in before.held { held.push(h.clone()) }
+        for h in after.held { let known: bool = false; for b in before.held { if b.path == h.path { known = true } }; if !known { held.push(h.clone()) } }
+        if held.len() > 0 && !wanted.past_locks { fail transport.roots.Error.Held { path: held[0].path.clone(), name: held[0].name.clone() } }
+        let g = transport.graph.read(t, wanted.limit, wanted.lazy)?
+        // Whoever asked to drop everything unused gets another look first.
+        if g.late && wanted.expire_all && !wanted.late_ok { fail transport.odb.Error.Vanished { path: "$common/objects" } }
+        let keep: bool = held.len() > 0 || g.late
+        let opt = Options {
+            limit: wanted.limit, window: wanted.window, depth: wanted.depth, level: wanted.level, big: wanted.big,
+            expire: if !keep { wanted.expire } else { 0 }, expire_all: !keep && wanted.expire_all,
+            logs: if !keep { transport.reflog.Rules { total: wanted.logs.total, unreachable: wanted.logs.unreachable } } else { transport.reflog.Rules {} },
+        }
+        let roots: Vec<u32> = []
+        numbers(t, g, before.refs, true, mut roots)?
+        numbers(t, g, before.index, !wanted.lazy, mut roots)?
+        numbers(t, g, after.refs, false, mut roots)?
+        numbers(t, g, after.index, false, mut roots)?
+        let known = transport.reflog.Known.new(t, g, after)
+        let verdicts = std.tasks.par_map_dynamic<transport.roots.Log, transport.reflog.Verdict>(after.logs, 1) { log => transport.reflog.judge(t, g, after, known, log, opt.logs) }
+        for v in verdicts { for o in v.keeps { roots.push(o) } }
+        let r = transport.graph.Reached.new(t.len())
+        transport.graph.reach(t, g, roots, true, mut r)?
+        let live: Vec<u32> = [o for o in r.order if !t.kept[o.to_u64()] && !t.promised[o.to_u64()]]
+        // Promisor objects all stay, wanted or not, even those in a kept pack: git does the same.
+        let promised: Vec<u32> = [o for o in r.order if t.promised[o.to_u64()]]
+        for i in 0..t.len() { if t.promised[i] && !r.has[i] { r.has[i] = true; promised.push(i.to_u32()) } }
+        let seen: u64 = r.order.len()
+
+        // Everything recent, and everything that recent objects need, stays in a pack of its own.
+        let recent: Vec<u32> = []
+        for i in 0..t.len() { if !r.has[i] && !opt.expire_all && (opt.expire == 0 || t.secs[i] > opt.expire) { recent.push(i.to_u32()) } }
+        transport.graph.reach(t, g, recent, false, mut r)?
+        let cruft: Vec<u32> = [o for o in r.order.view_of()[seen..] if !t.kept[o.to_u64()]]
+
+        let done: Vec<Pack> = []
+        let report = Report { held, promised: promised.len(), packed: live.len(), cruft: cruft.len(), dropped: 0, refs_packed: false, reused: 0, deltas: 0, bytes: 0 }
+        errdefer { for set in 0..3 { discard("$common/objects", "${mark}_$set") } }
+        for set in 0..3 {
+            let sort: Sort = if set == 0 { .Promised } else if set == 1 { .Live } else { .Cruft }
+            let order: Vec<u32> = match sort { .Promised => promised.clone(), .Live => live.clone(), .Cruft => cruft.clone() }
+            if order.is_empty() { continue }
+            check_stop(opt.limit, "looking for what to keep")?
+            let p = plan(g, t, order, opt.depth)
+            let found = find_deltas(t, g, r, order, mut p, opt)?
+            for o in order { if p.how[o.to_u64()] == .Copy { report.reused += 1 } else if p.how[o.to_u64()] == .Delta { report.deltas += 1 } }
+            done.push(write_pack(t, g, p, found, order, sort, "${mark}_$set", opt)?)
+            report.bytes += done[done.len() - 1].bytes
+        }
+        check_stop(opt.limit, "writing the new pack")?
+        for p in done { publish(p)? }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$common/objects/pack"))?
+        for i in 0..verdicts.len() { if verdicts[i].rewrite { let _ = transport.reflog.rewrite(t, g, after.logs[i], opt.logs, verdicts[i], mut k) } }
+        report.dropped = clean(t, r, done)
+        report.refs_packed = transport.pack_refs.run(common, t, g, mut k)
+        report
+    } catch {
+        Stop { late, during } => { if late { fail Error.Late { during } }; fail Error.Stopped }
+        transport.odb.Error.Halted { during } => { if wanted.limit.over() { fail Error.Late { during } }; fail Error.Stopped }
+        std.sys.IoError { path, kind } => fail Error.Write { path, kind }
+        transport.roots.Error.Unknown { what } => fail Error.Roots { e: transport.roots.Error.Unknown { what } }
+        transport.roots.Error.Distrust { path, what } => fail Error.Roots { e: transport.roots.Error.Distrust { path, what } }
+        transport.roots.Error.Held { path, name } => fail Error.Roots { e: transport.roots.Error.Held { path, name } }
+        transport.odb.Error.Unreadable { path } => fail Error.Db { e: transport.odb.Error.Unreadable { path } }
+        transport.odb.Error.Damaged { path, what } => fail Error.Db { e: transport.odb.Error.Damaged { path, what } }
+        transport.odb.Error.Missing { oid } => fail Error.Db { e: transport.odb.Error.Missing { oid } }
+        transport.odb.Error.Vanished { path } => fail Error.Db { e: transport.odb.Error.Vanished { path } }
+    }
+}
+
+/// Deletes the packs and loose files the new packs replace. An object that was to be dropped but
+/// was written again since then keeps every file that holds it.
+priv fn clean(t: transport.odb.Table, r: transport.graph.Reached, done: Vec<Pack>) -> u64 needs { std.sys.Fs, std.tasks.Tasks, transport.sys.DirSys } {
+    let dropped: u64 = 0
+    // By pack: whether it holds something that is being dropped.
+    let last_copy: Vec<bool> = Vec.filled<bool>(t.packs.len(), false)
+    for i in 0..t.len() { if !r.has[i] && !t.kept[i] { dropped += 1 } }
+    if dropped > 0 {
+        for p in 0..t.packs.len() {
+            for k in 0..t.packs[p].count { let o = t.find(t.packs[p].oid(t.width, k)); if o != NONE && !r.has[o.to_u64()] { last_copy[p] = true; break } }
+        }
+    }
+    // An index over several packs would name packs that are about to go.
+    let gone: Vec<u64> = []
+    for p in 0..t.packs.len() {
+        let base: str = t.packs[p].base
+        let ours: bool = false
+        for d in done { if d.base == base { ours = true } }
+        if ours || t.packs[p].keep { continue }
+        // Not knowing whether it is kept counts as kept.
+        let kept: bool = try { transport.odb.there("$base.keep")? } catch { _ => true }
+        if kept { continue }
+        if last_copy[p] {
+            let now: i64 = try { std.sys.Fs.stat("$base.pack")?.modified.ns } catch { std.sys.IoError { .. } => continue }
+            if now != t.packs[p].mtime { continue }
+        }
+        gone.push(p)
+    }
+    if gone.len() > 0 { remove("${t.dir}/pack/multi-pack-index") }
+    let _ = std.tasks.par_map_dynamic<u64, u8>(gone, 16) { p =>
+        let base: str = t.packs[p].base
+        for ext in ["idx", "pack", "rev", "bitmap", "mtimes", "promisor"] { remove("$base.$ext") }
+        0u8
+    }
+    let _ = std.tasks.par_map_dynamic<transport.odb.Seen, u8>(t.loose, 64) { s =>
+        let i: u64 = s.object.to_u64()
+        let path: str = transport.odb.loose_path(t.dir, t.oid(i))
+        if !r.has[i] && !t.kept[i] {
+            let now: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => return 0u8 }
+            if now / 1_000_000_000 != s.secs.to_i64() { return 0u8 }
+        }
+        remove(path)
+        0u8
+    }
+    // Git makes such a folder just before it writes into it, and a commit fails when it is removed in
+    // between. So only those go that were there before we read them, and each is tried once.
+    let hex: str = "0123456789abcdef"
+    for b in 0..256 { if t.folders[b] { transport.sys.remove_empty("${t.dir}/${hex[b / 16..b / 16 + 1]}${hex[b % 16..b % 16 + 1]}") } }
+    dropped
+}

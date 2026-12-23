@@ -1,0 +1,43 @@
+/// `git` in Blood: picks the command, or hands the whole call to the original git.
+namespace bit
+
+/// Whether this program writes, deletes and sends too. `build.sh OUT read` makes one that doesn't: it
+/// hands those commands to the original and leaves their code out.
+priv const WRITES: bool = true
+
+/// A command's answer: its exit status, or "not mine", decided before anything was written.
+pub enum Outcome { Done { status: u8 }, Original }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+        let args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
+        if std.sys.Env.var("BLOOD_TOOLS_OFF") is .Some(v) { if v == "1" { return bit.sys.run_original(args) } }
+        match dispatch(args) {
+            .Done { status } => status,
+            .Original => {
+                // Some forms are left to git because it is faster. Where there is none, slower is better than
+                // nothing. Nothing has been printed or changed, so the call can be asked again.
+                if std.sys.Env.var("BLOOD_GIT_SLOW").is_none() && bit.sys.original_git().is_none() {
+                    let _ = lib.ReadSys.setenv(lib.c_path("BLOOD_GIT_SLOW"), lib.c_path("1"), 1)
+                    if dispatch(args) is .Done { status } { return status }
+                }
+                bit.sys.run_original(args)
+            },
+        }
+    }
+}
+
+priv fn dispatch(args: Vec<std.bytes.Bytes>) -> Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+    if args.len() == 0 { return .Original }
+    if !WRITES { return try { .Done { status: read.answer(args)? } } catch { lib.Pass {} => .Original } }
+    if bit.gc.is_it(args) { return bit.gc.run(args) }
+    if bit.refuse.deletes(args) { return bit.refuse.guard(args, false) }
+    if bit.remote.is_it(args) { return try { .Done { status: bit.remote.run(args)? } } catch { lib.Pass {} => .Original } }
+    if bit.front.writes(args) { return bit.front.run(args) }
+    let name: str = args[0].to_str() ?? ""
+    match name {
+        "blood-index-roundtrip" => bit.write.debug_index.run(args),
+        "blood-populate" => bit.write.debug_index.populate(args),
+        _ => try { .Done { status: read.answer(args)? } } catch { lib.Pass {} => .Original },
+    }
+}

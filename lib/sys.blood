@@ -1,0 +1,99 @@
+/// System calls std doesn't offer, and the hand-off to the original git.
+namespace bit.sys
+
+pub extern service ProcSys {
+    fn execv(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execv";
+    fn umask(mask: u32) -> u32 = "umask";
+    fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv";
+}
+
+/// Where the original git may live, in the order they are tried. Always absolute, so a
+/// replacement named `git` on `PATH` can never find itself.
+priv const ORIGINALS: [str; 4] = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git", "/bin/git"]
+
+/// The process's file creation mask. Reading it means setting it, so call this before any thread starts.
+pub fn current_umask() -> u32 needs { ProcSys } {
+    let old: u32 = ProcSys.umask(0o022u32)
+    let _ = ProcSys.umask(old)
+    old
+}
+
+pub fn pid() -> u32 { std.os.current_pid() }
+
+priv fn is_program(path: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.os.stat_bytes(path) catch { std.os.Errno { .. } => return false }
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    (mode & 0o170000u32) == 0o100000u32 && (mode & 0o111u32) != 0
+}
+
+/// The original git: `BLOOD_GIT_ORIGINAL` when it names an absolute path other than this program, else
+/// the first candidate that is neither this program nor a script. A script there could look `git` up on
+/// `PATH`, find this program, and the two would start each other forever.
+pub fn original_git() -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let own: Option<std.sys.FileId> = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.sys.Process.self_path()?))?.file_id()
+    } catch { std.sys.IoError { .. } => .None }
+    if std.sys.Env.var("BLOOD_GIT_ORIGINAL") is .Some(p) && p.starts_with("/") {
+        let named: Option<std.sys.FileId> = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.file_id()
+        } catch { std.sys.IoError { .. } => .None }
+        // A missing one is reported when it is started.
+        if named is .None || named != own { return .Some(p.clone()) }
+    }
+    for p in ORIGINALS {
+        let id: Option<std.sys.FileId> = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.file_id()
+        } catch { std.sys.IoError { .. } => .None }
+        if id is .None || !is_program(p) { continue }
+        if id == own || is_script(p) { continue }
+        return .Some(p.clone())
+    }
+    .None
+}
+
+priv fn is_script(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let fd: i32 = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        let start: std.bytes.Bytes = std.bytes.Bytes.zeroed(2)
+        let got: i64 = try { std.os.Libc.read(fd, mut start.slice_mut(0, 2))? } catch { std.os.Errno { .. } => 0 }
+        std.os.close_quiet(std.os.from_raw(fd))
+        got == 2 && std.bytes.eq(start, b"#!")
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Becomes the original git with the same arguments, byte for byte. Returns only when that failed.
+pub fn run_original(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(path) = original_git() else {
+        std.sys.Stdio.eprintln("fatal: the original git was not found; set BLOOD_GIT_ORIGINAL to its absolute path")
+        return 127
+    }
+    provide { std.mem.Arena } {
+        try {
+            let program: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+            let argv: Vec<u64> = [program.as_ptr()]
+            for a in args { argv.push(std.ffi.CStr.from_bytes(a)?.as_ptr()) }
+            argv.push(0u64)
+            let _ = ProcSys.execv(program, argv)?
+            127
+        } catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("fatal: cannot run ${path}: ${std.sys.io_of(code, "")}")
+                127
+            },
+            std.Malformed { .. } => 127,
+        }
+    }
+}
+
+/// Where a symbolic link points, byte for byte.
+pub fn read_link(path: [u8]) -> std.bytes.Bytes needs { lib.ReadSys } fails { std.os.Errno } {
+    let name: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 1)
+    name.push_bytes(path)
+    name.push_byte(0u8)
+    let to: std.bytes.Bytes = std.bytes.Bytes.zeroed(8192)
+    let got: i64 = lib.ReadSys.readlink(name, mut to.slice_mut(0, 8192))
+    // A longer one than any system allows would be cut short.
+    if got < 0 || got >= 8192 { fail std.os.Errno { code: std.os.EIO } }
+    to.truncate(got.to_u64())
+    to
+}

@@ -1,0 +1,201 @@
+/// Drops old reflog entries by git's rules. What goes is decided without any lock; a lock is then
+/// held only while one changed log is read again and written.
+namespace transport.reflog
+
+pub struct Rules {
+    /// Entries older than this go, seconds since 1970. 0 keeps all.
+    pub total: u64 = 0
+    /// Entries older than this go when the ref's history no longer has their commits. 0 keeps all.
+    pub unreachable: u64 = 0
+}
+
+/// The time in a line of git's form. `None` for anything else: such a line is kept.
+priv fn parse(line: [u8], width: u64) -> Option<u64> {
+    let hex: u64 = width * 2
+    if line.len() < hex * 2 + 2 || line[hex] != ' ' || line[hex * 2 + 1] != ' ' { return .None }
+    let end: u64 = std.bytes.find_byte(line, 0, line.len(), '\t')
+    let p: u64 = std.bytes.find_byte(line, 0, end, '>')
+    if p + 2 >= end || line[p + 1] != ' ' { return .None }
+    p += 2
+    let from: u64 = p
+    let when: u64 = 0
+    while p < end && line[p] >= '0' && line[p] <= '9' && when < 1_000_000_000_000 {
+        when = when * 10 + (line[p] - '0').to_u64()
+        p += 1
+    }
+    if p == from || p >= end || line[p] != ' ' { return .None }
+    .Some(when)
+}
+
+/// Whether every line of a log can be read and the last one is whole.
+pub fn whole(text: [u8], width: u64) -> bool {
+    let at: u64 = 0
+    let raw: Vec<u8> = []
+    let hex: u64 = width * 2
+    while at < text.len() {
+        let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end == text.len() { return false }
+        let line: [u8] = text[at..end]
+        at = end + 1
+        if names_nothing(line, width) { continue }
+        if parse(line, width).is_none() || !raw_name(line[0..hex], mut raw) || !raw_name(line[hex + 1..hex * 2 + 1], mut raw) { return false }
+    }
+    true
+}
+
+/// Whether a line is a name of zeros and nothing else.
+priv fn names_nothing(line: [u8], width: u64) -> bool {
+    if line.len() != width * 2 { return false }
+    for b in line { if b != '0' { return false } }
+    true
+}
+
+/// Whether some line of a log names an object that isn't in the table.
+pub fn names_missing(t: transport.odb.Table, text: [u8]) -> bool {
+    let raw: Vec<u8> = []
+    let hex: u64 = t.width * 2
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line: [u8] = text[at..end]
+        at = end + 1
+        if line.len() < hex * 2 + 1 { continue }
+        for from in [0u64, hex + 1] {
+            if !raw_name(line[from..from + hex], mut raw) { return true }
+            let zero: bool = for b in raw { if b != 0 { break false } } else { true }
+            if !zero && t.find(raw) == transport.odb.NONE { return true }
+        }
+    }
+    false
+}
+
+priv fn raw_name(hex: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    for i in 0..hex.len() / 2 {
+        let .Some(h) = std.enc.hex_nibble(hex[i * 2]) else { return false }
+        let .Some(l) = std.enc.hex_nibble(hex[i * 2 + 1]) else { return false }
+        out.push((h << 4) | l)
+    }
+    true
+}
+
+/// The commit named in `hex`. A name of zeros, an object we don't have, and anything that isn't a
+/// commit give `None`: git counts those as still there.
+priv fn commit_of(t: transport.odb.Table, g: transport.graph.Graph, hex: [u8], mut raw: Vec<u8>) -> Option<u32> {
+    if !raw_name(hex, mut raw) { return .None }
+    let o: u32 = t.find(raw)
+    if o == transport.odb.NONE || g.info[o.to_u64()].kind != 1 { return .None }
+    .Some(o)
+}
+
+/// How entries between the two limits are judged: all go, or those that name one of `gone`.
+priv struct Past { always: bool, gone: Set<u32> }
+
+priv fn goes(t: transport.odb.Table, g: transport.graph.Graph, rules: Rules, past: Past, line: [u8], mut raw: Vec<u8>) -> bool {
+    let .Some(when) = parse(line, t.width) else { return false }
+    if when < rules.total { return true }
+    if when >= rules.unreachable { return false }
+    if past.always { return true }
+    if past.gone.len() == 0 { return false }
+    let hex: u64 = t.width * 2
+    for from in [0u64, hex + 1] {
+        if commit_of(t, g, line[from..from + hex], mut raw) is .Some(o) { if past.gone.contains(o) { return true } }
+    }
+    false
+}
+
+/// What to do with one log: whether some entry goes, and the names the others keep.
+pub struct Verdict { pub rewrite: bool, pub keeps: Vec<u32>, priv past: Past }
+
+/// What judging the logs needs to know about history, worked out once for all of them.
+pub struct Known { priv height: Vec<u32>, priv any: Vec<bool> }
+
+pub fn Known.new(t: transport.odb.Table, g: transport.graph.Graph, names: transport.roots.Names) -> Known {
+    let roots: Vec<u32> = []
+    for i in 0..names.ref_names.len() { let o = t.find(names.refs.view_of()[i * t.width..(i + 1) * t.width]); if o != transport.odb.NONE { roots.push(o) } }
+    Known { height: transport.graph.heights(t, g), any: transport.graph.history(t, g, roots) }
+}
+
+priv fn past_of(t: transport.odb.Table, g: transport.graph.Graph, names: transport.roots.Names, known: Known, log: transport.roots.Log, rules: Rules) -> Past {
+    let wanted: Set<u32> = Set.new<u32>()
+    let between: bool = false
+    let raw: Vec<u8> = []
+    let hex: u64 = t.width * 2
+    let at: u64 = 0
+    while at < log.text.len() {
+        let end: u64 = std.bytes.find_byte(log.text, at, log.text.len(), '\n')
+        let line: [u8] = log.text.view_of()[at..end]
+        at = end + 1
+        let .Some(when) = parse(line, t.width) else { continue }
+        if when < rules.total || when >= rules.unreachable { continue }
+        between = true
+        for from in [0u64, hex + 1] { if commit_of(t, g, line[from..from + hex], mut raw) is .Some(o) { let _ = wanted.insert(o) } }
+    }
+    let out = Past { always: false, gone: Set.new<u32>() }
+    if !between { return out }
+    if log.name == "HEAD" {
+        // An entry of HEAD stays while any ref still has its commit.
+        for w in wanted.items_view() { if !known.any[w.to_u64()] { let _ = out.gone.insert(w) } }
+        return out
+    }
+    let .Some(tip) = names.tip(t.width, log.name) else { out.always = true; return out }
+    let o: u32 = t.find(tip)
+    // A ref to an object we haven't read is newer than our table: judge its log next time.
+    if o == transport.odb.NONE { return out }
+    if g.info[o.to_u64()].kind != 1 && g.info[o.to_u64()].kind != 4 { out.always = true; return out }
+    if wanted.len() > 0 { for w in transport.graph.outside(g, known.height, o, wanted.items_view()) { let _ = out.gone.insert(w) } }
+    out
+}
+
+pub fn judge(t: transport.odb.Table, g: transport.graph.Graph, names: transport.roots.Names, known: Known, log: transport.roots.Log, rules: Rules) -> Verdict {
+    // Git keeps the stash for good unless told otherwise.
+    let mine: Rules = if log.name == "refs/stash" { Rules {} } else { Rules { total: rules.total, unreachable: rules.unreachable } }
+    let v = Verdict { rewrite: false, keeps: [], past: past_of(t, g, names, known, log, mine) }
+    let raw: Vec<u8> = []
+    let hex: u64 = t.width * 2
+    let at: u64 = 0
+    while at < log.text.len() {
+        let end: u64 = std.bytes.find_byte(log.text, at, log.text.len(), '\n')
+        let line: [u8] = log.text.view_of()[at..end]
+        at = end + 1
+        if goes(t, g, mine, v.past, line, mut raw) { v.rewrite = true; continue }
+        if line.len() < hex * 2 + 1 { continue }
+        for from in [0u64, hex + 1] {
+            if raw_name(line[from..from + hex], mut raw) { let o = t.find(raw); if o != transport.odb.NONE { v.keeps.push(o) } }
+        }
+    }
+    v
+}
+
+/// Rewrites one log without the entries `v` drops. Takes the ref's own lock, as git does. When
+/// someone else holds it the log stays as it is until next time.
+pub fn rewrite(t: transport.odb.Table, g: transport.graph.Graph, log: transport.roots.Log, rules: Rules, v: Verdict, mut k: bit.lock.Keeper) -> bool
+    needs { std.sys.Fs, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys }
+{
+    let ref: str = "${log.dir}/${log.name}"
+    // A packed ref may have no folder of its own.
+    if log.name.starts_with("refs/") { try { std.sys.Fs.make_dir_all(std.path.parent(ref)?)? } catch { std.sys.IoError { .. } => return false, std.NotFound { .. } => return false } }
+    let held: bit.lock.Lock = try { k.take(ref, 0o666)? } catch { _ => return false }
+    defer k.abandon(move held)
+    let path: str = "${log.dir}/logs/${log.name}"
+    let now: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    let out: Vec<u8> = Vec.with_capacity<u8>(now.len())
+    let raw: Vec<u8> = []
+    let at: u64 = 0
+    while at < now.len() {
+        let end: u64 = std.num.min<u64>(std.bytes.find_byte(now, at, now.len(), '\n') + 1, now.len())
+        let line: [u8] = now.view_of()[at..end]
+        if !goes(t, g, rules, v.past, line, mut raw) {
+            // Git ends the fixed part with a tab even when no message follows.
+            if parse(line, t.width).is_some() && std.bytes.find_byte(line, 0, line.len(), '\t') == line.len() && line[line.len() - 1] == '\n' {
+                out.push_bytes(line[0..line.len() - 1])
+                out.push_bytes("\t\n")
+            } else { out.push_bytes(line) }
+        }
+        at = end
+    }
+    let file: bit.lock.Lock = try { k.take(path, 0o666)? } catch { _ => return false }
+    let wrote: bool = try { file.write(out)?; true } catch { _ => false }
+    if !wrote { k.abandon(move file); return false }
+    try { k.commit(move file, false)?; true } catch { _ => false }
+}

@@ -1,0 +1,86 @@
+/// Git's commit graph file: parents, trees and dates without unpacking commits.
+namespace lib
+
+/// A mapped `commit-graph`, or nothing. A chain of files is left alone, which only costs speed.
+pub linear struct Graph { map: std.ReadMap, fan: u64, names: u64, data: u64, edges: u64, count: u64, pub odd: bool }
+
+pub fn no_graph() -> Graph { Graph { map: std.ReadMap.empty(), fan: 0, names: 0, data: 0, edges: 0, count: 0, odd: false } }
+
+pub fn open_graph(common: str) -> Graph needs { std.os.Libc } {
+    let found: Option<std.ReadMap> = try { map_file("$common/objects/info/commit-graph")? } catch { Pass {} => .None }
+    let map: std.ReadMap = move found ?? { return no_graph() }
+    let g: Graph = Graph { map, fan: 0, names: 0, data: 0, edges: 0, count: 0, odd: false }
+    let good: bool = try { read_chunks(mut g)? } catch { Pass {} => false }
+    // Git warns about a file it can't use.
+    if !good { g.odd = true }
+    g
+}
+
+pub fn close_graph(move g: Graph) {
+    let Graph { map, fan: _, names: _, data: _, edges: _, count: _, odd: _ } = g
+    unmap(move map)
+}
+
+/// False for a file this can't read.
+priv fn read_chunks(mut g: Graph) -> bool fails { Pass } {
+    let fan: u64 = 0
+    let names: u64 = 0
+    let data: u64 = 0
+    let edges: u64 = 0
+    let count: u64 = 0
+    {
+        let d: [u8] = g.map.view_of()
+        // Version 1, SHA-1, no files below this one.
+        if d.len < 1100 || !std.bytes.eq(d[0..4], b"CGPH") || d[4] != 1 || d[5] != 1 || d[7] != 0 { return false }
+        for i in 0..d[6].to_u64() {
+            let row: u64 = 8 + i * 12
+            let at: u64 = (be32(d, row + 4)? << 32) | be32(d, row + 8)?
+            if at >= d.len { return false }
+            if std.bytes.eq(d[row..row + 4], b"OIDF") { fan = at }
+            if std.bytes.eq(d[row..row + 4], b"OIDL") { names = at }
+            if std.bytes.eq(d[row..row + 4], b"CDAT") { data = at }
+            if std.bytes.eq(d[row..row + 4], b"EDGE") { edges = at }
+        }
+        if fan == 0 || names == 0 || data == 0 { return false }
+        count = be32(d, fan + 255 * 4)?
+        if count > d.len / 56 || names + count * 20 > d.len || data + count * 36 > d.len { return false }
+    }
+    g.fan = fan
+    g.names = names
+    g.data = data
+    g.edges = edges
+    g.count = count
+    true
+}
+
+/// A commit's facts from the graph, without its text.
+pub fn Graph.find(g: Graph, id: Oid) -> Option<Commit> fails { Pass } {
+    if g.count == 0 { return .None }
+    let d: [u8] = g.map.view_of()
+    let .Some(i) = find_name(d, g.fan, g.names, id)? else { return .None }
+    let row: u64 = g.data + i * 36
+    let parents: Vec<Oid> = []
+    let first: u64 = be32(d, row + 20)?
+    let second: u64 = be32(d, row + 24)?
+    if first != 0x70000000 { parents.push(g.name_at(d, first)?) }
+    if second & 0x80000000 != 0 {
+        // Three or more parents are in a list of their own.
+        if g.edges == 0 { fail Pass {} }
+        let at: u64 = g.edges + (second & 0x7FFFFFFF) * 4
+        while true {
+            let next: u64 = be32(d, at)?
+            parents.push(g.name_at(d, next & 0x7FFFFFFF)?)
+            if next & 0x80000000 != 0 { break }
+            at += 4
+        }
+    } else if second != 0x70000000 {
+        parents.push(g.name_at(d, second)?)
+    }
+    let date: u64 = ((be32(d, row + 28)? & 3) << 32) | be32(d, row + 32)?
+    .Some(Commit { id, tree: Oid.at(d, row)?, parents, date, text: [] })
+}
+
+priv fn Graph.name_at(g: Graph, d: [u8], i: u64) -> Oid fails { Pass } {
+    if i >= g.count { fail Pass {} }
+    Oid.at(d, g.names + i * 20)?
+}

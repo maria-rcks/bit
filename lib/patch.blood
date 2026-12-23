@@ -1,0 +1,510 @@
+/// Prints changes: patches, `--stat` and the short lists.
+namespace lib
+
+@derive(Copy, Eq)
+pub enum Format { Patch, Stat, ShortStat, NumStat, Names, NamesAndStatus, Raw, Summary, Check }
+
+@derive(Copy)
+pub struct PatchStyle {
+    pub format: Format
+    pub context: u64 = 3
+    /// Quote bytes above ASCII in names.
+    pub high: bool = true
+    /// Columns for `--stat`.
+    pub width: u64 = 80
+    /// Names end in a NUL and are never quoted.
+    pub nul: bool = false
+    /// Digits of object names: 0 for as many as it takes to be clear, [[WHOLE]] for all in `--raw` and the
+    /// usual number in a patch.
+    pub digits: u64 = 0
+    /// Whole object names in patches.
+    pub full: bool = false
+    /// No `a/` and `b/` before names.
+    pub bare: bool = false
+    /// Binary files as patches, which only git makes.
+    pub binary: bool = false
+    pub blank: Blank = .Counts
+}
+
+pub const WHOLE: u64 = 41
+
+/// Which differences in white space count.
+@derive(Copy, Eq)
+pub enum Blank { Counts, Ignored, AmountIgnored, EndIgnored }
+
+/// The two contents of one change and what they say.
+priv struct Pair { old: Vec<u8>, new: Vec<u8>, bad: bool }
+
+/// What one change adds to the output: its text for a patch, or its counts.
+priv struct Piece { text: std.bytes.Bytes, added: u64, removed: u64, binary: bool, bad: bool }
+
+priv struct Source { places: Vec<Place>, old: Vec<u64>, new: Vec<u64> }
+
+/// Prints `c` to `out`. Reads and compares the files on a few threads.
+pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std.bytes.Bytes) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    match style.format {
+        .Names => {
+            for i in 0..c.list.len() { put_path(c.name(i), style, '\n', mut out) }
+            return
+        }
+        .NamesAndStatus => {
+            for i in 0..c.list.len() { put_status(c, i, style, mut out) }
+            return
+        }
+        .Raw => {
+            let usual: u64 = if style.digits == 0 { store.likely_length()? } else { style.digits }
+            for i in 0..c.list.len() {
+                let e: Changed = c.list[i]
+                out.push_byte(':')
+                put_mode(e.old.mode, mut out)
+                out.push_byte(' ')
+                put_mode(e.new.mode, mut out)
+                for v in [e.old, e.new] {
+                    let id: Oid = if v.on_disk { NO_ID } else { v.id }
+                    out.push_byte(' ')
+                    out.push_str(id.hex()[0..if usual >= 40 || id == NO_ID { std.num.min(usual, 40) } else { store.unique_length(id, usual)? }])
+                }
+                out.push_byte(' ')
+                put_status(c, i, style, mut out)
+            }
+            return
+        }
+        .Summary => {
+            for i in 0..c.list.len() { put_summary(c, i, style, mut out) }
+            return
+        }
+        _ => {}
+    }
+    if c.list.len() == 0 { return }
+    let source: Source = find_contents(mut store, c)?
+    let digits: Vec<(u64, u64)> = []
+    if style.format == .Patch {
+        let usual: u64 = if style.full { 40 } else if style.digits == 0 || style.digits == WHOLE { store.likely_length()? } else { style.digits }
+        for i in 0..c.list.len() {
+            let e: Changed = c.list[i]
+            if usual >= 40 {
+                digits.push((40, 40))
+                continue
+            }
+            let old: u64 = store.unique_length(e.old.id, usual)?
+            // The name of a file on disk isn't known yet. Those are measured one by one below.
+            digits.push((old, if e.new.on_disk { usual } else { store.unique_length(e.new.id, usual)? }))
+        }
+    }
+    store.settle_length()?
+    let pieces: Vec<Piece> = []
+    let parts: Vec<(u64, u64)> = runs(c.list.len(), 8)
+    if parts.len() == 1 { pieces = make_pieces(store.packs, store.dir, source, c, parts[0], style) } else {
+        let made: Vec<Vec<Piece>> = std.tasks.par_map_dynamic(parts, 1) { part => make_pieces(store.packs, store.dir, source, c, part, style) }
+        for some in move made { for piece in move some { pieces.push(move piece) } }
+    }
+    for piece in pieces { if piece.bad { fail Pass {} } }
+    match style.format {
+        .Patch => {
+            for i in 0..pieces.len() { put_header(mut store, c, i, pieces[i], digits[i], style, mut out)? }
+        }
+        .NumStat => {
+            for i in 0..pieces.len() {
+                if skips(c.list[i], pieces[i]) { continue }
+                if pieces[i].binary { out.push_str("-\t-\t") } else { out.push_str("${pieces[i].added}\t${pieces[i].removed}\t") }
+                if c.list[i].score > 0 {
+                    if style.nul {
+                        out.push_byte(0)
+                        put_path(c.old_name(i), style, '\n', mut out)
+                        put_path(c.name(i), style, '\n', mut out)
+                        continue
+                    }
+                    put_rename(c.old_name(i), c.name(i), style.high, mut out)
+                    out.push_byte('\n')
+                } else { put_path(c.name(i), style, '\n', mut out) }
+            }
+        }
+        // Finding something to complain about raised [[Pass]] above.
+        .Check => {}
+        _ => put_stat(c, pieces, style, mut out)?,
+    }
+}
+
+/// A name and what ends it: a NUL, or `after`.
+priv fn put_path(name: [u8], style: PatchStyle, after: u8, mut out: std.bytes.Bytes) {
+    if style.nul { out.push_bytes(name) } else { put_name("", name, style.high, mut out) }
+    out.push_byte(if style.nul { 0 } else { after })
+}
+
+/// The letter git gives a change.
+pub fn Changed.letter(e: Changed) -> u8 {
+    if e.score > 0 { 'R' } else if e.old.mode == 0 { 'A' } else if e.new.mode == 0 { 'D' } else if (e.old.mode ^ e.new.mode) & 0xF000 != 0 { 'T' } else { 'M' }
+}
+
+priv fn put_status(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.Bytes) {
+    let e: Changed = c.list[i]
+    let after: u8 = if style.nul { 0 } else { '\t' }
+    out.push_byte(e.letter())
+    if e.score > 0 {
+        let percent: str = "${e.score * 100 / FULL_SCORE}"
+        out.push_str("000"[0..3 - percent.len()])
+        out.push_str(percent)
+        out.push_byte(after)
+        put_path(c.old_name(i), style, '\t', mut out)
+    } else { out.push_byte(after) }
+    put_path(c.name(i), style, '\n', mut out)
+}
+
+/// Files that came, went, moved or changed their mode, as `--summary` shows them.
+priv fn put_summary(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.Bytes) {
+    let e: Changed = c.list[i]
+    if e.old.mode == 0 || e.new.mode == 0 {
+        out.push_str(if e.old.mode == 0 { " create mode " } else { " delete mode " })
+        put_mode(if e.old.mode == 0 { e.new.mode } else { e.old.mode }, mut out)
+        out.push_byte(' ')
+        put_name("", c.name(i), style.high, mut out)
+        out.push_byte('\n')
+        return
+    }
+    if e.score > 0 {
+        out.push_str(" rename ")
+        put_rename(c.old_name(i), c.name(i), style.high, mut out)
+        out.push_str(" (${e.score * 100 / FULL_SCORE}%)\n")
+    }
+    if e.old.mode == e.new.mode { return }
+    out.push_str(" mode change ")
+    put_mode(e.old.mode, mut out)
+    out.push_str(" => ")
+    put_mode(e.new.mode, mut out)
+    if e.score == 0 {
+        out.push_byte(' ')
+        put_name("", c.name(i), style.high, mut out)
+    }
+    out.push_byte('\n')
+}
+
+/// Raises [[Pass]] for letters git doesn't know, and for the uses of `--diff-filter` it treats in ways of their own.
+pub fn check_filter(filter: str) fails { Pass } {
+    if filter.len() == 0 { fail Pass {} }
+    let small: bool = filter.byte(0) >= 'a'
+    let letters: [u8] = filter
+    for b in letters {
+        // Git treats a mix of both, and the star, in ways of their own.
+        if (b >= 'a') != small || std.bytes.find_byte("ACDMRTUXB", 0, 9, if small && b <= 'z' { b - 32 } else { b }) == 9 { fail Pass {} }
+    }
+}
+
+/// Keeps only the changes whose letter `filter` names, or with small letters those it doesn't.
+pub fn Changes.only(mut c: Changes, filter: str) {
+    if filter.len() == 0 { return }
+    let small: bool = filter.byte(0) >= 'a'
+    let list: Vec<Changed> = []
+    for e in c.list {
+        let letter: u8 = if small { e.letter() + 32 } else { e.letter() }
+        if (std.bytes.find_byte(filter, 0, filter.len(), letter) < filter.len()) != small { list.push(e) }
+    }
+    c.list = move list
+}
+
+/// A file whose content turned out equal and whose mode is the same has nothing to show.
+priv fn skips(e: Changed, piece: Piece) -> bool {
+    e.score == 0 && e.old.mode == e.new.mode && !piece.binary && piece.added == 0 && piece.removed == 0
+}
+
+priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let ids: Vec<Oid> = []
+    let old: Vec<u64> = []
+    let new: Vec<u64> = []
+    for e in c.list {
+        old.push(ids.len())
+        if e.old.mode != 0 && !e.old.on_disk { ids.push(e.old.id) }
+        new.push(ids.len())
+        if e.new.mode != 0 && !e.new.on_disk { ids.push(e.new.id) }
+    }
+    Source { places: place_all(mut store, ids)?, old, new }
+}
+
+priv fn make_pieces(packs: Vec<Pack>, dir: str, source: Source, c: Changes, part: (u64, u64), style: PatchStyle) -> Vec<Piece> needs { std.os.Libc } {
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let out: Vec<Piece> = []
+    for i in part.0..part.1 {
+        let pair: Pair = load_pair(packs, dir, source, c, i, mut scratch)
+        out.push(make_piece(c, i, pair, style))
+    }
+    out
+}
+
+priv fn load_pair(packs: Vec<Pack>, dir: str, source: Source, c: Changes, i: u64, mut scratch: std.compress.deflate.InflateScratch) -> Pair needs { std.os.Libc } {
+    let e: Changed = c.list[i]
+    try {
+        Pair { old: load(packs, dir, source.places, source.old[i], e.old, c.old_name(i), mut scratch)?, new: load(packs, dir, source.places, source.new[i], e.new, c.name(i), mut scratch)?, bad: false }
+    } catch { Pass {} => Pair { old: [], new: [], bad: true } }
+}
+
+priv fn load(packs: Vec<Pack>, dir: str, places: Vec<Place>, k: u64, v: Version, name: [u8], mut scratch: std.compress.deflate.InflateScratch) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
+    if v.mode == 0 { return [] }
+    if v.on_disk {
+        let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
+        return std.bytes.Bytes.into_vec(move data)
+    }
+    let object: Object = if places[k].pack == LOOSE { loose_object(dir, v.id)? } else { unpack_with(packs[places[k].pack], places[k].offset, mut scratch)? }
+    if !(object.kind is .Blob) { fail Pass {} }
+    object.data
+}
+
+priv fn is_binary(d: [u8]) -> bool {
+    let n: u64 = std.num.min(d.len, 8000)
+    std.bytes.find_byte(d, 0, n, 0) < n
+}
+
+priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle) -> Piece {
+    let e: Changed = c.list[i]
+    let piece: Piece = Piece { text: std.bytes.Bytes.new(), added: 0, removed: 0, binary: false, bad: pair.bad }
+    // A file that became a link or the other way round is shown as two changes.
+    if e.old.mode != 0 && e.new.mode != 0 && (e.old.mode ^ e.new.mode) & 0xF000 != 0 { piece.bad = true }
+    if piece.bad { return piece }
+    let a: [u8] = pair.old.view_of()
+    let b: [u8] = pair.new.view_of()
+    let same: bool = std.bytes.eq(a, b)
+    if style.format == .Check {
+        // Git looks only at new lines. Which ones it takes for new is its own affair: a new file without any
+        // faulty line, and without an empty one at its end, gives it nothing to say.
+        if !same && !is_binary(b) {
+            let at: u64 = 0
+            while at < b.len {
+                let end: u64 = std.num.min(std.bytes.find_byte(b, at, b.len, '\n') + 1, b.len)
+                if has_fault(b[at..end]) || (end == b.len && is_empty_line(b[at..end])) { piece.bad = true }
+                at = end
+            }
+        }
+        return piece
+    }
+    if is_binary(a) || is_binary(b) {
+        piece.binary = !same || style.format != .Patch
+        if !same && style.binary && style.format == .Patch { piece.bad = true }
+        // Equal contents show no sizes, but git knows them only by their names, and a file on disk has none yet.
+        if !same || e.new.on_disk {
+            piece.added = b.len
+            piece.removed = a.len
+        }
+        return piece
+    }
+    // git gives up on huge files.
+    if a.len > 1072693248 || b.len > 1072693248 {
+        piece.bad = true
+        return piece
+    }
+    if same { return piece }
+    // Without context git first cuts off an equal end, which can change the result.
+    let cut: u64 = if style.context == 0 && style.blank == .Counts { equal_end(a, b) } else { 0 }
+    let x: [u8] = a[0..a.len - cut]
+    let y: [u8] = b[0..b.len - cut]
+    let diff: Diff = if style.blank == .Counts { diff_lines(x, y, false) } else { diff_blank(x, y, style.blank) }
+    if style.format == .Patch { put_hunks(diff, x, y, style.context, mut piece.text) }
+    for change in diff.changes {
+        piece.added += change.new_count
+        piece.removed += change.old_count
+    }
+    piece
+}
+
+/// Whether `--check` could complain about a new line. It has more to say than this decides, so git says it.
+priv fn has_fault(line: [u8]) -> bool {
+    let end: u64 = line.len
+    if end > 0 && line[end - 1] == '\n' { end -= 1 }
+    if end == 0 { return false }
+    if line[end - 1] <= ' ' { return true }
+    if end >= 7 && (line[0] == '<' || line[0] == '>' || line[0] == '=' || line[0] == '|') && std.bytes.count_byte(line[0..7], line[0]) == 7 { return true }
+    let space: bool = false
+    for b in line[0..end] {
+        if b == '\t' && space { return true }
+        if b == ' ' { space = true } else if b != '\t' { return false }
+    }
+    false
+}
+
+priv fn is_empty_line(line: [u8]) -> bool {
+    for b in line { if b > ' ' { return false } }
+    true
+}
+
+/// How much of the equal ends git skips: whole blocks of 1024, back to the end of a line.
+priv fn equal_end(a: [u8], b: [u8]) -> u64 {
+    let least: u64 = std.num.min(a.len, b.len)
+    let cut: u64 = 0
+    while cut + 1024 <= least && std.bytes.eq(a[a.len - cut - 1024..a.len - cut], b[b.len - cut - 1024..b.len - cut]) { cut += 1024 }
+    let back: u64 = 0
+    while back < cut {
+        back += 1
+        if a[a.len - cut + back - 1] == '\n' { break }
+    }
+    cut - back
+}
+
+priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (u64, u64), style: PatchStyle, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { Pass } {
+    let e: Changed = c.list[i]
+    let name: [u8] = c.name(i)
+    let before: [u8] = c.old_name(i)
+    let shows: bool = e.old.mode != e.new.mode
+    if !shows && e.score == 0 && !piece.binary && piece.text.len() == 0 { return }
+    out.push_str("diff --git ")
+    put_name(if style.bare { "" } else { "a/" }, before, style.high, mut out)
+    out.push_byte(' ')
+    put_name(if style.bare { "" } else { "b/" }, name, style.high, mut out)
+    out.push_byte('\n')
+    if e.old.mode == 0 {
+        out.push_str("new file mode ")
+        put_mode(e.new.mode, mut out)
+        out.push_byte('\n')
+    } else if e.new.mode == 0 {
+        out.push_str("deleted file mode ")
+        put_mode(e.old.mode, mut out)
+        out.push_byte('\n')
+    } else if shows {
+        out.push_str("old mode ")
+        put_mode(e.old.mode, mut out)
+        out.push_str("\nnew mode ")
+        put_mode(e.new.mode, mut out)
+        out.push_byte('\n')
+    }
+    if e.score > 0 {
+        out.push_str("similarity index ${e.score * 100 / FULL_SCORE}%\nrename from ")
+        put_name("", before, style.high, mut out)
+        out.push_str("\nrename to ")
+        put_name("", name, style.high, mut out)
+        out.push_byte('\n')
+    }
+    let new: Oid = e.new.id
+    let length: u64 = digits.1
+    if e.new.on_disk {
+        let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
+        new = hash_blob(data)
+        length = store.unique_length(new, length)?
+    }
+    if e.old.id != new {
+        out.push_str("index ")
+        out.push_str(e.old.id.hex()[0..digits.0])
+        out.push_str("..")
+        out.push_str(new.hex()[0..length])
+        if e.old.mode == e.new.mode {
+            out.push_byte(' ')
+            put_mode(e.old.mode, mut out)
+        }
+        out.push_byte('\n')
+    }
+    if piece.binary {
+        out.push_str("Binary files ")
+        if e.old.mode == 0 { out.push_str("/dev/null") } else { put_name(if style.bare { "" } else { "a/" }, before, style.high, mut out) }
+        out.push_str(" and ")
+        if e.new.mode == 0 { out.push_str("/dev/null") } else { put_name(if style.bare { "" } else { "b/" }, name, style.high, mut out) }
+        out.push_str(" differ\n")
+        return
+    }
+    if piece.text.len() == 0 { return }
+    out.push_str("--- ")
+    if e.old.mode == 0 { out.push_str("/dev/null\n") } else {
+        put_name(if style.bare { "" } else { "a/" }, before, style.high, mut out)
+        out.push_str(line_end(before))
+    }
+    out.push_str("+++ ")
+    if e.new.mode == 0 { out.push_str("/dev/null\n") } else {
+        put_name(if style.bare { "" } else { "b/" }, name, style.high, mut out)
+        out.push_str(line_end(name))
+    }
+    out.push_bytes(piece.text)
+}
+
+/// A tab after a name with a space keeps `patch` from cutting it there.
+priv fn line_end(name: [u8]) -> str { if std.bytes.find_byte(name, 0, name.len, ' ') < name.len { "\t\n" } else { "\n" } }
+
+priv fn width_of(n: u64) -> u64 { "$n".len() }
+
+/// Shares `n` of `most` changes out over `width` columns, never less than one.
+priv fn scale(n: u64, width: u64, most: u64) -> u64 {
+    if n == 0 { 0 } else { 1 + n * (width - 1) / most }
+}
+
+priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std.bytes.Bytes) fails { Pass } {
+    let names: Vec<std.bytes.Bytes> = []
+    let shown: Vec<u64> = []
+    let longest: u64 = 0
+    let most: u64 = 0
+    let binary: u64 = 0
+    let number: u64 = 0
+    let added: u64 = 0
+    let removed: u64 = 0
+    for i in 0..pieces.len() {
+        if skips(c.list[i], pieces[i]) { continue }
+        shown.push(i)
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        if c.list[i].score > 0 { put_rename(c.old_name(i), c.name(i), style.high, mut name) } else { put_name("", c.name(i), style.high, mut name) }
+        // Wide characters would need their widths.
+        if !std.bytes.is_ascii(name) { fail Pass {} }
+        longest = std.num.max(longest, name.len())
+        names.push(move name)
+        if pieces[i].binary {
+            binary = std.num.max(binary, 14 + width_of(pieces[i].added) + width_of(pieces[i].removed))
+            number = 3
+        } else {
+            most = std.num.max(most, pieces[i].added + pieces[i].removed)
+            added += pieces[i].added
+            removed += pieces[i].removed
+        }
+    }
+    if style.format == .Stat {
+        number = std.num.max(number, width_of(most))
+        let width: u64 = std.num.max(style.width, 22 + number)
+        let graph: u64 = if most + 4 > binary { most } else { binary - 4 }
+        let name_width: u64 = longest
+        if name_width + number + 6 + graph > width {
+            let share: u64 = width * 3 / 8
+            if graph + number + 6 > share { graph = if share > number + 12 { share - number - 6 } else { 6 } }
+            if name_width > width - number - 6 - graph { name_width = width - number - 6 - graph } else { graph = width - number - 6 - name_width }
+        }
+        for k in 0..shown.len() {
+            let piece: Piece = pieces[shown[k]]
+            let name: [u8] = names[k].view_of()
+            let room: u64 = name_width
+            out.push_byte(' ')
+            if name_width < name.len {
+                out.push_str("...")
+                room -= 3
+                name = name[name.len - room..]
+                let slash: u64 = std.bytes.find_byte(name, 0, name.len, '/')
+                if slash < name.len { name = name[slash..] }
+            }
+            out.push_bytes(name)
+            for _p in name.len..std.num.max(room, name.len) { out.push_byte(' ') }
+            out.push_str(" | ")
+            if piece.binary {
+                for _p in 3..number { out.push_byte(' ') }
+                out.push_str("Bin")
+                if piece.added != 0 || piece.removed != 0 { out.push_str(" ${piece.removed} -> ${piece.added} bytes") }
+                out.push_byte('\n')
+                continue
+            }
+            let plus: u64 = piece.added
+            let minus: u64 = piece.removed
+            put_padded(plus + minus, number, mut out)
+            if plus + minus > 0 { out.push_byte(' ') }
+            if graph <= most {
+                let total: u64 = scale(plus + minus, graph, most)
+                if total < 2 && plus > 0 && minus > 0 { total = 2 }
+                if plus < minus {
+                    plus = scale(plus, graph, most)
+                    minus = total - plus
+                } else {
+                    minus = scale(minus, graph, most)
+                    plus = total - minus
+                }
+            }
+            for _p in 0..plus { out.push_byte('+') }
+            for _p in 0..minus { out.push_byte('-') }
+            out.push_byte('\n')
+        }
+    }
+    let files: u64 = shown.len()
+    if files == 0 {
+        if style.blank == .Counts && (style.format == .ShortStat || pieces.len() > 0) { out.push_str(" 0 files changed\n") }
+        return
+    }
+    out.push_str(if files == 1 { " 1 file changed" } else { " $files files changed" })
+    if added > 0 || removed == 0 { out.push_str(if added == 1 { ", 1 insertion(+)" } else { ", $added insertions(+)" }) }
+    if removed > 0 || added == 0 { out.push_str(if removed == 1 { ", 1 deletion(-)" } else { ", $removed deletions(-)" }) }
+    out.push_byte('\n')
+}

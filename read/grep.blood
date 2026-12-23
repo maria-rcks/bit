@@ -1,0 +1,466 @@
+/// `git grep`, over the working tree or over commits.
+namespace read
+
+/// How many files are searched at once, as many as git does.
+priv const LANES: u64 = 8
+
+/// How many files a thread takes at a time.
+priv const STEP: u64 = 8
+
+/// git looks for a NUL in this much of a file to call it binary.
+priv const BINARY_WINDOW: u64 = 8000
+
+pub struct Query {
+    pub pattern: Vec<u8>
+    pub syntax: Syntax
+    pub ignore_case: bool
+    pub words: bool
+    pub numbers: bool
+    pub names_only: bool
+    pub counts: bool
+    pub before: u64
+    pub after: u64
+    pub revs: Vec<str>
+    pub specs: Vec<lib.Spec>
+    /// Words after the pattern when there was no `--`: commits, then paths.
+    pub words_left: Vec<str>
+    /// Paths after `--`, as typed.
+    pub paths: Vec<str>
+    /// The folder names are shown from.
+    pub prefix: str
+}
+
+/// The two readings of a [[Pattern]]. `loose` is there only when they differ.
+priv struct Engine { strict: regex.Matcher, loose: Option<regex.Matcher>, ignore_case: bool }
+
+/// What one lane found: for each file with output, its number and its part of `out`.
+priv struct Found { out: std.bytes.Bytes, parts: Vec<Part>, bad: bool }
+
+@derive(Copy)
+priv struct Part { file: u64, from: u64, to: u64 }
+
+pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query fails { lib.Pass } {
+    let q: Query = Query {
+        pattern: [], syntax: .Basic, ignore_case: false, words: false, numbers: false, names_only: false,
+        counts: false, before: 0, after: 0, revs: [], specs: [], prefix: "", words_left: [], paths: [],
+    }
+    let at: u64 = from
+    let has_pattern: bool = false
+    let split: bool = false
+    while at < args.len() {
+        let a: [u8] = args[at].view_of()
+        at += 1
+        if std.bytes.eq(a, b"--") {
+            split = true
+            break
+        }
+        if a.len < 2 || a[0] != '-' {
+            if !has_pattern {
+                q.pattern = std.slice.to_vec(a)
+                has_pattern = true
+            } else {
+                q.revs.push(lib.text(a)?)
+            }
+            continue
+        }
+        // git reads no options after the pattern.
+        if has_pattern { fail lib.Pass {} }
+        if a[1] == '-' {
+            let word: str = lib.text(a)?
+            if word.eq("--line-number") { q.numbers = true }
+            else if word.eq("--ignore-case") { q.ignore_case = true }
+            else if word.eq("--files-with-matches") || word.eq("--name-only") { q.names_only = true }
+            else if word.eq("--fixed-strings") { q.syntax = .Fixed }
+            else if word.eq("--extended-regexp") { q.syntax = .Extended }
+            else if word.eq("--count") { q.counts = true }
+            else { fail lib.Pass {} }
+            continue
+        }
+        let i: u64 = 1
+        while i < a.len {
+            let f: u8 = a[i]
+            i += 1
+            if f == 'n' { q.numbers = true }
+            else if f == 'i' { q.ignore_case = true }
+            else if f == 'l' { q.names_only = true }
+            else if f == 'E' { q.syntax = .Extended }
+            else if f == 'F' { q.syntax = .Fixed }
+            else if f == 'G' { q.syntax = .Basic }
+            else if f == 'w' { q.words = true }
+            else if f == 'c' { q.counts = true }
+            else if f == 'H' { }
+            else if f == 'e' {
+                if i < a.len || at >= args.len() { fail lib.Pass {} }
+                q.pattern = std.slice.to_vec(args[at].view_of())
+                has_pattern = true
+                at += 1
+            }
+            else if f == 'A' || f == 'B' || f == 'C' || (f >= '0' && f <= '9') {
+                let digits: str = ""
+                if f >= '0' && f <= '9' { i -= 1 }
+                if i < a.len {
+                    digits = lib.text(a[i..])?
+                } else {
+                    if at >= args.len() { fail lib.Pass {} }
+                    digits = lib.text(args[at])?
+                    at += 1
+                }
+                if digits.len() > 5 { fail lib.Pass {} }
+                let n: u64 = try { std.num.parse_u64(digits)? } catch { _ => fail lib.Pass {} }
+                if f != 'A' { q.before = n }
+                if f != 'B' { q.after = n }
+                i = a.len
+            }
+            else { fail lib.Pass {} }
+        }
+    }
+    // git reads a lone parenthesis as grouping, even as the only pattern.
+    if !has_pattern || std.bytes.eq(q.pattern, b"(") || std.bytes.eq(q.pattern, b")") { fail lib.Pass {} }
+    if split {
+        while at < args.len() {
+            q.paths.push(lib.text(args[at])?)
+            at += 1
+        }
+    }
+    if !split { q.words_left = std.mem.take(mut q.revs) }
+    if q.names_only && q.counts { fail lib.Pass {} }
+    q
+}
+
+pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let pattern: Pattern = translate(q.pattern, q.syntax, q.ignore_case, q.words)?
+    // Without UTF-8 every byte is a character of its own.
+    let options: regex.CompileOptions = regex.CompileOptions { budget: .Runtime, unicode: pattern.plain || utf8_locale()? }
+    let engine: Engine = try {
+        Engine {
+            strict: regex.Matcher.compile(pattern.strict, options)?,
+            loose: if pattern.classes { .Some(regex.Matcher.compile(pattern.loose, options)?) } else { .None },
+            ignore_case: q.ignore_case,
+        }
+    } catch { regex.Refused { .. } => fail lib.Pass {} }
+    // For a pattern an empty line matches, git can report a line past the end of the file.
+    if regex.is_match(engine.strict, "") || (engine.loose is .Some(wide) && regex.is_match(wide, "")) { fail lib.Pass {} }
+    let repo: lib.Repo = lib.open_work(start)?
+    repo.config.plain()?
+    lib.check_top_attributes(repo)?
+    q.prefix = repo.prefix.clone()
+    let index: std.ReadMap = match lib.map_file("${repo.git_dir}/index")? {
+        .Some(map) => map,
+        .None => fail lib.Pass {},
+    }
+    defer lib.unmap(move index)
+    lib.check_indexed_attributes(index)?
+    for typed in std.mem.take(mut q.paths) { q.specs.push(repo.spec(typed)?) }
+    if q.words_left.len() > 0 { sort_words(repo, mut q)? }
+    // Without a path to look in, only the current folder is searched.
+    let asked: bool = for s in q.specs { if !s.exclude { break true } } else { false }
+    if !asked && repo.prefix.len() > 0 { q.specs.push(repo.spec(b".")?) }
+    if q.revs.len() == 0 {
+        let files: lib.Files = lib.index_files(index, q.specs)?
+        let none: Vec<lib.Pack> = Vec.new_linear<lib.Pack>()
+        let found: Vec<Found> = in_lanes(q, engine, files, [], none, "")
+        lib.close_packs(move none)
+        return finish(q, repo, files, found)?
+    }
+    let packed: std.ReadMap = match lib.map_file("${repo.common}/packed-refs")? {
+        .Some(map) => map,
+        .None => std.ReadMap.empty(),
+    }
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try { .Some(grep_trees(q, engine, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+/// Tells commits from paths among words given without `--`.
+priv fn sort_words(repo: lib.Repo, mut q: Query) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let packed: std.ReadMap = match lib.map_file("${repo.common}/packed-refs")? {
+        .Some(map) => map,
+        .None => std.ReadMap.empty(),
+    }
+    defer lib.unmap(move packed)
+    let paths: bool = false
+    for word in std.mem.take(mut q.words_left) {
+        if !paths && is_rev(repo, packed, word)? {
+            q.revs.push(word.clone())
+            continue
+        }
+        paths = true
+        let spec: lib.Spec = repo.spec(word)?
+        if !repo.has(word) || spec.fixed < spec.text.len() { fail lib.Pass {} }
+        q.specs.push(move spec)
+    }
+}
+
+priv fn grep_trees(q: Query, engine: Engine, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let files: lib.Files = lib.Files { names: std.bytes.Bytes.new(), list: [] }
+    let n: u64 = 0
+    let history: lib.History = lib.open_history(repo)?
+    for rev in q.revs {
+        let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, rev)?
+        let tree: lib.Object = lib.tree_of(mut store, id)?
+        lib.tree_files(mut store, tree, b"", q.specs, n, mut files)?
+        n += 1
+    }
+    let ids: Vec<lib.Oid> = Vec.with_capacity(files.list.len())
+    for file in files.list { ids.push(file.id) }
+    let places: Vec<lib.Place> = lib.place_all(mut store, ids)?
+    finish(q, repo, files, in_lanes(q, engine, files, places, store.packs, store.dir))?
+}
+
+/// Searches every file on a few threads that each take the next few. Without `places` the files
+/// are read from the working tree, otherwise from `packs` or the loose objects in `dir`.
+priv fn in_lanes(q: Query, engine: Engine, files: lib.Files, places: Vec<lib.Place>, packs: Vec<lib.Pack>, dir: str) -> Vec<Found> needs { std.os.Libc, std.tasks.Tasks } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let count: u64 = files.list.len()
+    let lanes: Vec<u64> = []
+    for i in 0..std.num.min(LANES, count / STEP + 1) { lanes.push(i) }
+    std.tasks.par_map(lanes) { _ =>
+        let f: Found = Found { out: std.bytes.Bytes.new(), parts: [], bad: false }
+        let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+        while !f.bad {
+            let from: u64 = next.fetch_add(STEP, .Relaxed)
+            if from >= count { break }
+            for i in from..std.num.min(from + STEP, count) {
+                if places.len() == 0 {
+                    search_file(q, engine, files, i, mut buffer, mut f)
+                } else {
+                    search_object(q, engine, files, i, places[i], packs, dir, mut f)
+                }
+            }
+        }
+        f
+    }
+}
+
+priv fn search_object(q: Query, engine: Engine, files: lib.Files, i: u64, place: lib.Place, packs: Vec<lib.Pack>, dir: str, mut f: Found) needs { std.os.Libc } {
+    let object: Option<lib.Object> = try {
+        .Some(if place.pack == lib.LOOSE { lib.loose_object(dir, files.list[i].id)? } else { lib.unpack(packs[place.pack], place.offset)? })
+    } catch { lib.Pass {} => .None }
+    if object is .Some(blob) { search(q, engine, files, i, blob.data, mut f) } else { f.bad = true }
+}
+
+/// Reads one file of the working tree and searches it. Files that are gone or aren't plain are
+/// skipped without a word, as git does.
+priv fn search_file(q: Query, engine: Engine, files: lib.Files, i: u64, mut buffer: std.bytes.Bytes, mut f: Found) needs { std.os.Libc } {
+    let size: Option<u64> = try {
+        let path: str = lib.text(files.name(i))?
+        let fd: i32 = try { std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC | lib.no_follow() | std.os.O_NONBLOCK, 0)? } catch {
+            std.os.Errno { code } if code == std.os.ENOENT || code == std.os.ELOOP => return,
+            std.os.Errno { .. } => fail lib.Pass {},
+        }
+        let got: Option<u64> = fill(fd, mut buffer)
+        std.os.close_quiet(std.os.from_raw(fd))
+        got
+    } catch { lib.Pass {} => .None }
+    match size {
+        .Some(n) => search(q, engine, files, i, buffer.view_range(0, n), mut f),
+        .None => { f.bad = true }
+    }
+}
+
+/// Reads the whole file into the front of `buffer`. An unusual file counts as empty.
+priv fn fill(fd: i32, mut buffer: std.bytes.Bytes) -> Option<u64> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        std.os.Libc.fstat(fd, mut st)?
+        if std.sys.stat_mode(st) & 0xF000 != 0x8000 { return .Some(0) }
+        let size: u64 = std.sys.stat_size(st).to_u64()
+        if buffer.len() < size { buffer.resize(size + size / 2, 0) }
+        let done: u64 = 0
+        while done < size {
+            let got: i64 = std.os.Libc.read(fd, mut buffer.slice_mut(done, size))?
+            // Someone is writing it now.
+            if got <= 0 { return .None }
+            done += got.to_u64()
+        }
+        .Some(size)
+    } catch { std.os.Errno { .. } => .None }
+}
+
+@derive(Copy)
+priv struct Line { from: u64, to: u64, number: u64 }
+
+/// The first line at or after `from` that matches, without its number.
+priv fn next_line(m: regex.Matcher, d: [u8], from: u64) -> Option<(u64, u64)> {
+    if from >= d.len { return .None }
+    let .Some(span) = m.find_bytes_at(d, from) else { return .None }
+    if span.lo >= d.len { return .None }
+    let start: u64 = span.lo
+    while start > from && d[start - 1] != '\n' { start -= 1 }
+    .Some((start, std.bytes.find_byte(d, span.lo, d.len, '\n')))
+}
+
+priv fn search(q: Query, engine: Engine, files: lib.Files, i: u64, d: [u8], mut f: Found) {
+    let first: Option<(u64, u64)> = next_line(engine.strict, d, 0)
+    if engine.loose is .Some(loose) && !(std.bytes.is_ascii(d) && std.bytes.find_byte(d, 0, d.len, 0) == d.len) {
+        // Both readings have to pick the same lines.
+        let at: u64 = 0
+        while true {
+            let a: Option<(u64, u64)> = next_line(engine.strict, d, at)
+            let u: Option<(u64, u64)> = next_line(loose, d, at)
+            let .Some(line) = a else {
+                if u.is_some() { f.bad = true }
+                break
+            }
+            // Next to a broken character libc sees word edges its own way.
+            if !(u is .Some(other) && other.0 == line.0) || !std.bytes.is_valid_utf8(d[line.0..line.1]) {
+                f.bad = true
+                break
+            }
+            at = line.1 + 1
+        }
+        if f.bad { return }
+    }
+    let .Some(line) = first else { return }
+    let name: [u8] = files.name(i)
+    // git quotes unusual names, and two letters fold to characters outside ASCII.
+    if lib.needs_quotes(name, true) || (engine.ignore_case && has_odd_folds(d)) {
+        f.bad = true
+        return
+    }
+    let start: u64 = f.out.len()
+    let nul: u64 = std.bytes.find_byte(d, 0, d.len, 0)
+    if nul < d.len {
+        if nul < BINARY_WINDOW && q.before + q.after > 0 {
+            f.bad = true
+            return
+        }
+        if nul < BINARY_WINDOW && !q.names_only && !q.counts {
+            f.out.push_str("Binary file ")
+            put_name(q, files, i, mut f.out)
+            f.out.push_str(" matches\n")
+            f.parts.push(Part { file: i, from: start, to: f.out.len() })
+            return
+        }
+    }
+    if q.names_only {
+        put_name(q, files, i, mut f.out)
+        f.out.push_byte('\n')
+    } else {
+        put_lines(q, engine.strict, files, i, d, line, mut f.out)
+    }
+    f.parts.push(Part { file: i, from: start, to: f.out.len() })
+}
+
+priv fn put_lines(q: Query, m: regex.Matcher, files: lib.Files, i: u64, d: [u8], first: (u64, u64), mut out: std.bytes.Bytes) {
+    let (from, to) = first
+    let counted: u64 = 0
+    let number: u64 = 1
+    let hits: u64 = 0
+    let shown: Line = Line { from: 0, to: 0, number: 0 }
+    let due: u64 = 0
+    while true {
+        hits += 1
+        if !q.counts {
+            if q.numbers || q.before + q.after > 0 {
+                number += std.bytes.count_byte(d[counted..from], '\n')
+                counted = from
+            }
+            // Finish the lines after the last match, then step back over those before this one.
+            while due > 0 && shown.to + 1 < from {
+                shown = after(d, shown)
+                put_line(q, files, i, d, shown, '-', mut out)
+                due -= 1
+            }
+            let line: Line = Line { from, to, number }
+            let back: Line = line
+            while line.number - back.number < q.before && back.number > shown.number + 1 && back.from > 0 {
+                let start: u64 = back.from - 1
+                while start > 0 && d[start - 1] != '\n' { start -= 1 }
+                back = Line { from: start, to: back.from - 1, number: back.number - 1 }
+            }
+            if q.before + q.after > 0 && shown.number > 0 && back.number > shown.number + 1 { out.push_str("--\n") }
+            while back.number < line.number {
+                put_line(q, files, i, d, back, '-', mut out)
+                back = after(d, back)
+            }
+            put_line(q, files, i, d, line, ':', mut out)
+            shown = line
+            due = q.after
+        }
+        let .Some(next) = next_line(m, d, to + 1) else { break }
+        from = next.0
+        to = next.1
+    }
+    while due > 0 && shown.to + 1 < d.len && !q.counts {
+        shown = after(d, shown)
+        put_line(q, files, i, d, shown, '-', mut out)
+        due -= 1
+    }
+    if q.counts {
+        put_name(q, files, i, mut out)
+        out.push_byte(':')
+        out.push_u64(hits)
+        out.push_byte('\n')
+    }
+}
+
+priv fn after(d: [u8], line: Line) -> Line {
+    let from: u64 = line.to + 1
+    Line { from, to: std.bytes.find_byte(d, from, d.len, '\n'), number: line.number + 1 }
+}
+
+priv fn put_name(q: Query, files: lib.Files, i: u64, mut out: std.bytes.Bytes) {
+    if q.revs.len() > 0 {
+        out.push_str(q.revs[files.list[i].rev])
+        out.push_byte(':')
+    }
+    lib.put_relative(files.name(i), q.prefix, mut out)
+}
+
+priv fn put_line(q: Query, files: lib.Files, i: u64, d: [u8], line: Line, mark: u8, mut out: std.bytes.Bytes) {
+    put_name(q, files, i, mut out)
+    out.push_byte(mark)
+    if q.numbers {
+        out.push_u64(line.number)
+        out.push_byte(mark)
+    }
+    out.push_bytes(d[line.from..line.to])
+    out.push_byte('\n')
+}
+
+/// The Kelvin sign and the long s, which some case rules join with `k` and `s`.
+priv fn has_odd_folds(d: [u8]) -> bool {
+    std.bytes.find(d, 0, d.len, b"\xe2\x84\xaa") < d.len || std.bytes.find(d, 0, d.len, b"\xc5\xbf") < d.len
+}
+
+/// Puts the lanes' parts in order and prints them, once nothing can go wrong any more.
+priv fn finish(q: Query, repo: lib.Repo, files: lib.Files, found: Vec<Found>) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let order: Vec<(u64, u64, u64)> = []
+    for lane in 0..found.len() {
+        if found[lane].bad { fail lib.Pass {} }
+        for k in 0..found[lane].parts.len() { order.push((found[lane].parts[k].file, lane, k)) }
+    }
+    order.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let names: Vec<str> = []
+    for (i, _, _) in order { names.push(lib.text(files.name(i))?) }
+    let attributes: lib.Attributes = lib.Attributes.new(repo)
+    attributes.check(names)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (_, lane, k) in order {
+        if out.len() > 0 && q.before + q.after > 0 && !q.names_only && !q.counts { out.push_str("--\n") }
+        let part: Part = found[lane].parts[k]
+        out.push_bytes(found[lane].out.view_range(part.from, part.to))
+    }
+    if order.len() == 0 { return 1 }
+    lib.write_out(out)?
+}
+
+/// Whether libc reads text as UTF-8. Raises [[lib.Pass]] for a locale with rules of its own, or one
+/// that may not be installed.
+priv fn utf8_locale() -> bool needs { std.sys.Env } fails { lib.Pass } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if std.os.env_bytes(name) is .Some(value) {
+            if value.len() == 0 { continue }
+            let v: [u8] = value.view_of()
+            if std.bytes.eq(v, b"C") || std.bytes.eq(v, b"POSIX") { return false }
+            if std.bytes.eq(v, b"C.UTF-8") || std.bytes.eq(v, b"C.utf8") { return true }
+            fail lib.Pass {}
+        }
+    }
+    false
+}

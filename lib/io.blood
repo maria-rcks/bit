@@ -1,0 +1,168 @@
+/// Reading files, and the few system calls that takes. `sys.blood` runs the original.
+namespace lib
+
+/// We can't be sure of git's exact answer, so git has to give it. Raised before any output.
+@derive(Copy)
+pub struct Pass {}
+
+/// Looking at files, which any thread may do.
+pub shareable extern service StatSys {
+    fn target(@ptr path: [u8], mut buf: [u8]) -> i64 = "readlink";
+    fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "stat";
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat";
+}
+
+pub extern service ReadSys {
+    fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv";
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn geteuid() -> u32 = "geteuid";
+    fn leave(code: i32) = "_exit";
+    fn readlink(@ptr path: [u8], mut buf: [u8]) -> i64 = "readlink";
+}
+
+@derive(Copy)
+pub enum Kind { Missing, File, Dir, Other }
+
+@derive(Copy)
+pub struct Facts { pub kind: Kind, pub uid: u32, pub dev: u64 }
+
+/// `path` as C reads it. A name can't hold a NUL.
+pub fn c_path(path: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 1)
+    out.push_str(path)
+    out.push_byte(0)
+    out
+}
+
+pub fn unmap(move map: std.ReadMap) {
+    try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => () }
+}
+
+/// What `path` is, following links.
+pub fn look(path: str) -> Facts needs { StatSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if StatSys.stat(c_path(path), mut st) != 0 { return Facts { kind: .Missing, uid: 0, dev: 0 } }
+    let form: u16 = std.sys.stat_mode(st) & 0xF000
+    let kind: Kind = if form == 0x8000 { .File } else if form == 0x4000 { .Dir } else { .Other }
+    Facts { kind, uid: std.sys.stat_uid(st), dev: std.sys.stat_dev(st) }
+}
+
+/// Whether anything, even a broken link, has this name.
+pub fn named(path: str) -> bool needs { StatSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    StatSys.lstat(c_path(path), mut st) == 0
+}
+
+/// Whether `path` itself is no link.
+pub fn is_plain(path: str) -> bool needs { StatSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    StatSys.lstat(c_path(path), mut st) == 0 && std.sys.stat_mode(st) & 0xF000 != 0xA000
+}
+
+pub fn cwd() -> str needs { ReadSys, StatSys } fails { Pass } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096)
+    if ReadSys.getcwd(mut buf.slice_mut(0, 4096)) == 0 { fail Pass {} }
+    let end: u64 = std.bytes.find_byte(buf, 0, buf.len(), 0)
+    text(buf.view_range(0, end))?
+}
+
+pub fn text(d: [u8]) -> str fails { Pass } {
+    try { std.bytes.to_str(d)? } catch { std.Malformed { .. } => fail Pass {} }
+}
+
+/// The whole of a small file, or `None` when there is no such file.
+pub fn read_small(path: str, most: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Pass } { read_opened(path, most, 0)? }
+
+/// [[read_small]] for a ref. Raises [[Pass]] when it is a symbolic link: git then takes where it points for
+/// the name of another ref, and what the system finds behind it can be nothing or something else.
+pub fn read_ref_file(path: str) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Pass } { read_opened(path, 8192, no_follow())? }
+
+/// `O_NOFOLLOW` on x86-64 Linux and on macOS.
+pub fn no_follow() -> i32 { if std.os.target() is .MacOs { 0x100 } else { 0x20000 } }
+
+priv fn read_opened(path: str, most: u64, flags: i32) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Pass } {
+    // Closed below before anything else can start, so it needs no `O_CLOEXEC`, which costs another call.
+    let fd: i32 = try { std.os.Libc.open(path, std.os.O_RDONLY | flags, 0)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT || code == std.os.ENOTDIR => return .None,
+        std.os.Errno { .. } => fail Pass {},
+    }
+    // Most files here are refs of 41 bytes. Memory for more would go back to the system each time.
+    let first: [u8; 512] = [0; 512]
+    let start: i64 = try { std.os.Libc.read(fd, mut first)? } catch {
+        std.os.Errno { code } => if code == std.os.EISDIR { -2 } else { -1 },
+    }
+    if start <= 0 {
+        std.os.close_quiet(std.os.from_raw(fd))
+        if start == 0 { return .Some(std.bytes.Bytes.new()) }
+        if start == -2 { return .None }
+        fail Pass {}
+    }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let have: [u8] = first
+    data.push_bytes(have[0..start.to_u64()])
+    if start < 512 {
+        let rest: i64 = try { std.os.Libc.read(fd, mut first)? } catch { std.os.Errno { .. } => -1 }
+        if rest == 0 {
+            std.os.close_quiet(std.os.from_raw(fd))
+            if data.len() > most { fail Pass {} }
+            return .Some(data)
+        }
+        if rest > 0 {
+            let more: [u8] = first
+            data.push_bytes(more[0..rest.to_u64()])
+        }
+    }
+    let step: u64 = 4096
+    while true {
+        let from: u64 = data.len()
+        data.resize(from + step, 0)
+        let got: i64 = try { std.os.Libc.read(fd, mut data.slice_mut(from, from + step))? } catch {
+            std.os.Errno { code } => if code == std.os.EISDIR { -2 } else { -1 },
+        }
+        data.truncate(from + (if got > 0 { got.to_u64() } else { 0 }))
+        if got <= 0 || data.len() > most {
+            std.os.close_quiet(std.os.from_raw(fd))
+            if got == 0 { return .Some(data) }
+            // A folder where a ref could be is no ref.
+            if got == -2 { return .None }
+            fail Pass {}
+        }
+        step = if step < 1048576 { step * 4 } else { step }
+    }
+    .None
+}
+
+/// Maps a file git never changes in place, or `None` when there is no such file.
+pub fn map_file(path: str) -> Option<std.ReadMap> needs { std.os.Libc } fails { Pass } {
+    let fd: std.os.Fd = std.os.from_raw(try { std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        std.os.Errno { .. } => fail Pass {},
+    })
+    defer std.os.close_quiet(move fd)
+    try {
+        let size: i64 = std.sys.stat_size(fd.borrow().fstat()?)
+        .Some(fd.borrow().mmap_ro_fd(if size > 0 { size.to_u64() } else { 0 })?)
+    } catch {
+        std.os.Errno { .. } => fail Pass {},
+    }
+}
+
+/// Writes the finished answer. A failure before the first byte still leaves it to git.
+pub fn write_out(data: [u8]) -> u8 needs { std.os.Libc } fails { Pass } {
+    let done: u64 = 0
+    while done < data.len {
+        let put: i64 = try { std.os.Libc.write(1, data[done..])? } catch {
+            std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => 0,
+            std.os.Errno { .. } => -1,
+        }
+        if put < 0 {
+            if done == 0 { fail Pass {} }
+            return try { std.os.eprint("fatal: write error\n")?; 128 } catch { std.os.Errno { .. } => 128 }
+        }
+        done += put.to_u64()
+    }
+    0
+}

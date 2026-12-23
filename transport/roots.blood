@@ -1,0 +1,421 @@
+/// Every object name a repository holds on to: refs, reflogs and indexes of all its worktrees.
+namespace transport.roots
+
+pub enum Error {
+    /// The repository uses something this reader doesn't know; the original git must do the work.
+    Unknown { what: str }
+    /// What `path` holds on to can't be read in full, so nothing may be judged unreachable.
+    Distrust { path: str, what: str }
+    /// Another process holds the lock of the ref `name`, or of `packed-refs`.
+    Held { path: str, name: str }
+}
+
+priv fn distrust(path: str, what: str) -> Error { Error.Distrust { path: path.clone(), what: what.clone() } }
+
+/// The lock `$path.lock` of the ref `name`, which somebody holds or left behind.
+pub struct Taken { pub path: str, pub name: str }
+
+/// One reflog. `dir` is the git folder it belongs to and `name` the ref, such as `HEAD`.
+pub struct Log { pub dir: str, pub name: str, pub text: Vec<u8> }
+
+priv struct Walk { width: u64, oids: Vec<u8>, names: Vec<str> }
+
+priv fn Walk.new(width: u64) -> Walk { Walk { width, oids: [], names: [] } }
+
+/// The entries of `dir`, or none when it doesn't exist.
+priv fn list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    let all = try { std.sys.Fs.list_lossless(dir)? } catch {
+        std.sys.IoError { kind, .. } => { if kind is .NotFound { return [] }; fail distrust(dir, "can't be listed") }
+    }
+    // Git allows such names, and we would miss what they hold.
+    if all.invalid.len() > 0 { fail Error.Unknown { what: "a name that isn't UTF-8" } }
+    all.entries
+}
+
+/// The bytes of `path`, or `None` when it isn't there.
+priv fn bytes_of(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } => { if kind is .NotFound { return .None }; fail distrust(path, "can't be read") }
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { false } else { fail distrust(path, "can't be read") } } }
+}
+
+/// The ref that a symbolic link stands for. The text of the link is the name, seen from the git folder,
+/// whether or not it leads to a file: the ref may be packed. Git follows any other link to its file.
+priv fn linked_ref(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let to: str = try { std.sys.Fs.read_link(path)? } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { return .None }; fail distrust(path, "can't be read") } }
+    if to.starts_with("refs/") && fit_name(to) { .Some(to) } else { .None }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { false } else { fail distrust(path, "can't be read") } } }
+}
+
+/// Adds the name written in hex at the start of `text`, if there is one and it isn't all zeros.
+priv fn Walk.add_hex(mut w: Walk, text: [u8]) -> bool {
+    if text.len() < w.width * 2 { return false }
+    let at: u64 = w.oids.len()
+    let any: bool = false
+    for i in 0..w.width {
+        let .Some(h) = std.enc.hex_nibble(text[i * 2]) else { w.oids.truncate(at); return false }
+        let .Some(l) = std.enc.hex_nibble(text[i * 2 + 1]) else { w.oids.truncate(at); return false }
+        let b: u8 = (h << 4) | l
+        if b != 0 { any = true }
+        w.oids.push(b)
+    }
+    if !any { w.oids.truncate(at) }
+    any
+}
+
+/// Whether `text` starts with a whole object name that isn't all zeros, and then ends or goes on with white space.
+priv fn Walk.takes(mut w: Walk, text: [u8]) -> bool {
+    let hex: u64 = w.width * 2
+    if text.len() > hex && !(text[hex] == ' ' || (text[hex] >= 9 && text[hex] <= 13)) { return false }
+    w.add_hex(text)
+}
+
+priv fn Walk.packed(mut w: Walk, path: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(text) = bytes_of(path)? else { return }
+    // Git always writes a first line, so an empty file was cut off.
+    if text.is_empty() { fail distrust(path, "is empty") }
+    if text[text.len() - 1] != '\n' { fail distrust(path, "is cut off") }
+    let hex: u64 = w.width * 2
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line: [u8] = text.view_of()[at..end]
+        at = end + 1
+        if line.len() > 0 && line[0] == '#' { continue }
+        if line.len() == hex + 1 && line[0] == '^' {
+            // What the tag before it points at. It is reached through that tag.
+            let n: u64 = w.oids.len()
+            if !w.add_hex(line[1..]) { fail distrust(path, "has a damaged line") }
+            w.oids.truncate(n)
+            continue
+        }
+        if line.len() < hex + 2 || line[hex] != ' ' { fail distrust(path, "has a damaged line") }
+        let name: str = try { std.text.from_utf8_slice(line[hex + 1..])? } catch { std.Malformed { .. } => fail Error.Unknown { what: "a name that isn't UTF-8" } }
+        if !fit_name(name) || !w.add_hex(line) { fail distrust(path, "has a damaged line") }
+        w.names.push(name)
+    }
+}
+
+/// Adds what an index names: its entries, and the trees of its cache-tree extension.
+priv fn Walk.index(mut w: Walk, path: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(d) = bytes_of(path)? else { return }
+    let n: u64 = d.len()
+    if n < 12 + w.width || std.bytes.load_u32_be(d, 0) != 0x4449_5243 { fail distrust(path, "is damaged") }
+    let version: u32 = std.bytes.load_u32_be(d, 4)
+    if version < 2 || version > 4 { fail Error.Unknown { what: "index version" } }
+    let end: u64 = n - w.width
+    // Git may leave the checksum out and write zeros. It never checks it here; a wrong one means damage.
+    let sum: Vec<u8> = []
+    transport.hash.sum_into(w.width, [], d.view_of()[0..end], mut sum)
+    let zero: bool = for b in d.view_of()[end..] { if b != 0 { break false } } else { true }
+    if !zero && !std.bytes.eq(sum, d.view_of()[end..]) { fail distrust(path, "doesn't match its checksum") }
+    let at: u64 = 12
+    for _i in 0..std.bytes.load_u32_be(d, 8).to_u64() {
+        let start: u64 = at
+        if end < at || end - at < 40 + w.width + 3 { fail distrust(path, "is damaged") }
+        let gitlink: bool = std.bytes.load_u32_be(d, at + 24) & 0xf000 == 0xe000
+        if !gitlink { w.oids.push_bytes(d.view_of()[at + 40..at + 40 + w.width]) }
+        let more: bool = d[at + 40 + w.width] & 0x40 != 0
+        at += 42 + w.width
+        if more && version >= 3 { at += 2 }
+        if version == 4 {
+            while at < end && d[at] & 0x80 != 0 { at += 1 }
+            at += 1
+        }
+        if at > end { fail distrust(path, "is damaged") }
+        let nul: u64 = std.bytes.find_byte(d, at, end, 0)
+        if nul >= end { fail distrust(path, "is damaged") }
+        at = if version == 4 { nul + 1 } else { start + ((nul - start) / 8 + 1) * 8 }
+    }
+    while at + 8 <= end {
+        let size: u64 = std.bytes.load_u32_be(d, at + 4).to_u64()
+        let name: u32 = std.bytes.load_u32_be(d, at)
+        if size > end - at - 8 { fail distrust(path, "is damaged") }
+        // A split index keeps most of its entries in another file, and a sparse one keeps trees.
+        if name == 0x6c69_6e6b || name == 0x7364_6972 { fail Error.Unknown { what: "split or sparse index" } }
+        if name == 0x5452_4545 { if !w.cache_tree(d.view_of()[at + 8..at + 8 + size]) { fail distrust(path, "is damaged") } }
+        if name == 0x5245_5543 { if !w.resolve_undo(d.view_of()[at + 8..at + 8 + size]) { fail distrust(path, "is damaged") } }
+        at += 8 + size
+    }
+}
+
+priv fn Walk.cache_tree(mut w: Walk, d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() {
+        let nul: u64 = std.bytes.find_byte(d, at, d.len(), 0)
+        let line: u64 = std.bytes.find_byte(d, nul, d.len(), '\n')
+        if line >= d.len() { return false }
+        at = line + 1
+        // An entry count of -1 marks a tree that has to be made again, with no name after it.
+        if nul + 1 < d.len() && d[nul + 1] == '-' { continue }
+        if w.width > d.len() - at { return false }
+        w.oids.push_bytes(d[at..at + w.width])
+        at += w.width
+    }
+    true
+}
+
+/// The three sides of conflicts that were resolved: a path, three modes, and a name for each mode that isn't 0.
+priv fn Walk.resolve_undo(mut w: Walk, d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), 0) + 1
+        let names: u64 = 0
+        for _i in 0..3 {
+            if at >= d.len() { return false }
+            let nul: u64 = std.bytes.find_byte(d, at, d.len(), 0)
+            if !(nul == at + 1 && d[at] == '0') { names += 1 }
+            at = nul + 1
+        }
+        for _i in 0..names {
+            if at > d.len() || w.width > d.len() - at { return false }
+            w.oids.push_bytes(d[at..at + w.width])
+            at += w.width
+        }
+    }
+    true
+}
+
+/// What the repository whose common folder is `common` holds on to. Names are `width` bytes each;
+/// one may come more than once, and those in logs and indexes may not exist any more.
+pub struct Names {
+    pub refs: Vec<u8>
+    /// The ref each of `refs` belongs to.
+    pub ref_names: Vec<str>
+    /// How many of them, the first, are only in `packed-refs`.
+    pub packed: u64
+    pub logs: Vec<Log>
+    pub index: Vec<u8>
+    /// Whether there is an alternates file that is empty or names a folder that is gone.
+    pub lent_nothing: bool
+    /// The refs that have a log and are locked. Their logs can't be rewritten now.
+    pub held: Vec<Taken>
+    /// Where in `refs` each name's value is.
+    priv at: Map<str, u64>
+}
+
+/// The value of the ref `name`, one of the shared ones.
+pub fn Names.tip(n: Names, width: u64, name: str) -> Option<[u8]> from { n } {
+    let .Some(i) = n.at.lookup(name) else { return .None }
+    .Some(n.refs.view_of()[i * width..(i + 1) * width])
+}
+
+@derive(Copy, Eq)
+priv enum Sort { Ref, Log, Head, State }
+/// One file to read: a ref, a log, a worktree's `HEAD`, or a note of an operation under way.
+priv struct File { dir: str, name: str, sort: Sort, link: bool }
+
+/// Names an operation keeps while it is under way. Git's gc doesn't look at the first six.
+priv const STATE: [str; 10] = [
+    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE",
+    "rebase-apply/autostash", "rebase-apply/orig-head", "rebase-merge/autostash", "rebase-merge/orig-head",
+]
+
+priv fn leads_to_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The files of `sort` under `$dir$top/$name`, and the names of the refs that are locked.
+priv fn files_under(dir: str, top: str, name: str, sort: Sort, mut out: Vec<File>, mut locked: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for e in list(if name.is_empty() { "$dir$top" } else { "$dir$top/$name" })? {
+        let one: str = if name.is_empty() { e.name.clone() } else { "$name/${e.name}" }
+        if e.kind is .Dir || (e.kind is .Symlink && leads_to_folder("$dir$top/$one")) {
+            // A link to a folder further up would go round for ever.
+            if one.len() > 4000 { fail distrust("$dir$top/$name", "leads back to itself") }
+            files_under(dir, top, one, sort, mut out, mut locked)?
+            continue
+        }
+        if e.name.ends_with(".lock") {
+            if sort == .Ref { locked.push(one[0..one.len() - 5].clone()) }
+            continue
+        }
+        out.push(File { dir: dir.clone(), name: one, sort, link: e.kind is .Symlink })
+    }
+}
+
+/// `shared` tells the refs of the common folder from those of one worktree.
+priv struct Part { refs: Vec<u8>, names: Vec<str>, shared: Vec<bool>, logs: Vec<Log>, bad: Option<Error> }
+
+/// Whether git takes `name` for a ref. It refuses to clean up while there is one it doesn't.
+priv fn fit_name(name: str) -> bool {
+    let d: [u8] = name
+    let before: u8 = '/'
+    for i in 0..d.len() {
+        let c: u8 = d[i]
+        if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
+        if before == '/' && (c == '.' || c == '/') { return false }
+        if before == '.' && c == '.' || before == '@' && c == '{' { return false }
+        if c == '/' && std.bytes.ends_with(d[0..i], ".lock") { return false }
+        before = c
+    }
+    before != '/' && before != '.'
+}
+
+priv fn read_files(files: [File], common: str, width: u64) -> Part needs { std.sys.Fs } {
+    let out = Part { refs: [], names: [], shared: [], logs: [], bad: .None }
+    let w = Walk.new(width)
+    try { for f in files { read_one(f, common, mut w, mut out)? } } catch { e => { out.bad = .Some(e) } }
+    out.refs = w.oids
+    out
+}
+
+priv fn read_one(f: File, common: str, mut w: Walk, mut out: Part) needs { std.sys.Fs } fails { Error } {
+    let path: str = if f.sort == .Log { "${f.dir}/logs/${f.name}" } else { "${f.dir}/${f.name}" }
+    // Old repositories, and those with `core.preferSymlinkRefs`, have links for symbolic refs. The ref
+    // it stands for is read on its own.
+    if f.link && f.sort != .Log { if linked_ref(path)? is .Some(_) { return } }
+    let .Some(text) = bytes_of(path)? else {
+        // A ref may have been packed or deleted since we listed it. A worktree always has a HEAD.
+        if f.sort == .Head && there(f.dir)? && (f.dir == common || there("${f.dir}/gitdir")?) { fail distrust(path, "is missing") }
+        return
+    }
+    match f.sort {
+        .Log => {
+            if !transport.reflog.whole(text, w.width) { fail distrust(path, "has a damaged line") }
+            out.logs.push(Log { dir: f.dir.clone(), name: f.name.clone(), text })
+        }
+        .State => {
+            // `MERGE_HEAD` has a line for each side.
+            let at: u64 = 0
+            while at < text.len() || at == 0 {
+                let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+                if !w.takes(text.view_of()[at..end]) { fail distrust(path, "holds no object name") }
+                out.names.push(f.name.clone())
+                out.shared.push(false)
+                at = end + 1
+            }
+        }
+        .Ref | .Head => {
+            if std.bytes.starts_with(text, "ref:") {
+                // The ref it names is read on its own, so nothing hangs on this file, whole or cut short.
+                let end: u64 = std.bytes.find_byte(text, 0, text.len(), '\n')
+                let name: str = std.text.from_utf8_lossy(text.view_of()[4..end]).trim().clone()
+                if !fit_name(name) { fail distrust(path, "names no ref") }
+                return
+            }
+            if !w.takes(text) { fail distrust(path, if text.is_empty() { "is empty" } else { "holds no object name" }) }
+            if f.sort == .Ref && !fit_name(f.name) { fail distrust(path, "has a name git doesn't allow") }
+            out.names.push(f.name.clone())
+            out.shared.push(f.dir == common)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+/// Whether a file holds one path and nothing else, as git writes it.
+priv fn one_path(text: [u8]) -> bool {
+    let end: u64 = std.bytes.find_byte(text, 0, text.len(), '\n')
+    if end == 0 || end + 1 != text.len() || std.bytes.find_byte(text, 0, end, 0) < end { return false }
+    try { std.bytes.validate_utf8(text)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Checks the two files that say what may be missing here: where a shallow clone ends, and which other
+/// folders lend objects. True when the second lends less than it once may have: it is empty, or names
+/// a folder that is gone.
+priv fn check_borrowed(common: str, width: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if bytes_of("$common/shallow")? is .Some(text) {
+        let w = Walk.new(width)
+        let at: u64 = 0
+        while at < text.len() || at == 0 {
+            let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+            if end == text.len() || end - at != width * 2 || !w.takes(text.view_of()[at..end]) { fail distrust("$common/shallow", "is damaged") }
+            at = end + 1
+        }
+    }
+    if bytes_of("$common/objects/info/alternates")? is .Some(text) {
+        let path: str = "$common/objects/info/alternates"
+        if text.is_empty() { return true }
+        let all: str = try { std.text.from_utf8_slice(text)? } catch { std.Malformed { .. } => fail distrust(path, "is damaged") }
+        if text[text.len() - 1] != '\n' || std.bytes.find_byte(text, 0, text.len(), 0) < text.len() { fail distrust(path, "is damaged") }
+        let gone: bool = false
+        for line in all.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            if line.starts_with("\"") { fail Error.Unknown { what: "a quoted alternate" } }
+            let to: str = if line.starts_with("/") { line.clone() } else { "$common/objects/$line" }
+            // Git goes on without a folder that isn't there. Then the same holds as for an empty file.
+            if !there(to)? { gone = true; continue }
+            let _ = list(to)?
+        }
+        if gone { return true }
+    }
+    false
+}
+
+pub fn read(common: str, width: u64) -> Names needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if list("$common/reftable")?.len() > 0 { fail Error.Unknown { what: "reftable" } }
+    let dirs: Vec<str> = [common.clone()]
+    for e in list("$common/worktrees")? { if e.kind is .Dir { dirs.push("$common/worktrees/${e.name}") } }
+    let lent_nothing: bool = check_borrowed(common, width)?
+    let files: Vec<File> = []
+    let held: Vec<Taken> = []
+    for dir in dirs {
+        let locked: Vec<str> = []
+        files.push(File { dir: dir.clone(), name: "HEAD", sort: .Head, link: is_link("$dir/HEAD")? })
+        for name in STATE { files.push(File { dir: dir.clone(), name: name.clone(), sort: .State, link: false }) }
+        if there("$dir/HEAD.lock")? { locked.push("HEAD") }
+        files_under(dir, "", "refs", .Ref, mut files, mut locked)?
+        let logs: u64 = files.len()
+        let none: Vec<str> = []
+        files_under(dir, "/logs", "", .Log, mut files, mut none)?
+        // Git takes the lock of every ref that has a log, and stops when it can't.
+        for name in locked {
+            for f in files.view_of()[logs..] {
+                if f.name != name { continue }
+                held.push(Taken { path: "$dir/$name", name: if dir == common { name.clone() } else { "${dir[common.len() + 1..]}/$name" } })
+                break
+            }
+        }
+        // `worktree prune` takes a folder with a damaged `gitdir` for abandoned.
+        if dir != common {
+            // Without one the folder is what a killed `worktree add` or `remove` left. Whatever it still
+            // holds was read above, and nothing here deletes it.
+            let .Some(to) = bytes_of("$dir/gitdir")? else { continue }
+            if !one_path(to) || !std.bytes.ends_with(to, "/.git\n") { fail distrust("$dir/gitdir", "names no folder") }
+            let .Some(home) = bytes_of("$dir/commondir")? else { continue }
+            if !one_path(home) { fail distrust("$dir/commondir", "names no folder") }
+        }
+    }
+    if there("$common/packed-refs.lock")? { fail Error.Held { path: "$common/packed-refs", name: "packed-refs" } }
+    let index = std.tasks.par_map_dynamic<str, Result<Vec<u8>, Error>>(dirs, 1) { dir => try { let w = Walk.new(width); w.index("$dir/index")?; w.oids } }
+    let cuts: Vec<Range> = []
+    let at: u64 = 0
+    while at < files.len() {
+        cuts.push(Range { from: at, to: std.num.min<u64>(at + 128, files.len()) })
+        at += 128
+    }
+    let parts = std.tasks.par_map_dynamic<Range, Part>(cuts, 1) { c => read_files(files.view_of()[c.from..c.to], common, width) }
+    // The packed refs come last in time and first in the list: a ref packed meanwhile is in one of the two.
+    let w = Walk.new(width)
+    w.packed("$common/packed-refs")?
+    // A loose ref hides the packed one of the same name, whose value may be long gone.
+    let loose: Set<str> = Set.new<str>()
+    for p in parts { for i in 0..p.names.len() { if p.shared[i] { let _ = loose.insert(p.names[i].clone()) } } }
+    let refs: Vec<u8> = []
+    let ref_names: Vec<str> = []
+    for i in 0..w.names.len() {
+        if loose.contains(w.names[i]) { continue }
+        refs.push_bytes(w.oids.view_of()[i * width..(i + 1) * width])
+        ref_names.push(w.names[i].clone())
+    }
+    let packed: u64 = ref_names.len()
+    let out = Names { refs, ref_names, packed, logs: [], index: [], lent_nothing, held, at: Map.new() }
+    for p in move parts {
+        let Part { refs, names, logs, bad, .. } = move p
+        if bad is .Some(e) { fail e.clone() }
+        out.refs.push_bytes(refs)
+        for x in move names { out.ref_names.push(x) }
+        for x in move logs { out.logs.push(x) }
+    }
+    for i in move index { match move i { .Ok(x) => out.index.push_bytes(x), .Err(e) => fail e } }
+    for i in 0..out.ref_names.len() { out.at.insert(out.ref_names[i].clone(), i) }
+    out
+}

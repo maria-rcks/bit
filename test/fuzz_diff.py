@@ -1,0 +1,110 @@
+"""fuzz_diff.py BIT SECONDS JOBS [SEED]: random `git diff` commands over repositories of edited files, git against ours.
+`exit97` stands in for the original, so only our own answers are compared."""
+import fuzz_log, collections, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
+ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
+OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path.dirname(os.path.abspath(__file__)), "exit97")}
+CODE = ["", "}", "{", "    }", "\t}", "  return x;", "function f%d() {", "if (a) {", "  if (b%d) {", "    call(%d);", "\tcall();", "// note", "end", "  x = %d", "int main%d(void)", "$x = 1", "_y", " ", "\t", "import a%d", "é%d", "  }, []);", "else {", "case %d:", "é" * 45, "a" * 79 + "é é", "日本" * 20 + " x", "x\udcff bad", "\f", "a b\r"]
+def line(r, wide):
+    s = r.choice(CODE); return s % r.randrange(wide) if "%d" in s else s
+def fresh(r):
+    n = r.choice([0, 1, 2, 5, 20, 60, 150, 400, 1500] if r.random() < .3 else [3, 10, 30, 80]); w = r.choice([2, 10, 1000]); return [line(r, w) for _ in range(n)]
+def edit(r, l):
+    l = list(l); w = r.choice([2, 10, 1000])
+    for _ in range(r.choice([1, 1, 2, 3, 8, 40])):
+        i = r.randrange(len(l) + 1); k = r.random(); n = r.choice([1, 1, 2, 4, 12])
+        if k < .3: l[i:i] = [line(r, w) for _ in range(n)]
+        elif k < .55: del l[i:i + n]
+        elif k < .7: l[i:i + n] = [line(r, w) for _ in range(n)]
+        elif k < .78: j = r.randrange(len(l) + 1); l[j:j] = l[i:i + n]
+        elif k < .9: l[i:i + n] = [r.choice([lambda x: "  " + x, lambda x: x.strip(), lambda x: x + " ", lambda x: x.replace(" ", "  "), lambda x: "\t" + x, lambda x: x.replace(" ", "")])(x) for x in l[i:i + n]]
+        else: b = l[i:i + n]; del l[i:i + n]; j = r.randrange(len(l) + 1); l[j:j] = b
+    return l
+def heavy(r, l):
+    """Changes about half of a long file, which makes git give up on the shortest diff."""
+    w = r.choice([3, 30, 3000]); out = []
+    for x in l:
+        k = r.random()
+        if k < .25: continue
+        out.append(line(r, w) if k < .45 else x)
+        if k > .85: out += [line(r, w) for _ in range(r.randrange(1, 4))]
+        if k > .995: out += l[r.randrange(len(l)):][:60]
+    return out
+def put(p, l, r):
+    os.makedirs(os.path.dirname(p), exist_ok=True); b = "\n".join(l).encode("utf-8", "surrogateescape") + (b"\n" if r.random() < .85 and l else b"")
+    if r.random() < .06: b += b"\0bin"
+    open(p, "wb").write(b)
+NAMES = [f"d{i%4}/{'sub/' if i%3==0 else ''}f{i}.c" for i in range(22)] + ["top.txt", "a b.txt", "é.txt", "q\"t.txt", "very/long/path/to/some/folder/with/many/parts/and/a/very_long_file_name_indeed.txt", "d0.c", "d0-x", "gone.txt"]
+def make(r, d):
+    def g(*a): subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", *a], cwd=d, env={**ENV, "HOME": d}, check=True, capture_output=True)
+    g("init", "-q", "-b", "main"); files = {}; big = r.random() < .3
+    for step in range(3):
+        for n in NAMES:
+            if n in files and step == 2 and r.random() < .04: del files[n]; os.unlink(f"{d}/{n}"); continue
+            if big and n in NAMES[:4]: files[n] = heavy(r, files[n]) if n in files else [line(r, r.choice([3, 30, 3000])) for _ in range(r.choice([1500, 4000, 9000]))]
+            elif n in files and r.random() < .5: files[n] = edit(r, files[n])
+            elif n not in files and r.random() < (.9 if step == 0 else .1): files[n] = fresh(r)
+            else: continue
+            put(f"{d}/{n}", files[n], r)
+            if r.random() < .05: os.chmod(f"{d}/{n}", r.choice([0o755, 0o644]))
+        for n in list(files):  # renames, some with edits, some within a folder, some to a taken last name
+            if step and r.random() < .12:
+                m = r.choice([f"moved/{os.path.basename(n)}", f"d{r.randrange(4)}/{os.path.basename(n)}", f"d{r.randrange(4)}/new{r.randrange(99)}.c", os.path.join(os.path.dirname(n), f"r{r.randrange(99)}.c"), "a/" + n])
+                if m in files or os.path.exists(f"{d}/{m}"): continue
+                files[m] = files.pop(n) if r.random() < .4 else edit(r, files.pop(n)); os.unlink(f"{d}/{n}"); put(f"{d}/{m}", files[m], r)
+                if r.random() < .15: files[m + ".copy"] = files[m]; shutil.copy(f"{d}/{m}", f"{d}/{m}.copy")
+        for n in ("ln", "ln2"):
+            if r.random() < .15:
+                if os.path.lexists(f"{d}/{n}"): os.unlink(f"{d}/{n}")
+                if r.random() < .5: os.symlink(r.choice(["top.txt", "x", "d0"]), f"{d}/{n}")
+                else: open(f"{d}/{n}", "w").write("plain\n")
+        g("add", "-A"); g("commit", "-qm", str(step), "--allow-empty"); g("tag", f"t{step}")
+        if step == 1 and r.random() < .5: g("repack", "-adq"); g("pack-refs", "--all")
+    for n in list(files):
+        k = r.random()
+        if k < .15: put(f"{d}/{n}", edit(r, files[n]), r)
+        elif k < .2: os.unlink(f"{d}/{n}")
+        elif k < .25: os.utime(f"{d}/{n}", (1, 1))
+        elif k < .32: os.chmod(f"{d}/{n}", r.choice([0o755, 0o644]))
+        if r.random() < .1: g("add", "-A", "--", n) if os.path.exists(f"{d}/{n}") else None
+    for n in r.sample(list(files), min(len(files), r.randrange(4))):  # staged, then changed back, or only its spaces changed
+        p = f"{d}/{n}"
+        if not os.path.exists(p): continue
+        old = open(p, "rb").read(); open(p, "ab").write(b"staged\n"); g("add", "--", n)
+        if r.random() < .7: open(p, "wb").write(old)
+        if r.random() < .5: open(p, "wb").write(old.replace(b" ", b"  "))
+    fuzz_log.tuned(r, g)
+    if r.random() < .3: open(d + "/new.txt", "w").write("a\nb\n"); g("add", "new.txt")
+def command(r):
+    rev = lambda: r.choice(["HEAD", "main", "t0", "t1", "t2"])
+    a = ["diff"] + r.choice([[], [], [], ["--cached"], ["--staged"], [rev()], ["HEAD"], [f"{rev()}..{rev()}"], [f"{rev()}..{rev()}"], [rev(), rev()], ["t0..t2"], ["t1.."], ["..t1"], ["--cached", rev()], ["t0...t1"]])
+    a[1:1] = r.choice([[], [], [], ["--stat"], ["--stat"], ["--numstat"], ["--shortstat"], ["--name-only"], ["--name-status"], ["-U0"], ["-U1"], ["-U10"], ["--unified=5"], ["-p"], ["--no-color"], ["-w"], ["-w"], ["-b"], ["--ignore-space-at-eol"], ["-w", "-b"], ["-b", "-w", "--stat"], ["--ignore-space-at-eol", "-b"], ["-b", "--shortstat"], ["-w", "--stat", "-p"], ["-w", "--stat"], ["-b", "--numstat"], ["-w", "-U0"], ["-w", "-U1"], ["--check"], ["--check"], ["--quiet"], ["--exit-code"], ["--raw"], ["--raw", "--abbrev=10"], ["--summary"], ["--raw", "--numstat", "-z"], ["--raw"], ["--raw", "--no-abbrev", "-z"], ["--raw", "--no-abbrev"], ["--name-only", "-z"], ["--name-status", "-z"], ["--numstat", "-z"], ["--stat", "-p"], ["--raw", "--numstat", "--stat", "--shortstat", "--summary", "-p"], ["--binary"], ["--full-index"], ["--no-abbrev"], ["--no-abbrev", "--raw", "-p"], ["--abbrev=9", "--no-abbrev"], ["--no-abbrev", "--abbrev=9"], ["--abbrev=40"], ["--full-index", "--no-abbrev"], ["--diff-filter=" + r.choice(["Z", "", "*", "az", "MZ"])],
+        ["--exit-code", r.choice(["--summary", "--stat", "--shortstat", "--numstat", "--raw", "--name-only", "--name-status"])], ["--exit-code", "--summary", r.choice(["-p", "--stat", "--diff-filter=A"])], ["--quiet", r.choice(["--summary", "--diff-filter=D", "--no-renames"])], ["--abbrev=12"], ["--no-prefix"], ["--no-renames"], ["-M"], ["--stat=60"], ["--name-status", "--diff-filter=" + r.choice(["A", "D", "M", "R", "U", "T", "AMR", "d", "ad"])], ["--name-only", "--diff-filter=ACMR"], ["--diff-filter=M", "--stat"]])
+    if r.random() < .3: a += ["--"] + [r.choice(NAMES + ["d0", "d1/", "*.c", "very", "nope", ":!d2", "d*/sub"]) for _ in range(r.choice([1, 1, 2]))]
+    if r.random() < .06: a += [r.choice(NAMES[:6])] * ("--" not in a) + ["--stat"]
+    return a
+def worker(seed):
+    r = random.Random(seed); end = time.time() + SECS; c = collections.Counter(); bad = []
+    while time.time() < end:
+        d = tempfile.mkdtemp(prefix="dfuzz."); e = {**ENV, "HOME": d}; n = {**OURS, "HOME": d}
+        try:
+            make(r, d)
+            for _ in range(60):
+                a = command(r); w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
+                if j.returncode == 97: c["handed over"] += 1; continue
+                g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["diffs"] += g.stdout.count(b"diff --git"); c["hunks"] += g.stdout.count(b"\n@@ "); c["renames"] += g.stdout.count(b"\nrename to ")
+                if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
+                    c["WRONG"] += 1
+                    if len(bad) < 4:
+                        x, y = g.stdout.split(b"\n"), j.stdout.split(b"\n"); i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+                        bad.append((seed, a, g.returncode, j.returncode, g.stderr[:80], j.stderr[:200], x[max(0, i - 3):i + 3], y[max(0, i - 3):i + 3]))
+        finally: shutil.rmtree(d)
+    return c, bad
+if __name__ == "__main__":
+    base = int(sys.argv[4]) if len(sys.argv) > 4 else int(time.time())
+    with mp.Pool(JOBS) as p: rs = p.map(worker, [base * 100 + i for i in range(JOBS)])
+    t = collections.Counter()
+    for c, _ in rs: t.update(c)
+    print("seed", base, dict(sorted(t.items())), "WRONG", t["WRONG"])
+    for _, b in rs:
+        for x in b[:2]: print("  ", *x, sep="\n     ")

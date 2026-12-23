@@ -1,0 +1,348 @@
+/// How git prints a commit: the usual layouts, dates, and `--format` strings.
+namespace lib
+
+@derive(Copy, Eq)
+pub enum Layout { Oneline, Short, Medium, Full, Fuller, Custom }
+
+priv const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A date and time on the wall where it was written.
+@derive(Copy)
+struct Wall { year: u64, month: u64, day: u64, weekday: u64, hour: u64, minute: u64, second: u64 }
+
+priv fn wall(time: u64, zone: i64) -> Wall fails { Pass } {
+    let minutes: i64 = zone / 100 * 60 + zone % 100
+    let t: i64 = time.to_i64() + minutes * 60
+    if t < 0 { fail Pass {} }
+    let s: u64 = t.to_u64()
+    let days: u64 = s / 86400
+    // Count from March 1st of year 0, so that a leap day is the last of its year.
+    let z: u64 = days + 719468
+    let era: u64 = z / 146097
+    let doe: u64 = z % 146097
+    let yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: u64 = (5 * doy + 2) / 153
+    let month: u64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: u64 = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Wall { year, month, day: doy - (153 * mp + 2) / 5 + 1, weekday: (days + 4) % 7, hour: s / 3600 % 24, minute: s / 60 % 60, second: s % 60 }
+}
+
+priv fn put_two(n: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('0' + (n / 10 % 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
+priv fn put_zone(zone: i64, colon: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(if zone < 0 { '-' } else { '+' })
+    let n: u64 = (if zone < 0 { -zone } else { zone }).to_u64()
+    put_two(n / 100, mut out)
+    if colon { out.push_byte(':') }
+    put_two(n % 100, mut out)
+}
+
+/// `Tue Dec 22 19:09:20 2026 -0800`
+pub fn put_date(time: u64, zone: i64, mut out: std.bytes.Bytes) fails { Pass } {
+    let w: Wall = wall(time, zone)?
+    out.push_str("${DAYS[w.weekday]} ${MONTHS[w.month - 1]} ${w.day} ")
+    put_clock(w, mut out)
+    out.push_str(" ${w.year} ")
+    put_zone(zone, false, mut out)
+}
+
+priv fn put_clock(w: Wall, mut out: std.bytes.Bytes) {
+    put_two(w.hour, mut out)
+    out.push_byte(':')
+    put_two(w.minute, mut out)
+    out.push_byte(':')
+    put_two(w.second, mut out)
+}
+
+/// `2026-12-22`, and with `form` `i` or `I` the time in git's two ISO styles.
+pub fn put_iso(time: u64, zone: i64, form: u8, mut out: std.bytes.Bytes) fails { Pass } {
+    let w: Wall = wall(time, zone)?
+    if w.year < 1000 || w.year > 9999 { fail Pass {} }
+    out.push_str("${w.year}-")
+    put_two(w.month, mut out)
+    out.push_byte('-')
+    put_two(w.day, mut out)
+    if form == 's' { return }
+    out.push_byte(if form == 'I' { 'T' } else { ' ' })
+    put_clock(w, mut out)
+    if form == 'i' { out.push_byte(' ') }
+    if form == 'I' && zone == 0 { out.push_byte('Z') } else { put_zone(zone, form == 'I', mut out) }
+}
+
+/// `Tue, 22 Dec 2026 19:09:20 -0800`
+pub fn put_rfc(time: u64, zone: i64, mut out: std.bytes.Bytes) fails { Pass } {
+    let w: Wall = wall(time, zone)?
+    out.push_str("${DAYS[w.weekday]}, ${w.day} ${MONTHS[w.month - 1]} ${w.year} ")
+    put_clock(w, mut out)
+    out.push_byte(' ')
+    put_zone(zone, false, mut out)
+}
+
+/// A date by the parts of `strftime` that mean the same everywhere.
+pub fn put_pattern(time: u64, zone: i64, pattern: str, mut out: std.bytes.Bytes) fails { Pass } {
+    let w: Wall = wall(time, zone)?
+    let p: [u8] = pattern
+    if p.len == 0 || w.year < 1000 || w.year > 9999 { fail Pass {} }
+    let i: u64 = 0
+    while i < p.len {
+        if p[i] != '%' {
+            out.push_byte(p[i])
+            i += 1
+            continue
+        }
+        if i + 1 >= p.len { fail Pass {} }
+        let k: u8 = p[i + 1]
+        i += 2
+        if k == 'Y' { out.push_u64(w.year) }
+        else if k == 'y' { put_two(w.year % 100, mut out) }
+        else if k == 'm' { put_two(w.month, mut out) }
+        else if k == 'd' { put_two(w.day, mut out) }
+        else if k == 'H' { put_two(w.hour, mut out) }
+        else if k == 'M' { put_two(w.minute, mut out) }
+        else if k == 'S' { put_two(w.second, mut out) }
+        else if k == 'b' { out.push_str(MONTHS[w.month - 1]) }
+        else if k == 'a' { out.push_str(DAYS[w.weekday]) }
+        else if k == 'F' { put_iso(time, zone, 's', mut out)? }
+        else if k == 'T' { put_clock(w, mut out) }
+        else if k == 'R' {
+            put_two(w.hour, mut out)
+            out.push_byte(':')
+            put_two(w.minute, mut out)
+        }
+        else if k == 's' { out.push_u64(time) }
+        else if k == 'z' { put_zone(zone, false, mut out) }
+        else if k == '%' { out.push_byte('%') }
+        else { fail Pass {} }
+    }
+}
+
+/// The line of a commit's header that starts with `key`, without it.
+pub fn header_line(c: Commit, key: [u8]) -> Option<[u8]> from { c } {
+    let d: [u8] = c.text.view_of()
+    let at: u64 = 0
+    while at < d.len && d[at] != '\n' {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if starts(d[at..end], key) { return .Some(d[at + key.len..end]) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Everything after the header's empty line.
+pub fn message_of(c: Commit) -> [u8] from { c } {
+    let d: [u8] = c.text.view_of()
+    let at: u64 = std.bytes.find(d, 0, d.len, b"\n\n")
+    if at + 2 > d.len { d[d.len..] } else { d[at + 2..] }
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for b in line { if !is_space(b) { return false } }
+    true
+}
+
+/// Where the first line with something on it starts.
+priv fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at: u64 = from
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        if !is_blank(d[at..end]) { return at }
+        at = end
+    }
+    at
+}
+
+/// Writes the first paragraph on one line and returns where it ended.
+pub fn put_subject(d: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = from
+    let first: bool = true
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        let to: u64 = end
+        while to > at && is_space(d[to - 1]) { to -= 1 }
+        if to == at { return end }
+        if !first { out.push_byte(' ') }
+        out.push_bytes(d[at..to])
+        first = false
+        at = end
+    }
+    at
+}
+
+/// Prints one commit the way `layout` says, without its first line `commit ...`.
+pub fn put_commit(mut store: Store, c: Commit, layout: Layout, look: Look, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { Pass } {
+    let message: [u8] = message_of(c)
+    let start: u64 = skip_blank(message, 0)
+    if layout == .Oneline {
+        let from: u64 = out.len()
+        put_subject(message, start, mut out)
+        trim(mut out, from)
+        return
+    }
+    let begin: u64 = out.len()
+    if c.parents.len() > 1 {
+        out.push_str("Merge:")
+        for p in c.parents {
+            out.push_byte(' ')
+            out.push_str(p.hex()[0..store.unique_length(p, look.digits)?])
+        }
+        out.push_byte('\n')
+    }
+    let .Some(author) = header_line(c, b"author ") else { fail Pass {} }
+    put_person("Author", author, layout, look, mut out)?
+    if layout == .Full || layout == .Fuller {
+        let .Some(committer) = header_line(c, b"committer ") else { fail Pass {} }
+        put_person("Commit", committer, layout, look, mut out)?
+    }
+    out.push_byte('\n')
+    let at: u64 = start
+    let first: bool = true
+    while at < message.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(message, at, message.len, '\n') + 1, message.len)
+        let to: u64 = end
+        while to > at && is_space(message[to - 1]) { to -= 1 }
+        if to == at && !first && layout == .Short { break }
+        if to > at || !first {
+            out.push_str("    ")
+            if layout == .Short { out.push_bytes(message[at..to]) } else { put_untabbed(message[at..to], mut out)? }
+            out.push_byte('\n')
+        }
+        first = false
+        at = end
+    }
+    trim(mut out, begin)
+    out.push_byte('\n')
+}
+
+/// Cuts off spaces at the end, but nothing before `from`.
+priv fn trim(mut out: std.bytes.Bytes, from: u64) {
+    let n: u64 = out.len()
+    while n > from && is_space(out.byte(n - 1)) { n -= 1 }
+    out.truncate(n)
+}
+
+/// Writes a line with its tabs as spaces, up to the next multiple of 8 columns.
+priv fn put_untabbed(line: [u8], mut out: std.bytes.Bytes) fails { Pass } {
+    if std.bytes.find_byte(line, 0, line.len, '\t') == line.len {
+        out.push_bytes(line)
+        return
+    }
+    // Other characters would need their widths.
+    if !std.bytes.is_ascii(line) { fail Pass {} }
+    let column: u64 = 0
+    for b in line {
+        if b < ' ' && b != '\t' { fail Pass {} }
+        if b != '\t' {
+            out.push_byte(b)
+            column += 1
+            continue
+        }
+        for _k in column % 8..8 { out.push_byte(' ') }
+        column += 8 - column % 8
+    }
+}
+
+priv fn put_person(what: str, line: [u8], layout: Layout, look: Look, mut out: std.bytes.Bytes) fails { Pass } {
+    let p: Person = person(line)?
+    out.push_str(what)
+    out.push_str(if layout == .Fuller { ":     " } else { ": " })
+    out.push_bytes(line[0..p.name_to])
+    out.push_str(" <")
+    out.push_bytes(line[p.mail_from..p.mail_to])
+    out.push_str(">\n")
+    if layout == .Medium { out.push_str("Date:   ") } else if layout == .Fuller { out.push_str("${what}Date: ") } else { return }
+    look.put_time(p.time, p.zone, mut out)?
+    out.push_byte('\n')
+}
+
+/// The reflog entry a commit was reached by.
+pub struct Note { pub name: str, pub text: str }
+
+/// Prints one commit by a `--format` string.
+pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: Option<Note>, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { Pass } {
+    let message: [u8] = message_of(c)
+    let start: u64 = skip_blank(message, 0)
+    let i: u64 = 0
+    while i < format.len {
+        let b: u8 = format[i]
+        i += 1
+        if b != '%' {
+            out.push_byte(b)
+            continue
+        }
+        if i >= format.len { fail Pass {} }
+        let k: u8 = format[i]
+        i += 1
+        if k == '%' { out.push_byte('%') }
+        else if k == 'n' { out.push_byte('\n') }
+        else if k == 'x' {
+            if i + 2 > format.len { fail Pass {} }
+            let .Some(x) = std.enc.hex_nibble(format[i]) else { fail Pass {} }
+            let .Some(y) = std.enc.hex_nibble(format[i + 1]) else { fail Pass {} }
+            out.push_byte((x << 4) | y)
+            i += 2
+        }
+        else if k == 'H' { out.push_str(c.id.hex()) }
+        else if k == 'h' { out.push_str(c.id.hex()[0..store.unique_length(c.id, look.digits)?]) }
+        else if k == 'T' { out.push_str(c.tree.hex()) }
+        else if k == 't' { out.push_str(c.tree.hex()[0..store.unique_length(c.tree, look.digits)?]) }
+        else if k == 'P' || k == 'p' {
+            for n in 0..c.parents.len() {
+                if n > 0 { out.push_byte(' ') }
+                let hex: str = c.parents[n].hex()
+                let length: u64 = if k == 'P' { 40 } else { store.unique_length(c.parents[n], look.digits)? }
+                out.push_str(hex[0..length])
+            }
+        }
+        else if k == 's' { put_subject(message, start, mut out) }
+        else if k == 'B' { out.push_bytes(message) }
+        else if k == 'b' {
+            let skipped: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_bytes(message[skip_blank(message, put_subject(message, start, mut skipped))..])
+        }
+        else if k == 'a' || k == 'c' {
+            if i >= format.len { fail Pass {} }
+            let key: str = if k == 'a' { "author " } else { "committer " }
+            let .Some(line) = header_line(c, key) else { fail Pass {} }
+            let p: Person = person(line)?
+            let f: u8 = format[i]
+            i += 1
+            if f == 'n' || f == 'N' { out.push_bytes(line[0..p.name_to]) }
+            else if f == 'e' || f == 'E' { out.push_bytes(line[p.mail_from..p.mail_to]) }
+            else if f == 't' { out.push_u64(p.time) }
+            else if f == 'd' { look.put_time(p.time, p.zone, mut out)? }
+            else if f == 'r' { put_ago(p.time, look.now, mut out)? }
+            else if f == 'D' { put_rfc(p.time, p.zone, mut out)? }
+            else if f == 'i' || f == 'I' || f == 's' { put_iso(p.time, p.zone, f, mut out)? }
+            else { fail Pass {} }
+        }
+        else if k == 'd' || k == 'D' {
+            let .Some(marks) = look.marks else { fail Pass {} }
+            marks.put(c.id, if k == 'd' { " (" } else { "" }, if k == 'd' { ")" } else { "" }, mut out)
+        }
+        else if k == 'g' {
+            if i >= format.len { fail Pass {} }
+            let .Some(entry) = note else { fail Pass {} }
+            if format[i] == 'd' { out.push_str(entry.name) } else if format[i] == 's' { out.push_str(entry.text) } else { fail Pass {} }
+            i += 1
+        }
+        else if k == 'C' {
+            // Colours, which only a terminal gets.
+            let rest: [u8] = format[i..]
+            if rest.len > 0 && rest[0] == '(' {
+                let end: u64 = std.bytes.find_byte(rest, 0, rest.len, ')')
+                if end == rest.len || starts(rest, b"(always") { fail Pass {} }
+                i += end + 1
+            } else {
+                let known: u64 = for word in ["red", "green", "blue", "reset"] { if starts(rest, word) { break word.len() } } else { 0 }
+                if known == 0 { fail Pass {} }
+                i += known
+            }
+        }
+        else { fail Pass {} }
+    }
+}

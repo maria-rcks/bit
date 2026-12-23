@@ -1,0 +1,237 @@
+/// Stops a clean-up before it changes anything, when some root can't be trusted. Git's own words
+/// where git stops too, and ours where it would go on.
+namespace bit.refuse
+
+/// How to call the original: from which folder, and with which options before the command.
+/// `until` is on the clock of [[std.perf.now_ns]].
+pub struct Git { pub folder: str, pub globals: Vec<str>, pub until: u64 }
+
+/// Git's own words for an error are worth twenty seconds. In a big clone a walk through all of
+/// history takes many minutes, and then ours have to do.
+pub fn patience() -> u64 { std.perf.now_ns() + 20_000_000_000 }
+
+/// What [[Git.ask]] says when the time is up. A command that still runs is ended.
+priv const LATE: str = "took too long"
+
+/// Runs a command of the original that changes nothing. Answers whether it succeeded, its output
+/// and what it said on standard error.
+pub fn Git.ask(git: Git, words: [str]) -> (bool, str, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = bit.sys.original_git() else { return (false, "", "") }
+    let now: u64 = std.perf.now_ns()
+    if now >= git.until { return (false, "", LATE) }
+    let args: Vec<str> = []
+    for w in git.globals { args.push(w.clone()) }
+    for w in words { args.push(w.clone()) }
+    let env: Vec<str> = ["GIT_NO_LAZY_FETCH=1"]
+    for e in std.os.environ_bytes() { try { env.push(e.to_str()?) } catch { std.Malformed { .. } => {} } }
+    try {
+        let o = std.sys.Process.run_status(std.sys.Command { program, args, cwd: git.folder.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: git.until - now })?
+        if o.timed_out { return (false, "", LATE) }
+        (o.status is .Code { code: 0 }, o.stdout, o.stderr)
+    } catch { std.sys.IoError { .. } => (false, "", "") }
+}
+
+/// Prints `text`, which has its own line ends, on standard error.
+pub fn say(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes(text)? } catch { std.sys.IoError { .. } => {} } }
+
+/// How many seconds ago `path` was last written. `None` when it is gone.
+pub fn age(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    try { .Some((std.sys.Clock.wall().ns - std.sys.Fs.stat(path)?.modified.ns) / 1_000_000_000) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// One line on how old the lock of `path` is, which tells a leftover from one in use.
+pub fn lock_age(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = age("$path.lock") else { return "" }
+    let (n, unit): (i64, str) = if s < 120 { (s, "second") } else if s < 7200 { (s / 60, "minute") } else if s < 172800 { (s / 3600, "hour") } else { (s / 86400, "day") }
+    "hint: '$path.lock' is $n ${unit}${if n == 1 { "" } else { "s" }} old\n"
+}
+
+/// The command that walks all of history from every root, and fails where git can't.
+priv fn walk_words(promisor: bool) -> Vec<str> {
+    let words: Vec<str> = ["rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--quiet"]
+    if promisor { words.push("--exclude-promisor-objects") }
+    words
+}
+
+/// What `git gc` prints before it stops for the same reason. `None` when it wouldn't stop.
+pub fn gc_words(git: Git, e: transport.repack.Error, common: str, promisor: bool) -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let (known, _dir, first) = git.ask(["rev-parse", "--git-dir"])
+    // Without a readable `HEAD` git doesn't even take it for a repository.
+    if !known { return .Some(first) }
+    let last: str = "repack"
+    match e {
+        .Roots { e: r } => {
+            match r {
+                .Held { path, name } => {
+                    let held: str = bit.lock.Error.text(bit.lock.Error.Held { path: path.clone() })
+                    let words: str = if name == "packed-refs" { "fatal: $held\nfatal: failed to run pack-refs\n" } else { "error: cannot lock ref '$name': $held\nfatal: failed to run reflog\n" }
+                    return .Some("$words${lock_age(path)}")
+                }
+                .Distrust { path, .. } => {
+                    if path.ends_with("/shallow") { last = "reflog" }
+                    // The first two steps of git's gc read these.
+                    let (refs, _names, bad_refs) = git.ask(["for-each-ref", "--format=%(refname)"])
+                    if bad_refs == LATE { return .Some(own_words(e)) }
+                    if !refs { return .Some("${bad_refs}fatal: failed to run pack-refs\n") }
+                    if path.ends_with("dir") {
+                        let (logs, _list, bad_logs) = git.ask(["reflog", "expire", "--all", "--dry-run"])
+                        if bad_logs == LATE { return .Some(own_words(e)) }
+                        if !logs { return .Some("${bad_logs}fatal: failed to run reflog\n") }
+                    }
+                }
+                .Unknown { .. } => return .None
+            }
+        }
+        _ => {}
+    }
+    // Without git's word on it we don't hand over: it would take even longer, and may delete.
+    let (whole, _none, why) = git.ask(walk_words(promisor))
+    if whole { return .None }
+    if why == LATE { return .Some(own_words(e)) }
+    let words: Vec<str> = pack_words(promisor)
+    let (fine, _out, said) = git.ask(words)
+    if fine { return .None }
+    if said == LATE { return .Some(own_words(e)) }
+    .Some("${dead_refs(common)}${said}fatal: failed to run $last\n")
+}
+
+/// `pack-refs` runs first in git's gc, and names each loose ref whose object is missing.
+priv fn dead_refs(common: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: str = ""
+    try {
+        let names = transport.roots.read(common, 20)?
+        let t = transport.odb.open("$common/objects", 20, transport.sys.Limit {})?
+        defer transport.odb.Table.close(move t)
+        let dead: Vec<str> = []
+        for i in names.packed..names.ref_names.len() {
+            let n: str = names.ref_names[i]
+            if !n.starts_with("refs/") || n.starts_with("refs/bisect/") || n.starts_with("refs/worktree/") || n.starts_with("refs/rewritten/") { continue }
+            if t.find(names.refs.view_of()[i * 20..(i + 1) * 20]) == transport.odb.NONE { dead.push(n.clone()) }
+        }
+        dead.sort()
+        for n in dead { out.push("error: $n does not point to a valid object!\n") }
+    } catch { transport.roots.Error.Unknown { .. } | transport.roots.Error.Distrust { .. } | transport.roots.Error.Held { .. } => {}, transport.odb.Error.Damaged { .. } | transport.odb.Error.Missing { .. } | transport.odb.Error.Unreadable { .. } | transport.odb.Error.Vanished { .. } | transport.odb.Error.Halted { .. } => {} }
+    out
+}
+
+/// Our words, for damage that git doesn't notice or passes over.
+pub fn own_words(e: transport.repack.Error) -> str {
+    let (path, what): (str, str) = match e {
+        .Roots { e: r } => match r { .Distrust { path, what } => (path.clone(), what.clone()), .Held { path, .. } => (path.clone(), "is locked"), .Unknown { what } => (what.clone(), "isn't supported") }
+        .Db { e: d } => match d { .Damaged { path, what } => (path.clone(), what.clone()), .Missing { oid } => (oid.clone(), "is missing"), .Unreadable { path } => (path.clone(), "can't be read"), .Vanished { path } => (path.clone(), "keeps changing"), .Halted { during } => ("", "stopped while $during") }
+        .Write { path, .. } => (path.clone(), "can't be written")
+        .Stopped => ("", "was stopped")
+        .Late { during } => ("", "ran out of time while $during")
+    }
+    "fatal: $path $what\nfatal: nothing was cleaned up: objects that are still needed could look unused\n"
+}
+
+/// Whether a second look won't help any more: after ten, or after two that took three seconds.
+pub fn enough(tries: u64, start: u64) -> bool { tries >= 10 || (tries >= 2 && std.perf.now_ns() - start > 3_000_000_000) }
+
+/// Reads all roots, and again for up to a second while they look wrong: another git may be at work.
+pub fn check(common: str, width: u64) -> Option<transport.roots.Error> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let tries: u64 = 0
+    let start: u64 = std.perf.now_ns()
+    while true {
+        tries += 1
+        try {
+            let names = transport.roots.read(common, width)?
+            if names.held.len() > 0 { fail transport.roots.Error.Held { path: names.held[0].path.clone(), name: names.held[0].name.clone() } }
+            return if names.lent_nothing { lost_lender(common, width, names) } else { .None }
+        } catch {
+            e => { if enough(tries, start) || e is .Unknown { .. } { return .Some(e) } }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    .None
+}
+
+/// An empty alternates file is what git leaves when nothing is borrowed, and also what a power cut
+/// leaves of a full one. History tells them apart, and git checks that itself. Reflogs it doesn't:
+/// what they name has to be here.
+priv fn lost_lender(common: str, width: u64, names: transport.roots.Names) -> Option<transport.roots.Error> needs { std.sys.Fs, std.tasks.Tasks } {
+    let lost: bool = try {
+        let t = transport.odb.open("$common/objects", width, transport.sys.Limit {})?
+        defer transport.odb.Table.close(move t)
+        let any: bool = false
+        for log in names.logs { if transport.reflog.names_missing(t, log.text) { any = true } }
+        any
+    } catch { _ => true }
+    if !lost { return .None }
+    .Some(transport.roots.Error.Distrust { path: "$common/objects/info/alternates", what: "lends nothing, but reflogs name objects that aren't here" })
+}
+
+/// Whether `args` are a command of the original that deletes what looks unused: `prune`,
+/// `repack -d`, `reflog expire`.
+pub fn deletes(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
+    let at: u64 = try { lib.read_start(args)?.at } catch { lib.Pass {} => return false }
+    if at >= args.len() { return false }
+    let words: Vec<str> = []
+    for a in args.view_of()[at..] { words.push(std.text.from_utf8_lossy(a)) }
+    let has = false
+    match words[0].clone() {
+        "prune" => { for w in words { if w == "-n" || w == "--dry-run" || w == "-h" { return false } }; true }
+        "reflog" => { if words.len() < 2 || words[1] != "expire" { return false }; for w in words { if w == "-n" || w == "--dry-run" || w == "-h" { return false } }; true }
+        "repack" => {
+            for w in words.view_of()[1..] {
+                // `--geometric` carries every object over.
+                if w.starts_with("--geometric") || w == "-g" || w == "-h" { return false }
+                if w.starts_with("-") && !w.starts_with("--") && w.contains("d") { has = true }
+            }
+            has
+        }
+        _ => false
+    }
+}
+
+/// Lets the original do the work of `args`, unless some root can't be trusted. `gc` says whether
+/// the command is `gc`, which may delete reflog entries before it notices.
+pub fn guard(args: Vec<std.bytes.Bytes>, gc: bool) -> bit.Outcome needs { lib.ReadSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let f = try { lib.read_start(args)? } catch { lib.Pass {} => return .Original }
+    // Whoever sets this to 0 wants git to go on with refs it can't read.
+    if std.sys.Env.var("GIT_REF_PARANOIA") is .Some(v) { if v == "0" || v == "false" || v == "no" || v == "off" { return .Original } }
+    let git = Git { folder: ".", globals: [], until: patience() }
+    for a in args.view_of()[0..f.at] { git.globals.push(std.text.from_utf8_lossy(a)) }
+    let (fine, out, why) = git.ask(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-object-format"])
+    if why == LATE { say("fatal: git takes too long to find the repository\n"); return .Done { status: 128 } }
+    let lines: Vec<str> = out.lines()
+    if !fine || lines.len() != 2 { return .Original }
+    let common: str = lines[0]
+    let .Some(e) = check(common, if lines[1] == "sha256" { 32 } else { 20 }) else { return .Original }
+    if e is .Unknown { .. } { return .Original }
+    let lock: bool = e is .Held { .. }
+    let promisor: bool = git.ask(["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.promisor)$"]).0
+    let whole: transport.repack.Error = transport.repack.Error.Roots { e }
+    let said: Option<str> = if gc { gc_words(git, whole, common, promisor) } else {
+        // These don't care who else is at work.
+        if lock { return .Original }
+        dry_words(git, args.view_of()[f.at..], promisor)
+    }
+    say(if said is .Some(x) { x.clone() } else { own_words(whole) })
+    .Done { status: 128 }
+}
+
+/// What `prune`, `repack -d` or `reflog expire` says when git stops too, asked in a way that changes
+/// nothing. Their own judgement decides: `prune` deletes in cases where a history walk fails.
+priv fn dry_words(git: Git, args: [std.bytes.Bytes], promisor: bool) -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let words: Vec<str> = []
+    for a in args { words.push(std.text.from_utf8_lossy(a)) }
+    let ask: Vec<str> = if words[0] == "repack" { pack_words(promisor) } else {
+        let from: u64 = if words[0] == "prune" { 1 } else { 2 }
+        let out: Vec<str> = []
+        for w in words.view_of()[0..from] { out.push(w.clone()) }
+        out.push("--dry-run")
+        for w in words.view_of()[from..] { out.push(w.clone()) }
+        out
+    }
+    let (fine, _out, said) = git.ask(ask)
+    if fine || said == LATE { .None } else { .Some(said) }
+}
+
+/// The part of `repack` that walks all of history, with its result thrown away.
+priv fn pack_words(promisor: bool) -> Vec<str> {
+    let words: Vec<str> = ["pack-objects", "--local", "--delta-base-offset", "--stdout", "-q", "--window=0", "--keep-true-parents", "--honor-pack-keep", "--non-empty", "--all", "--reflog", "--indexed-objects"]
+    if promisor { words.push("--exclude-promisor-objects") }
+    words
+}

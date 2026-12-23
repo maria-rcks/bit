@@ -1,0 +1,103 @@
+/// Settings that change what the writing commands do. A key that is set to what git does anyway
+/// changes nothing; any other value of a key listed here sends the call to the original.
+namespace bit.settings
+
+/// What reaches the disk before it gets its name.
+@derive(Copy)
+pub struct Sync { pub loose: bool, pub index: bool, pub refs: bool }
+
+priv const LOOSE: u8 = 1
+priv const INDEX: u8 = 16
+priv const REFS: u8 = 32
+
+/// The parts `core.fsync` can name, with git's bits: loose objects 1, packs 2, pack metadata 4,
+/// commit graphs 8, the index 16, refs 32.
+priv const PARTS: [(str, u8); 11] = [
+    ("loose-object", 1), ("pack", 2), ("pack-metadata", 4), ("commit-graph", 8), ("index", 16), ("objects", 3),
+    ("reference", 32), ("derived-metadata", 12), ("committed", 35), ("added", 51), ("all", 63),
+]
+
+/// git's reading of `core.fsync`: a list that adds to or, with `-`, takes from the default, in which
+/// loose objects, the index and refs aren't synced. A name also stands for longer ones it begins.
+pub fn sync_of(c: lib.Config) -> Sync fails { lib.Pass } {
+    if c.find("core", .None, "fsyncobjectfiles").is_some() { fail lib.Pass {} }
+    if c.text("core", .None, "fsyncmethod")? is .Some(m) { if !std.bytes.eq(m, b"fsync") { fail lib.Pass {} } } else if std.os.target() is .MacOs && c.find("core", .None, "fsync").is_some() { fail lib.Pass {} }
+    let bits: u8 = 2 | 4 | 8
+    let more: u8 = 0
+    let less: u8 = 0
+    if c.text("core", .None, "fsync")? is .Some(raw) {
+        let d: [u8] = raw.view_of()
+        let at: u64 = 0
+        while at < d.len {
+            while at < d.len && (d[at] == ',' || d[at] == ' ' || (d[at] >= 9 && d[at] <= 13)) { at += 1 }
+            if at >= d.len { break }
+            let end: u64 = std.bytes.find_byte(d, at, d.len, ',')
+            if std.bytes.eq(d[at..], b"none") { bits = 0; break }
+            let minus: bool = d[at] == '-'
+            let word: [u8] = d[(if minus { at + 1 } else { at })..end]
+            // git warns about an empty or unknown name.
+            let hit: u8 = 0
+            for (name, bit) in PARTS { if word.len > 0 && name.len() >= word.len && std.bytes.eq(std.bytes.of_str(name).view_of()[0..word.len], word) { hit |= bit } }
+            if hit == 0 { fail lib.Pass {} }
+            if minus { less |= hit } else { more |= hit }
+            at = end
+        }
+    }
+    bits = (bits & ~less) | more
+    Sync { loose: (bits & LOOSE) != 0, index: (bits & INDEX) != 0, refs: (bits & REFS) != 0 }
+}
+
+/// Raises `Pass` when a yes-or-no key isn't what git takes when it is missing.
+priv fn usual(c: lib.Config, section: str, key: str, unset: bool) fails { lib.Pass } {
+    if c.find(section, .None, key).is_some() { if c.flag(section, .None, key, unset)? != unset { fail lib.Pass {} } }
+}
+
+priv fn absent(c: lib.Config, section: str, keys: [str]) fails { lib.Pass } {
+    for key in keys { if c.find(section, .None, key).is_some() { fail lib.Pass {} } }
+}
+
+/// Whether objects may be missing here because a remote has promised them.
+pub fn partial(c: lib.Config) -> bool fails { lib.Pass } {
+    if c.find("extensions", .None, "partialclone").is_some() { return true }
+    for s in c.settings {
+        let section: [u8] = c.section(s)
+        let key: [u8] = c.key(s)
+        if section.len != 6 || !std.bytes.eq_ignore_ascii_case(section, 0, 6, "remote") { continue }
+        // A value of `false` is rare enough to take the slower way.
+        for one in ["promisor", "partialclonefilter"] { if key.len == one.len() && std.bytes.eq_ignore_ascii_case(key, 0, key.len, one) { return true } }
+    }
+    false
+}
+
+/// For storing objects.
+pub fn objects(c: lib.Config) fails { lib.Pass } {
+    absent(c, "core", ["compression", "loosecompression", "sharedrepository", "createobject", "bigfilethreshold"])?
+    absent(c, "extensions", ["compatobjectformat"])?
+}
+
+/// For writing the index.
+pub fn index(c: lib.Config) needs { std.sys.Env } fails { lib.Pass } {
+    absent(c, "index", ["version", "threads", "recordendofindexentries", "recordoffsettable"])?
+    absent(c, "core", ["sharedrepository", "untrackedcache"])?
+    for key in ["skiphash", "sparse"] { usual(c, "index", key, false)? }
+    for key in ["manyfiles", "experimental"] { usual(c, "feature", key, false)? }
+    for key in ["splitindex", "sparsecheckout"] { usual(c, "core", key, false)? }
+    // Otherwise a yes or the path of a program.
+    if c.find("core", .None, "fsmonitor").is_some() { if (c.flag("core", .None, "fsmonitor", false) ?? true) { fail lib.Pass {} } }
+    if std.sys.Env.var("GIT_INDEX_VERSION").is_some() { fail lib.Pass {} }
+}
+
+/// For comparing files with the index, reading them in, and writing them out.
+pub fn files(c: lib.Config) fails { lib.Pass } {
+    absent(c, "core", ["attributesfile", "eol", "worktree", "protectntfs", "protecthfs"])?
+    for key in ["autocrlf", "ignorecase", "precomposeunicode", "ignorestat"] { usual(c, "core", key, false)? }
+    for key in ["filemode", "symlinks"] { usual(c, "core", key, true)? }
+}
+
+/// Tells an index which facts about files count here.
+pub fn facts(c: lib.Config, mut ix: bit.index.Index) fails { lib.Pass } {
+    ix.by_ctime = c.flag("core", .None, "trustctime", true)?
+    if c.text("core", .None, "checkstat")? is .Some(v) {
+        if std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "minimal") && v.len() == 7 { ix.by_owner = false } else if !(std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "default") && v.len() == 7) { fail lib.Pass {} }
+    }
+}

@@ -1,0 +1,192 @@
+/// `git rev-parse` and `git merge-base`.
+namespace read
+
+/// A question about names that needs an open repository.
+priv enum Ask {
+    Names { revs: Vec<str>, short: Option<u64>, verify: bool }
+    Branch { name: str }
+    Bases { left: str, right: str, ancestor: bool }
+}
+
+/// Opens the repository, answers, and prints.
+priv fn ask(question: Ask, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    repo.config.plain()?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try {
+        let history: lib.History = lib.open_history(repo)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let code: u8 = answer_ask(question, repo, packed, mut store, mut history, mut out)?
+        store.settle_length()?
+        if out.len() > 0 { lib.write_out(out)? }
+        .Some(code)
+    } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+pub fn rev_parse(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if words.len() == 0 { fail lib.Pass {} }
+    // Questions about places, answered in the order they were asked, and at most one name at the end.
+    if words[0].starts_with("--show-") || words[0].starts_with("--is-") || words[0].starts_with("--git-") || words[0].starts_with("--path-") || words[0].eq("--absolute-git-dir") { return places(words, start)? }
+    let short: Option<u64> = .None
+    let verify: bool = false
+    let branch: bool = false
+    let revs: Vec<str> = []
+    for w in words {
+        if w.eq("--short") { short = .Some(0) }
+        else if w.starts_with("--short=") { short = .Some(std.num.max(number(w[8..].clone())?, 4)) }
+        else if w.eq("--verify") { verify = true }
+        else if w.eq("--abbrev-ref") { branch = true }
+        else if w.starts_with("-") { fail lib.Pass {} }
+        else { revs.push(w.clone()) }
+    }
+    if revs.len() == 0 || (verify && revs.len() > 1) || (short.is_some() && revs.len() > 1) { fail lib.Pass {} }
+    if branch {
+        if revs.len() != 1 || !revs[0].eq("HEAD") || short.is_some() || verify { fail lib.Pass {} }
+        let repo: lib.Repo = lib.open_work(start)?
+        repo.config.plain()?
+        let .Some(name) = lib.current_branch(repo)? else { fail lib.Pass {} }
+        // A tag or another ref with this name would make the short form unclear, and a branch without commits an error.
+        for other in ["$name", "refs/$name", "refs/tags/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"] {
+            if lib.named("${repo.common}/$other") || lib.named("${repo.git_dir}/$other") { fail lib.Pass {} }
+        }
+        return ask(.Branch { name }, start)?
+    }
+    ask(.Names { revs, short, verify }, start)?
+}
+
+/// `--show-toplevel`, `--git-dir` and the like.
+priv fn places(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    repo.config.plain()?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let linked: bool = !repo.git_dir.eq(repo.common)
+    // `.git` can also be a file that names a folder elsewhere.
+    let away: bool = !repo.git_dir.eq("${repo.root}/.git")
+    // In a linked worktree these come from files, where they may be spelled in other ways.
+    if away && (!lib.is_real(repo.git_dir) || (linked && !lib.is_real(repo.common) && !repo.common.ends_with("/../.."))) { fail lib.Pass {} }
+    let common: str = if linked { lib.text(repo_common(repo)?)? } else { repo.common.clone() }
+    let full: bool = false
+    let names: Vec<str> = []
+    let verify: bool = false
+    let k: u64 = 0
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if names.len() > 0 { fail lib.Pass {} }
+        if w.eq("--path-format=absolute") { full = true }
+        else if w.eq("--show-toplevel") { out.push_str("${repo.root}\n") }
+        else if w.eq("--show-prefix") { out.push_str("${repo.prefix}\n") }
+        else if w.eq("--show-cdup") {
+            for _i in 0..std.bytes.count_byte(repo.prefix, '/') { out.push_str("../") }
+            out.push_byte('\n')
+        }
+        else if w.eq("--is-inside-work-tree") { out.push_str("true\n") }
+        else if w.eq("--is-inside-git-dir") || w.eq("--is-bare-repository") { out.push_str("false\n") }
+        else if w.eq("--is-shallow-repository") { out.push_str(if lib.named("${repo.common}/shallow") { "true\n" } else { "false\n" }) }
+        else if w.eq("--absolute-git-dir") { out.push_str("${repo.git_dir}\n") }
+        else if w.eq("--git-dir") { out.push_str(if full || away || repo.prefix.len() > 0 { "${repo.git_dir}\n" } else { ".git\n" }) }
+        else if w.eq("--git-common-dir") { put_place(repo, common, "", full || away, mut out) }
+        else if w.eq("--git-path") && k < words.len() {
+            let file: str = words[k].clone()
+            k += 1
+            // Files every worktree has for itself. Others may be shared, or moved by a setting.
+            let own: bool = for one in ["index", "HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "ORIG_HEAD", "rebase-merge", "rebase-apply"] { if file.eq(one) { break true } } else { false }
+            if !own { fail lib.Pass {} }
+            if full && lib.named("${repo.git_dir}/$file") && !lib.is_plain("${repo.git_dir}/$file") { fail lib.Pass {} }
+            put_place(repo, repo.git_dir, "/$file", full || away, mut out)
+        }
+        else if w.eq("--verify") { verify = true }
+        else if w.eq("--quiet") || w.eq("-q") { }
+        else if w.starts_with("-") { fail lib.Pass {} }
+        else { names.push(w) }
+    }
+    if names.len() == 0 {
+        if verify { fail lib.Pass {} }
+        return lib.write_out(out)?
+    }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? || (!verify && repo.has(names[0])) { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try {
+        let history: lib.History = lib.open_history(repo)?
+        if names[0].contains("..") || names[0].starts_with("^") { fail lib.Pass {} }
+        out.push_str("${lib.resolve_rev(repo, packed, mut store, mut history, names[0])?.hex()}\n")
+        .Some(lib.write_out(out)?)
+    } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+/// The shared folder of a linked worktree, whose `commondir` file usually says `../..`.
+priv fn repo_common(repo: lib.Repo) -> Vec<u8> fails { lib.Pass } {
+    if !repo.common.ends_with("/../..") { return std.slice.to_vec(repo.common[0..]) }
+    let d: [u8] = repo.common
+    let end: u64 = d.len - 6
+    for _i in 0..2 {
+        while end > 0 && d[end - 1] != '/' { end -= 1 }
+        if end < 2 { fail lib.Pass {} }
+        end -= 1
+    }
+    std.slice.to_vec(d[0..end])
+}
+
+/// A place in the repository's own folder: seen from the current folder, or in full.
+priv fn put_place(repo: lib.Repo, folder: str, file: str, full: bool, mut out: std.bytes.Bytes) {
+    if full { out.push_str("$folder$file\n") } else {
+        lib.put_relative(".git$file", repo.prefix, mut out)
+        out.push_byte('\n')
+    }
+}
+
+priv fn answer_ask(question: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, mut out: std.bytes.Bytes) -> u8 needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    match question {
+        .Branch { name } => {
+            if lib.read_ref(repo, packed, "refs/heads/$name")?.is_none() || lib.read_ref(repo, packed, "refs/tags/$name")?.is_some() || lib.read_ref(repo, packed, "refs/remotes/$name")?.is_some() { fail lib.Pass {} }
+            out.push_str("$name\n")
+            0
+        }
+        .Names { revs, short, verify } => {
+            for w in revs {
+                // A range prints two lines, and an unknown word is printed as it is.
+                if w.contains("..") || w.starts_with("^") || (!verify && repo.has(w)) { fail lib.Pass {} }
+                let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, w)?
+                let hex: str = id.hex()
+                if short is .Some(n) {
+                    let least: u64 = if n == 0 { store.likely_length()? } else { n }
+                    if least > 40 { fail lib.Pass {} }
+                    let length: u64 = store.unique_length(id, least)?
+                    hex = hex[0..length].clone()
+                }
+                out.push_str("$hex\n")
+            }
+            0
+        }
+        .Bases { left, right, ancestor } => {
+            let a: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, left)?
+            let b: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, right)?
+            a = lib.peel_to_commit(mut store, a)?
+            b = lib.peel_to_commit(mut store, b)?
+            let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, a, b)?
+            if ancestor { return if bases.len() == 1 && bases[0] == a { 0 } else { 1 } }
+            if bases.len() == 0 { return 1 }
+            out.push_str("${bases[0].hex()}\n")
+            0
+        }
+    }
+}
+
+pub fn merge_base(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let ancestor: bool = words.len() == 3 && words[0].eq("--is-ancestor")
+    if !ancestor && words.len() != 2 { fail lib.Pass {} }
+    let first: u64 = if ancestor { 1 } else { 0 }
+    if words[first].starts_with("-") || words[first + 1].starts_with("-") { fail lib.Pass {} }
+    ask(.Bases { left: words[first].clone(), right: words[first + 1].clone(), ancestor }, start)?
+}

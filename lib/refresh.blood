@@ -1,0 +1,79 @@
+/// Compares every file with the index on all cores, as git does before a commit: an entry whose file
+/// has new times but the same content gets the new times.
+namespace bit.index
+
+priv const LEAVE: u8 = 0
+priv const FRESH: u8 = 1
+priv const TOUCHED: u8 = 2
+priv const UNSURE: u8 = 3
+/// Added to the others: the bytes were compared, and they hold a carriage return.
+priv const READ: u8 = 16
+priv const RETURNS: u8 = 32
+
+/// Answers whether an entry changed. Entries marked `fresh` already are taken as they are. The current folder is the top one. Raises `Pass` for conflicts,
+/// submodules, and files whose line ends may be converted.
+pub fn Index.refresh(mut ix: Index, repo: lib.Repo) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys, std.tasks.Tasks } fails { lib.Pass } {
+    for e in ix.entries { if e.stage() != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let knows: bool = ix.fresh.len() == ix.entries.len()
+    let parts: Vec<u64> = []
+    for part in 0..(ix.entries.len() + 511) / 512 {
+        for k in part * 512..std.num.min(part * 512 + 512, ix.entries.len()) { if !knows || !ix.fresh[k] { parts.push(part); break } }
+    }
+    // Only entries that aren't settled are listed: facts about 20,000 files are three megabytes.
+    let found: Vec<Vec<(u64, u8, std.sys.CStat)>> = std.tasks.par_map_dynamic(parts, 1) { part =>
+        let out: Vec<(u64, u8, std.sys.CStat)> = []
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        let known: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in part * 512..std.num.min(part * 512 + 512, ix.entries.len()) {
+            if knows && ix.fresh[k] { continue }
+            let (state, st): (u8, std.sys.CStat) = look(ix, ix.entries[k], mut raw, mut known)
+            if state != FRESH { out.push((k, state, st)) }
+        }
+        out
+    }
+    let changed: bool = false
+    let racy: Racy = Racy { odd: [], same: [] }
+    let fresh: Vec<bool> = Vec.filled(ix.entries.len(), true)
+    for part in found { for (i, state, st) in part {
+        let sure: u8 = state & 15
+        if (state & READ) != 0 { if (state & RETURNS) != 0 { racy.odd.push(ix.path(ix.entries[i]).to_vec()) } else { racy.same.push(ix.path(ix.entries[i]).to_vec()) } }
+        if sure == UNSURE {
+            if (ix.entries[i].mode & 0o170000u32) == 0o120000u32 {
+                let to: std.bytes.Bytes = bit.sys.read_link(ix.path(ix.entries[i])) catch { std.os.Errno { .. } => fail lib.Pass {} }
+                sure = if git.Oid.hash_object(ix.fmt, .Blob, to) != ix.entries[i].id { LEAVE } else if ix.same_facts(ix.entries[i], st) { FRESH } else { TOUCHED }
+            } else {
+                racy.odd.push(ix.path(ix.entries[i]).to_vec())
+                sure = LEAVE
+            }
+        }
+        fresh[i] = sure == FRESH || sure == TOUCHED
+        if sure == TOUCHED { ix.entries[i].note(st); changed = true }
+    } }
+    bit.write.add.unconverted(repo, racy)?
+    ix.fresh = move fresh
+    changed
+}
+
+priv fn look(ix: Index, e: Entry, mut raw: std.bytes.Bytes, mut known: std.bytes.Bytes) -> (u8, std.sys.CStat) needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if (e.flags & ASSUME_VALID) != 0 || (e.ext & SKIP_WORKTREE) != 0 { return (FRESH, st) }
+    if (e.ext & INTENT_TO_ADD) != 0 { return (LEAVE, st) }
+    let name: [u8] = ix.path(e)
+    if std.os.lstat_bytes_code(name, mut st) != 0 || bit.write.add.through_link(name, mut known) { return (LEAVE, st) }
+    let same: bool = ix.same_facts(e, st)
+    if same && !ix.doubtful(e) { return (FRESH, st) }
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    let kind: u32 = mode & 0o170000u32
+    if kind != (e.mode & 0o170000u32) || (kind == 0o100000u32 && ((mode ^ e.mode) & 0o100u32) != 0) { return (LEAVE, st) }
+    // Another size is another content, unless the entry never knew its size.
+    let size: u64 = std.sys.stat_size(st).to_u64()
+    if e.size != 0 && (size & 0xFFFFFFFF).to_u32() != e.size { return (LEAVE, st) }
+    if kind == 0o120000u32 { return (UNSURE, st) }
+    if size > 268435456 || !bit.write.add.load(name, st, .None, mut raw) { return (UNSURE, st) }
+    if git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id {
+        let returns: u8 = if std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() { RETURNS } else { 0 }
+        return ((if same { FRESH } else { TOUCHED }) | READ | returns, st)
+    }
+    // It has other content, unless something converts it on the way in.
+    (UNSURE, st)
+}

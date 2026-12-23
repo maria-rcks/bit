@@ -1,0 +1,165 @@
+/// Fills an index from a tree object, with the cached tree complete.
+namespace bit.trees
+
+/// Names git refuses to put in an index on some file system, or that name the repository itself.
+/// The original decides about those.
+priv fn risky(name: [u8], mode: u32) -> bool {
+    if name.len == 0 { return true }
+    if name[0] == '.' && (name.len == 1 || (name.len == 2 && name[1] == '.')) { return true }
+    if name.len >= 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, ".git") && (name.len == 4 || (mode & 0o170000u32) == 0o120000u32) { return true }
+    if name.len >= 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, "git~") { return true }
+    for b in name { if b == '\\' || b == ':' || b >= 0x80 || b == '/' { return name_is_odd(name) } }
+    // Windows drops these from the end, so `.git.` would be `.git`.
+    name.len > 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, ".git") && (name[name.len - 1] == '.' || name[name.len - 1] == ' ')
+}
+
+/// Whether any part of a path is one git refuses, on this or another file system. `.git` and what is
+/// in it never belong in an index.
+pub fn risky_path(path: [u8]) -> bool {
+    let at: u64 = 0
+    while at <= path.len {
+        let end: u64 = std.bytes.find_byte(path, at, path.len, '/')
+        if risky(path[at..end], 0) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Bytes above 127 only matter where they hide in `.git`, which macOS ignores.
+priv fn name_is_odd(name: [u8]) -> bool {
+    for b in name { if b == '\\' || b == ':' || b == '/' { return true } }
+    let plain: Vec<u8> = []
+    for b in name { if b < 0x80 { plain.push(b) } }
+    plain.len() >= 4 && std.bytes.eq_ignore_ascii_case(plain, 0, 4, ".git")
+}
+
+/// The four modes an index holds.
+priv fn index_mode(mode: u32) -> u32 {
+    match mode & 0o170000u32 {
+        0o100000u32 => if (mode & 0o100u32) != 0 { 0o100755u32 } else { 0o100644u32 },
+        0o120000u32 => 0o120000u32,
+        _ => 0o160000u32,
+    }
+}
+
+/// Reads `tree` and everything below it into an empty index.
+pub fn read(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid) needs { std.os.Libc } fails { lib.Pass } { read_beside(mut ix, mut store, tree, bit.index.Index.new(.Sha1))? }
+
+/// [[read]] for a tree much like the one in `old`: a folder whose tree `old` knows is copied from there.
+pub fn read_beside(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, old: bit.index.Index) needs { std.os.Libc } fails { lib.Pass } {
+    let known: Map<git.Oid, Spot> = Map.new()
+    let at: u64 = 0
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    if old.tree.len() > 0 { spots(old, mut at, mut name, mut known) }
+    let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let root: Dir = read_dir(mut ix, mut store, tree, b"", mut path, 0, old, known)?
+    // A damaged tree can name a file twice, or out of order. git refuses to make an index of it.
+    for i in 1..ix.entries.len() { if !(std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) is .Less) { fail lib.Pass {} } }
+    let flat: Vec<bit.index.Node> = []
+    flatten(move root, mut flat)
+    ix.tree = move flat
+}
+
+/// Reads only what `specs` cover, plain paths each, and opens only the folders on the way there. The cached
+/// tree stays empty.
+pub fn read_covered(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, specs: Vec<lib.Spec>) needs { std.os.Libc } fails { lib.Pass } {
+    let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    covered(mut ix, mut store, tree, specs, mut path, 0)?
+    for i in 1..ix.entries.len() { if !(std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) is .Less) { fail lib.Pass {} } }
+}
+
+priv fn covered(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, specs: Vec<lib.Spec>, mut path: std.bytes.Bytes, depth: u64) needs { std.os.Libc } fails { lib.Pass } {
+    if depth > 512 { fail lib.Pass {} }
+    let object: lib.Object = lib.read_object(mut store, tree)?
+    if !(object.kind is .Tree) { fail lib.Pass {} }
+    let d: [u8] = object.data.view_of()
+    let base: u64 = path.len()
+    let at: u64 = 0
+    while at < d.len {
+        let .Some(e) = lib.next_entry(d, mut at)? else { break }
+        let own: [u8] = d[e.from..e.to]
+        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail lib.Pass {} }
+        path.push_bytes(own)
+        if path.len() >= 4096 { fail lib.Pass {} }
+        if (e.mode & 0o170000u32) == 0o040000u32 {
+            path.push_byte('/')
+            // Inside a wanted folder, or above something wanted.
+            let near: bool = lib.covers(specs, path) || for s in specs { if s.text.len() >= path.len() && lib.starts(s.text, path) { break true } } else { false }
+            if near { covered(mut ix, mut store, e.id, specs, mut path, depth + 1)? }
+        } else if lib.covers(specs, path) { ix.append(index_mode(e.mode), git.Oid.from_sha1(e.id.raw), path) }
+        path.truncate(base)
+    }
+}
+
+/// Where a folder is in an index: its node, its first entry and the length of its path with the slash.
+@derive(Copy)
+priv struct Spot { node: u64, first: u64, skip: u64 }
+
+/// Notes every current folder of the cached tree whose entries are where they should be.
+priv fn spots(old: bit.index.Index, mut at: u64, mut path: std.bytes.Bytes, mut out: Map<git.Oid, Spot>) {
+    let node: u64 = at
+    let base: u64 = path.len()
+    at += 1
+    if node > 0 { path.push_bytes(old.tree[node].name); path.push_byte('/') }
+    let count: i64 = old.tree[node].count
+    if count > 0 {
+        let low: u64 = 0
+        let high: u64 = old.entries.len()
+        while low < high {
+            let mid: u64 = low + (high - low) / 2
+            if std.bytes.cmp(old.path(old.entries[mid]), path) is .Less { low = mid + 1 } else { high = mid }
+        }
+        let end: u64 = low + count.to_u64()
+        let whole: bool = end <= old.entries.len() && lib.starts(old.path(old.entries[low]), path) && lib.starts(old.path(old.entries[end - 1]), path)
+            && (end == old.entries.len() || path.len() == 0 || !lib.starts(old.path(old.entries[end]), path))
+        if whole { out.insert(old.tree[node].id, Spot { node, first: low, skip: path.len() }) }
+    }
+    for _ in 0..old.tree[node].subs { spots(old, mut at, mut path, mut out) }
+    path.truncate(base)
+}
+
+priv fn read_dir(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, name: [u8], mut path: std.bytes.Bytes, depth: u64, old: bit.index.Index, known: Map<git.Oid, Spot>) -> Dir needs { std.os.Libc } fails { lib.Pass } {
+    if depth > 512 { fail lib.Pass {} }
+    if known.lookup(git.Oid.from_sha1(tree.raw)) is .Some(spot) {
+        let size: u64 = path.len()
+        for i in spot.first..spot.first + old.tree[spot.node].count.to_u64() {
+            let e: bit.index.Entry = old.entries[i]
+            path.push_bytes(old.path(e)[spot.skip..])
+            if path.len() >= 4096 { fail lib.Pass {} }
+            ix.append(e.mode, e.id, path)
+            path.truncate(size)
+        }
+        let at: u64 = spot.node
+        let same: Dir = keep(old.tree, mut at)
+        same.name = name.to_vec()
+        return same
+    }
+    let object: lib.Object = lib.read_object(mut store, tree)?
+    if !(object.kind is .Tree) { fail lib.Pass {} }
+    let d: [u8] = object.data.view_of()
+    let first: u64 = ix.entries.len()
+    let subs: Vec<Dir> = []
+    let base: u64 = path.len()
+    let at: u64 = 0
+    while at < d.len {
+        let .Some(e) = lib.next_entry(d, mut at)? else { break }
+        let own: [u8] = d[e.from..e.to]
+        // git refuses an all-zero name, unless told otherwise.
+        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail lib.Pass {} }
+        path.push_bytes(own)
+        if path.len() >= 4096 { fail lib.Pass {} }
+        if (e.mode & 0o170000u32) == 0o040000u32 {
+            // The same for a name that is a file and a folder at once.
+            if ix.at(path).is_some() { fail lib.Pass {} }
+            path.push_byte('/')
+            let below: Dir = read_dir(mut ix, mut store, e.id, own, mut path, depth + 1, old, known)?
+            // git leaves an empty folder out of the cached tree.
+            if below.count == 0 { fail lib.Pass {} }
+            subs.push(move below)
+        } else {
+            ix.append(index_mode(e.mode), git.Oid.from_sha1(e.id.raw), path)
+        }
+        path.truncate(base)
+    }
+    Dir { name: name.to_vec(), count: (ix.entries.len() - first).to_i64(), id: git.Oid.from_sha1(tree.raw), subs: move subs }
+}

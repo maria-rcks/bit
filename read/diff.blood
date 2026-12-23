@@ -1,0 +1,192 @@
+/// `git diff`.
+namespace read
+
+pub struct DiffQuery {
+    shape: Shape
+    cached: bool
+    /// Words before `--`, or all of them when there was none.
+    words: Vec<str>
+    split: bool
+    paths: Vec<str>
+    /// How many words came before the last option. Git takes no options after a path.
+    early: u64
+}
+
+pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { std.sys.Env } fails { lib.Pass } {
+    let q: DiffQuery = DiffQuery { shape: Shape.new(true), cached: false, words: [], split: false, paths: [], early: 0 }
+    for k in from..args.len() {
+        let a: str = lib.text(args[k])?
+        if q.split {
+            q.paths.push(a)
+            continue
+        }
+        if a.eq("--") {
+            q.split = true
+            continue
+        }
+        if !a.starts_with("-") || a.eq("-") {
+            q.words.push(a)
+            continue
+        }
+        q.early = q.words.len()
+        if a.eq("--cached") || a.eq("--staged") { q.cached = true }
+        else if !q.shape.take(a)? { fail lib.Pass {} }
+    }
+    q.shape.finish(true)?
+    q
+}
+
+pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    if !q.cached && q.words.len() == 0 { lib.leave_small_tree(repo)? }
+    repo.config.plain()?
+    repo.config.plain_disk()?
+    lib.check_top_attributes(repo)?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    // Two commits don't need the index, and reading all of it takes longer than most of these diffs.
+    let ranged: bool = for w in q.words { if w.contains("..") { break true } } else { false }
+    let index: lib.Index = try { lib.open_index(if ranged || two_commits(q, repo, packed)? { "" } else { "${repo.git_dir}/index" })? } catch {
+        lib.Pass {} => {
+            lib.close_store(move store)
+            fail lib.Pass {}
+        }
+    }
+    let done: Option<u8> = try { .Some(compare(q, repo, packed, index, mut store)?) } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_index(move index)
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+priv fn compare(q: DiffQuery, repo: lib.Repo, packed: std.ReadMap, index: lib.Index, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let revs: Vec<str> = []
+    let specs: Vec<lib.Spec> = []
+    let paths: bool = false
+    let seen: u64 = 0
+    for word in q.words {
+        seen += 1
+        let dots: u64 = std.bytes.find(word, 0, word.len(), "..")
+        if dots < word.len() && !paths {
+            if q.words.len() > 1 && !(q.words[0].eq(word)) || (!q.split && repo.has(word)) { fail lib.Pass {} }
+            if word[dots + 2..].starts_with(".") {
+                // From where the two parted to the second one.
+                let left: str = if dots == 0 { "HEAD" } else { word[0..dots].clone() }
+                let right: str = if dots + 3 == word.len() { "HEAD" } else { word[dots + 3..].clone() }
+                let history: lib.History = lib.open_history(repo)?
+                let a: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, left)?
+                let b: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, right)?
+                a = lib.peel_to_commit(mut store, a)?
+                b = lib.peel_to_commit(mut store, b)?
+                let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, a, b)?
+                if bases.len() != 1 { fail lib.Pass {} }
+                revs.push(bases[0].hex())
+                revs.push(b.hex())
+                continue
+            }
+            revs.push(if dots == 0 { "HEAD" } else { word[0..dots].clone() })
+            revs.push(if dots + 2 == word.len() { "HEAD" } else { word[dots + 2..].clone() })
+            continue
+        }
+        if q.split || (!paths && is_rev(repo, packed, word)?) {
+            revs.push(word.clone())
+            continue
+        }
+        paths = true
+        if seen <= q.early { fail lib.Pass {} }
+        let spec: lib.Spec = repo.spec(word)?
+        if !repo.has(word) || spec.fixed < spec.text.len() { fail lib.Pass {} }
+        specs.push(move spec)
+    }
+    if revs.len() == 0 && !q.cached { lib.leave_small_tree(repo)? }
+    for typed in q.paths { specs.push(repo.spec(typed)?) }
+    let c: lib.Changes = lib.Changes.new()
+    if revs.len() == 0 && !q.cached {
+        lib.compare_disk(index, specs, mut c)?
+    } else if revs.len() == 2 && !q.cached {
+        let a: lib.Oid = tree_id(repo, packed, mut store, revs[0])?
+        let b: lib.Oid = tree_id(repo, packed, mut store, revs[1])?
+        if a != b { lib.compare_trees(mut store, .Some(a), .Some(b), b"", specs, mut c)? }
+    } else if revs.len() <= 1 && q.cached {
+        let id: lib.Oid = tree_id(repo, packed, mut store, if revs.len() == 1 { revs[0].clone() } else { "HEAD" })?
+        if index.root_tree()? != .Some(id) {
+            let tree: lib.Object = lib.tree_of(mut store, id)?
+            lib.compare_index(mut store, tree, index, specs, mut c)?
+        }
+    } else if revs.len() == 1 {
+        let id: lib.Oid = tree_id(repo, packed, mut store, revs[0])?
+        let tree: lib.Object = lib.tree_of(mut store, id)?
+        compare_commit_to_disk(mut store, tree, index, specs, q.shape.raw, mut c)?
+    } else { fail lib.Pass {} }
+    q.shape.settle(mut store, mut c)?
+    let attributes: lib.Attributes = lib.Attributes.new(repo)
+    if c.list.len() > 0 { lib.check_raw_attributes(repo)? }
+    attributes.check(c.touched()?)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    q.shape.put(mut store, c, mut out)?
+    // Comparing with the index, git reads trees that we know to be equal.
+    if revs.len() < 2 { store.use_all() }
+    store.settle_length()?
+    let code: u8 = if out.len() > 0 { lib.write_out(out)? } else { 0 }
+    if code != 0 { return code }
+    if c.list.len() > 0 && (q.shape.quiet || q.shape.code) { 1 } else { 0 }
+}
+
+/// Whether the first two words are both commits. One that is neither a commit nor a file is git's to complain about.
+priv fn two_commits(q: DiffQuery, repo: lib.Repo, packed: std.ReadMap) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    q.words.len() >= 2 && !q.cached && (q.split || (is_rev(repo, packed, q.words[0])? && is_rev(repo, packed, q.words[1])?))
+}
+
+/// The tree a commit names, by its object name, so that equal trees are never read.
+priv fn tree_id(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, rev: str) -> lib.Oid needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let history: lib.History = lib.open_history(repo)?
+    let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, rev)?
+    lib.peel_to_tree(mut store, id)?
+}
+
+/// `git diff COMMIT`: the commit against the working tree, for files the index knows.
+priv fn compare_commit_to_disk(mut store: lib.Store, tree: lib.Object, index: lib.Index, specs: Vec<lib.Spec>, ids: bool, mut c: lib.Changes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let staged: lib.Changes = lib.Changes.new()
+    lib.compare_index(mut store, tree, index, specs, mut staged)?
+    let disk: lib.Changes = lib.Changes.new()
+    lib.compare_disk(index, specs, mut disk)?
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < staged.list.len() || j < disk.list.len() {
+        let side: std.Ordering = if i >= staged.list.len() { .Greater } else if j >= disk.list.len() { .Less } else { std.bytes.cmp(staged.name(i), disk.name(j)) }
+        match side {
+            .Less => {
+                // Git names a file's content by the index only while the file's times are the index's too.
+                if ids && staged.list[i].new.mode != 0 {
+                    let st: std.sys.CStat = std.sys.zero_stat()
+                    let (at, known): (u64, bool) = index.search(staged.name(i))
+                    if !known || lib.StatSys.lstat(lib.c_path(lib.text(staged.name(i))?), mut st) != 0 || !index.unchanged(index.entries[at], st) { fail lib.Pass {} }
+                }
+                c.add(staged.name(i), staged.list[i].old, staged.list[i].new)
+            }
+            .Greater => c.add(disk.name(j), disk.list[j].old, disk.list[j].new),
+            .Equal => {
+                let old: lib.Version = staged.list[i].old
+                let new: lib.Version = disk.list[j].new
+                // Added and then deleted, or back to what the commit has.
+                let same: bool = if new.on_disk && old.mode == new.mode {
+                    let .Some(data) = lib.read_small(lib.text(staged.name(i))?, 268435456)? else { fail lib.Pass {} }
+                    lib.hash_blob(data) == old.id
+                } else { old.mode == 0 && new.mode == 0 }
+                if !same { c.add(staged.name(i), old, new) }
+            }
+        }
+        if !(side is .Greater) { i += 1 }
+        if !(side is .Less) { j += 1 }
+    }
+}
+
+/// Whether a word without `--` names a commit, with or without `~` and `^`, and no file.
+pub fn is_rev(repo: lib.Repo, packed: std.ReadMap, word: str) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let at: u64 = std.num.min(std.bytes.find_byte(word, 0, word.len(), '~'), std.bytes.find_byte(word, 0, word.len(), '^'))
+    if at == word.len() && !word.eq("@") { return lib.names_commit(repo, packed, word)? }
+    if at == 0 || repo.has(word) { fail lib.Pass {} }
+    true
+}

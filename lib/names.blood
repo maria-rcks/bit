@@ -1,0 +1,44 @@
+/// Turns one typed name into an object name, for commands that write.
+namespace bit.names
+
+/// A full object name is taken as it is, like git does, without asking whether the object exists.
+pub fn one(repo: lib.Repo, mut store: lib.Store, word: str) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    if word.len() == 40 {
+        let .Some(full) = lib.Oid.from_hex(word) else { fail lib.Pass {} }
+        return full
+    }
+    named(repo, mut store, word)?
+}
+
+priv fn named(repo: lib.Repo, mut store: lib.Store, word: str) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    match lib.map_file("${repo.common}/packed-refs")? {
+        .None => {
+            let none: std.ReadMap = std.ReadMap.empty()
+            let got: Result<lib.Oid, lib.Pass> = try through(repo, none, mut store, word)
+            lib.unmap(move none)
+            got?
+        },
+        .Some(packed) => {
+            let got: Result<lib.Oid, lib.Pass> = try through(repo, packed, mut store, word)
+            lib.unmap(move packed)
+            got?
+        },
+    }
+}
+
+priv fn through(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    let h: lib.History = lib.open_history(repo)?
+    // No threads here: a writer may still have to fork its guardian.
+    provide { std.tasks.Tasks.Deterministic } { lib.resolve_rev(repo, packed, mut store, mut h, word)? }
+}
+
+/// The tree a name leads to: a tree, a commit's tree, or `NAME^{tree}`.
+pub fn tree(repo: lib.Repo, mut store: lib.Store, word: str) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    let id: lib.Oid = one(repo, mut store, if word.ends_with("^{tree}") { word[0..word.len() - 7] } else { word[0..] })?
+    let found: lib.Object = lib.read_object(mut store, id)?
+    if found.kind is .Tree { return id }
+    let d: [u8] = found.data.view_of()
+    if !(found.kind is .Commit) || d.len < 46 || !std.bytes.eq(d[0..5], b"tree ") { fail lib.Pass {} }
+    let .Some(tree) = lib.Oid.from_hex(d[5..45]) else { fail lib.Pass {} }
+    tree
+}

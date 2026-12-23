@@ -1,0 +1,306 @@
+/// Turns the names agents type for commits into object names.
+namespace lib
+
+/// How many symbolic refs git follows.
+priv const HOPS: u64 = 5
+
+/// `None` when no ref has this full name. Raises [[Pass]] when one does but isn't plain.
+pub fn read_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<Oid> needs { std.os.Libc } fails { Pass } {
+    let full: str = name.clone()
+    for _hop in 0..HOPS {
+        let dir: str = if own_to_worktree(full) { repo.git_dir.clone() } else { repo.common.clone() }
+        let .Some(data) = read_ref_file("$dir/$full")? else {
+            return if full.eq(name) { find_packed(packed, full)? } else {
+                let .Some(id) = find_packed(packed, full)? else { fail Pass {} }
+                .Some(id)
+            }
+        }
+        let d: [u8] = data.view_of()
+        if d.len > 5 && std.bytes.eq(d[0..5], b"ref: ") {
+            full = text(d[5..])?.trim().clone()
+            if !plain_name(full) { fail Pass {} }
+            continue
+        }
+        // FETCH_HEAD has more after the first name.
+        if d.len < 41 || (d[40] != '\n' && !(d[40] == '\t' && name.eq("FETCH_HEAD"))) { fail Pass {} }
+        let .Some(id) = ref_id(d[0..40]) else { fail Pass {} }
+        // Git calls such a ref broken.
+        if id == NO_ID { fail Pass {} }
+        return .Some(id)
+    }
+    fail Pass {}
+}
+
+/// What `HEAD` is in every other worktree of the repository.
+pub fn other_heads(repo: Repo, packed: std.ReadMap) -> Vec<Oid> needs { std.os.Libc, StatSys } fails { Pass } {
+    let out: Vec<Oid> = []
+    let folders: Vec<str> = if repo.git_dir.eq(repo.common) { [] } else { [repo.common.clone()] }
+    if named("${repo.common}/worktrees") {
+        let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir("${repo.common}/worktrees")? } catch { std.os.Errno { .. } => fail Pass {} }
+        for entry in entries { folders.push("${repo.common}/worktrees/${entry.name}") }
+    }
+    for folder in folders {
+        // Bisecting leaves refs there that count too.
+        if named("$folder/refs/bisect") || named("$folder/refs/worktree") || named("$folder/refs/rewritten") {
+            if !folder.eq(repo.common) || !repo.git_dir.eq(repo.common) { fail Pass {} }
+        }
+        let .Some(data) = read_ref_file("$folder/HEAD")? else { fail Pass {} }
+        let line: str = text(data)?
+        if !line.ends_with("\n") { fail Pass {} }
+        if line.starts_with("ref: ") {
+            // Nothing for a branch without a commit.
+            let name: str = line[5..line.len() - 1].clone()
+            if !name.starts_with("refs/heads/") || !plain_name(name) { fail Pass {} }
+            if read_ref(repo, packed, name)? is .Some(id) { out.push(id) }
+            continue
+        }
+        let .Some(id) = Oid.from_hex(line[0..line.len() - 1]) else { fail Pass {} }
+        if id == NO_ID { fail Pass {} }
+        out.push(id)
+    }
+    out
+}
+
+/// An object name as refs hold it. In capitals git doesn't take it.
+pub fn ref_id(d: [u8]) -> Option<Oid> {
+    for b in d { if b >= 'A' && b <= 'F' { return .None } }
+    Oid.from_hex(d)
+}
+
+/// Refs each linked worktree keeps for itself.
+pub fn own_to_worktree(name: str) -> bool {
+    if name.starts_with("refs/") {
+        return name.starts_with("refs/bisect/") || name.starts_with("refs/worktree/") || name.starts_with("refs/rewritten/")
+    }
+    let d: [u8] = name
+    for b in d {
+        if !((b >= 'A' && b <= 'Z') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// Only names every version of git accepts. A stray one is left to git.
+pub fn plain_name(name: str) -> bool {
+    let d: [u8] = name
+    // Prefixes that reach into other worktrees.
+    if name.starts_with("main-worktree/") || name.starts_with("worktrees/") { return false }
+    if d.len == 0 || d[0] == '-' || d[0] == '/' || d[0] == '.' || d[0] == '@' { return false }
+    let last: u8 = '/'
+    for b in d {
+        let fine: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '/' || b == '+' || b == '@' || b == '=' || b == '#' || b == ','
+        if !fine || (last == '/' && (b == '/' || b == '.')) || (last == '.' && (b == '.' || b == '/')) { return false }
+        last = b
+    }
+    last != '/' && last != '.' && !name.contains(".lock")
+}
+
+/// Binary search in `packed-refs`, which git writes sorted.
+pub fn find_packed(packed: std.ReadMap, name: str) -> Option<Oid> fails { Pass } {
+    let d: [u8] = packed.view_of()
+    let at: u64 = first_from(d, name)?
+    if at >= d.len { return .None }
+    let next: u64 = check_packed(d, at)?
+    let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+    // The same name twice: git may take the other one.
+    if next < d.len { if next + 42 > d.len || !(std.bytes.cmp(d[at + 41..end], d[next + 41..std.bytes.find_byte(d, next + 41, d.len, '\n')]) is .Less) { fail Pass {} } }
+    if !std.bytes.eq(d[at + 41..end], name) { return .None }
+    let .Some(id) = Oid.from_hex(d[at..at + 40]) else { fail Pass {} }
+    .Some(id)
+}
+
+/// Where the first packed ref whose name isn't below `name` starts, or the end.
+pub fn first_from(d: [u8], name: [u8]) -> u64 fails { Pass } {
+    if d.len == 0 { return 0 }
+    let top: u64 = std.bytes.find_byte(d, 0, d.len, '\n')
+    // The line git itself writes. It refuses a broken one, and one without `sorted` can't be searched.
+    if top >= d.len || !std.bytes.eq(d[0..top], b"# pack-refs with: peeled fully-peeled sorted ") { fail Pass {} }
+    let low: u64 = top + 1
+    let high: u64 = d.len
+    while low < high {
+        // Step back from the middle to the start of a ref's line. A `^` line belongs to the ref above.
+        let at: u64 = low + (high - low) / 2
+        while at > low && (d[at - 1] != '\n' || d[at] == '^') { at -= 1 }
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end >= d.len || end - at < 42 || d[at + 40] != ' ' { fail Pass {} }
+        if std.bytes.cmp(d[at + 41..end], name) is .Less {
+            low = end + 1
+            if low < d.len && d[low] == '^' { low = std.bytes.find_byte(d, low, d.len, '\n') + 1 }
+        } else {
+            high = at
+        }
+    }
+    low
+}
+
+/// Checks the ref line at `at` and the `^` line that may follow, and answers where the next ref starts. Git
+/// stops at a line it can't read, so this raises [[Pass]] for one.
+pub fn check_packed(d: [u8], at: u64) -> u64 fails { Pass } {
+    let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+    if end >= d.len || end - at < 46 || d[at + 40] != ' ' || !starts(d[at + 41..end], b"refs/") { fail Pass {} }
+    let last: u8 = '/'
+    for b in d[at + 41..end] {
+        // What no ref name may have in it: these bytes, an empty part, a part that starts with a dot, and `..`.
+        if b <= ' ' || b == 127 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { fail Pass {} }
+        if ((last == '/' || last == '.') && (b == '/' || b == '.')) || (last == '@' && b == '{') { fail Pass {} }
+        last = b
+    }
+    if last == '/' || last == '.' || std.bytes.find(d, at + 41, end, b".lock") < end { fail Pass {} }
+    let next: u64 = end + 1
+    if next < d.len && d[next] == '^' {
+        if next + 42 > d.len || d[next + 41] != '\n' || Oid.from_hex(d[next + 1..next + 41]).is_none() { fail Pass {} }
+        next += 42
+    }
+    next
+}
+
+/// Whether a packed ref makes one object stand in for another.
+pub fn replaces(packed: std.ReadMap) -> bool fails { Pass } {
+    let d: [u8] = packed.view_of()
+    let at: u64 = first_from(d, b"refs/replace/")?
+    at + 54 <= d.len && std.bytes.eq(d[at + 41..at + 54], b"refs/replace/")
+}
+
+/// The ref git would find for a short name without a warning.
+priv fn find_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<Oid> needs { std.os.Libc } fails { Pass } {
+    let found: Option<Oid> = .None
+    for full in [name.clone(), "refs/$name", "refs/tags/$name", "refs/heads/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"] {
+        if read_ref(repo, packed, full)? is .Some(id) {
+            // Two refs for one name make git warn.
+            if found.is_some() { fail Pass {} }
+            found = .Some(id)
+        }
+    }
+    found
+}
+
+/// The object a name stands for: a full object name, a ref, or an unambiguous short object name.
+pub fn resolve(repo: Repo, packed: std.ReadMap, mut store: Store, name: str) -> Oid needs { std.os.Libc } fails { Pass } {
+    if !plain_name(name) { fail Pass {} }
+    let d: [u8] = name
+    let hex: bool = d.len >= 4 && d.len <= 40
+    for b in d { if std.enc.hex_nibble(b).is_none() { hex = false } }
+    if find_ref(repo, packed, name)? is .Some(id) {
+        // Git warns about a ref that could also be an object.
+        if hex { fail Pass {} }
+        return id
+    }
+    if Oid.from_hex(name) is .Some(id) { return id }
+    if d.len < 4 || d.len >= 40 { fail Pass {} }
+    let lowered: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
+    for b in d {
+        if std.enc.hex_nibble(b).is_none() { fail Pass {} }
+        lowered.push_byte(if b >= 'A' && b <= 'F' { b + 32 } else { b })
+    }
+    expand(mut store, lowered)?
+}
+
+/// Whether a word without `--` names a commit (`true`) or a path. git complains when it could be
+/// both, or neither.
+pub fn names_commit(repo: Repo, packed: std.ReadMap, word: str) -> bool needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let d: [u8] = word
+    // No ref ends in a slash, so this can only be a folder.
+    if word.ends_with("/") && plain_name(word[0..word.len() - 1]) && repo.has(word) { return false }
+    if !plain_name(word) { fail Pass {} }
+    let hex: bool = d.len >= 4 && d.len <= 40
+    for b in d {
+        if std.enc.hex_nibble(b).is_none() { hex = false }
+    }
+    let commit: bool = hex || find_ref(repo, packed, word)?.is_some()
+    if commit == repo.has(word) || (!commit && describes(d)) { fail Pass {} }
+    commit
+}
+
+/// `name-12-gabc123`, as `git describe` prints it, is a commit too, by its last part.
+priv fn describes(d: [u8]) -> bool {
+    let i: u64 = d.len
+    while i > 0 && std.enc.hex_nibble(d[i - 1]).is_some() { i -= 1 }
+    i < d.len && i > 1 && d[i - 1] == 'g' && d[i - 2] == '-'
+}
+
+/// The name of the tree behind a commit, tag or tree.
+pub fn peel_to_tree(mut store: Store, id: Oid) -> Oid needs { std.os.Libc } fails { Pass } {
+    if store.graph.find(id)? is .Some(commit) {
+        store.touch(id)?
+        return commit.tree
+    }
+    let at: Oid = id
+    for _hop in 0..10u64 {
+        let object: Object = read_object(mut store, at)?
+        let key: [u8] = match object.kind {
+            .Tree => return at,
+            .Blob => fail Pass {},
+            .Commit => b"tree ",
+            .Tag => b"object ",
+        }
+        let d: [u8] = object.data.view_of()
+        if d.len < key.len + 41 || !std.bytes.eq(d[0..key.len], key) || d[key.len + 40] != '\n' { fail Pass {} }
+        let .Some(next) = Oid.from_hex(d[key.len..key.len + 40]) else { fail Pass {} }
+        at = next
+        if object.kind is .Commit { return at }
+    }
+    fail Pass {}
+}
+
+/// The tree behind a commit, tag or tree.
+pub fn tree_of(mut store: Store, id: Oid) -> Object needs { std.os.Libc } fails { Pass } {
+    let object: Object = read_object(mut store, id)?
+    for _hop in 0..10u64 {
+        let key: [u8] = match object.kind {
+            .Tree => return object,
+            .Blob => fail Pass {},
+            .Commit => b"tree ",
+            .Tag => b"object ",
+        }
+        let d: [u8] = object.data.view_of()
+        if d.len < key.len + 41 || !std.bytes.eq(d[0..key.len], key) || d[key.len + 40] != '\n' { fail Pass {} }
+        let .Some(next) = Oid.from_hex(d[key.len..key.len + 40]) else { fail Pass {} }
+        object = read_object(mut store, next)?
+    }
+    fail Pass {}
+}
+
+@derive(Copy)
+pub struct Entry { pub mode: u32, pub id: Oid, pub from: u64, pub to: u64 }
+
+/// Steps to the next entry of a tree.
+pub fn next_entry(tree: [u8], mut at: u64) -> Option<Entry> fails { Pass } {
+    if at >= tree.len { return .None }
+    let mode: u32 = 0
+    while at < tree.len && tree[at] != ' ' {
+        if tree[at] < '0' || tree[at] > '7' || mode > 0xFFFF { fail Pass {} }
+        mode = mode * 8 + (tree[at] - '0').to_u32()
+        at += 1
+    }
+    let from: u64 = at + 1
+    if from >= tree.len { fail Pass {} }
+    let to: u64 = std.bytes.find_byte(tree, from, tree.len, 0)
+    let id: Oid = Oid.at(tree, to + 1)?
+    at = to + 21
+    .Some(Entry { mode, id, from, to })
+}
+
+/// Walks `path` down from `tree`.
+pub fn find_path(mut store: Store, move tree: Object, path: [u8]) -> Entry needs { std.os.Libc } fails { Pass } {
+    let from: u64 = 0
+    while true {
+        let to: u64 = std.bytes.find_byte(path, from, path.len, '/')
+        if to == from { fail Pass {} }
+        let at: u64 = 0
+        let d: [u8] = tree.data.view_of()
+        let hit: Option<Entry> = .None
+        while next_entry(d, mut at)? is .Some(entry) {
+            if std.bytes.eq(d[entry.from..entry.to], path[from..to]) {
+                hit = .Some(entry)
+                break
+            }
+        }
+        let .Some(entry) = hit else { fail Pass {} }
+        if to >= path.len { return entry }
+        if entry.mode != 0x4000 { fail Pass {} }
+        tree = read_object(mut store, entry.id)?
+        if !(tree.kind is .Tree) { fail Pass {} }
+        from = to + 1
+    }
+    fail Pass {}
+}

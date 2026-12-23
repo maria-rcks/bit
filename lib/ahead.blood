@@ -1,0 +1,130 @@
+/// Reading commits before a long walk asks for them. A pack holds its commits side by side, newest
+/// first, so those a walk needs next mostly follow the one it has.
+namespace lib
+
+/// Commits read early. A walk takes them out one by one.
+pub struct Ahead {
+    ready: Map<Oid, Commit>
+    /// Commits read one by one since the last time, those read early, and how many of them were used.
+    read: u64
+    early: u64
+    used: u64
+    /// The stretches of the pack's order that were read, so that none is read twice.
+    done: Vec<(u64, u64)>
+    /// The pack they are from.
+    pack: u64
+    over: bool
+}
+
+fn Ahead.new() -> Ahead { Ahead { ready: Map.new(), read: 0, early: 0, used: 0, done: [], pack: std.u64.MAX, over: false } }
+
+fn Ahead.take(mut a: Ahead, id: Oid) -> Option<Commit> {
+    if a.ready.len() == 0 { return .None }
+    let found: Option<Commit> = a.ready.remove(id)
+    if found.is_some() { a.used += 1 }
+    found
+}
+
+/// How many commits a walk reads one by one first. Starting the threads takes as long as reading about a hundred.
+priv const SHORT_WALK: u64 = 400
+
+/// Counts a commit that wasn't there, and after enough of them reads the ones behind it in its pack.
+fn Ahead.miss(mut a: Ahead, mut store: Store, id: Oid) needs { std.os.Libc, std.tasks.Tasks } {
+    a.read += 1
+    // What was read for nothing must stay in proportion to what was of use.
+    if a.over || a.read < (if a.early > 0 { 8 } else { SHORT_WALK }) || a.early > a.used * 8 + 2048 { return }
+    a.read = 0
+    // No list of the pack's order, or one this can't read.
+    if try { a.fill(mut store, id)?; false } catch { Pass {} => true } { a.over = true }
+}
+
+/// Reads the next commits of the pack that had the last object.
+priv fn Ahead.fill(mut a: Ahead, mut store: Store, id: Oid) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if store.last >= store.packs.len() { fail Pass {} }
+    let i: u64 = store.last
+    if a.pack != i {
+        a.pack = i
+        a.done.clear()
+    }
+    let .Some(offset) = find_in(store.packs[i], id)? else { return }
+    let order: std.ReadMap = map_file("${store.dir}/pack/${store.packs[i].base}.rev")? ?? { fail Pass {} }
+    let found: Option<Vec<Vec<(Oid, Commit)>>> = try { .Some(following(store.packs[i], order.view_of(), offset, std.num.clamp(a.early * 2, 1024, 16384), mut a.done)?) } catch { Pass {} => .None }
+    unmap(move order)
+    let .Some(parts) = move found else { fail Pass {} }
+    for part in move parts {
+        for (name, commit) in move part {
+            a.ready.insert(name, move commit)
+            a.early += 1
+        }
+    }
+}
+
+/// The commits among at most `size` objects that follow `offset` and weren't read before.
+priv fn following(pack: Pack, order: [u8], offset: u64, size: u64, mut done: Vec<(u64, u64)>) -> Vec<Vec<(Oid, Commit)>> needs { std.tasks.Tasks } fails { Pass } {
+    let idx: [u8] = pack.idx.view_of()
+    let n: u64 = be32(idx, 8 + 255 * 4)?
+    // Version 1, SHA-1, one number for each object, then two checksums, the first of them the pack's.
+    if order.len != 12 + n * 4 + 40 || !std.bytes.eq(order[0..12], b"RIDX\x00\x00\x00\x01\x00\x00\x00\x01") || !std.bytes.eq(order[order.len - 40..order.len - 20], idx[idx.len - 40..idx.len - 20]) { fail Pass {} }
+    let low: u64 = 0
+    let high: u64 = n
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if offset_of(idx, n, be32(order, 12 + mid * 4)?)? < offset { low = mid + 1 } else { high = mid }
+    }
+    let first: u64 = low + 1
+    // Past what is known already, and only up to the next stretch that is.
+    let moved: bool = true
+    while moved {
+        moved = false
+        for (from, to) in done {
+            if first >= from && first < to {
+                first = to
+                moved = true
+            }
+        }
+    }
+    let end: u64 = std.num.min(first + size, n)
+    for (from, _) in done { if from > first { end = std.num.min(end, from) } }
+    done.push((first, end))
+    let chunks: Vec<u64> = []
+    let at: u64 = first
+    while at < end {
+        chunks.push(at)
+        at += 64
+    }
+    std.tasks.par_map_dynamic(chunks, 1) { from =>
+        let out: Vec<(Oid, Commit)> = []
+        let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+        for k in from..std.num.min(from + 64, end) {
+            // One that can't be read is left for the walk to stumble over.
+            try { one_commit(pack, idx, n, be32(order, 12 + k * 4)?, mut scratch, mut out)? } catch { Pass {} => {} }
+        }
+        out
+    }
+}
+
+/// Where the object with place `k` in the index is in the pack.
+priv fn offset_of(idx: [u8], n: u64, k: u64) -> u64 fails { Pass } {
+    if k >= n { fail Pass {} }
+    let offsets: u64 = 1032 + n * 24
+    let offset: u64 = be32(idx, offsets + k * 4)?
+    if offset < 0x80000000 { return offset }
+    let far: u64 = offsets + n * 4 + (offset - 0x80000000) * 8
+    (be32(idx, far)? << 32) | be32(idx, far + 4)?
+}
+
+priv fn one_commit(pack: Pack, idx: [u8], n: u64, k: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<(Oid, Commit)>) fails { Pass } {
+    let offset: u64 = offset_of(idx, n, k)?
+    if !(packed_kind(pack, offset)? is .Commit) { return }
+    let id: Oid = Oid.at(idx, 1032 + k * 20)?
+    if commit_start(pack, offset, mut scratch)? is .Some(start) {
+        // Without its text, which few of them are asked for.
+        let known: Result<Commit, Pass> = try parse_commit(id, move start)
+        if known is .Ok(commit) {
+            out.push((id, Commit { id, tree: commit.tree, parents: commit.parents.clone(), date: commit.date, text: [] }))
+            return
+        }
+    }
+    let object: Object = unpack_with(pack, offset, mut scratch)?
+    out.push((id, parse_commit(id, std.mem.take(mut object.data))?))
+}

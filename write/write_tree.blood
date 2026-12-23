@@ -1,0 +1,73 @@
+/// `git write-tree [--missing-ok]`: the index as tree objects.
+namespace bit.write.write_tree
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+{
+    let missing_ok: bool = false
+    for i in 1..args.len() {
+        if std.bytes.eq(args[i], b"--missing-ok") { missing_ok = true } else { return .Original }
+    }
+    let made: Result<git.Oid, lib.Pass> = try {
+        let repo: lib.Repo = bit.env.open_shared()?
+        bit.env.plain_index(repo)?
+        bit.settings.objects(repo.config)?
+        let store: lib.Store = lib.open_store(repo.common)?
+        let r: Result<git.Oid, lib.Pass> = try answer(repo, mut store, missing_ok)
+        lib.close_store(move store)
+        r?
+    }
+    let .Ok(id) = made else { return .Original }
+    try { std.sys.Stdio.write_out("${id.to_hex()}\n")?; .Done { status: 0 } } catch { std.sys.IoError { .. } => .Done { status: 128 } }
+}
+
+/// Raises `Pass` while nothing but unused objects has been written: for an index that makes no tree,
+/// a lock somebody holds, and an object that isn't here. A partial clone fetches that one, and the
+/// words when it can't be had are the original's too.
+priv fn answer(repo: lib.Repo, mut store: lib.Store, missing_ok: bool) -> git.Oid
+    needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    let path: str = bit.env.index_of(repo)?
+    let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync.loose
+    // A finished cached tree needs no write, so a look at the lock is enough: the index is only
+    // ever replaced whole.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code("$path.lock", mut st) != 0 {
+        let nodes: Vec<bit.index.Node> = bit.index.load_tree(.Sha1, path)
+        if bit.trees.stored(nodes, mut store, w)? { return nodes[0].id }
+    }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let made: Result<(git.Oid, std.bytes.Bytes), lib.Pass> = try {
+        let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+        check(ix)?
+        if !missing_ok { bit.trees.fetched(repo.config, ix, mut store, w)? }
+        bit.settings.facts(repo.config, mut ix)?
+        let id: git.Oid = bit.trees.store_all(mut ix, mut store, mut w, missing_ok)?
+        // Whether a doubtful file really changed is git's to judge when filters or line ends come in.
+        bit.write.add.unconverted(repo, ix.smudge_racy(repo.root, []))?
+        (id, ix.to_bytes())
+    }
+    match move made {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok((id, bytes)) => {
+            // Saving only spares the next command some work; git ignores a failure too.
+            let wrote: Result<(), bit.lock.Error> = try l.write(bytes)
+            if wrote is .Ok(_) { let _ = try keeper.commit(move l, sync.index) } else { keeper.abandon(move l) }
+            id
+        },
+    }
+}
+
+/// Unmerged paths, or a path that is a file and a folder at once, make no tree.
+priv fn check(ix: bit.index.Index) fails { lib.Pass } {
+    for i in 0..ix.entries.len() {
+        if ix.entries[i].stage() != 0 { fail lib.Pass {} }
+        if i == 0 { continue }
+        let a: [u8] = ix.path(ix.entries[i - 1])
+        let b: [u8] = ix.path(ix.entries[i])
+        if a.len < b.len && b[a.len] == '/' && std.bytes.eq(a, b[0..a.len]) { fail lib.Pass {} }
+    }
+}

@@ -1,0 +1,66 @@
+/// Who is recorded in reflogs and commits: `Name <email> seconds zone`.
+namespace bit.ident
+
+/// git drops these from both ends of a name or address.
+priv fn crud(c: u8) -> bool {
+    c <= 32 || c == ',' || c == ':' || c == ';' || c == '<' || c == '>' || c == '"' || c == '\\' || c == '\''
+}
+
+priv fn put_clean(mut out: std.bytes.Bytes, s: [u8]) fails { lib.Pass } {
+    let from: u64 = 0
+    let to: u64 = s.len
+    while from < to && crud(s[from]) { from += 1 }
+    while to > from && crud(s[to - 1]) { to -= 1 }
+    // git falls back to the account's name, or refuses.
+    if from == to { fail lib.Pass {} }
+    for c in s[from..to] { if c != '\n' && c != '<' && c != '>' { out.push_byte(c) } }
+}
+
+/// One half of an identity: the environment first, then `committer.*`, then `user.*`.
+priv fn part(config: lib.Config, variable: str, role: str, key: str) -> std.bytes.Bytes needs { std.sys.Env } fails { lib.Pass } {
+    if std.os.env_bytes(variable) is .Some(v) { return v.clone() }
+    if config.text(role, .None, key)? is .Some(v) { return v.clone() }
+    if config.text("user", .None, key)? is .Some(v) { return v.clone() }
+    // Guessed from the machine's account and name.
+    fail lib.Pass {}
+}
+
+/// `role` is `committer` or `author`. Raises `Pass` when git would have to guess, or for a date
+/// in any form but `seconds zone`.
+pub fn identity(config: lib.Config, role: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
+    let author: bool = role == "author"
+    let name: std.bytes.Bytes = part(config, if author { "GIT_AUTHOR_NAME" } else { "GIT_COMMITTER_NAME" }, role, "name")?
+    let mail: std.bytes.Bytes = part(config, if author { "GIT_AUTHOR_EMAIL" } else { "GIT_COMMITTER_EMAIL" }, role, "email")?
+    let set: std.bytes.Bytes = std.os.env_bytes(if author { "GIT_AUTHOR_DATE" } else { "GIT_COMMITTER_DATE" }) ?? std.bytes.Bytes.new()
+    compose(name, mail, set)?
+}
+
+/// Puts a line together from its parts. An empty date means now.
+pub fn compose(name: [u8], mail: [u8], date: [u8]) -> std.bytes.Bytes needs { std.sys.Clock } fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    put_clean(mut out, name)?
+    out.push_str(" <")
+    put_clean(mut out, mail)?
+    out.push_str("> ")
+    if date.len > 0 {
+        let gap: u64 = std.bytes.find_byte(date, 0, date.len, ' ')
+        let from: u64 = if date[0] == '@' { 1 } else { 0 }
+        // Fewer digits could be a year or a day, unless the `@` says they are seconds.
+        if gap <= from || (from == 0 && gap - from < 9) || gap - from > 10 || date.len != gap + 6 || (date[gap + 1] != '+' && date[gap + 1] != '-') { fail lib.Pass {} }
+        for i in from..date.len { if i != gap && i != gap + 1 && (date[i] < '0' || date[i] > '9') { fail lib.Pass {} } }
+        if (date[from] == '0' && gap - from > 1) || date[gap + 2] > '1' || date[gap + 4] > '5' { fail lib.Pass {} }
+        out.push_bytes(date[from..gap + 1])
+        // git writes a zero offset with a plus, whatever sign it was given.
+        out.push_byte(if std.bytes.eq(date[gap + 2..], b"0000") { '+' } else { date[gap + 1] })
+        out.push_bytes(date[gap + 2..])
+        return out
+    }
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let minutes: i64 = (std.sys.Clock.zone_offset(wall) catch { std.sys.IoError { .. } => fail lib.Pass {} }) / 60
+    out.push_i64(wall.ns / 1_000_000_000)
+    out.push_str(if minutes < 0 { " -" } else { " +" })
+    let m: u64 = (if minutes < 0 { -minutes } else { minutes }).to_u64()
+    let zone: u64 = m / 60 * 100 + m % 60
+    for unit in [1000u64, 100, 10, 1] { out.push_byte('0' + (zone / unit % 10).to_u8()) }
+    out
+}

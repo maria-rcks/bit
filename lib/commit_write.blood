@@ -1,0 +1,63 @@
+/// Builds commit objects.
+namespace bit.commits
+
+/// Where the first sequence starts that git doesn't accept as UTF-8, or the end. Besides broken
+/// sequences these are surrogates and the code points that are never characters.
+priv fn first_bad(d: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < d.len {
+        let c: u8 = d[i]
+        if c < 0x80 { i += 1; continue }
+        let more: u64 = if c >= 0xC0 && c < 0xE0 { 1 } else if c >= 0xE0 && c < 0xF0 { 2 } else if c >= 0xF0 && c < 0xF8 { 3 } else { return i }
+        if d.len - i <= more { return i }
+        let point: u32 = (c & (if more == 1 { 0x1F } else if more == 2 { 0x0F } else { 0x07 })).to_u32()
+        for k in 1..=more {
+            if (d[i + k] & 0xC0) != 0x80 { return i }
+            point = (point << 6) | (d[i + k] & 0x3F).to_u32()
+        }
+        let least: u32 = if more == 1 { 0x80 } else if more == 2 { 0x800 } else { 0x10000 }
+        if point < least || point > 0x10FFFF || (point & 0x1FF800) == 0xD800 || (point & 0xFFFE) == 0xFFFE || (point >= 0xFDD0 && point <= 0xFDEF) { return i }
+        i += more + 1
+    }
+    d.len
+}
+
+/// Reads bytes that aren't UTF-8 as Latin-1, as git does. Answers whether any were found.
+pub fn repair(mut text: std.bytes.Bytes) -> bool {
+    let bad: u64 = first_bad(text, 0)
+    if bad == text.len() { return false }
+    let d: [u8] = text.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len + 64)
+    let from: u64 = 0
+    while bad < d.len {
+        out.push_bytes(d[from..bad])
+        out.push_byte(0xC0 + (d[bad] >> 6))
+        out.push_byte(0x80 + (d[bad] & 0x3F))
+        from = bad + 1
+        bad = first_bad(d, from)
+    }
+    out.push_bytes(d[from..])
+    text = move out
+    true
+}
+
+pub fn body(tree: lib.Oid, parents: Vec<lib.Oid>, author: [u8], committer: [u8], message: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(message.len + 512)
+    out.push_str("tree ${tree.hex()}\n")
+    for p in parents { out.push_str("parent ${p.hex()}\n") }
+    out.push_str("author ")
+    out.push_bytes(author)
+    out.push_str("\ncommitter ")
+    out.push_bytes(committer)
+    out.push_str("\n\n")
+    out.push_bytes(message)
+    out
+}
+
+pub const WARNING: str = "Warning: commit message did not conform to UTF-8.\nYou may want to amend it after fixing the message, or set the config\nvariable i18n.commitEncoding to the encoding your project uses."
+
+/// Raises `Pass` for settings that change what a commit holds or how objects are stored.
+pub fn check(repo: lib.Repo) fails { lib.Pass } {
+    bit.settings.objects(repo.config)?
+    if repo.config.find("i18n", .None, "commitencoding").is_some() { fail lib.Pass {} }
+}

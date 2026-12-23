@@ -1,0 +1,75 @@
+/// `git hash-object`: names, and with `-w` stores, the bytes on standard input. Files go to the
+/// original until attribute filters exist here, since a path can change what is hashed.
+namespace bit.write.hash_object
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+{
+    let store: bool = false
+    let from_stdin: bool = false
+    let kind: git.ObjectKind = .Blob
+    let i: u64 = 1
+    while i < args.len() {
+        let a: str = args[i].to_str() ?? ""
+        match a {
+            "-w" => { store = true },
+            "--stdin" => {
+                if from_stdin { return .Original }
+                from_stdin = true
+            },
+            "-t" => {
+                i += 1
+                if i >= args.len() { return .Original }
+                // Trees, commits and tags are checked for well-formedness first; not done here.
+                if !std.bytes.eq(args[i], b"blob") { return .Original }
+            },
+            _ => return .Original,
+        }
+        i += 1
+    }
+    if !from_stdin { return .Original }
+    let .Some(place) = bit.env.open_plain() else { return .Original }
+    let (_, fmt, _): (git.Repo, git.ObjectFormat, str) = move place
+    // Everything is settled before the first byte is read: afterwards the original would miss it.
+    let sync: bool = false
+    let dir: str = ""
+    let shown: str = ""
+    if store {
+        let ready: Result<(), lib.Pass> = try {
+            let shared: lib.Repo = bit.env.open_shared()?
+            bit.settings.objects(shared.config)?
+            sync = bit.settings.sync_of(shared.config)?.loose
+            dir = "${shared.common}/objects"
+            shown = if dir == "${shared.root}/.git/objects" { ".git/objects" } else { dir.clone() }
+            lib.close_store(lib.open_store(shared.common)?)
+        }
+        if ready is .Err(_) || fmt != .Sha1 { return .Original }
+    }
+
+    let content: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: read error while indexing <stdin>: ${kind.message()}\nfatal: Unable to add stdin to database")
+            return .Done { status: 128 }
+        },
+    }
+    if !store { return say(bit.objects.name_of(fmt, kind, content)) }
+    let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
+    w.sync = sync
+    let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { std.sys.Stdio.eprintln("fatal: unable to read the object store"); return .Done { status: 128 } } }
+    let made: Result<git.Oid, bit.objects.WriteError> = try w.put_shared(mut objects, kind, content)
+    lib.close_store(move objects)
+    match made {
+        .Ok(id) => say(id),
+        .Err(e) => {
+            // git prints its missing path as `(null)` here.
+            std.sys.Stdio.eprintln("error: ${e.text(shown)}\nfatal: Unable to add (null) to database")
+            .Done { status: 128 }
+        },
+    }
+}
+
+priv fn say(id: git.Oid) -> bit.Outcome needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${id.to_hex()}\n")?; bit.Outcome.Done { status: 0 } } catch {
+        std.sys.IoError { .. } => bit.Outcome.Done { status: 128 },
+    }
+}

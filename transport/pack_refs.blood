@@ -1,0 +1,134 @@
+/// `pack-refs --all --prune`: writes every shared ref into `packed-refs` and removes the loose files.
+///
+/// `packed-refs` is written and synced under its lock before a loose file goes, and each of those
+/// goes under its own lock and only while it still says what was packed.
+namespace transport.pack_refs
+
+/// `name` with its value in hex, and what a tag comes down to.
+priv struct Entry { name: str, value: str, peeled: str }
+
+priv const HEADER: str = "# pack-refs with: peeled fully-peeled sorted "
+
+/// The entries of `packed-refs`. `None` when it isn't in the form today's git writes.
+priv fn read_packed(path: str, hex: u64) -> Option<Vec<Entry>> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Some([]) } else { .None }
+        std.Malformed { .. } => return .None
+    }
+    let out: Vec<Entry> = []
+    let first: bool = true
+    for line in text.lines() {
+        if first {
+            if line != HEADER { return .None }
+            first = false
+            continue
+        }
+        if line.starts_with("^") {
+            if out.is_empty() || line.len() != hex + 1 { return .None }
+            let last: u64 = out.len() - 1
+            out[last].peeled = line[1..].clone()
+            continue
+        }
+        if line.len() < hex + 2 || line.byte(hex) != ' ' { return .None }
+        out.push(Entry { name: line[hex + 1..].clone(), value: line[0..hex].clone(), peeled: "" })
+    }
+    if first { .None } else { .Some(out) }
+}
+
+/// The loose refs under `$common/$dir` that hold an object name.
+priv fn read_loose(common: str, dir: str, hex: u64, mut out: Vec<Entry>) needs { std.sys.Fs } {
+    for e in (try { std.sys.Fs.list("$common/$dir")? } catch { std.sys.IoError { .. } => [] }) {
+        let name: str = "$dir/${e.name}"
+        if e.kind is .Dir {
+            // These belong to one worktree each.
+            if name != "refs/bisect" && name != "refs/worktree" && name != "refs/rewritten" { read_loose(common, name, hex, mut out) }
+            continue
+        }
+        if e.name.ends_with(".lock") { continue }
+        // A link whose text names a ref is a symbolic ref, wherever it leads.
+        if e.kind is .Symlink {
+            let to: str = try { std.sys.Fs.read_link("$common/$name")? } catch { std.sys.IoError { .. } => continue }
+            if to.starts_with("refs/") { continue }
+        }
+        let text: str = try { std.sys.Fs.read_text("$common/$name")? } catch { _ => continue }
+        // Symbolic refs stay loose.
+        if text.len() == hex + 1 && text.byte(hex) == '\n' { out.push(Entry { name, value: text[0..hex].clone(), peeled: "" }) }
+    }
+}
+
+/// Fills in what a tag comes down to. False for an object we don't know: it is newer than our
+/// table, and its ref can wait for the next run.
+priv fn peel(t: transport.odb.Table, g: transport.graph.Graph, mut e: Entry) -> bool {
+    let raw: Vec<u8> = []
+    let d: [u8] = e.value
+    for i in 0..t.width {
+        let .Some(h) = std.enc.hex_nibble(d[i * 2]) else { return false }
+        let .Some(l) = std.enc.hex_nibble(d[i * 2 + 1]) else { return false }
+        raw.push((h << 4) | l)
+    }
+    let o: u32 = t.find(raw)
+    if o == transport.odb.NONE { return false }
+    if g.info[o.to_u64()].kind != 4 { return true }
+    let .Some(end) = transport.graph.peel(g, o) else { return false }
+    e.peeled = transport.odb.hex(t.oid(end.to_u64()))
+    true
+}
+
+/// Packs the refs. False when it had to leave them as they were: `packed-refs` is locked, or has a
+/// form only the original knows.
+pub fn run(common: str, t: transport.odb.Table, g: transport.graph.Graph, mut k: bit.lock.Keeper) -> bool
+    needs { std.sys.Fs, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys, transport.sys.DirSys }
+{
+    let hex: u64 = t.width * 2
+    let path: str = "$common/packed-refs"
+    let held: bit.lock.Lock = try { k.take(path, 0o666)? } catch { _ => return false }
+    let .Some(all) = read_packed(path, hex) else { k.abandon(move held); return false }
+    let loose: Vec<Entry> = []
+    read_loose(common, "refs", hex, mut loose)
+    let fresh: Vec<Entry> = []
+    for e in move loose { if peel(t, g, mut e) { fresh.push(e) } }
+    if fresh.is_empty() { k.abandon(move held); return true }
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all.len() { at.insert(all[i].name.clone(), i) }
+    for e in fresh { if at.lookup(e.name) is .Some(i) { all[i] = e.clone() } else { all.push(e.clone()) } }
+    all.sort_by({ (a: Entry, b: Entry) -> std.Ordering => std.bytes.cmp(a.name, b.name) })
+    let out = std.bytes.Bytes.new()
+    out.push_str(HEADER)
+    out.push_byte('\n')
+    for e in all {
+        out.push_str(e.value)
+        out.push_byte(' ')
+        out.push_str(e.name)
+        out.push_byte('\n')
+        if !e.peeled.is_empty() { out.push_byte('^'); out.push_str(e.peeled); out.push_byte('\n') }
+    }
+    let wrote: bool = try { held.write(out)?; true } catch { _ => false }
+    if !wrote { k.abandon(move held); return false }
+    let placed: bool = try { k.commit(move held, true)?; true } catch { _ => false }
+    if !placed { return false }
+    // The new name has to be on disk too before the loose files go.
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(common))? } catch { std.sys.IoError { .. } => return false }
+    for e in fresh { prune(common, e, mut k) }
+    true
+}
+
+/// Removes one loose ref while nobody else is changing it and it still has the packed value.
+priv fn prune(common: str, e: Entry, mut k: bit.lock.Keeper) needs { std.sys.Fs, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys, transport.sys.DirSys } {
+    let path: str = "$common/${e.name}"
+    let held: bit.lock.Lock = try { k.take(path, 0o666)? } catch { _ => return }
+    let now: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if now == "${e.value}\n" { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+    k.abandon(move held)
+    // Folders below `refs/<kind>` go when they are empty.
+    let dir: str = e.name.clone()
+    while true {
+        let cut: u64 = 0
+        let d: [u8] = dir
+        for i in 0..d.len() { if d[i] == '/' { cut = i } }
+        dir = dir[0..cut].clone()
+        let depth: u64 = 0
+        for b in std.bytes.of_str(dir) { if b == '/' { depth += 1 } }
+        if depth < 2 { return }
+        transport.sys.remove_empty("$common/$dir")
+    }
+}

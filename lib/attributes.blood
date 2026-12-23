@@ -1,0 +1,59 @@
+/// Whether any attributes could matter. Reading them properly comes later.
+namespace lib
+
+/// The attributes files looked at so far. None said anything about diffs or binary files.
+pub struct Attributes { repo: str, seen: Set<str>, ready: bool }
+
+pub fn Attributes.new(repo: Repo) -> Attributes { Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false } }
+
+/// Raises [[Pass]] when the index lists an attributes file that the working tree lacks. Git would
+/// read that one from the index.
+pub fn check_missing_attributes(index: Index) needs { StatSys } fails { Pass } {
+    for i in 0..index.entries.len() {
+        let name: [u8] = index.name(i)
+        if name.len >= 14 && name[name.len - 1] == 's' && std.bytes.eq(name[name.len - 14..], b".gitattributes") && !named(text(name)?) { fail Pass {} }
+    }
+}
+
+/// Raises [[Pass]] when an attributes file that could speak for one of `names` says anything about
+/// diffs, binary files or conversions. The current folder is the top one.
+pub fn Attributes.check(mut a: Attributes, names: Vec<str>) needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    if names.len() == 0 { return }
+    a.check_top()?
+    for name in names {
+        let end: u64 = name.len()
+        while end > 0 {
+            end -= 1
+            if name.byte(end) != '/' { continue }
+            // A folder seen before has had its parents checked too.
+            if !a.seen.insert(name[0..end].clone()) { break }
+            check_attribute_file("${name[0..end]}/.gitattributes")?
+        }
+    }
+}
+
+/// [[Attributes.check]] for the files that speak for every name. Asked first, it saves the work of an answer
+/// that git has to give in the end. The current folder is the top one.
+pub fn Attributes.check_top(mut a: Attributes) needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    if a.ready { return }
+    a.ready = true
+    let user: str = text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
+    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
+        .Some(value) if value.len() > 0 => text(value)?,
+        _ => "$user/.config",
+    }
+    if !env_flag("GIT_ATTR_NOSYSTEM")? { check_attribute_file("/etc/gitattributes")? }
+    for file in ["$xdg/git/attributes", "${a.repo}/info/attributes", ".gitattributes"] { check_attribute_file(file)? }
+}
+
+pub fn check_top_attributes(repo: Repo) needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    let a: Attributes = Attributes.new(repo)
+    a.check_top()?
+}
+
+priv fn check_attribute_file(path: str) needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_small(path, 1048576)? else { return }
+    for word in ["diff", "binary", "[attr]", "filter", "ident", "encoding", "whitespace"] {
+        if std.bytes.find(data, 0, data.len(), word) < data.len() { fail Pass {} }
+    }
+}

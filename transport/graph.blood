@@ -1,0 +1,586 @@
+/// What points at what: reads every commit, tree and tag in a table once, in parallel.
+namespace transport.graph
+
+/// How an object is stored in the copy the table chose, and what it is.
+@derive(Copy)
+pub struct Info {
+    /// 1 commit, 2 tree, 3 blob, 4 tag, 0 unknown.
+    pub kind: u8 = 0
+    /// The object this copy is a delta against, or `NONE` when it is whole.
+    pub base: u32 = 0xffff_ffff
+    /// Its place in the pack's index.
+    pub nth: u32 = 0
+    /// Size of the stored data once inflated: the object's, or the delta's.
+    pub size: u64 = 0
+    /// Where its data starts and ends in the pack.
+    pub data: u64 = 0
+    pub end: u64 = 0
+}
+
+@derive(Copy)
+priv struct Node { object: u32, info: Info }
+/// One object's links: `kids[from..to]`, with a hash of each one's file name beside it. The lowest
+/// bit of the hash says whether the tree calls it a folder.
+@derive(Copy)
+priv struct Span { object: u32, from: u32, to: u32, when: u64 }
+priv struct Piece {
+    nodes: Vec<Node>
+    spans: Vec<Span>
+    kids: Vec<u32>
+    names: Vec<u32>
+    /// Missing objects that promisor objects point at: the first 8 bytes of their names.
+    promised: Vec<u64>
+    /// The same for links from other objects, with the object that has the link.
+    lost: Vec<Lost>
+    /// The full names of `lost`, in the same order.
+    lost_oids: Vec<u8>
+    bad: Option<transport.odb.Error>
+}
+@derive(Copy)
+priv struct Lost { object: u32, key: u64, file: bool }
+@derive(Copy)
+priv struct Place { piece: u32, from: u32, to: u32 }
+
+pub struct Graph {
+    pub info: Vec<Info>
+    /// Committer time of each commit, seconds.
+    pub when: Vec<u64>
+    priv at: Vec<Place>
+    priv pieces: Vec<Piece>
+    /// Names of missing objects that a promisor remote has, sorted: their first 8 bytes.
+    priv promised: Vec<u64>
+    /// Whether something wasn't here when the table was made and is now: others are writing. What it
+    /// needs is unknown then, so nothing may be judged unreachable.
+    pub late: bool
+    /// By object: whether it points at something missing that nobody promised.
+    priv broken: Vec<bool>
+}
+
+/// Whether a promisor remote is known to have the object `oid`, which isn't here.
+pub fn Graph.is_promised(g: Graph, oid: [u8]) -> bool { has_key(g.promised, std.bytes.load_u64_be(oid, 0)) }
+
+priv fn has_key(sorted: Vec<u64>, key: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sorted[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == key
+}
+
+/// Adds a link to `oid`, and notes it when that object isn't here.
+priv fn Piece.link(mut out: Piece, t: transport.odb.Table, from: u32, oid: [u8], name: u32, file: bool) {
+    let kid: u32 = t.find(oid)
+    out.kids.push(kid)
+    out.names.push(name)
+    if kid != NONE { return }
+    let key: u64 = std.bytes.load_u64_be(oid, 0)
+    if !t.promised[from.to_u64()] { out.lost.push(Lost { object: from, key, file }); out.lost_oids.push_bytes(oid); return }
+    out.promised.push(key)
+    // Trees that are close to each other miss the same objects.
+    if out.promised.len() >= 65_536 && out.promised.len() % 65_536 == 0 { unique(mut out.promised) }
+}
+
+priv fn unique(mut keys: Vec<u64>) {
+    keys.sort_unstable()
+    let to: u64 = 0
+    for i in 0..keys.len() {
+        if i > 0 && keys[i] == keys[to - 1] { continue }
+        keys[to] = keys[i]
+        to += 1
+    }
+    keys.truncate(to)
+}
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// Git's hash of a file name: names that end alike sort together.
+@overflow(wrap)
+priv fn name_hash(name: [u8]) -> u32 {
+    let h: u32 = 0
+    for c in name {
+        if c == ' ' || (c >= 9 && c <= 13) { continue }
+        h = (h >> 2) + (c.to_u32() << 24)
+    }
+    h
+}
+
+priv fn hex_link(t: transport.odb.Table, text: [u8], mut oid: Vec<u8>) -> bool {
+    oid.clear()
+    if text.len() < t.width * 2 { return false }
+    for i in 0..t.width {
+        let .Some(h) = std.enc.hex_nibble(text[i * 2]) else { return false }
+        let .Some(l) = std.enc.hex_nibble(text[i * 2 + 1]) else { return false }
+        oid.push((h << 4) | l)
+    }
+    true
+}
+
+/// The type code in the line `type <name>` after a tag's first line, or 0.
+priv fn tagged_kind(rest: [u8]) -> u32 {
+    if std.bytes.starts_with(rest, "\ntype commit\n") { 1 } else if std.bytes.starts_with(rest, "\ntype tree\n") { 2 }
+    else if std.bytes.starts_with(rest, "\ntype blob\n") { 3 } else if std.bytes.starts_with(rest, "\ntype tag\n") { 4 } else { 0 }
+}
+
+/// Appends what `body` points at to `out`. Returns false when it isn't a valid object.
+priv fn add_links(t: transport.odb.Table, object: u32, kind: u8, body: [u8], mut out: Piece) -> bool {
+    let from: u32 = out.kids.len().to_u32()
+    let when: u64 = 0
+    let n: u64 = body.len()
+    let oid: Vec<u8> = []
+    if kind == 2 {
+        let at: u64 = 0
+        while at < n {
+            let nul: u64 = std.bytes.find_byte(body, at, n, 0)
+            let space: u64 = std.bytes.find_byte(body, at, nul, ' ')
+            // Git reads no tree with an empty name or a mode that isn't octal.
+            if space >= nul || nul >= n || t.width > n - nul - 1 || space == at || space + 1 == nul { return false }
+            for b in body[at..space] { if b < '0' || b > '7' { return false } }
+            let gitlink: bool = std.bytes.starts_with(body[at..space], "160000")
+            if !gitlink {
+                out.link(t, object, body[nul + 1..nul + 1 + t.width], (name_hash(body[space + 1..nul]) & 0xffff_fffe) | (if std.bytes.eq(body[at..space], b"40000") || std.bytes.eq(body[at..space], b"040000") { 1 } else { 0 }), !(std.bytes.eq(body[at..space], b"40000") || std.bytes.eq(body[at..space], b"040000")))
+            }
+            at = nul + 1 + t.width
+        }
+    } else {
+        let at: u64 = 0
+        let first: bool = true
+        while at < n && body[at] != '\n' {
+            let end: u64 = std.bytes.find_byte(body, at, n, '\n')
+            let line: [u8] = body[at..end]
+            let skip: u64 = if first && kind == 1 && std.bytes.starts_with(line, "tree ") { 5 }
+                else if first && kind == 4 && std.bytes.starts_with(line, "object ") { 7 }
+                else if !first && kind == 1 && std.bytes.starts_with(line, "parent ") { 7 } else { 0 }
+            if skip > 0 {
+                if !hex_link(t, line[skip..], mut oid) { return false }
+                // For a tag, the second line says what it tags; the link carries that instead of a name.
+                out.link(t, object, oid, if kind == 4 { tagged_kind(body[end..]) } else { 0 }, false)
+            } else if first {
+                return false
+            } else if kind == 1 && std.bytes.starts_with(line, "committer ") {
+                let p: u64 = line.len()
+                while p > 0 && line[p - 1] != '>' { p -= 1 }
+                while p < line.len() && line[p] == ' ' { p += 1 }
+                while p < line.len() && line[p] >= '0' && line[p] <= '9' && when < 1_000_000_000_000 {
+                    when = when * 10 + (line[p] - '0').to_u64()
+                    p += 1
+                }
+            }
+            first = false
+            at = end + 1
+        }
+        if first { return false }
+    }
+    out.spans.push(Span { object, from, to: out.kids.len().to_u32(), when })
+    true
+}
+
+priv fn Piece.new() -> Piece { Piece { nodes: [], spans: [], kids: [], names: [], promised: [], lost: [], lost_oids: [], bad: .None } }
+
+/// One pack in the order of its data.
+priv struct Layout {
+    path: str
+    nth: Vec<u32>
+    start: Vec<u64>
+    heads: Vec<transport.index_pack.Head>
+    kind: Vec<u8>
+    /// For each entry its base, first delta and next sibling, as positions in this layout.
+    base: Vec<u32>
+    child: Vec<u32>
+    next: Vec<u32>
+    /// The object, when the table chose this copy.
+    object: Vec<u32>
+    end: u64
+}
+
+@derive(Copy)
+priv struct At { start: u64, nth: u32 }
+
+priv fn lay_out(t: transport.odb.Table, number: u64) -> Layout fails { transport.odb.Error } {
+    transport.odb.ahead(t.packs[number].data)
+    let pack: [u8] = t.packs[number].data.view_of()
+    let n: u64 = t.packs[number].count
+    let path: str = "${t.packs[number].base}.pack"
+    let all: Vec<At> = Vec.with_capacity<At>(n)
+    for i in 0..n { all.push(At { start: t.packs[number].offset(t.width, i), nth: i.to_u32() }) }
+    all.sort_unstable_by({ (a: At, b: At) -> std.Ordering => a.start.cmp(b.start) })
+    let l = Layout {
+        path, nth: Vec.with_capacity<u32>(n), start: Vec.with_capacity<u64>(n), heads: Vec.with_capacity<transport.index_pack.Head>(n),
+        kind: Vec.with_capacity<u8>(n), base: Vec.with_capacity<u32>(n), child: Vec.filled<u32>(n, NONE), next: Vec.filled<u32>(n, NONE),
+        object: Vec.with_capacity<u32>(n), end: pack.len() - t.width,
+    }
+    let place: Vec<u32> = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        l.nth.push(all[i].nth)
+        l.start.push(all[i].start)
+        place[all[i].nth.to_u64()] = i.to_u32()
+    }
+    for i in 0..n {
+        let h = try { transport.index_pack.head_at(pack[0..l.end], t.width, l.start[i])? } catch {
+            transport.index_pack.Bad { .. } => fail transport.odb.Error.Damaged { path: l.path.clone(), what: "has a bad object" }
+        }
+        let base: u32 = NONE
+        if h.kind == 6 {
+            let .Some(b) = transport.index_pack.find_offset(l.start, h.base) else { fail transport.odb.Error.Damaged { path: l.path.clone(), what: "has a delta without its base" } }
+            base = b.to_u32()
+        } else if h.kind == 7 {
+            let .Some(b) = t.packs[number].find(t.width, pack[h.base..h.base + t.width]) else { fail transport.odb.Error.Damaged { path: l.path.clone(), what: "has a delta without its base" } }
+            base = place[b]
+        }
+        l.heads.push(h)
+        l.base.push(base)
+        l.kind.push(if h.kind <= 4 { h.kind } else { 0 })
+        let o: u32 = t.find(t.packs[number].oid(t.width, l.nth[i].to_u64()))
+        let mine: bool = o != NONE && t.pack[o.to_u64()].to_u64() == number && t.offset[o.to_u64()] == l.start[i]
+        l.object.push(if mine { o } else { NONE })
+    }
+    for k in 0..n {
+        let i: u64 = n - 1 - k
+        if l.base[i] == NONE { continue }
+        let b: u64 = l.base[i].to_u64()
+        l.next[i] = l.child[b]
+        l.child[b] = i.to_u32()
+    }
+    l
+}
+
+/// An object being rebuilt, and the next of its deltas.
+priv struct Level { data: Vec<u8>, child: u32 }
+
+priv fn node_of(t: transport.odb.Table, l: Layout, i: u64, kind: u8) -> Node {
+    let base: u32 = if l.base[i] == NONE { NONE } else {
+        let b: u64 = l.base[i].to_u64()
+        if l.object[b] != NONE { l.object[b] } else { t.find(t.packs[t.pack[l.object[i].to_u64()].to_u64()].oid(t.width, l.nth[b].to_u64())) }
+    }
+    Node { object: l.object[i], info: Info { kind, base, nth: l.nth[i], size: l.heads[i].size, data: l.heads[i].data, end: if i + 1 < l.start.len() { l.start[i + 1] } else { l.end } } }
+}
+
+/// Everything built on one whole object: names what the table chose, and reads links from it.
+priv fn walk_root(t: transport.odb.Table, number: u64, l: Layout, root: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Piece) fails { transport.odb.Error } {
+    let kind: u8 = l.kind[root]
+    if l.object[root] != NONE { out.nodes.push(node_of(t, l, root, kind)) }
+    if kind == 3 {
+        // A blob points at nothing, so its deltas are blobs and none of them is read.
+        let stack: Vec<u32> = [l.child[root]]
+        while stack.len() > 0 {
+            let i: u32 = stack[stack.len() - 1]
+            if i == NONE { stack.truncate(stack.len() - 1); continue }
+            let last: u64 = stack.len() - 1
+            stack[last] = l.next[i.to_u64()]
+            if l.object[i.to_u64()] != NONE { out.nodes.push(node_of(t, l, i.to_u64(), kind)) }
+            stack.push(l.child[i.to_u64()])
+        }
+        return
+    }
+    let pack: [u8] = t.packs[number].data.view_of()
+    let bad = false
+    try {
+        let data: Vec<u8> = []
+        let _ = transport.index_pack.inflate_at(pack, l.end, l.heads[root], mut scratch, mut data)?
+        if l.object[root] != NONE && !add_links(t, l.object[root], kind, data, mut out) { bad = true }
+        let stack: Vec<Level> = []
+        stack.push(Level { data, child: l.child[root] })
+        let delta: Vec<u8> = []
+        while stack.len() > 0 && !bad {
+            let top: u64 = stack.len() - 1
+            let i: u32 = stack[top].child
+            if i == NONE { stack.truncate(top); continue }
+            stack[top].child = l.next[i.to_u64()]
+            let _ = transport.index_pack.inflate_at(pack, l.end, l.heads[i.to_u64()], mut scratch, mut delta)?
+            let made: Vec<u8> = []
+            transport.delta.apply(stack[top].data, delta, std.u64.MAX, mut made)?
+            if l.object[i.to_u64()] != NONE {
+                out.nodes.push(node_of(t, l, i.to_u64(), kind))
+                if !add_links(t, l.object[i.to_u64()], kind, made, mut out) { bad = true }
+            }
+            if l.child[i.to_u64()] != NONE { stack.push(Level { data: made, child: l.child[i.to_u64()] }) }
+        }
+    } catch {
+        transport.index_pack.Bad { .. } => { bad = true }
+        transport.delta.Bad { .. } => { bad = true }
+    }
+    if bad { fail transport.odb.Error.Damaged { path: l.path.clone(), what: "has a bad object" } }
+}
+
+/// Packs with more objects than this are split between tasks; smaller ones are a task each.
+priv const SPLIT: u64 = 20_000
+
+priv fn halt(limit: transport.sys.Limit) needs { transport.sys.SignalSys } fails { transport.odb.Error } {
+    if limit.over() || transport.sys.stopping() { fail transport.odb.Error.Halted { during: "reading packs" } }
+}
+
+priv fn small_pack(t: transport.odb.Table, number: u64, limit: transport.sys.Limit) -> Piece needs { transport.sys.SignalSys } {
+    let out = Piece.new()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    try {
+        halt(limit)?
+        let l = lay_out(t, number)?
+        for i in 0..l.kind.len() { if l.kind[i] != 0 { walk_root(t, number, l, i, mut scratch, mut out)? } }
+    } catch { e => { out.bad = .Some(e) } }
+    out
+}
+
+priv fn some_roots(t: transport.odb.Table, number: u64, l: Layout, roots: [u32], limit: transport.sys.Limit) -> Piece needs { transport.sys.SignalSys } {
+    let out = Piece.new()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    try { halt(limit)?; for r in roots { walk_root(t, number, l, r.to_u64(), mut scratch, mut out)? } } catch { e => { out.bad = .Some(e) } }
+    out
+}
+
+priv fn some_loose(t: transport.odb.Table, objects: [u32], limit: transport.sys.Limit) -> Piece needs { std.sys.Fs, transport.sys.SignalSys } {
+    let out = Piece.new()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let body: Vec<u8> = []
+    try {
+        halt(limit)?
+        for o in objects {
+            let kind: u8 = transport.odb.read_loose(t, o.to_u64(), mut scratch, mut body)?
+            out.nodes.push(Node { object: o, info: Info { kind, size: body.len() } })
+            if kind != 3 && !add_links(t, o, kind, body, mut out) {
+                fail transport.odb.Error.Damaged { path: transport.odb.loose_path(t.dir, t.oid(o.to_u64())), what: "is not a valid object" }
+            }
+        }
+    } catch { e => { out.bad = .Some(e) } }
+    out
+}
+
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+priv fn ranges(n: u64, step: u64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let at: u64 = 0
+    while at < n {
+        out.push(Range { from: at, to: std.num.min<u64>(at + step, n) })
+        at += step
+    }
+    out
+}
+
+/// `lazy` says that this is a partial clone. Its missing files count as promised even when the marks
+/// on its packs are gone. A file points at nothing, so nothing else can look unused because of it.
+pub fn read(t: transport.odb.Table, limit: transport.sys.Limit, lazy: bool) -> Graph needs { std.sys.Fs, std.tasks.Tasks, transport.sys.SignalSys } fails { transport.odb.Error } {
+    let small: Vec<u64> = []
+    let pieces: Vec<Piece> = []
+    let large: Vec<u64> = []
+    for p in 0..t.packs.len() { if t.packs[p].count <= SPLIT { small.push(p) } else { large.push(p) } }
+    let layouts = std.tasks.par_map_dynamic<u64, Result<Layout, transport.odb.Error>>(large, 1) { p => try { halt(limit)?; lay_out(t, p)? } }
+    for n in 0..large.len() {
+        let p: u64 = large[n]
+        let l: Layout = match layouts[n] { .Ok(x) => x, .Err(e) => fail e.clone() }
+        let roots: Vec<u32> = []
+        for i in 0..l.kind.len() { if l.kind[i] != 0 { roots.push(i.to_u32()) } }
+        let parts = std.tasks.par_map_dynamic<Range, Piece>(ranges(roots.len(), 64), 1) { r => some_roots(t, p, l, roots.view_of()[r.from..r.to], limit) }
+        for x in move parts { pieces.push(x) }
+    }
+    let parts = std.tasks.par_map_dynamic<u64, Piece>(small, 4) { p => small_pack(t, p, limit) }
+    for x in move parts { pieces.push(x) }
+    let loose: Vec<u32> = []
+    for i in 0..t.len() { if t.pack[i] == transport.odb.LOOSE { loose.push(i.to_u32()) } }
+    let parts = std.tasks.par_map_dynamic<Range, Piece>(ranges(loose.len(), 64), 1) { r => some_loose(t, loose.view_of()[r.from..r.to], limit) }
+    for x in move parts { pieces.push(x) }
+
+    let g = Graph { info: Vec.filled<Info>(t.len(), Info {}), when: Vec.filled<u64>(t.len(), 0), at: Vec.filled<Place>(t.len(), Place { piece: 0, from: 0, to: 0 }), pieces: [], promised: [], late: false, broken: Vec.filled<bool>(t.len(), false) }
+    for i in 0..pieces.len() {
+        if pieces[i].bad is .Some(e) { fail e.clone() }
+        for n in pieces[i].nodes { g.info[n.object.to_u64()] = n.info }
+        for s in pieces[i].spans {
+            g.at[s.object.to_u64()] = Place { piece: i.to_u32(), from: s.from, to: s.to }
+            g.when[s.object.to_u64()] = s.when
+        }
+        for k in pieces[i].promised { g.promised.push(k) }
+        pieces[i].promised = []
+    }
+    unique(mut g.promised)
+    let from: Vec<u32> = []
+    let oids: Vec<u8> = []
+    for p in pieces {
+        for i in 0..p.lost.len() {
+            let l: Lost = p.lost[i]
+            if (lazy && l.file) || has_key(g.promised, l.key) { continue }
+            from.push(l.object)
+            oids.push_bytes(p.lost_oids.view_of()[i * t.width..(i + 1) * t.width])
+        }
+    }
+    if from.len() > 0 {
+        // The folders of loose objects are listed one after the other. A commit made meanwhile can be
+        // in the table when its tree, written just before it, isn't.
+        let now: Vec<bool> = transport.odb.arrived(t, oids)?
+        for i in 0..from.len() { if now[i] { g.late = true } else { g.broken[from[i].to_u64()] = true } }
+    }
+    g.pieces = pieces
+    for i in 0..t.len() { if g.info[i].kind == 0 { fail transport.odb.Error.Damaged { path: transport.odb.hex(t.oid(i)), what: "has no readable copy" } } }
+    g
+}
+
+/// The objects reached from some roots, in the order git likes to store them: commits from new to
+/// old, tags, then trees and blobs in the order those commits use them.
+pub struct Reached {
+    pub order: Vec<u32>
+    /// By object: whether it was reached.
+    pub has: Vec<bool>
+    /// By object: the hash of a file name it was found under.
+    pub name: Vec<u32>
+}
+
+pub fn Reached.new(count: u64) -> Reached { Reached { order: [], has: Vec.filled<bool>(count, false), name: Vec.filled<u32>(count, 0) } }
+
+/// Adds everything reachable from `roots` to `r`. With `strict`, a link to an object that isn't
+/// there is an error; without it, it is skipped.
+pub fn reach(t: transport.odb.Table, g: Graph, roots: Vec<u32>, strict: bool, mut r: Reached) fails { transport.odb.Error } {
+    let commits: Vec<u32> = []
+    let tags: Vec<u32> = []
+    let rest: Vec<u32> = []
+    let stack: Vec<u32> = []
+    for x in roots { stack.push(x) }
+    while stack.len() > 0 {
+        let o: u32 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let i: u64 = o.to_u64()
+        if r.has[i] { continue }
+        let kind: u8 = g.info[i].kind
+        if kind == 2 || kind == 3 { rest.push(o); continue }
+        r.has[i] = true
+        if kind == 1 { commits.push(o) } else { tags.push(o) }
+        let p: Place = g.at[i]
+        for k in p.from..p.to {
+            let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
+            if kid == NONE { if strict && g.broken[o.to_u64()] { fail missing(t, o) }; continue }
+            let is: u8 = g.info[kid.to_u64()].kind
+            let want: u8 = if kind == 4 { g.pieces[p.piece.to_u64()].names[k.to_u64()].to_u8() } else if k == p.from { 2 } else { 1 }
+            if strict && is != want { fail mismatch(t, o) }
+            if kind == 1 && k == p.from { continue }
+            stack.push(kid)
+        }
+    }
+    commits.sort_unstable_by({ (a: u32, b: u32) -> std.Ordering =>
+        let x: u64 = g.when[a.to_u64()]
+        let y: u64 = g.when[b.to_u64()]
+        if x != y { y.cmp(x) } else { a.cmp(b) }
+    })
+    for c in commits { r.order.push(c) }
+    for x in tags { r.order.push(x) }
+    for c in commits {
+        let p: Place = g.at[c.to_u64()]
+        if p.from < p.to {
+            let tree: u32 = g.pieces[p.piece.to_u64()].kids[p.from.to_u64()]
+            if tree != NONE { walk_tree(t, g, tree, strict, mut r)? }
+        }
+    }
+    for x in rest { walk_tree(t, g, x, strict, mut r)? }
+}
+
+/// Calls `visit` with each parent of a commit, or with what a tag tags, unless it is missing.
+priv fn each_parent(g: Graph, o: u32, visit: u32 -> ()) {
+    let p: Place = g.at[o.to_u64()]
+    // The first link of a commit is its tree.
+    let from: u32 = if g.info[o.to_u64()].kind == 1 { p.from + 1 } else { p.from }
+    for k in from..p.to {
+        let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
+        if kid != NONE { visit(kid) }
+    }
+}
+
+priv fn in_history(g: Graph, o: u32) -> bool { g.info[o.to_u64()].kind == 1 || g.info[o.to_u64()].kind == 4 }
+
+/// What a tag comes down to in the end. `None` when that isn't here.
+pub fn peel(g: Graph, tag: u32) -> Option<u32> {
+    let o: u32 = tag
+    while g.info[o.to_u64()].kind == 4 {
+        let p: Place = g.at[o.to_u64()]
+        if p.from == p.to { return .None }
+        o = g.pieces[p.piece.to_u64()].kids[p.from.to_u64()]
+        if o == NONE { return .None }
+    }
+    .Some(o)
+}
+
+/// By object: whether it is a commit in the history of `roots`. Tags count for what they tag.
+pub fn history(t: transport.odb.Table, g: Graph, roots: Vec<u32>) -> Vec<bool> {
+    let has: Vec<bool> = Vec.filled<bool>(t.len(), false)
+    let stack: Vec<u32> = roots.clone()
+    while stack.len() > 0 {
+        let o: u32 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if has[o.to_u64()] || !in_history(g, o) { continue }
+        has[o.to_u64()] = true
+        each_parent(g, o) { kid => stack.push(kid) }
+    }
+    has
+}
+
+/// By commit or tag: one more than the highest number among its parents. A commit can only be in
+/// the history of commits with a higher number, so walks can stop early.
+pub fn heights(t: transport.odb.Table, g: Graph) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(t.len(), 0)
+    let stack: Vec<u32> = []
+    for i in 0..t.len() {
+        if out[i] != 0 || !in_history(g, i.to_u32()) { continue }
+        stack.push(i.to_u32())
+        while stack.len() > 0 {
+            let o: u32 = stack[stack.len() - 1]
+            let had: u64 = stack.len()
+            let top: u32 = 0
+            each_parent(g, o) { kid =>
+                if in_history(g, kid) { if out[kid.to_u64()] == 0 { stack.push(kid) } else { top = std.num.max<u32>(top, out[kid.to_u64()]) } }
+            }
+            if stack.len() > had { continue }
+            out[o.to_u64()] = top + 1
+            stack.truncate(had - 1)
+        }
+    }
+    out
+}
+
+/// Which of `wanted` are not in the history of `tip`.
+pub fn outside(g: Graph, height: Vec<u32>, tip: u32, wanted: [u32]) -> Vec<u32> {
+    let left: Set<u32> = Set.new<u32>()
+    let low: u32 = NONE
+    for w in wanted {
+        let _ = left.insert(w)
+        low = std.num.min<u32>(low, height[w.to_u64()])
+    }
+    let seen: Set<u32> = Set.new<u32>()
+    let stack: Vec<u32> = [tip]
+    while stack.len() > 0 && left.len() > 0 {
+        let o: u32 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if height[o.to_u64()] < low || !seen.insert(o) { continue }
+        let _ = left.remove(o)
+        each_parent(g, o) { kid => stack.push(kid) }
+    }
+    let out: Vec<u32> = []
+    for w in wanted { if left.contains(w) { out.push(w) } }
+    out
+}
+
+/// Git calls this a missing object; the name shown is the one that points at it.
+priv fn missing(t: transport.odb.Table, from: u32) -> transport.odb.Error { transport.odb.Error.Missing { oid: transport.odb.hex(t.oid(from.to_u64())) } }
+
+/// An object of another type than the link says. What lies behind it may not be followed the right
+/// way, so nothing may be judged unreachable.
+priv fn mismatch(t: transport.odb.Table, from: u32) -> transport.odb.Error { transport.odb.Error.Damaged { path: transport.odb.hex(t.oid(from.to_u64())), what: "points at an object of another type" } }
+
+priv fn walk_tree(t: transport.odb.Table, g: Graph, root: u32, strict: bool, mut r: Reached) fails { transport.odb.Error } {
+    if r.has[root.to_u64()] { return }
+    r.has[root.to_u64()] = true
+    r.order.push(root)
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let o: u32 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let p: Place = g.at[o.to_u64()]
+        for k in p.from..p.to {
+            let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
+            if kid == NONE { if strict && g.broken[o.to_u64()] { fail missing(t, o) }; continue }
+            let folder: bool = g.pieces[p.piece.to_u64()].names[k.to_u64()] & 1 == 1
+            if strict && g.info[kid.to_u64()].kind != (if folder { 2 } else { 3 }) { fail mismatch(t, o) }
+            if r.has[kid.to_u64()] { continue }
+            r.has[kid.to_u64()] = true
+            r.name[kid.to_u64()] = g.pieces[p.piece.to_u64()].names[k.to_u64()]
+            r.order.push(kid)
+            if g.info[kid.to_u64()].kind == 2 { stack.push(kid) }
+        }
+    }
+}

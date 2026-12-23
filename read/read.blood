@@ -1,0 +1,74 @@
+/// The commands that read. [[plan]] understands the command line and [[run]] answers it.
+namespace read
+
+/// Answers a reading command. Raises [[lib.Pass]] before anything is printed when the original has
+/// to do it.
+pub fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let start: lib.Start = lib.read_start(args)?
+    let job: Job = plan(args, start.at)?
+    lib.check_surroundings()?
+    let back: i32 = try { std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail lib.Pass {} }
+    try {
+        start.enter()?
+        run(move job, start)?
+    } catch {
+        // The original gets the same arguments, `-C` included, so it has to start where we did.
+        lib.Pass {} => {
+            try { lib.ReadSys.fchdir(back)? } catch { std.os.Errno { .. } => return 128 }
+            fail lib.Pass {}
+        }
+    }
+}
+
+/// A command line this part may be able to answer.
+pub enum Job {
+    Show { what: str, colon: u64 }
+    Grep { query: Query }
+    Diff { query: DiffQuery }
+    Log { query: LogQuery }
+    Status { query: StatusQuery }
+    Small { what: List }
+    RevParse { words: Vec<str> }
+    MergeBase { words: Vec<str> }
+}
+
+/// Reads the command at `args[at]`. Raises [[lib.Pass]] for any form not listed here, before
+/// touching a file.
+pub fn plan(args: Vec<std.bytes.Bytes>, at: u64) -> Job needs { std.sys.Env } fails { lib.Pass } {
+    if std.bytes.eq(args[at], b"grep") { return .Grep { query: parse_grep(args, at + 1)? } }
+    if std.bytes.eq(args[at], b"diff") { return .Diff { query: parse_diff(args, at + 1)? } }
+    if std.bytes.eq(args[at], b"log") { return .Log { query: parse_log(args, at + 1, .Log)? } }
+    if std.bytes.eq(args[at], b"status") { return .Status { query: parse_status(args, at + 1)? } }
+    if std.bytes.eq(args[at], b"rev-list") { return .Log { query: parse_log(args, at + 1, .RevList)? } }
+    if std.bytes.eq(args[at], b"rev-parse") { return .RevParse { words: words_of(args, at + 1)? } }
+    if std.bytes.eq(args[at], b"merge-base") { return .MergeBase { words: words_of(args, at + 1)? } }
+    if !std.bytes.eq(args[at], b"show") {
+        let .Some(what) = parse_list(words_of(args, at)?)? else { fail lib.Pass {} }
+        return .Small { what }
+    }
+    if args.len() == at + 2 {
+        let what: str = lib.text(args[at + 1])?
+        let colon: u64 = std.bytes.find_byte(what, 0, what.len(), ':')
+        if colon > 0 && colon + 1 < what.len() && !what.starts_with("-") { return .Show { what, colon } }
+    }
+    .Log { query: parse_log(args, at + 1, .Show)? }
+}
+
+priv fn words_of(args: Vec<std.bytes.Bytes>, from: u64) -> Vec<str> fails { lib.Pass } {
+    let out: Vec<str> = []
+    for k in from..args.len() { out.push(lib.text(args[k])?) }
+    out
+}
+
+pub fn run(move job: Job, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    match move job {
+        .Show { what, colon } => show(what, colon, start)?,
+        .Grep { query } => grep(move query, start)?,
+        .Diff { query } => diff(move query, start)?,
+        .Log { query } => log(move query, start)?,
+        .Status { query } => status(query, start)?,
+        .Small { what } => list(what, start)?,
+        .RevParse { words } => rev_parse(words, start)?,
+        .MergeBase { words } => merge_base(words, start)?,
+    }
+}

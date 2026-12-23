@@ -1,0 +1,112 @@
+"""add: ours against real git on random working trees. `speed` times it on 20,000 files."""
+import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile, time
+home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
+d = tempfile.mkdtemp(prefix='add-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
+base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand,
+        **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
+# FRONT=1 runs every command as a program does: from elsewhere, with `-C` and settings in front.
+FRONT = ['-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=fsync', '-c', 'core.fsmonitor=false', '-c', 'sparse.expectFilesOutsideOfPatterns=false'] if os.environ.get('FRONT') else []
+def git(*a, cwd, exe=R, env={}): r = subprocess.run([exe, *(["-C", cwd, *FRONT] if FRONT else []), *a], cwd="/" if FRONT else cwd, env={**base, **env}, capture_output=True); return r.returncode, r.stdout, r.stderr
+def put(p, data): os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'wb').write(data)
+if sys.argv[1:] == ['speed']:
+    g = d + '/g'; os.mkdir(g); git('init', '-q', cwd=g); rnd = random.Random(1)
+    for i in range(200):
+        for j in range(100): put(f'{g}/d{i}/some-file-name-{j}.ts', b''.join(b'const x%d = "%d"\n' % (k, rnd.random() * 1e9) for k in range(rnd.randint(20, 200))))
+    empty = d + '/empty'; shutil.copytree(g + '/.git', empty)
+    def time(label, prep, *a):
+        for exe in (R, O):
+            r = subprocess.run(['hyperfine', '-N', '-w', '1', '-r', '12', '-p', prep, f'{exe} add ' + ' '.join(a)], cwd=g, env=base, capture_output=True, text=True); print(f'{label:28}', os.path.basename(exe), next((l.strip() for l in r.stdout.splitlines() if 'Time' in l), r.stderr[-200:]))
+    open(d + '/reset.sh', 'w').write(f'rm -rf {g}/.git; cp -a {empty} {g}/.git\n'); time('everything, new repository', f'sh {d}/reset.sh', '-A')
+    git('add', '-A', cwd=g); git('commit', '-qm', 'x', cwd=g); git('status', cwd=g); idx = d + '/idx'; shutil.copy(g + '/.git/index', idx)
+    time('nothing changed', 'true', '-A'); put(g + '/d5/some-file-name-5.ts', b'changed\n'); put(g + '/d6/new.ts', b'new\n')
+    time('two files changed, -A', f'cp {idx} {g}/.git/index', '-A'); time('one file by name', f'cp {idx} {g}/.git/index', 'd5/some-file-name-5.ts'); shutil.rmtree(d); sys.exit()
+NEST = d + '/nest'; os.mkdir(NEST); git('init', '-q', cwd=NEST); put(NEST + '/in', b'1'); git('add', 'in', cwd=NEST); git('commit', '-qm', 'n', cwd=NEST)
+HOOK = '#!/bin/sh\necho "$@" >>.git/hooked\n'
+NAMES = ['a', 'b', 'c.txt', 'c-d', 'c', 'x.o', 'keep.o', 'é', 'sp ace', 'b.log', 'z0', '.hid']
+def path(r, deep=3): return '/'.join(r.choice(['git~1', '.git.', '.GIT ']) if r.random() < .004 else r.choice(NAMES) for _ in range(r.randint(1, deep)))
+def linked(p, g):
+    while len(p) > len(g):
+        if os.path.islink(p): return True
+        p = os.path.dirname(p)
+    return False
+def scramble(r, g, times):
+    for _ in range(times):
+        p = os.path.join(g, path(r)); par = os.path.dirname(p); act, data = r.random(), r.choice([b'', b'x\n', b'crlf\r\n', b'bin\0\r', r.randbytes(r.randint(0, 4000)), b'same\n'])
+        # Never write through a link: it could lead out of this folder.
+        if linked(par, g) or os.path.islink(p) and not .55 <= act < .7: continue
+        try:
+            if act < .55: put(p, data)
+            elif act < .7 and os.path.lexists(p): shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+            elif act < .78 and os.path.isfile(p): os.chmod(p, os.stat(p).st_mode ^ 0o111)
+            elif act < .86: os.makedirs(par, exist_ok=True); os.symlink(r.choice(['a', 'nowhere', '/x', '../b']), p)
+            elif act < .92: put(os.path.join(par, '.gitignore'), r.choice([b'*.o\n!keep.o\n', b'b/\n', b'/c\n*.log\n', b'z?\n']))
+            elif act < .922 and os.path.isdir(par): os.symlink('.gitattributes', os.path.join(par, '.gitattributes'))
+            elif act < .926 and os.path.isdir(par): put(os.path.join(par, 'rules'), b'*.o\nb\n'); os.symlink(r.choice(['rules', 'rules', 'nowhere', '.gitignore']), os.path.join(par, '.gitignore'))
+            elif act < .94: put(os.path.join(par, '.gitattributes'), r.choice([b'* text=auto\n', b'* text=auto eol=lf\n', b'* -text\n', b'*.txt -diff -merge\n', b'* binary\n', b'b diff=foo\nc* whitespace=trailing-space\n', b'*.o filter=up\n', b'/a/** linguist-generated=true\n*.{bat,txt} text eol=crlf\n', b'c.txt export-subst\n', b'* text\nb -text\n', b'* text=auto\n*.txt text\n', b'* text=auto\nb eol=lf\n', b'*.txt eol=lf\n', b'*.txt text eol=crlf\n', b'a eol=crlf\n', b'*.o binary\n']))
+            elif act < .955 and not os.path.lexists(p): shutil.copytree(NEST, p)
+            elif act < .96 and not os.path.lexists(p): put(p + '/.git/HEAD', b'not a repository\n')
+            elif os.path.isfile(p): os.utime(p)
+        except OSError: pass
+def entries(g):
+    """Every entry as a list. Change time, device and inode differ between two copies, so they are
+    replaced by whether they equal the file's own."""
+    p = g + '/.git/index'; out = []
+    if not os.path.exists(p): return out
+    b = open(p, 'rb').read(); at = 12
+    for _ in range(int.from_bytes(b[8:12], 'big')):
+        w = [int.from_bytes(b[at + 4 * i:at + 4 * i + 4], 'big') for i in range(10)]; end = b.index(b'\0', at + 62); name = b[at + 62:end]
+        try: st = os.lstat(os.path.join(g.encode(), name)); own = [w[0] == int(st.st_ctime_ns // 10**9), w[1] == st.st_ctime_ns % 10**9, w[4] == st.st_dev & 0xFFFFFFFF, w[5] == st.st_ino & 0xFFFFFFFF]
+        except OSError: own = ['no file', w[0] == 0]
+        out.append((name, own, w[2:4], w[6:], b[at + 40:at + 60].hex(), b[at + 60:at + 62].hex())); at += (end - at + 8) // 8 * 8
+    return out
+def shape(g):
+    objs = sorted(os.path.join(p, f)[len(g):] for p, _, fs in os.walk(g + '/.git/objects') for f in fs); return entries(g), objs, git('write-tree', '--missing-ok', cwd=g), git('status', '--porcelain', cwd=g), [l for l in git('fsck', '--strict', cwd=g)[1].splitlines() if not l.startswith((b'dangling', b'notice'))], sorted(f for f in os.listdir(g + '/.git') if 'lock' in f), open(g + '/.git/hooked').read().splitlines() if os.path.exists(g + '/.git/hooked') else []
+def tree_ext(g): b = open(g + '/.git/index', 'rb').read() if os.path.exists(g + '/.git/index') else b''; i = b.rfind(b'TREE'); return b[i:-20] if i > 0 else b''
+CALM = False
+def calm():
+    """Facts about files count in whole seconds. In a repeat, both copies are made early in the same one."""
+    if CALM and time.time() % 1 > .35: time.sleep(1.02 - time.time() % 1)
+def again(seed):
+    global CALM
+    CALM = True
+    try: return case(seed)
+    finally: CALM = False
+def case(seed):
+    r = random.Random(seed); w = f'{d}/{seed}'; m, g, o = w + '/m', w + '/g', w + '/o'; os.makedirs(m); git('init', '-q', cwd=m); scramble(r, m, r.randint(0, 25))
+    if r.random() < .8: git('add', '-A', cwd=m); git('commit', '-qm', 'x', '--allow-empty', cwd=m)
+    if r.random() < .3: git('gc', '-q', cwd=m)
+    # Among more than 32 packs objects are looked up in another way.
+    if r.random() < .06: [subprocess.run([R, 'pack-objects', '-q', '.git/objects/pack/pack'], cwd=m, env=base, input=(lambda l: l[k % len(l)][:40])(git('rev-list', '--objects', '--all', cwd=m)[1].split(b'\n')) + b'\n' + subprocess.run([R, 'hash-object', '-w', '--stdin'], cwd=m, env=base, input=b'litter %d' % k, capture_output=True).stdout, capture_output=True) for k in range(36)]
+    # Rules that come later than the files they name, so ignored folders have tracked files.
+    if r.random() < .25: open(m + '/.git/info/exclude', 'w').write(r.choice(['a/\n', 'b\n', 'c/\n', 'a/*\n', 'z0/\n!z0/b\n', '*.o\n', 'b/c\n']))
+    if r.random() < .15: git('config', *r.choice([('core.trustctime', 'false'), ('core.checkStat', 'minimal'), ('core.checkStat', 'default'), ('core.checkStat', 'Minimal')]), cwd=m)
+    if r.random() < .05: put(m + '/.git/hooks/post-index-change', HOOK.encode()); os.chmod(m + '/.git/hooks/post-index-change', 0o755)
+    out = []
+    for step in range(3):
+        scramble(r, m, r.randint(0, 9)); fresh = r.random() < .5
+        # Two copies of one original. Their inodes and change times are new: in half the rounds git
+        # records those first, so that most files count as unchanged.
+        calm()
+        for x in (g, o): shutil.rmtree(x, ignore_errors=True); shutil.copytree(m, x, symlinks=True)
+        if fresh: [git('update-index', '--refresh', '-q', cwd=x) for x in (g, o)]
+        a = r.choice([['-A'], ['-A'], ['.'], ['-u'], ['-A', '.'], [path(r)], [path(r), path(r)], ['--', path(r)], ['-A', '--', path(r, 1)], ['-u', path(r, 1)], [path(r, 1) + '/'], ['./' + path(r)], ['*.txt'], [], ['.git/config'], ['.git'], ['.git/'], ['a/../.git/HEAD'], ['x/.git/HEAD'], ['git~1'], ['.git.'], ['.git '], ['.GIT/x']])
+        # Often a file git knows, by its exact name: random paths seldom hit one.
+        known = [f for f in git('ls-files', '-z', cwd=m)[1].decode(errors='surrogateescape').split('\0') if f]
+        if known and r.random() < .2: a = r.choice([[], ['--'], ['-A', '--'], ['-u']]) + [r.choice(known) for _ in range(r.choice([1, 1, 2]))]
+        x, y = git('add', *a, cwd=g), git('add', *a, cwd=o, exe=O); t0 = tree_ext(g), tree_ext(o); s, t = shape(g), shape(o)
+        if x != y or s != t or t0[0] != t0[1]: out.append(f'DIFF seed {seed} step {step} add {a}: {x} {y} ' + ' | '.join(str([q for q in p if q not in v][:3] if isinstance(p, list) else (p if p != v else '')) + ' / ' + str([q for q in v if q not in p][:3] if isinstance(v, list) else (v if p != v else '')) for p, v in zip(s, t) if p != v) + (' cached tree' if t0[0] != t0[1] else ''))
+        [os.path.exists(x + '/.git/hooked') and os.unlink(x + '/.git/hooked') for x in (g, o)]
+        if y == x and os.environ.get('WHY'):
+            files = [os.path.join(p, f) for p, _, fs in os.walk(m) if '/.git' not in p for f in fs]; cr = any(b'\r' in open(f, 'rb').read() for f in files if not os.path.islink(f)); at = any(f.endswith('.gitattributes') for f in files)
+            h = git('add', *a, cwd=m, exe=O, env={'BLOOD_GIT_ORIGINAL': '/bin/false'})[0] != 0; out.append('WHY ' + ('handed' if h else 'ours') + ' ' + ('error' if x[0] else 'ok') + (' cr' if cr else '') + (' attributes' if at else '') + ' ' + ('-u' if '-u' in a else 'all' if not a or a[-1] in ('-A', '.') else 'path'))
+        shutil.rmtree(m); os.rename(g, m)
+    shutil.rmtree(w); return out
+n = int(sys.argv[1]) if sys.argv[1:] else 400
+with cf.ProcessPoolExecutor(16) as pool: bad = [b for out in pool.map(case, range(n)) for b in out]
+why = collections.Counter(b for b in bad if b.startswith('WHY')); bad = [b for b in bad if not b.startswith('WHY')]
+for k, v in sorted(why.items(), key=lambda x: -x[1]): print(v, k)
+# Facts count in whole seconds, so two runs on either side of a tick can differ. Such a case doesn't
+# differ again; one that does twice more is real.
+seeds = sorted({int(b.split()[2]) for b in bad}); ticks = [x for x in seeds if not case(x) or not again(x)]
+bad = [b for b in bad if int(b.split()[2]) not in ticks]
+print('\n'.join(b[:700] for b in bad[:8])); print(f'same: {n * 3} adds, {len(bad)} differences; {len(ticks)} seeds differed once across a clock tick; {len(open(hand, "rb").read().splitlines())} handed to the original'); shutil.rmtree(d)

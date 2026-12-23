@@ -1,0 +1,121 @@
+/// What `diff`, `log` and `show` print about changes, and the options for it.
+namespace read
+
+pub struct Shape {
+    names: bool
+    status: bool
+    raw: bool
+    numbers: bool
+    stat: bool
+    short: bool
+    summary: bool
+    patch: bool
+    /// `-s`: nothing, even where a patch is usual.
+    none: bool
+    check: bool
+    /// Print nothing and tell by the exit code.
+    quiet: bool
+    code: bool
+    renames: bool
+    /// The letters of `--diff-filter`.
+    filter: str
+    style: lib.PatchStyle
+}
+
+pub fn Shape.new(renames: bool) -> Shape {
+    Shape {
+        names: false, status: false, raw: false, numbers: false, stat: false, short: false, summary: false, patch: false, none: false, check: false,
+        quiet: false, code: false, renames, filter: "", style: lib.PatchStyle { format: .Patch },
+    }
+}
+
+/// Whether it asks for any list or patch.
+pub fn Shape.any(s: Shape) -> bool { s.names || s.status || s.raw || s.numbers || s.stat || s.short || s.summary || s.patch || s.check || s.quiet }
+
+/// Takes one option, or returns false when it is none of these.
+pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
+    if a.starts_with("-U") || a.starts_with("--unified=") {
+        s.style.context = number(if a.starts_with("-U") { a[2..].clone() } else { a[10..].clone() })?
+        s.patch = true
+    }
+    else if a.eq("-p") || a.eq("-u") || a.eq("--patch") { s.patch = true }
+    // Only a binary file then prints in another way, and git prints those.
+    else if a.eq("--binary") { s.patch = true; s.style.binary = true }
+    else if a.eq("--stat") { s.stat = true }
+    else if a.starts_with("--stat=") {
+        s.stat = true
+        s.style.width = number(a[7..].clone())?
+        if s.style.width == 0 { fail lib.Pass {} }
+    }
+    else if a.eq("--shortstat") { s.short = true }
+    else if a.eq("--numstat") { s.numbers = true }
+    else if a.eq("--summary") { s.summary = true }
+    else if a.eq("--raw") { s.raw = true }
+    else if a.eq("--name-only") { s.names = true }
+    else if a.eq("--name-status") { s.status = true }
+    else if a.eq("-s") || a.eq("--no-patch") { s.none = true }
+    else if a.eq("--check") { s.check = true }
+    else if a.eq("--quiet") { s.quiet = true }
+    else if a.eq("--exit-code") { s.code = true }
+    else if a.eq("-z") { s.style.nul = true }
+    else if a.eq("--full-index") { s.style.full = true }
+    else if a.eq("--no-abbrev") { s.style.digits = lib.WHOLE }
+    else if a.starts_with("--abbrev=") { s.style.digits = std.num.clamp(number(a[9..].clone())?, 4, 40) }
+    else if a.eq("--no-prefix") { s.style.bare = true }
+    else if a.eq("--src-prefix=a/") || a.eq("--dst-prefix=b/") { }
+    else if a.eq("-M") || a.eq("--find-renames") { s.renames = true }
+    else if a.eq("--no-renames") { s.renames = false }
+    else if a.starts_with("--diff-filter=") {
+        s.filter = a[14..].clone()
+        lib.check_filter(s.filter)?
+    }
+    // Of these the one that ignores most counts, whatever the order.
+    else if a.eq("-w") || a.eq("--ignore-all-space") { s.style.blank = .Ignored }
+    else if a.eq("-b") || a.eq("--ignore-space-change") { if s.style.blank != .Ignored { s.style.blank = .AmountIgnored } }
+    else if a.eq("--ignore-space-at-eol") { if s.style.blank == .Counts { s.style.blank = .EndIgnored } }
+    // Where a submodule could matter git is asked anyway.
+    else if a.eq("--submodule=short") || a.starts_with("--ignore-submodules=") { }
+    else if a.eq("--no-color") || a.eq("--color=never") || a.eq("--no-ext-diff") || a.eq("--no-textconv") { }
+    else { return false }
+    true
+}
+
+/// Settles what was asked. `usual` prints a patch when nothing else was.
+pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib.Pass } {
+    let lists: u64 = 0
+    for one in [s.names, s.status, s.none, s.check] { if one { lists += 1 } }
+    // Some of these exclude each other, and git says so.
+    if lists > 1 || (s.check && (s.quiet || s.code || s.style.blank != .Counts)) { fail lib.Pass {} }
+    if s.none && (s.any() || s.style.nul) { fail lib.Pass {} }
+    if usual && !s.none && !s.any() { s.patch = true }
+    if s.style.blank != .Counts && (s.quiet || s.code) { fail lib.Pass {} }
+    // Without context git cuts off equal ends first, by rules of its own when spaces don't count.
+    if s.style.blank != .Counts && s.style.context == 0 { fail lib.Pass {} }
+    // Alone, the summary leaves the exit code as it is.
+    if s.code && s.summary && !(s.raw || s.numbers || s.stat || s.short || s.patch) { fail lib.Pass {} }
+    // These lists win over all others.
+    if s.names || s.status || s.check { for one in [s.raw, s.numbers, s.stat, s.short, s.summary, s.patch] { if one { fail lib.Pass {} } } }
+    if s.style.nul && (s.patch || s.stat || s.short || s.summary) { fail lib.Pass {} }
+    if s.stat && s.style.width == 80 && std.os.env_bytes("COLUMNS") is .Some(columns) {
+        s.style.width = number(lib.text(columns)?)?
+        if s.style.width == 0 || s.style.width > 10000 { fail lib.Pass {} }
+    }
+}
+
+/// Pairs renames and drops what the filter leaves out.
+pub fn Shape.settle(s: Shape, mut store: lib.Store, mut c: lib.Changes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if s.renames { lib.find_renames(mut store, mut c)? }
+    c.only(s.filter)
+}
+
+/// Prints everything that was asked for, in git's order.
+pub fn Shape.put(s: Shape, mut store: lib.Store, c: lib.Changes, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if s.quiet || c.list.len() == 0 { return }
+    let kinds: [(bool, lib.Format); 8] = [(s.names, .Names), (s.status, .NamesAndStatus), (s.raw, .Raw), (s.check, .Check), (s.numbers, .NumStat), (s.stat, .Stat), (s.short, .ShortStat), (s.summary, .Summary)]
+    let from: u64 = out.len()
+    for (asked, format) in kinds { if asked { lib.put_changes(mut store, c, lib.PatchStyle { format, ..s.style }, mut out)? } }
+    if !s.patch { return }
+    // `--summary` often has nothing to say, and then leaves no line. The others always do.
+    if s.raw || s.numbers || s.stat || s.short || out.len() > from { out.push_byte('\n') }
+    lib.put_changes(mut store, c, lib.PatchStyle { format: .Patch, ..s.style }, mut out)?
+}

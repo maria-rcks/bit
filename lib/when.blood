@@ -1,0 +1,177 @@
+/// Dates as people type them, and as git shows them.
+namespace lib
+
+/// How `--date` asks for dates.
+@derive(Copy, Eq)
+pub enum Dates { Usual, Short, Iso, Strict, Rfc, Unix, Raw, Relative, Pattern }
+
+/// What a commit is printed with besides its own text.
+pub struct Look {
+    pub digits: u64
+    pub dates: Dates
+    /// For [[Dates.Pattern]].
+    pub pattern: str
+    /// Seconds since 1970, for relative dates.
+    pub now: u64
+    /// Names of commits. `None` when nobody asked.
+    pub marks: Option<Marks>
+}
+
+pub fn parse_dates(value: str, mut pattern: str) -> Dates fails { Pass } {
+    if value.starts_with("format:") {
+        pattern = value[7..].clone()
+        return .Pattern
+    }
+    match value.clone() {
+        "default" => .Usual,
+        "short" => .Short,
+        "iso" | "iso8601" => .Iso,
+        "iso-strict" | "iso8601-strict" => .Strict,
+        "rfc" | "rfc2822" => .Rfc,
+        "unix" => .Unix,
+        "raw" => .Raw,
+        "relative" => .Relative,
+        _ => fail Pass {},
+    }
+}
+
+/// Writes a date the way `look` asks for.
+pub fn Look.put_time(look: Look, time: u64, zone: i64, mut out: std.bytes.Bytes) fails { Pass } {
+    match look.dates {
+        .Usual => put_date(time, zone, mut out)?,
+        .Short => put_iso(time, zone, 's', mut out)?,
+        .Iso => put_iso(time, zone, 'i', mut out)?,
+        .Strict => put_iso(time, zone, 'I', mut out)?,
+        .Rfc => put_rfc(time, zone, mut out)?,
+        .Unix => out.push_u64(time),
+        .Raw => {
+            out.push_u64(time)
+            out.push_byte(' ')
+            put_zone(zone, false, mut out)
+        }
+        .Relative => put_ago(time, look.now, mut out)?,
+        .Pattern => put_pattern(time, zone, look.pattern, mut out)?,
+    }
+}
+
+/// `2 hours ago`, in the largest unit that still says enough.
+pub fn put_ago(time: u64, now: u64, mut out: std.bytes.Bytes) fails { Pass } {
+    if time > now {
+        out.push_str("in the future")
+        return
+    }
+    let n: u64 = now - time
+    if n < 90 { return put_count(n, "second", " ago", mut out) }
+    n = (n + 30) / 60
+    if n < 90 { return put_count(n, "minute", " ago", mut out) }
+    n = (n + 30) / 60
+    if n < 36 { return put_count(n, "hour", " ago", mut out) }
+    n = (n + 12) / 24
+    if n < 14 { return put_count(n, "day", " ago", mut out) }
+    if n < 70 { return put_count((n + 3) / 7, "week", " ago", mut out) }
+    if n < 365 { return put_count((n + 15) / 30, "month", " ago", mut out) }
+    if n >= 1825 { return put_count((n + 183) / 365, "year", " ago", mut out) }
+    let months: u64 = (n * 12 * 2 + 365) / (365 * 2)
+    if months % 12 == 0 { return put_count(months / 12, "year", " ago", mut out) }
+    put_count(months / 12, "year", ", ", mut out)
+    put_count(months % 12, "month", " ago", mut out)
+}
+
+priv fn put_count(n: u64, unit: str, after: str, mut out: std.bytes.Bytes) {
+    out.push_u64(n)
+    out.push_byte(' ')
+    out.push_str(unit)
+    if n != 1 { out.push_byte('s') }
+    out.push_str(after)
+}
+
+/// Reads the date of `--since` and `--until` as seconds since 1970. `utc` says that local time is UTC.
+/// Raises [[Pass]] for the many forms git guesses at.
+pub fn parse_when(typed: str, now: u64, utc: bool) -> u64 fails { Pass } {
+    let d: [u8] = typed
+    if d.len == 0 || d.len > 40 { fail Pass {} }
+    if d[0] == '@' { return whole(typed[1..].clone())? }
+    let digits: bool = for b in d { if b < '0' || b > '9' { break false } } else { true }
+    if digits { return if d.len >= 9 { whole(typed)? } else { fail Pass {} } }
+    if typed.eq("now") { return now }
+    if d.len >= 10 && d[4] == '-' && d[7] == '-' { return calendar(typed, now, utc)? }
+    if typed.eq("yesterday") && utc { return now - 86400 }
+    let parts: Vec<str> = typed.replace(".", " ").split(" ")
+    if parts.len() < 2 || parts.len() > 3 || (parts.len() == 3 && !parts[2].eq("ago")) { fail Pass {} }
+    let n: u64 = whole(parts[0])?
+    let name: str = if parts[1].ends_with("s") { parts[1][0..parts[1].len() - 1].clone() } else { parts[1].clone() }
+    if n == 0 || n > 9999 { fail Pass {} }
+    let unit: u64 = match name.clone() { "second" => 1, "minute" => 60, "hour" => 3600, "day" => 86400, "week" => 604800, _ => 0 }
+    if unit > 0 { return if n * unit < now { now - n * unit } else { fail Pass {} } }
+    if !utc || (!name.eq("month") && !name.eq("year")) { fail Pass {} }
+    // Months and years go by the calendar, and a day the month lacks runs into the next one.
+    let w: Wall = wall(now, 0)?
+    let months: u64 = w.year * 12 + w.month - 1
+    let back: u64 = if name.eq("year") { n * 12 } else { n }
+    if back + 1970 * 12 + 12 > months { fail Pass {} }
+    let to: u64 = months - back
+    (days_before(to / 12, to % 12 + 1)? + w.day - 1) * 86400 + now % 86400
+}
+
+priv fn whole(s: str) -> u64 fails { Pass } {
+    if s.len() == 0 || s.len() > 11 { fail Pass {} }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { fail Pass {} } }
+    try { std.num.parse_u64(s)? } catch { _ => fail Pass {} }
+}
+
+/// Days from 1970 to the first of a month.
+priv fn days_before(year: u64, month: u64) -> u64 fails { Pass } {
+    if year < 1971 || year > 9999 || month < 1 || month > 12 { fail Pass {} }
+    let y: u64 = if month <= 2 { year - 1 } else { year }
+    let era: u64 = y / 400
+    let yoe: u64 = y % 400
+    let doy: u64 = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// `2026-12-20`, with or without a time and a zone. Without a time git takes the present one.
+priv fn calendar(s: str, now: u64, utc: bool) -> u64 fails { Pass } {
+    let year: u64 = whole(s[0..4].clone())?
+    let month: u64 = whole(s[5..7].clone())?
+    let day: u64 = whole(s[8..10].clone())?
+    if day < 1 || day > 28 && day > month_length(year, month)? { fail Pass {} }
+    let start: u64 = (days_before(year, month)? + day - 1) * 86400
+    let at: u64 = start + now % 86400
+    if s.len() == 10 {
+        // Git moves some dates that are yet to come.
+        if !utc || at > now { fail Pass {} }
+        return at
+    }
+    let d: [u8] = s
+    if d.len < 16 || (d[10] != 'T' && d[10] != ' ') || d[13] != ':' { fail Pass {} }
+    let hour: u64 = whole(s[11..13].clone())?
+    let minute: u64 = whole(s[14..16].clone())?
+    let second: u64 = 0
+    let k: u64 = 16
+    if d.len >= 19 && d[16] == ':' {
+        second = whole(s[17..19].clone())?
+        k = 19
+    }
+    if hour > 23 || minute > 59 || second > 59 { fail Pass {} }
+    at = start + hour * 3600 + minute * 60 + second
+    if k < d.len && d[k] == ' ' { k += 1 }
+    let zone: str = s[k..].clone()
+    if zone.len() == 0 {
+        if !utc || k != d.len || d[d.len - 1] == ' ' { fail Pass {} }
+    } else if !zone.eq("Z") || k != 19 {
+        let z: str = zone.replace(":", "")
+        if z.len() != 5 || (z.byte(0) != '+' && z.byte(0) != '-') || k < 19 { fail Pass {} }
+        let hours: u64 = whole(z[1..3].clone())?
+        let minutes: u64 = whole(z[3..5].clone())?
+        if hours > 13 || minutes > 59 { fail Pass {} }
+        let shift: u64 = hours * 3600 + minutes * 60
+        at = if z.byte(0) == '-' { at + shift } else { at - shift }
+    }
+    if at > now { fail Pass {} }
+    at
+}
+
+priv fn month_length(year: u64, month: u64) -> u64 fails { Pass } {
+    let next: u64 = if month == 12 { days_before(year + 1, 1)? } else { days_before(year, month + 1)? }
+    next - days_before(year, month)?
+}

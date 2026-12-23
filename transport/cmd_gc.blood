@@ -1,0 +1,485 @@
+/// `git gc`, and `git maintenance run` when the only task is gc.
+namespace bit.gc
+
+/// What the command line asks for.
+/// `prune` is the text after `--prune=`; an empty one stands for `--no-prune`.
+priv struct Plan { auto: bool, quiet: Option<bool>, detach: Option<bool>, maintenance: bool, prune: Option<str> }
+
+priv fn plan(args: [std.bytes.Bytes]) -> Option<Plan> {
+    let p = Plan { auto: false, quiet: .None, detach: .None, maintenance: false, prune: .None }
+    let words: Vec<str> = []
+    for a in args { words.push(try { a.to_str()? } catch { std.Malformed { .. } => return .None }) }
+    let from: u64 = 1
+    let task: bool = false
+    if words[0] == "maintenance" {
+        if words.len() < 2 || words[1] != "run" { return .None }
+        p.maintenance = true
+        from = 2
+    }
+    for w in words.view_of()[from..] {
+        match w.clone() {
+            "--auto" => { p.auto = true }
+            "--quiet" | "-q" => { p.quiet = .Some(true) }
+            "--no-quiet" => { p.quiet = .Some(false) }
+            "--detach" => { p.detach = .Some(true) }
+            "--no-detach" => { p.detach = .Some(false) }
+            "--cruft" => { if p.maintenance { return .None } }
+            "--task=gc" => { if !p.maintenance || task { return .None }; task = true }
+            "--no-prune" => { if p.maintenance { return .None }; p.prune = .Some("") }
+            _ => {
+                if p.maintenance || !w.starts_with("--prune=") || w.len() == 8 { return .None }
+                p.prune = .Some(w[8..].clone())
+            }
+        }
+    }
+    .Some(p)
+}
+
+priv struct Limits { loose: u64, packs: u64, detach: bool, prune: str, logs: str, lost_logs: str, trees: str, failure: str, window: u64, depth: u64, level: u64 }
+
+/// Reads the settings gc knows, and gives up on any that would change what it does.
+priv fn limits(c: lib.Config) -> Limits fails { lib.Pass } {
+    // Git says three months for worktrees. 92 days are never less than that.
+    let out = Limits { loose: 6700, packs: 50, detach: true, prune: "2.weeks.ago", logs: "90.days", lost_logs: "30.days", trees: "92.days.ago", failure: "1.day.ago", window: 10, depth: 50, level: 6 }
+    for s in c.settings {
+        let section: str = lower(c.section(s))
+        let key: str = lower(c.key(s))
+        let known: bool = false
+        if section == "gc" && !s.has_sub {
+            if key == "auto" { out.loose = number(c, "auto")?; continue }
+            if key == "autopacklimit" { out.packs = number(c, "autopacklimit")?; continue }
+            if key == "autodetach" { continue }
+            if key == "cruftpacks" { if !c.flag("gc", .None, "cruftpacks", true)? { fail lib.Pass {} }; continue }
+            if key == "writecommitgraph" { if !c.flag("gc", .None, "writecommitgraph", true)? { fail lib.Pass {} }; continue }
+            if key == "pruneexpire" { out.prune = date(c, key)?; continue }
+            if key == "reflogexpire" { out.logs = date(c, key)?; continue }
+            if key == "reflogexpireunreachable" { out.lost_logs = date(c, key)?; continue }
+            if key == "worktreepruneexpire" { out.trees = date(c, key)?; continue }
+            if key == "logexpiry" { out.failure = date(c, key)?; continue }
+            // `notbare` is a yes here: a bare repository never gets this far.
+            if key == "packrefs" { if !std.bytes.eq(c.text("gc", .None, key)? ?? std.bytes.Bytes.new(), b"notbare") && !c.flag("gc", .None, key, true)? { fail lib.Pass {} }; continue }
+            // For `--aggressive`, and for `rerere gc`, which reads them itself.
+            if key.starts_with("aggressive") || key.starts_with("rerere") { continue }
+            fail lib.Pass {}
+        }
+        // Which tasks run is set per task; the rest is for the scheduler and for whoever starts us.
+        if section == "maintenance" && !s.has_sub { for idle in ["auto", "autodetach", "strategy", "repo"] { if key == idle { known = true } }; if known { continue } }
+        if section == "pack" && !s.has_sub {
+            // How much a run may use at once doesn't change what it does.
+            if key == "threads" || key == "windowmemory" || key == "deltacachesize" || key == "deltacachelimit" { continue }
+            if key == "window" { out.window = small(c, "pack", key, 250)?; continue }
+            if key == "depth" { out.depth = small(c, "pack", key, 250)?; continue }
+            if key == "compression" { continue }
+        }
+        if section == "pack" || section == "repack" || section == "maintenance" || section == "commitgraph" || section == "feature" || section == "gc" { fail lib.Pass {} }
+        if section == "extensions" && key != "worktreeconfig" && key != "noop" && key != "partialclone" { fail lib.Pass {} }
+        if section == "core" {
+            for odd in ["sharedrepository", "bigfilethreshold", "fsync", "fsyncmethod", "fsyncobjectfiles", "multipackindex", "commitgraph", "deltabasecachelimit", "logallrefupdates_"] {
+                if key == odd { fail lib.Pass {} }
+            }
+        }
+    }
+    out.detach = c.flag("gc", .None, "autodetach", true)?
+    for section in ["core", "pack"] { if c.find(section, .None, "compression").is_some() { out.level = small(c, section, "compression", 9)? } }
+    out
+}
+
+priv fn lower(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for b in d { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn date(c: lib.Config, key: str) -> str fails { lib.Pass } {
+    let .Some(v) = c.text("gc", .None, key)? else { fail lib.Pass {} }
+    lib.text(v)?
+}
+
+/// A plain number up to `most`. Whatever else git takes there is read by the original.
+priv fn small(c: lib.Config, section: str, key: str, most: u64) -> u64 fails { lib.Pass } {
+    let .Some(v) = c.text(section, .None, key)? else { fail lib.Pass {} }
+    let n: u64 = try { std.num.parse_u64(v.to_str()?)? } catch { std.Malformed { .. } => fail lib.Pass {}, std.Overflow { .. } => fail lib.Pass {} }
+    if n > most { fail lib.Pass {} }
+    n
+}
+
+/// A plain number. Git also takes negative ones and units; the original reads those.
+priv fn number(c: lib.Config, key: str) -> u64 fails { lib.Pass } {
+    let .Some(v) = c.text("gc", .None, key)? else { fail lib.Pass {} }
+    try { std.num.parse_u64(v.to_str()?)? } catch { std.Malformed { .. } => fail lib.Pass {}, std.Overflow { .. } => fail lib.Pass {} }
+}
+
+priv fn list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] } }
+
+/// Whether automatic gc has something to do, by git's estimate: one folder stands for all 256.
+priv fn needed(common: str, l: Limits) -> bool needs { std.sys.Fs } {
+    if l.loose == 0 { return false }
+    if l.packs > 0 {
+        let packs: u64 = 0
+        let names: Set<str> = Set.new<str>()
+        let files = list("$common/objects/pack")
+        for f in files { let _ = names.insert(f.name.clone()) }
+        for f in files {
+            if !f.name.starts_with("pack-") || !f.name.ends_with(".idx") { continue }
+            let base: str = f.name[0..f.name.len() - 4].clone()
+            if names.contains("$base.pack") && !names.contains("$base.keep") { packs += 1 }
+        }
+        if packs > l.packs { return true }
+    }
+    let loose: u64 = 0
+    for f in list("$common/objects/17") {
+        let hex: bool = f.name.len() == 38
+        for b in std.bytes.of_str(f.name) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { hex = false } }
+        if hex { loose += 1 }
+    }
+    loose > (l.loose + 255) / 256
+}
+
+/// Things only the original handles: shallow clones, a repository that lies across several object
+/// folders, and promisor packs that no remote stands behind any more. A doubt is a yes.
+priv fn unusual(common: str, c: lib.Config) -> bool needs { std.sys.Fs } fails { lib.Pass } {
+    let files: Vec<std.sys.DirEntry> = try {
+        if transport.odb.there("$common/shallow")? || transport.odb.there("$common/objects/info/alternates")? { return true }
+        if promisor_remote(c)? { return false }
+        std.sys.Fs.list("$common/objects/pack")?
+    } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { return false }; return true }, lib.Pass {} => fail lib.Pass {}, _ => return true }
+    for f in files { if f.name.ends_with(".promisor") { return true } }
+    false
+}
+
+/// Whether an automatic gc failed after `since`, seconds since 1970. Git then only shows what it said.
+priv fn failed_lately(common: str, since: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat("$common/gc.log")?
+        s.len > 0 && s.modified.ns / 1_000_000_000 > since.to_i64()
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether some remote promises to have what is missing here.
+priv fn promisor_remote(c: lib.Config) -> bool fails { lib.Pass } {
+    if c.find("extensions", .None, "partialclone").is_some() { return true }
+    let on: bool = false
+    for s in c.settings {
+        if lower(c.section(s)) != "remote" || !s.has_sub || lower(c.key(s)) != "promisor" { continue }
+        let .Some(v) = c.value(s) else { on = true; continue }
+        if std.bytes.eq(v, b"true") { on = true } else if !std.bytes.eq(v, b"false") { fail lib.Pass {} }
+    }
+    on
+}
+
+/// A lock nobody has touched for this long was left behind: git gives `gc.pid` no longer either.
+priv const LEFT: i64 = 12 * 3600
+
+priv fn left_behind(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } { (bit.refuse.age("$path.lock") ?? 0) > LEFT }
+
+/// Why no gc can start: what git says, and whether it is a lock left behind, which would stop every
+/// later one too.
+priv struct Busy { said: str, left: bool }
+
+/// Takes `gc.pid` by git's rules. Answers what git says when it can't: another gc is at work.
+priv fn take(common: str, mut k: bit.lock.Keeper) -> Option<Busy>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, transport.sys.DetachSys, bit.sys.ProcSys, bit.lock.LockSys, std.os.Libc, std.sys.ProcSys } fails { bit.lock.Error }
+{
+    let path: str = "$common/gc.pid"
+    let host: str = transport.sys.host_name()
+    // The lock is only held while somebody reads and writes one line.
+    let tries: u64 = 0
+    while tries < 10 && (transport.odb.there("$path.lock") ?? true) { tries += 1; std.time.sleep(std.time.millis(100)) }
+    let lock: bit.lock.Lock = try { k.take(path, 0o666)? } catch {
+        bit.lock.Error.Held { path: p } => return .Some(Busy { said: "fatal: ${bit.lock.Error.text(bit.lock.Error.Held { path: p })}\n${bit.refuse.lock_age(path)}", left: left_behind(path) })
+        e => fail e
+    }
+    let busy: Option<Busy> = try {
+        let age: i64 = (std.sys.Clock.wall().ns - std.sys.Fs.stat(path)?.modified.ns) / 1_000_000_000
+        let text: str = std.sys.Fs.read_text(path)?
+        let cut: u64 = text.find(" ")?
+        let owner: u64 = std.num.parse_u64(text[0..cut])?
+        let where: str = text[cut + 1..].trim().clone()
+        if age <= LEFT && (where != host || alive(owner)) { .Some(Busy { said: "fatal: gc is already running on machine '$where' pid $owner (use --force if not)\n", left: false }) } else { .None }
+    } catch { _ => .None }
+    let wrote: Result<(), bit.lock.Error> = if busy.is_some() { .Ok(()) } else { try lock.write("${bit.sys.pid()} $host") }
+    if busy.is_some() || wrote.is_err() {
+        k.abandon(move lock)
+        wrote?
+        return busy
+    }
+    k.commit(move lock, false)?
+    .None
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+
+/// How long the collection may take, up to the point where it starts to delete. A gc that hangs keeps
+/// all later ones away.
+priv fn seconds_given() -> u64 needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var("BLOOD_GIT_GC_LIMIT") else { return 900 }
+    std.num.parse_u64(v) ?? 900
+}
+
+/// What a step of the original may take after that, seconds, and how long it has to clean up.
+priv const STEP: u64 = 600
+priv const GRACE: u64 = 30
+
+/// Runs one step with the original git. Its errors go where ours do.
+priv fn original(root: str, sets: Vec<str>, words: Vec<str>) -> bool needs { std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = bit.sys.original_git() else { return false }
+    // What is missing in a partial clone stays missing: nothing here may start a fetch.
+    let env: Vec<str> = ["GIT_NO_LAZY_FETCH=1"]
+    for e in std.os.environ_bytes() { try { env.push(e.to_str()?) } catch { std.Malformed { .. } => {} } }
+    let all: Vec<str> = []
+    for s in sets { all.push("-c"); all.push(s.clone()) }
+    for w in words { all.push(w.clone()) }
+    try {
+        let cmd = std.sys.Command { program, args: all, cwd: root.clone(), env: .Some(env), stdout: .Null, stderr: .Inherit, timeout_ns: 0 }
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        // It removes its locks when asked to end, and leaves them behind when it is killed.
+        let end: Option<std.sys.Exit> = c.wait_within(STEP * 1_000_000_000) ?? .None
+        if end is .None {
+            std.sys.Stdio.eprintln("error: git ${words[0]} took more than $STEP seconds and was stopped")
+            try { std.sys.Process.kill(c.pid().to_u64(), 15i32)? } catch { std.os.Errno { .. } => {} }
+            if (c.wait_within(GRACE * 1_000_000_000) ?? .None) is .None { std.sys.IoChild.abort(move c); return false }
+        }
+        let status = std.sys.IoChild.close_exit(move c)?
+        status is .Code { code: 0 }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `worktree prune`: removes what is kept for worktrees whose folder is certainly gone, whose index is
+/// older than `before`, and that aren't locked. The original takes one it merely fails to read for
+/// gone, and deletes the `HEAD` and index of a healthy worktree, so it isn't used here. Two entries
+/// for one folder both stay.
+priv fn prune_trees(common: str, before: u64) needs { std.sys.Fs, transport.sys.DirSys } {
+    let gone: Vec<str> = []
+    for e in list("$common/worktrees") {
+        let dir: str = "$common/worktrees/${e.name}"
+        if !(e.kind is .Dir) || e.name.is_empty() { continue }
+        let sure: bool = try {
+            if transport.odb.there("$dir/locked")? { continue }
+            let to: str = std.sys.Fs.read_text("$dir/gitdir")?.trim().clone()
+            if !to.ends_with("/.git") { continue }
+            let path: str = if to.starts_with("/") { to } else { "$dir/$to" }
+            if transport.odb.there(path)? { continue }
+            // A new worktree has no index yet.
+            if transport.odb.there("$dir/index")? { std.sys.Fs.stat("$dir/index")?.modified.ns / 1_000_000_000 <= before.to_i64() } else { true }
+        } catch { _ => false }
+        if sure { gone.push(dir) }
+    }
+    for dir in gone { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+    if gone.len() > 0 { transport.sys.remove_empty("$common/worktrees") }
+}
+
+/// Removes what killed processes left behind, once it is as old as git wants.
+priv fn sweep(common: str, before: i64) needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["$common/objects/pack", "$common/objects"]
+    for d in list("$common/objects") { if d.name.len() == 2 { dirs.push("$common/objects/${d.name}") } }
+    for dir in dirs {
+        for f in list(dir) {
+            if !f.name.starts_with("tmp_") || f.kind is .Dir { continue }
+            let old: bool = try { std.sys.Fs.stat("$dir/${f.name}")?.modified.ns / 1_000_000_000 <= before } catch { std.sys.IoError { .. } => false }
+            if old { drop_file("$dir/${f.name}") }
+        }
+    }
+}
+
+/// Whether `args` call `gc` or `maintenance`, also behind `-C` and `-c`.
+pub fn is_it(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
+    let at: u64 = try { lib.read_start(args)?.at } catch { lib.Pass {} => return false }
+    at < args.len() && (std.bytes.eq(args[at], b"gc") || std.bytes.eq(args[at], b"maintenance"))
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
+{
+    let f = try { lib.read_start(args)? } catch { lib.Pass {} => return .Original }
+    let .Some(p) = plan(args.view_of()[f.at..]) else { return if cleans(args.view_of()[f.at..]) { bit.refuse.guard(args, true) } else { .Original } }
+    // Whoever does the work: a clean-up never fetches what a partial clone lacks.
+    if cleans(args.view_of()[f.at..]) { let _ = lib.ReadSys.setenv("GIT_NO_LAZY_FETCH\0", "1\0", 1) }
+    let old: i32 = try { transport.front.enter(f)? } catch { lib.Pass {} => return .Original }
+    let out: bit.Outcome = work(f, p)
+    // The original starts over with the same arguments, so it has to start where we did.
+    if !(out is .Original) { return out }
+    if !transport.front.back(old) { return .Done { status: 128 } }
+    // It doesn't look at every root before it deletes, so we do.
+    if p.maintenance && !cleans(args.view_of()[f.at..]) { .Original } else { bit.refuse.guard(args, true) }
+}
+
+/// Whether the original would collect garbage for this command line, as far as we can tell.
+priv fn cleans(args: [std.bytes.Bytes]) -> bool {
+    let words: Vec<str> = []
+    for a in args { words.push(std.text.from_utf8_lossy(a)) }
+    if words.contains("-h") { return false }
+    if words[0] == "gc" { return true }
+    if words.len() < 2 || words[1] != "run" { return false }
+    let any: bool = false
+    for i in 2..words.len() {
+        if words[i] == "--task=gc" || (words[i] == "gc" && words[i - 1] == "--task") { return true }
+        if words[i].starts_with("--task") { any = true }
+    }
+    !any
+}
+
+priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
+{
+    let (repo, l) = try {
+        transport.front.check_environment()?
+        let repo = lib.open_repo_with(f)?
+        let l = limits(repo.config)?
+        (repo, l)
+    } catch { lib.Pass {} => return .Original }
+    let common: str = repo.common
+    let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    // `None` for the first means no pruning at all, not even of temporary files.
+    let asked: str = if p.prune is .Some(x) { x.clone() } else { l.prune.clone() }
+    let (.Some(logs), .Some(lost_logs), .Some(prune)) = (transport.when.parse(l.logs, now), transport.when.parse(l.lost_logs, now), transport.when.parse(if asked.is_empty() { "never" } else { asked }, now)) else { return .Original }
+    let limit: u64 = seconds_given()
+    let opt = transport.repack.Options {
+        limit: transport.sys.Limit { at: if limit == 0 { 0 } else { std.perf.now_ns() + limit * 1_000_000_000 } },
+        window: l.window, depth: l.depth, level: l.level.to_u8(),
+        expire: match prune { .At { secs } => secs.to_u32(), _ => 0 }, expire_all: prune is .Now,
+        logs: transport.reflog.Rules { total: seconds(logs, now), unreachable: seconds(lost_logs, now) },
+    }
+    let .Some(failure) = transport.when.parse(l.failure, now) else { return .Original }
+    let odd: bool = try { unusual(common, repo.config)? } catch { lib.Pass {} => true }
+    if odd || lib.named("$common/hooks/pre-auto-gc") { return .Original }
+    if p.auto && !needed(common, l) { return .Done { status: 0 } }
+    // `maintenance` goes to the background only when told to, and is quiet without a terminal.
+    let behind: bool = if p.detach is .Some(d) { d } else { p.auto && l.detach && !p.maintenance }
+    let quiet: bool = if p.quiet is .Some(q) { q } else { p.maintenance && lib.ReadSys.isatty(2) == 0 }
+    if p.maintenance {
+        let taken: bool = try { transport.odb.there("$common/objects/maintenance.lock")? } catch { _ => return .Original }
+        if taken {
+            if left_behind("$common/objects/maintenance") {
+                bit.refuse.say("error: lock file '$common/objects/maintenance.lock' exists, skipping maintenance\n${bit.refuse.lock_age("$common/objects/maintenance")}")
+                return .Done { status: 1 }
+            }
+            if !p.auto && !quiet { std.sys.Stdio.eprintln("warning: lock file '$common/objects/maintenance' exists, skipping maintenance") }
+            return .Done { status: 0 }
+        }
+    }
+    if p.auto && !quiet && !(p.maintenance && behind) {
+        std.sys.Stdio.eprintln(if behind { "Auto packing the repository in background for optimum performance." } else { "Auto packing the repository for optimum performance." })
+        std.sys.Stdio.eprintln("See \"git help gc\" for manual housekeeping.")
+    }
+    if behind && !p.maintenance && failed_lately(common, seconds(failure, now)) { return .Original }
+    if behind {
+        let child: bool = try { transport.sys.detach()? } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => return .Done { status: 0 } }
+        if !child { return .Done { status: 0 } }
+    }
+    let k = bit.lock.Keeper.new()
+    if !p.maintenance { return collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, behind, mut k) }
+    let lock: bit.lock.Lock = try { k.take("$common/objects/maintenance", 0o666)? } catch { bit.lock.Error.Held { .. } => return .Done { status: 0 }, bit.lock.Error.Failed { .. } => return .Original }
+    let out: bit.Outcome = collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, false, mut k)
+    k.abandon(move lock)
+    if out is .Done { status } && status != 0 {
+        std.sys.Stdio.eprintln("error: task 'gc' failed")
+        return .Done { status: 1 }
+    }
+    out
+}
+
+/// The collection itself, under `gc.pid`. `log` says to leave what went wrong in `gc.log`.
+priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees: str, now: u64, opt: transport.repack.Options, auto: bool, quiet: bool, log: bool, mut k: bit.lock.Keeper) -> bit.Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
+{
+    let common: str = repo.common.clone()
+    let taken: Option<Busy> = try { take(common, mut k)? } catch { bit.lock.Error.Held { .. } | bit.lock.Error.Failed { .. } => return .Original }
+    if taken is .Some(b) {
+        // An automatic run steps back without a word, but not for ever.
+        if auto && !b.left { return .Done { status: 0 } }
+        bit.refuse.say(b.said)
+        return .Done { status: 128 }
+    }
+    transport.sys.hold_signals()
+    let tries: u64 = 0
+    let start: u64 = std.perf.now_ns()
+    let done: Option<bool> = .None
+    let empty: bool = false
+    let refs_packed: bool = false
+    let past_locks: bool = false
+    let held: Vec<transport.roots.Taken> = []
+    let trouble: Option<transport.repack.Error> = .None
+    while done is .None {
+        tries += 1
+        try {
+            let report = transport.repack.run(common, 20, "${bit.sys.pid()}", transport.repack.Options {
+                limit: opt.limit, lazy: promisor_remote(repo.config) ?? false, window: opt.window, depth: opt.depth, level: opt.level, expire: opt.expire, expire_all: opt.expire_all, past_locks, late_ok: tries >= 3,
+                logs: transport.reflog.Rules { total: opt.logs.total, unreachable: opt.logs.unreachable },
+            }, mut k)?
+            done = .Some(true)
+            empty = report.promised + report.packed == 0
+            refs_packed = report.refs_packed
+            for h in report.held { held.push(h.clone()) }
+        } catch {
+            // Another program is moving packs about, or in the middle of writing: look again.
+            transport.repack.Error.Db { e } => {
+                if tries >= 10 || !(e is .Vanished { .. } || (e is .Missing { .. } && tries < 3 && !bit.refuse.enough(tries, start))) { trouble = .Some(transport.repack.Error.Db { e }); done = .Some(false) }
+                else { std.time.sleep(std.time.millis(100)) }
+            }
+            transport.repack.Error.Roots { e } => {
+                // Git stops at a locked ref, before it packs anything. We pack, and let nothing go.
+                if bit.refuse.enough(tries, start) && !past_locks && e is .Held { name, .. } && name != "packed-refs" { past_locks = true }
+                else if bit.refuse.enough(tries, start) || e is .Unknown { .. } { trouble = .Some(transport.repack.Error.Roots { e }); done = .Some(false) }
+                else { std.time.sleep(std.time.millis(100)) }
+            }
+            transport.repack.Error.Stopped => {
+                drop_file("$common/gc.pid")
+                transport.sys.release_signals()
+                return .Done { status: 130 }
+            }
+            transport.repack.Error.Late { during } => {
+                drop_file("$common/gc.pid")
+                transport.sys.release_signals()
+                let text: str = "fatal: gc stopped after ${seconds_given()} seconds, while $during\nfatal: nothing was changed\nhint: BLOOD_GIT_GC_LIMIT sets how many seconds it may take, 0 for no limit\n"
+                if log { try { std.sys.write_text("$common/gc.log", text)? } catch { std.sys.IoError { .. } => {} } } else { bit.refuse.say(text) }
+                return .Done { status: 128 }
+            }
+            transport.repack.Error.Write { path, kind } => {
+                drop_file("$common/gc.pid")
+                transport.sys.release_signals()
+                let what: str = if path.contains("/tmp_") { "Unable to create temporary file '$common/objects/pack/tmp_pack_XXXXXX'" } else { "cannot write ${if path.is_empty() { "$common/objects/pack" } else { path }}" }
+                std.sys.Stdio.eprintln("fatal: $what: $kind\nfatal: failed to run repack")
+                return .Done { status: 128 }
+            }
+        }
+    }
+    transport.sys.release_signals()
+    if trouble is .Some(e) {
+        // Nothing was changed. Features we don't know go to the original, and so does damage that
+        // git can live with: it has walked all of history without a complaint.
+        let git = bit.refuse.Git { folder: repo.root.clone(), globals: [], until: bit.refuse.patience() }
+        for s in f.sets { git.globals.push("-c"); git.globals.push(s.clone()) }
+        let said: Option<str> = bit.refuse.gc_words(git, e, common, promisor_remote(repo.config) ?? true)
+        let known: bool = said is .Some(_)
+        if !known && (e is .Roots { e: .Unknown { .. } } || e is .Db { e: .Damaged { .. } } || e is .Db { e: .Missing { .. } } || e is .Db { e: .Vanished { .. } }) { drop_file("$common/gc.pid"); return .Original }
+        let text: str = if said is .Some(x) { x.clone() } else { bit.refuse.own_words(e) }
+        if log { try { std.sys.write_text("$common/gc.log", text)? } catch { std.sys.IoError { .. } => {} } } else { bit.refuse.say(text) }
+        drop_file("$common/gc.pid")
+        return .Done { status: 128 }
+    }
+    if empty && !quiet { try { std.sys.Stdio.write_out("Nothing new to pack.\n")? } catch { std.sys.IoError { .. } => {} } }
+    let ok: bool = refs_packed || original(repo.root, f.sets, ["pack-refs", "--all", "--prune"])
+    // What servers without git's own protocol hand out. Git doesn't mind either when this fails.
+    if repo.config.flag("repack", .None, "updateserverinfo", true) ?? true { let _ = original(repo.root, f.sets, ["update-server-info"]) }
+    if held.is_empty() { match prune { .At { secs } => sweep(common, secs.to_i64()), .Now => sweep(common, std.i64.MAX), .Never => {} } }
+    if held.len() > 0 {} else if transport.when.parse(trees, now) is .Some(limit) { if !(limit is .Never) { prune_trees(common, seconds(limit, now)) } } else { ok = original(repo.root, f.sets, ["worktree", "prune", "--expire", trees.clone()]) && ok }
+    if lib.named("$common/rr-cache") { ok = original(repo.root, f.sets, ["rerere", "gc"]) && ok }
+    ok = original(repo.root, f.sets, ["commit-graph", "write", "--reachable", "--no-progress"]) && ok
+    if ok { drop_file("$common/gc.log") }
+    drop_file("$common/gc.pid")
+    if held.len() > 0 {
+        let text: str = ""
+        for h in held { text.push("error: cannot lock ref '${h.name}': Unable to create '${h.path}.lock': File exists.\n${bit.refuse.lock_age(h.path)}") }
+        text.push("warning: packed everything, but kept every reflog entry and every unused object\nhint: if no git process holds these locks, remove them by hand\n")
+        bit.refuse.say(text)
+        return .Done { status: 128 }
+    }
+    .Done { status: if ok { 0 } else { 128 } }
+}
+
+/// A limit as a number, where 0 keeps everything. With `now` git means all there is, this second's too.
+priv fn seconds(l: transport.when.Limit, _now: u64) -> u64 { match l { .Never => 0, .Now => 1u64 << 62, .At { secs } => secs } }

@@ -1,0 +1,246 @@
+/// Reads a whole pack, checks it, and names every object in it.
+namespace transport.index_pack
+
+@derive(Eq, Copy, Show)
+pub enum Why { Header, Version, Type, Inflate, Base, Delta, Trailer, Trailing, TooLarge, Missing }
+
+/// The pack is damaged at `at`, a byte offset in it.
+@derive(Copy, Show)
+pub struct Bad { pub at: u64, pub why: Why }
+
+/// One entry's header. `kind` is git's type code: 1 to 4 are whole objects, 6 is a delta against
+/// an earlier offset, 7 a delta against an object name.
+@derive(Copy)
+pub struct Head { pub kind: u8, pub size: u64, pub data: u64, pub base: u64 }
+
+priv const OFS: u8 = 6
+priv const REF: u8 = 7
+
+/// Reads the entry header at `at`. For type 6 `base` is the base's offset, and for type 7 it is
+/// the offset of the base's name.
+pub fn head_at(pack: [u8], width: u64, at: u64) -> Head fails { Bad } {
+    let p: u64 = at
+    if p >= pack.len() { fail Bad { at, why: .Trailing } }
+    let b: u64 = pack[p].to_u64()
+    p += 1
+    let kind: u8 = ((b >> 4) & 7).to_u8()
+    let size: u64 = b & 15
+    let shift: u64 = 4
+    while b & 0x80 != 0 {
+        if p >= pack.len() || shift > 53 { fail Bad { at, why: .Header } }
+        b = pack[p].to_u64()
+        p += 1
+        size = size | ((b & 0x7f) << shift)
+        shift += 7
+    }
+    let base: u64 = 0
+    if kind == OFS {
+        if p >= pack.len() { fail Bad { at, why: .Header } }
+        b = pack[p].to_u64()
+        p += 1
+        let back: u64 = b & 0x7f
+        while b & 0x80 != 0 {
+            if p >= pack.len() || back > at { fail Bad { at, why: .Base } }
+            b = pack[p].to_u64()
+            p += 1
+            back = ((back + 1) << 7) | (b & 0x7f)
+        }
+        if back == 0 || back > at { fail Bad { at, why: .Base } }
+        base = at - back
+    } else if kind == REF {
+        if width > pack.len() - p { fail Bad { at, why: .Header } }
+        base = p
+        p += width
+    } else if kind == 0 || kind == 5 {
+        fail Bad { at, why: .Type }
+    }
+    Head { kind, size, data: p, base }
+}
+
+/// Inflates the entry data at `h.data` into `out` (cleared first) and returns where it ends.
+pub fn inflate_at(pack: [u8], end: u64, h: Head, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) -> u64 fails { Bad } {
+    out.clear()
+    if h.data >= end { fail Bad { at: h.data, why: .Inflate } }
+    let opts = std.compress.deflate.Options { max_out: h.size, max_blocks: std.u64.MAX, size_hint: 0 }
+    try {
+        let got = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[h.data..end], opts, mut scratch, mut out)?
+        if got.written != h.size { fail Bad { at: h.data, why: .Inflate } }
+        h.data + got.consumed
+    } catch {
+        Bad { at, why } => fail Bad { at, why }
+        _ => fail Bad { at: h.data, why: .Inflate }
+    }
+}
+
+/// What reading a pack gives. `kinds` holds each object's real type, 1 to 4.
+pub struct Parsed {
+    pub entries: transport.idx.Entries
+    pub kinds: Vec<u8>
+    pub sum: Vec<u8>
+}
+
+priv const NONE: u32 = 0xffff_ffff
+@derive(Copy)
+priv struct Named { at: u32, kind: u8 }
+/// What one task found: the entries it named, and their names in the same order.
+priv struct Found { names: Vec<Named>, oids: Vec<u8>, bad: Option<Bad> }
+/// An object being rebuilt, and the next of its deltas to try.
+priv struct Level { data: Vec<u8>, child: u32, name_child: u64, node: u32 }
+
+/// The deltas that wait for a base, by base. `head` and `next` link those that name an offset;
+/// `by_name` holds those that name an object, sorted by that name.
+priv struct Waiting { head: Vec<u32>, next: Vec<u32>, by_name: Vec<u32> }
+
+priv fn first_waiting(pack: [u8], width: u64, heads: Vec<Head>, by_name: Vec<u32>, oid: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = by_name.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let b: u64 = heads[by_name[mid].to_u64()].base
+        if std.bytes.cmp(pack[b..b + width], oid) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn resolve_from(pack: [u8], end: u64, width: u64, heads: Vec<Head>, wait: Waiting, root: u32, root_oid: [u8]) -> Found {
+    let found = Found { names: [], oids: [], bad: .None }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    try {
+        let data: Vec<u8> = []
+        let h: Head = heads[root.to_u64()]
+        let _ = inflate_at(pack, end, h, mut scratch, mut data)?
+        let stack: Vec<Level> = []
+        let oid: Vec<u8> = root_oid.to_vec()
+        stack.push(Level { data, child: wait.head[root.to_u64()], name_child: first_waiting(pack, width, heads, wait.by_name, oid), node: root })
+        let delta: Vec<u8> = []
+        while stack.len() > 0 {
+            let top: u64 = stack.len() - 1
+            let next: u32 = NONE
+            if stack[top].child != NONE {
+                next = stack[top].child
+                stack[top].child = wait.next[next.to_u64()]
+            } else if stack[top].name_child < wait.by_name.len() {
+                let c: u32 = wait.by_name[stack[top].name_child]
+                let b: u64 = heads[c.to_u64()].base
+                let me: Vec<u8> = []
+                transport.hash.object_into(width, h.kind, stack[top].data, mut me)
+                if std.bytes.cmp(pack[b..b + width], me) is .Equal {
+                    next = c
+                    stack[top].name_child += 1
+                }
+            }
+            if next == NONE {
+                let _ = stack.pop()?
+                continue
+            }
+            let nh: Head = heads[next.to_u64()]
+            let _ = inflate_at(pack, end, nh, mut scratch, mut delta)?
+            let made: Vec<u8> = []
+            transport.delta.apply(stack[top].data, delta, std.u64.MAX, mut made)?
+            let at: u64 = found.oids.len()
+            transport.hash.object_into(width, h.kind, made, mut found.oids)
+            found.names.push(Named { at: next, kind: h.kind })
+            let kids: u32 = wait.head[next.to_u64()]
+            let named: u64 = if wait.by_name.is_empty() { 0 } else { first_waiting(pack, width, heads, wait.by_name, found.oids.view_of()[at..at + width]) }
+            if kids != NONE || named < wait.by_name.len() {
+                stack.push(Level { data: made, child: kids, name_child: named, node: next })
+            }
+        }
+    } catch {
+        Bad { at, why } => { found.bad = .Some(Bad { at, why }) }
+        transport.delta.Bad { .. } => { found.bad = .Some(Bad { at: heads[root.to_u64()].data, why: .Delta }) }
+        std.NotFound { .. } => {}
+    }
+    found
+}
+
+/// Reads `pack`, a whole pack file with its trailer. Every base must be in the pack.
+pub fn parse(pack: [u8], width: u64) -> Parsed needs { std.tasks.Tasks } fails { Bad } {
+    if pack.len() < 12 + width { fail Bad { at: 0, why: .Header } }
+    if std.bytes.load_u32_be(pack, 0) != 0x5041_434b { fail Bad { at: 0, why: .Header } }
+    let version: u32 = std.bytes.load_u32_be(pack, 4)
+    if version != 2 && version != 3 { fail Bad { at: 4, why: .Version } }
+    let count: u64 = std.bytes.load_u32_be(pack, 8).to_u64()
+    let end: u64 = pack.len() - width
+    // The smallest entry is a header byte and an empty zlib stream of 8 bytes.
+    if count > (end - 12) / 9 { fail Bad { at: 8, why: .Header } }
+    let sum: Vec<u8> = []
+    transport.hash.sum_into(width, [], pack[0..end], mut sum)
+    if std.bytes.cmp(sum, pack[end..]) is .Equal {} else { fail Bad { at: end, why: .Trailer } }
+
+    let e = transport.idx.Entries.new(width)
+    let heads: Vec<Head> = Vec.with_capacity<Head>(count)
+    let kinds: Vec<u8> = Vec.with_capacity<u8>(count)
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let data: Vec<u8> = []
+    let at: u64 = 12
+    for _i in 0..count {
+        let h: Head = head_at(pack[0..end], width, at)?
+        let stop: u64 = inflate_at(pack, end, h, mut scratch, mut data)?
+        e.offsets.push(at)
+        e.crcs.push(std.hash.crc32(pack[at..stop]))
+        heads.push(h)
+        if h.kind <= 4 {
+            kinds.push(h.kind)
+            transport.hash.object_into(width, h.kind, data, mut e.oids)
+        } else {
+            kinds.push(0)
+            e.oids.resize_u8(e.oids.len() + width, 0)
+        }
+        at = stop
+    }
+    if at != end { fail Bad { at, why: .Trailing } }
+
+    let wait = Waiting { head: Vec.filled<u32>(count, NONE), next: Vec.filled<u32>(count, NONE), by_name: [] }
+    for k in 0..count {
+        let i: u64 = count - 1 - k
+        let h: Head = heads[i]
+        if h.kind == OFS {
+            let .Some(b) = find_offset(e.offsets, h.base) else { fail Bad { at: e.offsets[i], why: .Base } }
+            wait.next[i] = wait.head[b]
+            wait.head[b] = i.to_u32()
+        } else if h.kind == REF {
+            wait.by_name.push(i.to_u32())
+        }
+    }
+    wait.by_name.sort_by({ (a: u32, b: u32) -> std.Ordering =>
+        let x: u64 = heads[a.to_u64()].base
+        let y: u64 = heads[b.to_u64()].base
+        std.bytes.cmp(pack[x..x + width], pack[y..y + width])
+    })
+    let roots: Vec<u32> = []
+    for i in 0..count {
+        if kinds[i] == 0 { continue }
+        let named: u64 = first_waiting(pack, width, heads, wait.by_name, e.oid(i))
+        let has_named: bool = named < wait.by_name.len() && {
+            let b: u64 = heads[wait.by_name[named].to_u64()].base
+            std.bytes.cmp(pack[b..b + width], e.oid(i)) is .Equal
+        }
+        if wait.head[i] != NONE || has_named { roots.push(i.to_u32()) }
+    }
+    let oids: [u8] = e.oids
+    let found: Vec<Found> = std.tasks.par_map_dynamic<u32, Found>(roots, 8) { root =>
+        resolve_from(pack, end, width, heads, wait, root, oids[root.to_u64() * width..(root.to_u64() + 1) * width])
+    }
+    for f in found {
+        if f.bad is .Some(b) { fail b }
+        for i in 0..f.names.len() {
+            let n: Named = f.names[i]
+            kinds[n.at.to_u64()] = n.kind
+            for j in 0..width { e.oids[n.at.to_u64() * width + j] = f.oids[i * width + j] }
+        }
+    }
+    for i in 0..count { if kinds[i] == 0 { fail Bad { at: e.offsets[i], why: .Missing } } }
+    Parsed { entries: e, kinds, sum }
+}
+
+/// The place of `want` in `offsets`, which rise.
+pub fn find_offset(offsets: Vec<u64>, want: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = offsets.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if offsets[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < offsets.len() && offsets[lo] == want { .Some(lo) } else { .None }
+}

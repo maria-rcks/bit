@@ -1,0 +1,81 @@
+/// Every ref of a repository, loose and packed, sorted by name.
+namespace lib
+
+@derive(Copy)
+pub struct Ref { at: u64, to: u64, pub id: Oid }
+
+pub struct Refs { names: std.bytes.Bytes, pub list: Vec<Ref> }
+
+pub fn Refs.name(r: Refs, i: u64) -> [u8] from { r } { r.names.view_range(r.list[i].at, r.list[i].to) }
+
+/// Lists the refs whose name starts with `prefix`, which starts with `refs/`. Raises [[Pass]] for one
+/// that is broken or points nowhere, because git warns about it.
+pub fn list_refs(repo: Repo, packed: std.ReadMap, prefix: str) -> Refs needs { std.os.Libc } fails { Pass } {
+    let loose: Vec<str> = []
+    // A linked worktree has some refs of its own.
+    let main: bool = repo.git_dir.eq(repo.common)
+    walk_loose(repo.common, "refs", prefix, main, mut loose)?
+    if !main {
+        for own in ["refs/bisect", "refs/worktree", "refs/rewritten"] { walk_loose(repo.git_dir, own, prefix, true, mut loose)? }
+    }
+    loose.sort()
+    let out: Refs = Refs { names: std.bytes.Bytes.new(), list: [] }
+    let d: [u8] = packed.view_of()
+    let at: u64 = first_from(d, prefix)?
+    // All of them: from the first line on, whatever it says.
+    if prefix.eq("refs/") && d.len > 0 { at = std.bytes.find_byte(d, 0, d.len, '\n') + 1 }
+    let k: u64 = 0
+    let last: [u8] = b""
+    // Where the line checked last starts, and the one after it. A line is met again after each loose ref
+    // that comes before it.
+    let checked: u64 = std.u64.MAX
+    let next: u64 = 0
+    while true {
+        if at < d.len && checked != at {
+            next = check_packed(d, at)?
+            checked = at
+            let name: [u8] = d[at + 41..std.bytes.find_byte(d, at, d.len, '\n')]
+            // Twice the same name, or out of order.
+            if last.len != 0 && !(std.bytes.cmp(last, name) is .Less) { fail Pass {} }
+            last = name
+        }
+        let end: u64 = std.bytes.find_byte(d, std.num.min(at, d.len), d.len, '\n')
+        let more: bool = at < d.len && starts(d[at + 41..end], prefix)
+        if k < loose.len() && (!more || !(std.bytes.cmp(loose[k], d[at + 41..end]) is .Greater)) {
+            // A loose ref wins over a packed one of the same name.
+            let same: bool = more && std.bytes.eq(loose[k], d[at + 41..end])
+            let .Some(id) = read_ref(repo, packed, loose[k])? else { fail Pass {} }
+            out.add(loose[k], id)
+            k += 1
+            if !same { continue }
+        } else if more {
+            let .Some(id) = Oid.from_hex(d[at..at + 40]) else { fail Pass {} }
+            if id == NO_ID { fail Pass {} }
+            out.add(d[at + 41..end], id)
+        } else { break }
+        at = next
+    }
+    out
+}
+
+priv fn Refs.add(mut r: Refs, name: [u8], id: Oid) {
+    let at: u64 = r.names.len()
+    r.names.push_bytes(name)
+    r.list.push(Ref { at, to: r.names.len(), id })
+}
+
+priv fn walk_loose(base: str, folder: str, prefix: str, own: bool, mut out: Vec<str>) needs { std.os.Libc } fails { Pass } {
+    if std.os.lstat_code("$base/$folder", mut std.sys.zero_stat()) != 0 { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir("$base/$folder")? } catch { std.os.Errno { .. } => fail Pass {} }
+    for entry in entries {
+        let name: str = "$folder/${entry.name}"
+        if !own && own_to_worktree("$name/") { continue }
+        if entry.kind is .Dir {
+            if "$name/".starts_with(prefix) || prefix.starts_with("$name/") { walk_loose(base, name, prefix, own, mut out)? }
+            continue
+        }
+        if name.ends_with(".lock") || !name.starts_with(prefix) { continue }
+        if !plain_name(name) { fail Pass {} }
+        out.push(name)
+    }
+}

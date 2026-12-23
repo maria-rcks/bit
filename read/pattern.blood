@@ -1,0 +1,290 @@
+/// Turns a git grep pattern into one `pkg/regex` understands, for the part of the syntax whose
+/// meaning is beyond doubt. Everything else raises [[Pass]].
+///
+/// Only whether a line matches counts, never which part of it, so leftmost-longest rules don't.
+namespace read
+
+@derive(Copy)
+pub enum Syntax { Fixed, Basic, Extended }
+
+/// A pattern read strictly and loosely. The strict one uses ASCII rules for `\w`, `\b`, `\s` and
+/// named classes and lets nothing match a NUL. The loose one uses Unicode rules and lets `.` and
+/// the like match a NUL. libc lies between the two, so where both agree the answer is certain.
+pub struct Pattern {
+    pub strict: str
+    pub loose: str
+    /// Whether the two differ.
+    pub classes: bool
+    /// Whether the locale could matter: the pattern has more than plain ASCII text in it.
+    pub plain: bool
+}
+
+/// The two texts as they grow.
+priv struct Out { a: std.bytes.Bytes, u: std.bytes.Bytes, classes: bool, plain: bool }
+
+priv fn Out.both(mut o: Out, s: str) {
+    o.a.push_str(s)
+    o.u.push_str(s)
+}
+
+priv fn Out.split(mut o: Out, a: str, u: str) {
+    o.a.push_str(a)
+    o.u.push_str(u)
+    o.classes = true
+}
+
+priv fn Out.literal(mut o: Out, b: u8) {
+    if is_punct(b) {
+        o.a.push_byte('\\')
+        o.u.push_byte('\\')
+    }
+    o.a.push_byte(b)
+    o.u.push_byte(b)
+}
+
+priv fn is_punct(b: u8) -> bool {
+    b > ' ' && b < 127 && !is_word(b) && b != '/' && b != '"' && b != '\'' && b != ',' && b != ':' && b != ';'
+        && b != '<' && b != '>' && b != '=' && b != '@' && b != '%' && b != '!' && b != '`'
+}
+
+pub fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn translate(p: [u8], syntax: Syntax, ignore_case: bool, words: bool) -> Pattern fails { lib.Pass } {
+    if p.len == 0 || !std.bytes.is_valid_utf8(p) { fail lib.Pass {} }
+    let o: Out = Out { a: std.bytes.Bytes.new(), u: std.bytes.Bytes.new(), classes: false, plain: true }
+    o.both(if ignore_case { "(?mi)" } else { "(?m)" })
+    let ascii: bool = true
+    for b in p {
+        // A newline separates patterns. NUL and the other controls aren't worth the doubt.
+        if b < ' ' && b != '\t' { fail lib.Pass {} }
+        if b >= 128 { ascii = false }
+    }
+    if ignore_case && !ascii { fail lib.Pass {} }
+    if words {
+        // git retries after a match that isn't a whole word, which is the same only for plain text.
+        if !ascii || !is_word(p[0]) || !is_word(p[p.len - 1]) { fail lib.Pass {} }
+        o.both("(?-u:\\b)")
+    }
+    match syntax {
+        .Fixed => {
+            for b in p { o.literal(b) }
+        }
+        _ => {
+            body(p, syntax is .Extended, mut o)?
+            if words && !o.plain { fail lib.Pass {} }
+        }
+    }
+    if words { o.both("(?-u:\\b)") }
+    Pattern { strict: lib.text(o.a)?, loose: lib.text(o.u)?, classes: o.classes, plain: o.plain && ascii && !ignore_case }
+}
+
+/// What came just before, which decides what an operator may do.
+@derive(Copy, Eq)
+priv enum Before { Start, Atom, Repeat, Anchor }
+
+priv fn body(p: [u8], extended: bool, mut o: Out) fails { lib.Pass } {
+    let at: u64 = 0
+    let before: Before = .Start
+    let depth: u64 = 0
+    while at < p.len {
+        let b: u8 = p[at]
+        at += 1
+        // Read one operator, written `x` in one syntax and `\x` in the other.
+        let escaped: bool = b == '\\'
+        let c: u8 = b
+        if escaped {
+            if at >= p.len { fail lib.Pass {} }
+            c = p[at]
+            at += 1
+        }
+        let switched: bool = c == '(' || c == ')' || c == '{' || c == '}' || c == '|' || c == '+' || c == '?'
+        if switched && escaped != extended {
+            o.plain = false
+            if c == '(' {
+                o.both("(?:")
+                depth += 1
+                before = .Start
+            } else if c == ')' {
+                if depth == 0 || before == .Start { fail lib.Pass {} }
+                o.both(")")
+                depth -= 1
+                before = .Atom
+            } else if c == '|' {
+                if before == .Start { fail lib.Pass {} }
+                o.both("|")
+                before = .Start
+            } else if c == '}' {
+                // Closes nothing. A plain brace in extended syntax.
+                if !extended { fail lib.Pass {} }
+                o.literal(c)
+                before = .Atom
+            } else {
+                if before != .Atom { fail lib.Pass {} }
+                if c == '{' { interval(p, mut at, extended, mut o)? } else { o.both(if c == '+' { "+" } else { "?" }) }
+                before = .Repeat
+            }
+            continue
+        }
+        if escaped {
+            if is_word(c) {
+                o.plain = false
+                before = .Atom
+                if c == 'w' { o.split("[0-9A-Za-z_]", "\\w") }
+                else if c == 'W' { o.split("[^0-9A-Za-z_\\n\\x00]", "[^\\w\\n]") }
+                else if c == 's' { o.split("[ \\t\\r\\f\\v]", "[ \\t\\r\\f\\v\\p{Z}\\x{85}]") }
+                else if c == 'S' { o.split("[^ \\t\\r\\f\\v\\n\\x00]", "[^ \\t\\r\\f\\v\\n\\p{Z}\\x{85}]") }
+                else if c == 'b' {
+                    o.split("(?-u:\\b)", "\\b")
+                    before = .Anchor
+                }
+                else { fail lib.Pass {} }
+                continue
+            }
+            // These mean the edges of a word or of the text.
+            if c <= ' ' || c >= 127 || c == '<' || c == '>' || c == '`' || c == '\'' { fail lib.Pass {} }
+            o.literal(c)
+            before = .Atom
+            continue
+        }
+        if c == '.' {
+            o.split("[^\\n\\x00]", ".")
+            o.plain = false
+            before = .Atom
+        } else if c == '[' {
+            bracket(p, mut at, mut o)?
+            o.plain = false
+            before = .Atom
+        } else if c == '*' {
+            if before != .Atom { fail lib.Pass {} }
+            o.both("*")
+            o.plain = false
+            before = .Repeat
+        } else if c == '^' {
+            if before == .Start {
+                o.both("^")
+                o.plain = false
+                before = .Anchor
+            } else if extended {
+                fail lib.Pass {}
+            } else {
+                o.literal(c)
+                before = .Atom
+            }
+        } else if c == '$' {
+            let last: bool = at >= p.len
+                || (if extended { p[at] == '|' || p[at] == ')' } else { at + 1 < p.len && p[at] == '\\' && (p[at + 1] == '|' || p[at + 1] == ')') })
+            if last {
+                if before == .Start { fail lib.Pass {} }
+                o.both("$")
+                o.plain = false
+                before = .Anchor
+            } else if extended {
+                fail lib.Pass {}
+            } else {
+                o.literal(c)
+                before = .Atom
+            }
+        } else {
+            // A repeat after a character of several bytes has to cover all of them.
+            if c >= 128 {
+                o.both("(?:")
+                o.literal(c)
+                while at < p.len && p[at] & 0xC0 == 0x80 {
+                    o.literal(p[at])
+                    at += 1
+                }
+                o.both(")")
+            } else {
+                o.literal(c)
+            }
+            before = .Atom
+        }
+    }
+    if depth != 0 || before == .Start { fail lib.Pass {} }
+}
+
+/// `{n}`, `{n,}` or `{n,m}` with small numbers.
+priv fn interval(p: [u8], mut at: u64, extended: bool, mut o: Out) fails { lib.Pass } {
+    let start: u64 = at
+    let commas: u64 = 0
+    while at < p.len && ((p[at] >= '0' && p[at] <= '9') || p[at] == ',') {
+        if p[at] == ',' { commas += 1 }
+        at += 1
+    }
+    let words: str = lib.text(p[start..at])?
+    if start == at || p[start] == ',' || commas > 1 || at - start > 5 { fail lib.Pass {} }
+    if !extended {
+        if at >= p.len || p[at] != '\\' { fail lib.Pass {} }
+        at += 1
+    }
+    if at >= p.len || p[at] != '}' { fail lib.Pass {} }
+    at += 1
+    let numbers: Vec<str> = words.split(",")
+    let low: u64 = try { std.num.parse_u64(numbers[0])? } catch { _ => fail lib.Pass {} }
+    if numbers.len() == 2 && numbers[1].len() > 0 {
+        let high: u64 = try { std.num.parse_u64(numbers[1])? } catch { _ => fail lib.Pass {} }
+        if high < low || high == 0 { fail lib.Pass {} }
+    }
+    if low > 60 { fail lib.Pass {} }
+    o.both("{$words}")
+}
+
+/// A bracket expression of ASCII characters, plain ranges and named classes. A backslash in one
+/// is only a backslash.
+priv fn bracket(p: [u8], mut at: u64, mut o: Out) fails { lib.Pass } {
+    o.both("[")
+    let negated: bool = at < p.len && p[at] == '^'
+    if negated {
+        at += 1
+        o.split("^\\n\\x00", "^\\n")
+    }
+    let first: bool = true
+    while true {
+        if at >= p.len { fail lib.Pass {} }
+        let c: u8 = p[at]
+        at += 1
+        if c == ']' && !first { break }
+        first = false
+        if c >= 127 { fail lib.Pass {} }
+        if c == '[' && at < p.len && (p[at] == '.' || p[at] == '=') { fail lib.Pass {} }
+        if c == '[' && at < p.len && p[at] == ':' {
+            let end: u64 = std.bytes.find(p, at, p.len, b":]")
+            if end >= p.len { fail lib.Pass {} }
+            let name: str = lib.text(p[at + 1..end])?
+            at = end + 2
+            if name.eq("digit") { o.both("0-9") }
+            else if name.eq("xdigit") { o.both("0-9A-Fa-f") }
+            else if name.eq("space") { o.split(" \\t\\r\\f\\v", " \\t\\r\\f\\v\\p{Z}\\x{85}") }
+            else if name.eq("alpha") { o.split("A-Za-z", "\\p{L}\\p{M}\\p{N}") }
+            else if name.eq("alnum") { o.split("0-9A-Za-z", "\\p{L}\\p{M}\\p{N}") }
+            else if name.eq("upper") { o.split("A-Z", "\\p{Lu}\\p{Lt}") }
+            else if name.eq("lower") { o.split("a-z", "\\p{Ll}") }
+            else { fail lib.Pass {} }
+            continue
+        }
+        if at + 1 < p.len && p[at] == '-' && p[at + 1] != ']' {
+            let to: u8 = p[at + 1]
+            let same: bool = (c >= '0' && to <= '9') || (c >= 'A' && to <= 'Z') || (c >= 'a' && to <= 'z')
+            if !same || to < c { fail lib.Pass {} }
+            o.a.push_byte(c)
+            o.u.push_byte(c)
+            o.both("-")
+            o.a.push_byte(to)
+            o.u.push_byte(to)
+            at += 2
+            continue
+        }
+        if is_word(c) || c == ' ' || c == '\t' {
+            o.a.push_byte(c)
+            o.u.push_byte(c)
+        } else {
+            o.a.push_byte('\\')
+            o.u.push_byte('\\')
+            o.a.push_byte(c)
+            o.u.push_byte(c)
+        }
+    }
+    o.both("]")
+}

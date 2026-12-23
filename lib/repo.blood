@@ -1,0 +1,173 @@
+/// Finds the repository the way git does, and refuses any that isn't plain.
+namespace lib
+
+pub struct Repo {
+    /// The top folder of the working tree.
+    pub root: str
+    /// Where `HEAD` and `index` are.
+    pub git_dir: str
+    /// Where `objects`, `refs` and `config` are. The same as `git_dir` outside a linked worktree.
+    pub common: str
+    /// The starting folder below `root`, ending in `/`, or empty at the top.
+    pub prefix: str
+    pub config: Config
+}
+
+/// Opens the repository around the current folder.
+pub fn open_repo() -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } { open_repo_with(Start.none())? }
+
+/// [[open_repo]] with the settings of `-c`.
+pub fn open_repo_with(options: Start) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    let start: str = cwd()?
+    let dir: str = start.clone()
+    let me: u32 = ReadSys.geteuid()
+    let device: u64 = look(dir).dev
+    while true {
+        let here: Facts = look(dir)
+        // git stops at a mount point, and looks inside a folder that is itself a repository.
+        if here.dev != device { fail Pass {} }
+        let slash: str = if dir.ends_with("/") { "" } else { "/" }
+        let dot: str = "$dir${slash}.git"
+        let found: Facts = look(dot)
+        if !(found.kind is .Missing) {
+            if here.uid != me || found.uid != me { fail Pass {} }
+            if !below_ceilings(dir)? { fail Pass {} }
+            let git_dir: str = if found.kind is .Dir { dot } else { linked(dir, dot)? }
+            return checked(dir, git_dir, start, me, options)?
+        }
+        if look("$dir${slash}HEAD").kind is .File { fail Pass {} }
+        let cut: u64 = last_slash(dir)
+        if dir.len() <= 1 { fail Pass {} }
+        dir = if cut == 0 { "/" } else { dir[0..cut].clone() }
+    }
+    fail Pass {}
+}
+
+/// Whether `GIT_CEILING_DIRECTORIES` lets git look in `dir` for a repository.
+priv fn below_ceilings(dir: str) -> bool needs { std.sys.Env } fails { Pass } {
+    let .Some(value) = std.os.env_bytes("GIT_CEILING_DIRECTORIES") else { return true }
+    for one in text(value)?.split(":") {
+        if one.len() == 0 { continue }
+        let ceiling: str = std.path.normalize(one)
+        // Only a ceiling at or below the folder can hide it.
+        if ceiling.eq(dir) || ceiling.starts_with("$dir/") || dir.eq("/") { return false }
+    }
+    true
+}
+
+priv fn last_slash(s: str) -> u64 {
+    let d: [u8] = s
+    let i: u64 = d.len
+    while i > 0 {
+        i -= 1
+        if d[i] == '/' { return i }
+    }
+    0
+}
+
+/// The folder a `.git` file names.
+priv fn linked(dir: str, dot: str) -> str needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_small(dot, 8192)? else { fail Pass {} }
+    let line: str = text(data)?.trim().clone()
+    if !line.starts_with("gitdir: ") { fail Pass {} }
+    let to: str = line[8..].clone()
+    if to.starts_with("/") { to } else { "$dir/$to" }
+}
+
+/// The settings of the machine and the user, with those of the environment and `-c`, for a repository that
+/// is about to be made in `git_dir`.
+pub fn user_config(git_dir: str) -> Config needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    let config: Config = system_and_user(git_dir)?
+    Start.none().apply(mut config)?
+    config
+}
+
+priv fn system_and_user(git_dir: str) -> Config needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    let .Some(user) = std.os.env_bytes("HOME") else { fail Pass {} }
+    let user_home: str = text(user)?
+    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
+        .Some(value) if value.len() > 0 => text(value)?,
+        _ => "$user_home/.config",
+    }
+    let config: Config = Config.empty()
+    config.git_dir = git_dir.clone()
+    config.home = user_home.clone()
+    if !env_flag("GIT_CONFIG_NOSYSTEM")? {
+        if std.os.env_bytes("GIT_CONFIG_SYSTEM") is .Some(file) { add_named(mut config, .System, text(file)?)? } else { add_system_config(mut config)? }
+    }
+    if std.os.env_bytes("GIT_CONFIG_GLOBAL") is .Some(file) { add_named(mut config, .Global, text(file)?)? } else {
+        let _ = config.add_file(.Global, "$xdg/git/config")?
+        let _ = config.add_file(.Global, "$user_home/.gitconfig")?
+    }
+    config
+}
+
+priv fn checked(root: str, git_dir: str, start: str, me: u32, options: Start) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    let home: Facts = look(git_dir)
+    if !(home.kind is .Dir) || home.uid != me { fail Pass {} }
+    let common: str = match read_small("$git_dir/commondir", 8192)? {
+        .Some(data) => {
+            let to: str = text(data)?.trim().clone()
+            if to.starts_with("/") { to } else { "$git_dir/$to" }
+        }
+        .None => git_dir.clone(),
+    }
+    for needed in ["$common/objects", "$common/refs"] {
+        if !(look(needed).kind is .Dir) { fail Pass {} }
+    }
+    // An old way to name the branch is a link to it. Read as a file, it looks like no branch at all.
+    if !is_plain("$git_dir/HEAD") { fail Pass {} }
+    // Objects can stand in for others, or live elsewhere.
+    for special in ["$common/refs/replace", "$common/info/grafts", "$common/objects/info/alternates"] {
+        if named(special) { fail Pass {} }
+    }
+    let config: Config = system_and_user(git_dir)?
+    config.add_file(.Local, "$common/config")?
+    if config.flag("extensions", .None, "worktreeconfig", false)? { config.add_file(.Worktree, "$git_dir/config.worktree")? }
+    options.apply(mut config)?
+    check_format(config)?
+    let prefix: str = if start.len() <= root.len() { "" } else {
+        let from: u64 = if root.ends_with("/") { root.len() } else { root.len() + 1 }
+        "${start[from..]}/"
+    }
+    Repo { root: root.clone(), git_dir: git_dir.clone(), common, prefix, config }
+}
+
+/// A file that a variable names in place of the usual ones.
+priv fn add_named(mut config: Config, level: Level, path: str) needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    if path.len() == 0 || path.eq("/dev/null") { return }
+    if !path.starts_with("/") { fail Pass {} }
+    let _ = config.add_file(level, path)?
+}
+
+priv const APPLE_TOOLS: str = "/Library/Developer/CommandLineTools"
+
+/// The system file of the one git this program stands in for on each platform.
+priv fn add_system_config(mut config: Config) needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    if std.os.target() is .Linux {
+        config.add_file(.System, "/etc/gitconfig")?
+        return
+    }
+    // `/usr/bin/git` starts the git of the chosen developer folder, which may be Xcode's.
+    if named("/etc/gitconfig") { fail Pass {} }
+    let link: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024)
+    let got: i64 = ReadSys.readlink(c_path("/var/db/xcode_select_link"), mut link.slice_mut(0, 1024))
+    if got >= 0 && !std.bytes.eq(link.view_range(0, got.to_u64()), APPLE_TOOLS) { fail Pass {} }
+    if got < 0 && named("/Applications/Xcode.app") { fail Pass {} }
+    let _ = config.add_file(.System, "$APPLE_TOOLS/usr/share/git-core/gitconfig")?
+}
+
+/// Refuses repository formats this library can't read: SHA-256, reftable, and any unknown extension.
+priv fn check_format(config: Config) fails { Pass } {
+    if config.text("core", .None, "repositoryformatversion")? is .Some(v) {
+        if !std.bytes.eq(v, b"0") && !std.bytes.eq(v, b"1") { fail Pass {} }
+    }
+    if config.flag("core", .None, "bare", false)? || config.find("core", .None, "worktree").is_some() { fail Pass {} }
+    for s in config.settings {
+        if !std.bytes.eq_ignore_ascii_case(config.section(s), 0, config.section(s).len, "extensions") { continue }
+        let known: bool = for one in ["worktreeconfig", "partialclone", "noop", "relativeworktrees"] {
+            if config.names(s, "extensions", .None, one) { break true }
+        } else { false }
+        if !known { fail Pass {} }
+    }
+}

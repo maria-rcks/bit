@@ -1,0 +1,238 @@
+/// `git status`.
+namespace read
+
+pub struct StatusQuery { long: bool, branch: bool, untracked: u8, paths: Vec<str>, whole: bool }
+
+pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails { lib.Pass } {
+    let q: StatusQuery = StatusQuery { long: true, branch: false, untracked: 'n', paths: [], whole: false }
+    let split: bool = false
+    for k in from..args.len() {
+        let a: str = lib.text(args[k])?
+        if split { q.paths.push(a) }
+        else if a.eq("--") { split = true }
+        else if a.eq("-s") || a.eq("--short") { q.long = false }
+        else if a.eq("--porcelain") || a.eq("--porcelain=v1") {
+            // For scripts, names always start at the top folder.
+            q.long = false
+            q.whole = true
+        }
+        else if a.eq("-b") || a.eq("--branch") { q.branch = true }
+        else if a.eq("-sb") || a.eq("-bs") {
+            q.long = false
+            q.branch = true
+        }
+        else if a.eq("-uno") || a.eq("--untracked-files=no") { q.untracked = '-' }
+        else if a.eq("-uall") || a.eq("-u") || a.eq("--untracked-files=all") || a.eq("--untracked-files") { q.untracked = 'a' }
+        else if a.eq("-unormal") || a.eq("--untracked-files=normal") { q.untracked = 'n' }
+        else { fail lib.Pass {} }
+    }
+    // Paths limit untracked files in ways of their own.
+    if q.paths.len() > 0 { fail lib.Pass {} }
+    q
+}
+
+/// One tracked file with something to say, and what each comparison says.
+priv struct Row { name: Vec<u8>, from: Option<Vec<u8>>, staged: u8, disk: u8 }
+
+pub fn status(q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if q.untracked == '-' { lib.leave_slow()? }
+    let repo: lib.Repo = lib.open_work(start)?
+    lib.leave_small_tree(repo)?
+    repo.config.plain()?
+    repo.config.plain_disk()?
+    let attributes: lib.Attributes = lib.Attributes.new(repo)
+    attributes.check_top()?
+    if q.long {
+        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "advice") { fail lib.Pass {} } }
+        // Something in progress adds a paragraph.
+        for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
+            if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} }
+        }
+    }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let index: lib.Index = try { lib.open_index("${repo.git_dir}/index")? } catch {
+        lib.Pass {} => {
+            lib.close_store(move store)
+            fail lib.Pass {}
+        }
+    }
+    let done: Option<u8> = try { .Some(print_status(q, repo, packed, index, mut attributes, mut store)?) } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_index(move index)
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index: lib.Index, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let branch: Option<str> = lib.current_branch(repo)?
+    let head: lib.Oid = lib.resolve(repo, packed, mut store, "HEAD")?
+    if q.long && branch.is_none() { fail lib.Pass {} }
+    if q.long || q.branch { put_branch(q, repo, packed, mut store, branch, head, mut out)? }
+
+    let staged: lib.Changes = lib.Changes.new()
+    if !matches_tree(repo, mut store, index, head)? {
+        let tree: lib.Object = lib.tree_of(mut store, head)?
+        lib.compare_index(mut store, tree, index, [], mut staged)?
+        lib.find_renames(mut store, mut staged)?
+    }
+    let disk: lib.Changes = lib.Changes.new()
+    lib.compare_disk(index, [], mut disk)?
+    if disk.list.len() > 0 {
+        lib.check_missing_attributes(index)?
+        attributes.check(disk.touched()?)?
+    }
+    let rows: Vec<Row> = []
+    for i in 0..staged.list.len() {
+        let e: lib.Changed = staged.list[i]
+        if e.old.mode != 0 && e.new.mode != 0 && (e.old.mode ^ e.new.mode) & 0xF000 != 0 { fail lib.Pass {} }
+        let code: u8 = if e.score > 0 { 'R' } else if e.old.mode == 0 { 'A' } else if e.new.mode == 0 { 'D' } else { 'M' }
+        let from: Option<Vec<u8>> = if e.score > 0 { .Some(std.slice.to_vec(staged.old_name(i))) } else { .None }
+        rows.push(Row { name: std.slice.to_vec(staged.name(i)), from, staged: code, disk: ' ' })
+    }
+    let known: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..rows.len() { known.insert(rows[i].name.clone(), i) }
+    for i in 0..disk.list.len() {
+        let name: Vec<u8> = std.slice.to_vec(disk.name(i))
+        let code: u8 = if disk.list[i].new.mode == 0 { 'D' } else { 'M' }
+        if known.lookup(name) is .Some(at) { rows[at].disk = code } else { rows.push(Row { name, from: .None, staged: ' ', disk: code }) }
+    }
+    rows.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    let unknown: Vec<Vec<u8>> = if q.untracked == '-' { [] } else { lib.untracked(repo, index, q.untracked == 'a')? }
+    let from: str = if q.whole { "" } else { repo.prefix.clone() }
+    if q.long {
+        put_long(q, rows, unknown, from, mut out)
+    } else {
+        for row in rows {
+            out.push_byte(row.staged)
+            out.push_byte(row.disk)
+            out.push_byte(' ')
+            if row.from is .Some(old) {
+                put_short_name(lib.relative(old, from), mut out)
+                out.push_str(" -> ")
+            }
+            put_short_name(lib.relative(row.name, from), mut out)
+            out.push_byte('\n')
+        }
+        for name in unknown {
+            out.push_str("?? ")
+            put_short_name(lib.relative(name, from), mut out)
+            out.push_byte('\n')
+        }
+    }
+    if out.len() == 0 { return 0 }
+    lib.write_out(out)?
+}
+
+/// Whether the index remembers being equal to the commit's tree, which saves reading that.
+priv fn matches_tree(repo: lib.Repo, mut store: lib.Store, index: lib.Index, head: lib.Oid) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(root) = index.root_tree()? else { return false }
+    root == lib.peel_to_tree(mut store, head)?
+}
+
+/// The short format quotes names with spaces too.
+priv fn put_short_name(name: [u8], mut out: std.bytes.Bytes) {
+    let quote: bool = std.bytes.find_byte(name, 0, name.len, ' ') < name.len && !lib.needs_quotes(name, true)
+    if quote { out.push_byte('"') }
+    lib.put_name("", name, true, mut out)
+    if quote { out.push_byte('"') }
+}
+
+priv fn put_branch(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, branch: Option<str>, head: lib.Oid, mut out: std.bytes.Bytes) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let .Some(name) = branch else {
+        out.push_str("## HEAD (no branch)\n")
+        return
+    }
+    out.push_str(if q.long { "On branch $name\n" } else { "## $name" })
+    if lib.upstream_of(repo, name)? is .Some(full) {
+        let short: str = lib.short_remote(repo, packed, full)?
+        let there: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
+        let gone: bool = there.is_none()
+        let counts: (u64, u64) = (0, 0)
+        if there is .Some(id) {
+            let history: lib.History = lib.open_history(repo)?
+            counts = lib.ahead_behind(mut store, mut history, head, id)?
+        }
+        let (ahead, behind) = counts
+        if !q.long {
+            out.push_str("...$short")
+            if gone { out.push_str(" [gone]") }
+            else if ahead > 0 && behind > 0 { out.push_str(" [ahead $ahead, behind $behind]") }
+            else if ahead > 0 { out.push_str(" [ahead $ahead]") }
+            else if behind > 0 { out.push_str(" [behind $behind]") }
+        } else if gone {
+            out.push_str("Your branch is based on '$short', but the upstream is gone.\n  (use \"git branch --unset-upstream\" to fixup)\n\n")
+        } else if ahead == 0 && behind == 0 {
+            out.push_str("Your branch is up to date with '$short'.\n\n")
+        } else if behind == 0 {
+            out.push_str("Your branch is ahead of '$short' by $ahead ${plural(ahead)}.\n  (use \"git push\" to publish your local commits)\n\n")
+        } else if ahead == 0 {
+            out.push_str("Your branch is behind '$short' by $behind ${plural(behind)}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)\n\n")
+        } else {
+            out.push_str("Your branch and '$short' have diverged,\nand have $ahead and $behind different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n\n")
+        }
+    }
+    if !q.long { out.push_byte('\n') }
+}
+
+priv fn plural(n: u64) -> str { if n == 1 { "commit" } else { "commits" } }
+
+priv fn put_long(q: StatusQuery, rows: Vec<Row>, unknown: Vec<Vec<u8>>, prefix: str, mut out: std.bytes.Bytes) {
+    let staged: bool = false
+    let changed: bool = false
+    let deleted: bool = false
+    for row in rows {
+        if row.staged != ' ' { staged = true }
+        if row.disk != ' ' { changed = true }
+        if row.disk == 'D' { deleted = true }
+    }
+    if staged {
+        out.push_str("Changes to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n")
+        for row in rows {
+            if row.staged == ' ' { continue }
+            put_label(row.staged, mut out)
+            if row.from is .Some(from) {
+                lib.put_name("", lib.relative(from, prefix), true, mut out)
+                out.push_str(" -> ")
+            }
+            lib.put_name("", lib.relative(row.name, prefix), true, mut out)
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+    if changed {
+        out.push_str("Changes not staged for commit:\n  (use \"git add")
+        if deleted { out.push_str("/rm") }
+        out.push_str(" <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n")
+        for row in rows {
+            if row.disk == ' ' { continue }
+            put_label(row.disk, mut out)
+            lib.put_name("", lib.relative(row.name, prefix), true, mut out)
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+    if unknown.len() > 0 {
+        out.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n")
+        for name in unknown {
+            out.push_byte('\t')
+            lib.put_name("", lib.relative(name, prefix), true, mut out)
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    } else if q.untracked == '-' && staged {
+        out.push_str("Untracked files not listed (use -u option to show untracked files)\n")
+    }
+    if staged { return }
+    if changed { out.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n") }
+    else if unknown.len() > 0 { out.push_str("nothing added to commit but untracked files present (use \"git add\" to track)\n") }
+    else if q.untracked == '-' { out.push_str("nothing to commit (use -u to show untracked files)\n") }
+    else { out.push_str("nothing to commit, working tree clean\n") }
+}
+
+priv fn put_label(code: u8, mut out: std.bytes.Bytes) {
+    out.push_str(if code == 'A' { "\tnew file:   " } else if code == 'D' { "\tdeleted:    " } else if code == 'R' { "\trenamed:    " } else { "\tmodified:   " })
+}

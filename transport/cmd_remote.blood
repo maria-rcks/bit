@@ -1,0 +1,74 @@
+/// `git remote`, `git remote -v` and `git remote get-url`.
+namespace bit.remote
+
+priv enum Ask { Names, Verbose, Url { name: std.bytes.Bytes, push: bool, all: bool } }
+
+priv fn plan(args: Vec<std.bytes.Bytes>, from: u64) -> Ask fails { lib.Pass } {
+    let n: u64 = args.len() - from
+    if n == 0 { return .Names }
+    if n == 1 && (std.bytes.eq(args[from], b"-v") || std.bytes.eq(args[from], b"--verbose")) { return .Verbose }
+    if n < 2 || !std.bytes.eq(args[from], b"get-url") { fail lib.Pass {} }
+    let push: bool = false
+    let all: bool = false
+    for i in from + 1..args.len() - 1 {
+        if std.bytes.eq(args[i], b"--push") { push = true } else if std.bytes.eq(args[i], b"--all") { all = true } else { fail lib.Pass {} }
+    }
+    let name: std.bytes.Bytes = args[args.len() - 1].clone()
+    if name.len() == 0 || name.view_of()[0] == '-' { fail lib.Pass {} }
+    .Url { name, push, all }
+}
+
+/// Whether `args` call `remote`, also behind `-C` and `-c`.
+pub fn is_it(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
+    let at: u64 = try { lib.read_start(args)?.at } catch { lib.Pass {} => return false }
+    at < args.len() && std.bytes.eq(args[at], b"remote")
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let start: lib.Start = lib.read_start(args)?
+    let ask: Ask = plan(args, start.at + 1)?
+    lib.check_surroundings()?
+    let old: i32 = transport.front.enter(start)?
+    try { answer(ask, start)? } catch {
+        // The original starts over with the same arguments, so it has to start where we did.
+        lib.Pass {} => { if !transport.front.back(old) { return 128 }; fail lib.Pass {} }
+    }
+}
+
+priv fn line(mut out: std.bytes.Bytes, name: [u8], url: [u8], what: str) {
+    out.push_bytes(name)
+    out.push_byte('\t')
+    out.push_bytes(url)
+    out.push_str(what)
+}
+
+priv fn answer(ask: Ask, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let repo = lib.open_repo_with(start)?
+    let all = transport.remotes.read(repo.config)?
+    let out = std.bytes.Bytes.new()
+    if ask is .Url { name, push, all: every } {
+        let at: u64 = for i in 0..all.len() { if std.bytes.eq(all[i].name, name) { break i } } else { fail lib.Pass {} }
+        if !all[at].in_repo { fail lib.Pass {} }
+        let urls: Vec<std.bytes.Bytes> = if push { all[at].push_to() } else { all[at].urls.clone() }
+        for i in 0..urls.len() {
+            if i > 0 && !every { break }
+            out.push_bytes(urls[i])
+            out.push_byte('\n')
+        }
+        return lib.write_out(out)?
+    }
+    let order: Vec<u64> = Vec.from_fn<u64>(all.len(), { i => i })
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => std.bytes.cmp(all[a].name, all[b].name) })
+    for i in order {
+        if ask is .Names {
+            out.push_bytes(all[i].name)
+            out.push_byte('\n')
+            continue
+        }
+        line(mut out, all[i].name, all[i].urls[0], " (fetch)")
+        if all[i].filter is .Some(f) { out.push_str(" ["); out.push_bytes(f); out.push_str("]") }
+        out.push_byte('\n')
+        for u in all[i].push_to() { line(mut out, all[i].name, u, " (push)\n") }
+    }
+    lib.write_out(out)?
+}

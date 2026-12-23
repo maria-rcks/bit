@@ -1,0 +1,142 @@
+"""fuzz_log.py BIT SECONDS JOBS [SEED]: random log, show, rev-list, rev-parse and merge-base commands over random histories.
+`exit97` stands in for the original, so only our own answers are compared."""
+import collections, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
+ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
+OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path.dirname(os.path.abspath(__file__)), "exit97")}
+MSG = ["fix: a thing", "feat(x): add y\n\nBody line one\nline two\n\n- item\n", "\n\n  leading blank\n\nbody", "two line\nsubject\n\nbody\n\n\n", "tab\tin subject\n\n\tindented\tbody", "é naïve — 日本\n\nmore é", "trailing spaces   \n\n  body  \n   \nend  ", "x", "long " * 40, "a\r\n\r\nb\r\n", "", "#hash\n\nSigned-off-by: A B <a@b.c>", "%s %H\n\n100%"]
+PEOPLE = [("Ann", "ann@x.org"), ("Bo de Vries", "bo@y.org"), ("Zoë", "z@z"), ("O'Neil Jr.", "o@n.com"), ("a", "")]
+FILES = ["a.txt", "src/b.txt", "src/lib/c.txt", "docs/d.md", "e f.txt"]
+def make(r, d):
+    """Writes the history through fast-import, so that dates, merges and messages can be anything."""
+    t = 1700000000; out = []; marks = []; content = {}
+    skew = r.random() < .3
+    for n in range(1, r.choice([2, 8, 25, 60])):
+        t += r.choice([0, 0, 1, 60, 5000]); when = t - (r.randrange(100000) if skew and r.random() < .3 else 0)
+        m = r.choice(MSG).encode(); a, c = r.choice(PEOPLE), r.choice(PEOPLE); z = r.choice(["+0000", "-0800", "+0530", "+1245", "-0330"])
+        parents = [] if not marks or r.random() < .02 else r.sample(marks[-6:], min(len(marks[-6:]), r.choice([1, 1, 1, 1, 2, 2, 3])))
+        out.append(f"commit refs/heads/{'main' if n % 3 else r.choice(['side', 'topic/x', 'main'])}\nmark :{n}\nauthor {a[0]} <{a[1]}> {when - r.randrange(5000)} {z}\ncommitter {c[0]} <{c[1]}> {when} {r.choice([z, '+0000'])}\ndata {len(m)}\n".encode() + m + b"\n")
+        if parents: out.append(f"from :{parents[0]}\n".encode() + b"".join(f"merge :{p}\n".encode() for p in parents[1:]))
+        else: out.append(b"")
+        if not parents: out.append(b"deleteall\n")
+        for f in r.sample(FILES, r.choice([0, 1, 1, 2])):
+            if r.random() < .12: out.append(f'D "{f}"\n'.encode() if " " in f else f"D {f}\n".encode()); continue
+            b = "\n".join(str(r.randrange(6)) for _ in range(r.randrange(1, 12))).encode() + b"\n"; q = f'"{f}"' if " " in f else f
+            out.append(f"M 100644 inline {q}\ndata {len(b)}\n".encode() + b + b"\n")
+        out.append(b"\n"); marks.append(n)
+        if r.random() < .1: out.append(f"reset refs/tags/t{n}\nfrom :{n}\n\n".encode())
+    if r.random() < .08:  # enough objects for the length of short names to be in question
+        n = r.choice([4200, 8300, 16000]); out.append(b"commit refs/heads/bulk\ncommitter x <x> 1690000000 +0000\ndata 1\nb\n" + b"".join(b"M 100644 inline b/%d\ndata %d\n%d\n" % (i, len(str(i)), i) for i in range(n)) + b"\n")
+    def g(*a, **k): return subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", *a], cwd=d, env={**ENV, "HOME": d}, capture_output=True, **k)
+    g("init", "-q", "-b", "main"); p = g("fast-import", "--quiet", "--force", input=b"".join(out)); assert p.returncode == 0, p.stderr[:300]
+    g("reset", "-q", "--hard", "main"); g("tag", "-a", "note", "-m", "tag") if r.random() < .5 else None
+    if r.random() < .5: g("repack", "-adq"); g("pack-refs", "--all")
+    if r.random() < .15: g("init", "-q", "--separate-git-dir", d + r.choice(["/.real", "/src/.real"]))
+    if r.random() < .3: g("worktree", "add", "-q", "--detach", "wt", "main")
+    if r.random() < .25: g("worktree", "add", "-q", "-b", "elsewhere", ".git/wt2", f"main~{r.randrange(3)}"); g("-C", ".git/wt2", "commit", "-qm", "only there", "--allow-empty") if r.random() < .5 else None
+    tuned(r, g); ids = g("rev-list", "--all").stdout.decode().split(); links(r, g, d)
+    return ids, g("for-each-ref", "--format=%(refname:short)").stdout.decode().split() or ["main"]
+def tuned(r, g):
+    """Now and then git's own ways to be fast: another index format, its caches, commit graphs, several packs."""
+    run = g
+    def g(*a):  # without a pack there is nothing to index, and that is fine
+        try: run(*a)
+        except subprocess.CalledProcessError: pass
+    if r.random() < .25: g("update-index", "--index-version", r.choice(["4", "4", "3"]))
+    if r.random() < .15: g("config", "feature.manyFiles", "true"); g("add", "-u")
+    if r.random() < .15: g("config", "core.untrackedCache", r.choice(["true", "true", "keep", "false"])); g("status")
+    if r.random() < .15: g("commit-graph", "write", "--reachable", *r.choice([[], ["--changed-paths"], ["--split"]]))
+    if r.random() < .2: g("repack", "-dq"); g("multi-pack-index", "write")
+def links(r, g, top):
+    """Now and then a symbolic link in place of HEAD or another ref, as old versions of git made them."""
+    if r.random() > .25: return
+    where = lambda *a: os.path.join(top, g("rev-parse", "--git-path", a[0]).stdout.decode().strip())
+    for name in r.sample(["HEAD", "refs/heads/alias", "refs/tags/alias2", "refs/heads/main", "refs/heads/side", "refs/remotes/origin/main"], r.choice([1, 1, 2])):
+        p = where(name); to = r.choice(["refs/heads/main", "refs/heads/main", "refs/heads/side", "refs/heads/nope", "main"])
+        if name == to: continue
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if os.path.lexists(p) and not os.path.isdir(p): os.unlink(p)
+        if not os.path.lexists(p): os.symlink(to, p)
+    if r.random() < .3: g("symbolic-ref", "HEAD", "refs/heads/alias")
+    if r.random() < .3: g("symbolic-ref", r.choice(["refs/heads/main", "refs/heads/points"]), "refs/heads/side")
+    p = where("refs/heads/main")
+    if r.random() < .2 and os.path.isfile(p) and not os.path.islink(p): x = open(p).read(); open(p, "w").write(r.choice([x.upper(), "", x.strip(), x + "more\n"]))
+FRONT = [["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"], ["-c", "core.fsmonitor=false", "-c", "sparse.expectFilesOutsideOfPatterns=false", "-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never", "-c", "core.fsync=objects,reference", "-c", "core.fsyncMethod=fsync", "-c", "index.sparse=true"],
+    ["-c", "user.name=q"], ["-c", "core.filemode=false"], ["-c", "core.symlinks=false"], ["-c", "core.trustctime=false"], ["-c", "core.checkStat=minimal"], ["-c", "core.ignoreCase=true"], ["-c", "core.fileMode=no", "-c", "core.longpaths=true"], ["-c", "core.splitIndex=true"], ["-c", "core.untrackedCache=true"], ["-c", "core.untrackedCache=keep"], ["-c", "feature.manyFiles=true"], ["-c", "index.version=4"], ["-c", "index.threads=true", "-c", "core.preloadIndex=true"], ["-c", "color.ui=never"], ["-c", "color.ui=always"], ["-c", "core.quotePath=false"], ["-c", "core.quotepath=true"], ["-c", "log.showSignature=false"], ["-c", "core.autocrlf=false"], ["-c", "foo.bar"], ["-c", "foo.bar="], ["-c", "foo.Sub.X y.bar=a \"b\" \\\\ c\nd"], ["-c", "nodot"], ["-c", "a.1b=2"], ["-c", "include.path=/nope"],
+    ["--no-pager"], ["-P"], ["--no-optional-locks"], ["-C", ""], ["-C", "nope"], ["-c", "diff.renames=false"], ["-c", "core.bare=true"], ["-c", "status.short=true"], ["-c", "remote.zz.url=q"]]
+def around(r, d):
+    """Somewhere to start, options before the command, and settings in the environment."""
+    dirs = [q for q, s, _ in os.walk(d) if not [s.remove(x) for x in (".git", ".home", ".config", ".real") if x in s] or True]
+    w = r.choice(dirs) if r.random() < .5 else d; f = []; x = {}
+    if r.random() < .15: t = r.choice(dirs); f += r.choice([["-C", os.path.relpath(t, w)], ["-C", t], ["-C", "..", "-C", os.path.relpath(t, os.path.dirname(w))]])
+    for _ in range(r.choice([0, 0, 0, 1, 1, 2])): f += r.choice(FRONT)
+    if r.random() < .15:
+        k = [("core.fsmonitor", "false"), ("user.name", "env"), ("foo.bar", "from env"), ("core.quotePath", "true"), ("remote.zz.url", "u")]; n = r.randrange(4); x["GIT_CONFIG_COUNT"] = r.choice([str(n)] * 5 + ["", "x", "9"])
+        for i in range(n): x[f"GIT_CONFIG_KEY_{i}"], x[f"GIT_CONFIG_VALUE_{i}"] = r.choice(k)
+    if r.random() < .1: x["GIT_CONFIG_GLOBAL"] = r.choice(["/dev/null", "", d + "/.gitmore", "/nope"])
+    if r.random() < .1: x["GIT_CONFIG_NOSYSTEM"] = "1"
+    return w, f, x
+def note(c, d, w, f, x):
+    """Counts what an answer of ours had around it."""
+    top = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=w, env={**ENV, "HOME": "/nope"}, capture_output=True).stdout.strip() if w != d else b""
+    for k, v in (("in a folder", top), ("with -C", "-C" in f), ("with -c", "-c" in f), ("with GIT_CONFIG_*", x), ("in a worktree", "/wt" in w)): c["~" + k] += bool(v)
+def git_dir(d): return d + "/.git" if os.path.isdir(d + "/.git") else open(d + "/.git").read().strip()[8:]
+def includes(r, d, home):
+    """Now and then, files that include others, on conditions too."""
+    if r.random() > .4: return
+    os.makedirs(home + "/.git-extra", exist_ok=True); real = os.path.realpath(d)
+    open(home + "/.git-extra/one", "w").write("[foo]\n\tbar = one\n[include]\n\tpath = two\n[user]\n\tname = one\n"); open(home + "/.git-extra/two", "w").write("[foo]\n\tbar = two\n\tonly = two\n" + r.choice(["", "", "", "[include]\n\tpath = one\n", "[core]\n\tquotePath = false\n"])); open(real + "/.gitmore", "w").write("[foo]\n\tbar = more\n[remote \"inc\"]\n\turl = i\n")
+    inc = lambda: r.choice(["[include]\n\tpath = ~/.git-extra/one\n", "[include]\n\tpath = more\n", "[include]\n\tpath = nope\n", "[include]\n\tpath = .git-extra/two\n", "[include]\n\tpath = " + d + "/.gitmore\n", "[include]\n\tpath\n", "[include]\n\tpath = \n", *['[includeIf "%s"]\n\tpath = %s\n' % (c, home + "/.git-extra/two") for c in ("gitdir:" + real, "gitdir:" + real + "/", "gitdir:" + real + "/.git", "gitdir:" + os.path.basename(real) + "/", "gitdir:~/", "gitdir/i:" + real.upper() + "/", "gitdir:/tmp/", "gitdir:/tmp/*/.git", "gitdir:/nope/", "gitdir:**/.git", "gitdir:./x", "onbranch:main", "hasconfig:remote.*.url:x", "what:x")]])
+    open(home + "/.gitconfig", "a").write("[foo]\n\tbar = home\n" + inc() + r.choice(["", "[foo]\n\tbar = after\n"]))
+    if r.random() < .5: open(git_dir(d) + "/config", "a").write(inc())
+def command(r, ids, refs):
+    def rev(): 
+        b = r.choice(refs + ["HEAD", "HEAD", "@", r.choice(ids), r.choice(ids)[:9]])
+        return b + r.choice([""] * 6 + ["~1", "~3", "^", "^2", "^^", "~2^2", "^0", "^{commit}", "^{}", "~", "^{tree}"])
+    k = r.random()
+    if k < .12: return ["merge-base"] + r.choice([[], [], ["--is-ancestor"]]) + [rev(), rev()]
+    if k < .25: return ["rev-parse"] + r.choice([[], [], ["--verify"], ["--short"], ["--short=6"], ["--short=12"], ["--abbrev-ref"]]) + r.choice([[rev()], [rev()], ["HEAD"], [rev(), rev()], ["--show-toplevel"], ["nope"]])
+    a = [r.choice(["log", "log", "log", "show", "rev-list"])]
+    if a[0] != "show": a += r.choice([[f"-{r.randrange(9)}"], ["-n", "4"], ["-n3"], ["--max-count=7"], ["-50"], []])
+    if a[0] != "rev-list":
+        a += r.choice([[], ["--oneline"], ["--oneline"], ["--format=%h %s"], ["--format=%H%n%an <%ae> %ad%n%cn %cI %ci %cs %ct"], ["--pretty=format:%h|%p|%t|%s"], ["--format=%B"], ["--format=%b%x00"], ["--format="], ["--pretty=fuller"], ["--pretty=short"], ["--pretty=full"], ["--pretty=oneline"], ["--abbrev-commit"], ["--format=%P %T%%"]])
+        a += r.choice([[], [], [], ["--stat"], ["--name-only"], ["-p"], ["-s"], ["--name-status"], ["--numstat"], ["--shortstat"], ["-U1"]])
+        a += r.choice([[]] * 6 + [["--reverse"], ["--first-parent"], ["--no-merges"], ["--merges"], ["--skip=2"]])
+        if r.random() < .3: a += r.choice([["--raw"], ["--summary"], ["--stat", "-p"], ["--raw", "-p"], ["--shortstat", "-p"], ["--numstat", "--summary"], ["-z"], ["-z", "--name-only"], ["-z", "--raw"], ["-w"], ["--no-renames"], ["--full-index"], ["--diff-filter=" + r.choice(["A", "D", "M", "R", "AM", "a", "d", "AD"])]])
+        if r.random() < .3: a += r.choice([["--decorate"], ["--decorate=full"], ["--format=%h%d"], ["--format=%h %D"], ["--date=short"], ["--date=iso", "--format=%h %ad %cd"], ["--date=" + r.choice(["unix", "raw", "relative", "rfc", "iso-strict", "default", "format:%Y/%m/%d %H:%M"]), "--format=%h %ad"], ["--format=%ar %cr %aD"], ["--format=%C(auto)%h%Creset %C(yellow)%s%C(reset)"]])
+        if a[0] == "log" and r.random() < .3: a += [f"-S{r.randrange(6)}"] if r.random() < .5 else ["-S", r.choice(["1\n2", "3", "00", "nope"])]
+    elif r.random() < .4: a.append("--count")
+    if a[0] != "show" and r.random() < .3:
+        for _ in range(r.choice([1, 1, 2])): a += r.choice([["--grep=" + r.choice(["fix", "body", "FIX", "^more", "line.*two", "é", "nope", "a.b"])], ["--grep", "feat"], ["-i", "--grep=FIX"], ["-E", "--grep=(fix|feat)"], ["-F", "--grep=feat(x)"], ["--author=" + r.choice(["Ann", "bo@", "^Bo", "org>$", "Zoë", "nope", "ann.*org"])], ["--committer=Ann"], [f"--since={1700000000 + r.randrange(90000)}"], [f"--until=@{1700000000 + r.randrange(90000)}"], ["--since=2023-11-15"], ["--until", "2023-11-15 01:00"], ["--since=2023-11-15T00:30:00Z"], ["--before=2 days ago"], ["--after=yesterday"]])
+    if a[0] == "rev-list" and r.random() < .15: a += r.choice([["--parents"], ["--no-walk"], ["--left-right", "--count"]])
+    if a[0] != "show" and r.random() < .15: a.append(r.choice(["--all", "--all", "--branches", "--tags", "--remotes"]))
+    if a[0] != "show" and r.random() < .1: a.append(f"{rev()}...{rev()}")
+    if r.random() < .75: a += r.choice([[rev()], [rev()], [f"{rev()}..{rev()}"], [f"{rev()}..{rev()}"], [f"{rev()}.."], [rev(), "^" + rev()], [rev(), rev()]]) if a[0] != "show" else [rev()]
+    if r.random() < .3: a += ["--"] + r.sample(FILES + ["src", "docs/", "*.txt", "nope", ":!src"], r.choice([1, 1, 2]))
+    if r.random() < .05 and "--" not in a: a += ["a.txt", "--oneline"]
+    return a
+def worker(seed):
+    r = random.Random(seed); end = time.time() + SECS; c = collections.Counter(); bad = []
+    while time.time() < end:
+        d = tempfile.mkdtemp(prefix="lfuzz."); e = {**ENV, "HOME": d}; n = {**OURS, "HOME": d}
+        try:
+            ids, refs = make(r, d)
+            for _ in range(80):
+                a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
+                if j.returncode == 97: c[a[0] + " handed over"] += 1; continue
+                g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
+                if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
+                    c["WRONG"] += 1
+                    if len(bad) < 3:
+                        x, y = g.stdout.split(b"\n"), j.stdout.split(b"\n"); i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+                        bad.append((seed, a, g.returncode, j.returncode, g.stderr[:80], j.stderr[:200], len(x), len(y), x[max(0, i - 2):i + 3], y[max(0, i - 2):i + 3]))
+        finally: shutil.rmtree(d)
+    return c, bad
+if __name__ == "__main__":
+    base = int(sys.argv[4]) if len(sys.argv) > 4 else int(time.time())
+    with mp.Pool(JOBS) as p: rs = p.map(worker, [base * 100 + i for i in range(JOBS)])
+    t = collections.Counter()
+    for c, _ in rs: t.update(c)
+    print("seed", base, dict(sorted(t.items())), "WRONG", t["WRONG"])
+    for _, b in rs:
+        for x in b[:2]: print("  ", *x, sep=" | ")

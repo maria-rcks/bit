@@ -1,0 +1,417 @@
+/// Commits, the names people give them, and walking from one to the next in git's order.
+namespace lib
+
+/// A commit's facts. `text` is the whole object.
+pub struct Commit {
+    pub id: Oid
+    pub tree: Oid
+    pub parents: Vec<Oid>
+    /// The committer's time, which orders walks.
+    pub date: u64
+    /// Empty when only the facts were needed.
+    pub text: Vec<u8>
+}
+
+/// Commits read so far, by name, with what a walk knows about each.
+pub struct History {
+    pub commits: Vec<Commit>
+    flags: Vec<u8>
+    index: Map<Oid, u64>
+    /// Commits whose parents are left out of a shallow clone.
+    shallow: Set<Oid>
+    /// Hidden by a child before anyone read them.
+    hidden: Set<Oid>
+    ahead: Ahead
+}
+
+const SEEN: u8 = 1
+/// Leads to something asked not to be shown.
+const HIDDEN: u8 = 2
+/// Changes nothing under the paths asked for.
+priv const DULL: u8 = 4
+priv const ADDED: u8 = 8
+/// Marks for finding common ancestors.
+const LEFT: u8 = 16
+const RIGHT: u8 = 32
+priv const STALE: u8 = 64
+priv const RESULT: u8 = 128
+
+pub fn open_history(repo: Repo) -> History needs { std.os.Libc } fails { Pass } {
+    let shallow: Set<Oid> = Set.new()
+    if read_small("${repo.common}/shallow", 16777216)? is .Some(data) {
+        for line in text(data)?.lines() {
+            let .Some(id) = Oid.from_hex(line) else { fail Pass {} }
+            shallow.insert(id)
+        }
+    }
+    History { commits: [], flags: [], index: Map.new(), shallow, hidden: Set.new(), ahead: Ahead.new() }
+}
+
+/// Reads a commit once and returns its number.
+pub fn History.load(mut h: History, mut store: Store, id: Oid) -> u64 needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if h.index.lookup(id) is .Some(i) { return i }
+    let known: Option<Commit> = if h.shallow.len() == 0 { store.graph.find(id)? } else { .None }
+    let c: Commit = match move known {
+        .Some(fast) => fast,
+        .None => match h.ahead.take(id) {
+            .Some(early) => early,
+            .None => {
+                let read: Commit = read_commit(mut store, id)?
+                h.ahead.miss(mut store, id)
+                read
+            }
+        },
+    }
+    if h.shallow.contains(id) { c.parents.clear() }
+    let i: u64 = h.commits.len()
+    h.commits.push(move c)
+    h.flags.push(if h.hidden.contains(id) { HIDDEN } else { 0 })
+    h.index.insert(id, i)
+    i
+}
+
+/// A commit as it is stored. One the walk has read whole isn't read again.
+pub fn History.whole(h: History, mut store: Store, i: u64) -> Commit needs { std.os.Libc } fails { Pass } {
+    if h.commits[i].text.len() == 0 { return read_commit(mut store, h.commits[i].id)? }
+    // Its parents may have been cut off since.
+    parse_commit(h.commits[i].id, h.commits[i].text.clone())?
+}
+
+/// Reads a commit with its text.
+pub fn read_commit(mut store: Store, id: Oid) -> Commit needs { std.os.Libc } fails { Pass } {
+    let object: Object = read_object(mut store, id)?
+    if !(object.kind is .Commit) { fail Pass {} }
+    parse_commit(id, move object.data)?
+}
+
+/// Reads the header of a commit object.
+pub fn parse_commit(id: Oid, move text_: Vec<u8>) -> Commit fails { Pass } {
+    let parents: Vec<Oid> = []
+    let tree: Option<Oid> = .None
+    let date: Option<u64> = .None
+    let d: [u8] = text_.view_of()
+    let at: u64 = 0
+    while at < d.len && d[at] != '\n' {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let line: [u8] = d[at..end]
+        if starts(line, b"tree ") { tree = Oid.from_hex(line[5..]) }
+        else if starts(line, b"parent ") {
+            let .Some(p) = Oid.from_hex(line[7..]) else { fail Pass {} }
+            parents.push(p)
+        } else if starts(line, b"committer ") { date = .Some(person(line[10..])?.time) }
+        at = end + 1
+    }
+    let .Some(t) = tree else { fail Pass {} }
+    let .Some(when) = date else { fail Pass {} }
+    Commit { id, tree: t, parents, date: when, text: text_ }
+}
+
+pub fn starts(d: [u8], with: [u8]) -> bool { d.len >= with.len && std.bytes.eq(d[0..with.len], with) }
+
+/// A name, address and time from an `author` or `committer` line.
+@derive(Copy)
+pub struct Person { pub name_to: u64, pub mail_from: u64, pub mail_to: u64, pub time: u64, pub zone: i64 }
+
+pub fn person(d: [u8]) -> Person fails { Pass } {
+    let open: u64 = std.bytes.find_byte(d, 0, d.len, '<')
+    let close: u64 = std.bytes.find_byte(d, open, d.len, '>')
+    // Anything unusual, such as a missing date or a second bracket, is left to git.
+    if close + 2 >= d.len || open == 0 || d[open - 1] != ' ' || d[close + 1] != ' ' || std.bytes.find_byte(d, close + 1, d.len, '>') < d.len { fail Pass {} }
+    let gap: u64 = std.bytes.find_byte(d, close + 2, d.len, ' ')
+    if gap + 6 != d.len || (d[gap + 1] != '+' && d[gap + 1] != '-') || gap - close > 13 { fail Pass {} }
+    let time: u64 = try { std.num.parse_u64(text(d[close + 2..gap])?)? } catch { _ => fail Pass {} }
+    let zone: u64 = try { std.num.parse_u64(text(d[gap + 2..])?)? } catch { _ => fail Pass {} }
+    if zone % 100 > 59 || zone > 1400 { fail Pass {} }
+    let name_to: u64 = open - 1
+    if name_to > 0 && (d[name_to - 1] == ' ' || d[0] == ' ') { fail Pass {} }
+    let signed: i64 = zone.to_i64()
+    Person { name_to, mail_from: open + 1, mail_to: close, time, zone: if d[gap + 1] == '-' { -signed } else { signed } }
+}
+
+/// The object a revision such as `main~2`, `v1^{commit}` or `HEAD^2` names.
+pub fn resolve_rev(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: History, word: str) -> Oid needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    let d: [u8] = word
+    let at: u64 = std.num.min(std.bytes.find_byte(d, 0, d.len, '~'), std.bytes.find_byte(d, 0, d.len, '^'))
+    let id: Oid = if word.eq("@") || (at == 1 && d[0] == '@') { resolve(repo, packed, mut store, "HEAD")? } else { resolve(repo, packed, mut store, word[0..at].clone())? }
+    while at < d.len {
+        let op: u8 = d[at]
+        at += 1
+        if op == '^' && at < d.len && d[at] == '{' {
+            let end: u64 = std.bytes.find_byte(d, at, d.len, '}')
+            if end >= d.len { fail Pass {} }
+            let kind: [u8] = d[at + 1..end]
+            at = end + 1
+            if std.bytes.eq(kind, b"commit") { id = peel_to_commit(mut store, id)? }
+            else if std.bytes.eq(kind, b"tree") { id = peel_to_tree(mut store, id)? }
+            else if kind.len == 0 { id = peel(mut store, id)? }
+            else { fail Pass {} }
+            continue
+        }
+        let n: u64 = 1
+        let from: u64 = at
+        while at < d.len && d[at] >= '0' && d[at] <= '9' { at += 1 }
+        if at > from {
+            if at - from > 7 { fail Pass {} }
+            n = try { std.num.parse_u64(word[from..at])? } catch { _ => fail Pass {} }
+        }
+        id = peel_to_commit(mut store, id)?
+        store.touch(id)?
+        if op == '^' {
+            if n > 0 {
+                let i: u64 = h.load(mut store, id)?
+                if h.commits[i].parents.len() < n { fail Pass {} }
+                id = h.commits[i].parents[n - 1]
+                store.touch(id)?
+            }
+        } else if op == '~' {
+            for _k in 0..n {
+                let i: u64 = h.load(mut store, id)?
+                if h.commits[i].parents.len() == 0 { fail Pass {} }
+                id = h.commits[i].parents[0]
+                store.touch(id)?
+            }
+        } else { fail Pass {} }
+    }
+    id
+}
+
+/// The object behind any number of tags.
+pub fn peel(mut store: Store, id: Oid) -> Oid needs { std.os.Libc } fails { Pass } {
+    let at: Oid = id
+    for _hop in 0..10u64 {
+        let object: Object = read_object(mut store, at)?
+        if !(object.kind is .Tag) { return at }
+        let d: [u8] = object.data.view_of()
+        if d.len < 48 || !std.bytes.eq(d[0..7], b"object ") { fail Pass {} }
+        let .Some(next) = Oid.from_hex(d[7..47]) else { fail Pass {} }
+        at = next
+    }
+    fail Pass {}
+}
+
+pub fn peel_to_commit(mut store: Store, id: Oid) -> Oid needs { std.os.Libc } fails { Pass } {
+    if store.graph.find(id)?.is_some() {
+        store.touch(id)?
+        return id
+    }
+    let at: Oid = peel(mut store, id)?
+    if !(read_object(mut store, at)?.kind is .Commit) { fail Pass {} }
+    at
+}
+
+/// What to walk: where to start, what to leave out, and which paths matter.
+pub struct Walk {
+    /// Commits still to visit, newest last. Equal dates keep the order they came in.
+    queue: Vec<u64>
+    limited: bool
+    ready: Vec<u64>
+    next: u64
+    pub specs: Vec<Spec>
+    pub first_parent: bool
+    /// Commits older than this are left out. Beside something to leave out, so is all that leads to them.
+    pub oldest: u64
+}
+
+pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, oldest: 0 } }
+
+fn Walk.insert(mut w: Walk, h: History, i: u64) {
+    let date: u64 = h.commits[i].date
+    let low: u64 = 0
+    let high: u64 = w.queue.len()
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if h.commits[w.queue[mid]].date < date { low = mid + 1 } else { high = mid }
+    }
+    w.queue.push(i)
+    let k: u64 = w.queue.len() - 1
+    while k > low {
+        w.queue[k] = w.queue[k - 1]
+        k -= 1
+    }
+    w.queue[low] = i
+}
+
+/// Adds a starting point, or with `hide` something to leave out with all that leads to it.
+pub fn Walk.start(mut w: Walk, mut store: Store, mut h: History, id: Oid, hide: bool) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    let commit: Oid = peel_to_commit(mut store, id)?
+    let i: u64 = h.load(mut store, commit)?
+    if hide {
+        w.limited = true
+        h.flags[i] = h.flags[i] | HIDDEN
+        hide_parents(mut h, i)
+    }
+    if h.flags[i] & SEEN == 0 {
+        h.flags[i] = h.flags[i] | SEEN
+        w.insert(h, i)
+    }
+}
+
+/// Marks everything already known behind `i` as hidden.
+priv fn hide_parents(mut h: History, i: u64) {
+    let left: Vec<u64> = [i]
+    while left.len() > 0 {
+        let at: u64 = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        for k in 0..h.commits[at].parents.len() {
+            let id: Oid = h.commits[at].parents[k]
+            let .Some(p) = h.index.lookup(id) else {
+                h.hidden.insert(id)
+                continue
+            }
+            if h.flags[p] & HIDDEN == 0 {
+                h.flags[p] = h.flags[p] | HIDDEN
+                left.push(p)
+            }
+        }
+    }
+}
+
+/// The next commit to show, or `None` at the end.
+pub fn Walk.step(mut w: Walk, mut store: Store, mut h: History) -> Option<u64> needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if w.limited {
+        w.limited = false
+        w.collect(mut store, mut h)?
+    }
+    while w.next < w.ready.len() {
+        w.next += 1
+        let i: u64 = w.ready[w.next - 1]
+        if h.flags[i] & (HIDDEN | DULL) == 0 { return .Some(i) }
+    }
+    if w.ready.len() > 0 { return .None }
+    while w.queue.len() > 0 {
+        let i: u64 = w.take()
+        // What leads to an older one can still be reached another way here.
+        if h.commits[i].date < w.oldest { continue }
+        w.visit(mut store, mut h, i)?
+        if h.flags[i] & (HIDDEN | DULL) == 0 { return .Some(i) }
+    }
+    .None
+}
+
+fn Walk.take(mut w: Walk) -> u64 {
+    let i: u64 = w.queue[w.queue.len() - 1]
+    w.queue.truncate(w.queue.len() - 1)
+    i
+}
+
+/// How many hidden commits git still looks at once only those are left, in case a clock was wrong.
+priv const SLOP: u64 = 5
+
+/// Walks a history with something left out to its end before showing any of it.
+priv fn Walk.collect(mut w: Walk, mut store: Store, mut h: History) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    let slop: u64 = SLOP
+    let date: u64 = std.u64.MAX
+    // Never empty afterwards, so that `step` knows it is done.
+    w.ready.push(0)
+    w.next = 1
+    while w.queue.len() > 0 {
+        let i: u64 = w.take()
+        if h.commits[i].date < w.oldest { h.flags[i] = h.flags[i] | HIDDEN }
+        w.visit(mut store, mut h, i)?
+        if h.flags[i] & HIDDEN != 0 {
+            hide_parents(mut h, i)
+            if w.queue.len() == 0 { break }
+            let newest: u64 = h.commits[w.queue[w.queue.len() - 1]].date
+            let open: bool = for q in w.queue { if h.flags[q] & HIDDEN == 0 { break true } } else { false }
+            if date <= newest || open { slop = SLOP } else {
+                slop -= 1
+                if slop == 0 { break }
+            }
+            continue
+        }
+        date = h.commits[i].date
+        w.ready.push(i)
+    }
+}
+
+/// Queues the parents of a commit. With paths, a parent that has them all unchanged is the only one
+/// followed, and the commit isn't shown.
+priv fn Walk.visit(mut w: Walk, mut store: Store, mut h: History, i: u64) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if h.flags[i] & ADDED != 0 { return }
+    h.flags[i] = h.flags[i] | ADDED
+    let hidden: bool = h.flags[i] & HIDDEN != 0
+    let parents: Vec<Oid> = h.commits[i].parents.clone()
+    if w.specs.len() > 0 && !hidden {
+        if parents.len() == 0 {
+            if same_paths(mut store, .None, h.commits[i].tree, w.specs)? { h.flags[i] = h.flags[i] | DULL }
+        }
+        for k in 0..parents.len() {
+            let p: u64 = h.load(mut store, parents[k])?
+            if w.first_parent && k > 0 { break }
+            if same_paths(mut store, .Some(h.commits[p].tree), h.commits[i].tree, w.specs)? {
+                // A hidden parent doesn't decide where a merge came from.
+                if parents.len() > 1 && h.flags[p] & HIDDEN != 0 { fail Pass {} }
+                h.flags[i] = h.flags[i] | DULL
+                h.commits[i].parents = [parents[k]]
+                break
+            }
+        }
+        parents = h.commits[i].parents.clone()
+    }
+    for id in parents {
+        let p: u64 = h.load(mut store, id)?
+        if hidden {
+            h.flags[p] = h.flags[p] | HIDDEN
+            hide_parents(mut h, p)
+        }
+        if h.flags[p] & SEEN == 0 {
+            h.flags[p] = h.flags[p] | SEEN
+            w.insert(h, p)
+        }
+        if w.first_parent && !hidden { break }
+    }
+}
+
+/// Whether a commit changes nothing under the paths asked for, for commands that show just one.
+pub fn Walk.skips(mut w: Walk, mut store: Store, mut h: History, i: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if w.specs.len() == 0 { return false }
+    w.visit(mut store, mut h, i)?
+    h.flags[i] & DULL != 0
+}
+
+priv fn same_paths(mut store: Store, old: Option<Oid>, new: Oid, specs: Vec<Spec>) -> bool needs { std.os.Libc } fails { Pass } {
+    if old == .Some(new) { return true }
+    let c: Changes = Changes.new()
+    compare_trees(mut store, old, .Some(new), b"", specs, mut c)?
+    c.list.len() == 0
+}
+
+/// The best common ancestors of two commits, newest first, as `git merge-base --all` has them.
+pub fn merge_bases(mut store: Store, mut h: History, a: Oid, b: Oid) -> Vec<Oid> needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if a == b { return [a] }
+    for k in 0..h.flags.len() { h.flags[k] = 0 }
+    h.hidden.clear()
+    let x: u64 = h.load(mut store, a)?
+    let y: u64 = h.load(mut store, b)?
+    h.flags[x] = LEFT
+    h.flags[y] = RIGHT
+    let w: Walk = Walk.new()
+    w.insert(h, x)
+    w.insert(h, y)
+    let found: Vec<u64> = []
+    while true {
+        let fresh: bool = for q in w.queue { if h.flags[q] & STALE == 0 { break true } } else { false }
+        if !fresh { break }
+        let i: u64 = w.take()
+        let marks: u8 = h.flags[i] & (LEFT | RIGHT | STALE)
+        if marks == LEFT | RIGHT {
+            if h.flags[i] & RESULT == 0 {
+                h.flags[i] = h.flags[i] | RESULT
+                found.push(i)
+            }
+            marks = marks | STALE
+        }
+        for id in h.commits[i].parents.clone() {
+            let p: u64 = h.load(mut store, id)?
+            if h.flags[p] & marks == marks { continue }
+            h.flags[p] = h.flags[p] | marks
+            w.insert(h, p)
+        }
+    }
+    let best: Vec<Oid> = []
+    for i in found { if h.flags[i] & STALE == 0 { best.push(h.commits[i].id) } }
+    // Several can still lead to each other. Git then compares each with each.
+    if best.len() > 1 { fail Pass {} }
+    for k in 0..h.flags.len() { h.flags[k] = 0 }
+    best
+}

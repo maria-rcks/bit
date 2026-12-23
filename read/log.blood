@@ -1,0 +1,449 @@
+/// `git log`, `git show COMMIT` and `git rev-list`.
+namespace read
+
+@derive(Copy, Eq)
+pub enum LogKind { Log, Show, RevList }
+
+pub struct LogQuery {
+    kind: LogKind
+    layout: lib.Layout
+    format: Vec<u8>
+    /// Whether entries end in a newline, or have one between them.
+    ends: bool
+    short_ids: bool
+    shape: Shape
+    seek: Seek
+    dates: lib.Dates
+    pattern: str
+    /// `--decorate`: 0 for nothing, `s` for short names, `f` for full ones.
+    decorate: u8
+    most: u64
+    skip: u64
+    reverse: bool
+    first_parent: bool
+    /// Show only merges, or none.
+    merges: Option<bool>
+    count: bool
+    parents: bool
+    left_right: bool
+    /// Only the commits named, without what leads to them.
+    no_walk: bool
+    /// Commits and ranges, `--all` and the like among them, then paths.
+    words: Vec<str>
+    split: bool
+    paths: Vec<str>
+    /// How many words came before the last option. Git takes no options after a path.
+    early: u64
+}
+
+priv fn number(s: str) -> u64 fails { lib.Pass } {
+    if s.len() == 0 || s.len() > 9 { fail lib.Pass {} }
+    try { std.num.parse_u64(s)? } catch { _ => fail lib.Pass {} }
+}
+
+pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQuery needs { std.sys.Env } fails { lib.Pass } {
+    let q: LogQuery = LogQuery {
+        kind, layout: .Medium, format: [], ends: false, short_ids: false, shape: Shape.new(true), seek: Seek.new(), dates: .Usual, pattern: "", decorate: 0,
+        most: std.u64.MAX, skip: 0, reverse: false, first_parent: false, merges: .None, count: false, parents: false, left_right: false, no_walk: false,
+        words: [], split: false, paths: [], early: 0,
+    }
+    let plain: bool = false
+    let k: u64 = from
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if q.split {
+            q.paths.push(a)
+            continue
+        }
+        if a.eq("--") {
+            q.split = true
+            continue
+        }
+        if plain || !a.starts_with("-") || a.len() < 2 {
+            if a.starts_with("-") { fail lib.Pass {} }
+            q.words.push(a)
+            continue
+        }
+        if a.eq("--end-of-options") {
+            plain = true
+            continue
+        }
+        if a.eq("--all") || a.eq("--branches") || a.eq("--remotes") || a.eq("--tags") {
+            q.words.push(a)
+            q.early = q.words.len()
+            continue
+        }
+        q.early = q.words.len()
+        let second: u8 = a.byte(1)
+        let next: Option<str> = if k < args.len() { .Some(lib.text(args[k])?) } else { .None }
+        let both: bool = false
+        if second >= '0' && second <= '9' { q.most = number(a[1..].clone())? }
+        else if a.eq("-n") || a.eq("--max-count") {
+            let .Some(digits) = next else { fail lib.Pass {} }
+            q.most = number(digits)?
+            both = true
+        }
+        else if a.starts_with("-n") { q.most = number(a[2..].clone())? }
+        else if a.starts_with("--max-count=") { q.most = number(a[12..].clone())? }
+        else if a.starts_with("--skip=") { q.skip = number(a[7..].clone())? }
+        else if a.eq("--reverse") { q.reverse = true }
+        else if a.eq("--first-parent") { q.first_parent = true }
+        else if a.eq("--merges") { q.merges = .Some(true) }
+        else if a.eq("--no-merges") { q.merges = .Some(false) }
+        else if q.seek.take(a, next, mut both)? { }
+        else if kind == .RevList {
+            if a.eq("--count") { q.count = true }
+            else if a.eq("--parents") { q.parents = true }
+            else if a.eq("--left-right") { q.left_right = true }
+            else if a.eq("--no-walk") || a.eq("--no-walk=sorted") { q.no_walk = true }
+            else { fail lib.Pass {} }
+        }
+        else if a.eq("--no-decorate") || a.eq("--decorate=no") || a.eq("--decorate=auto") { q.decorate = 0 }
+        else if a.eq("--decorate") || a.eq("--decorate=short") { q.decorate = 's' }
+        else if a.eq("--decorate=full") { q.decorate = 'f' }
+        else if a.eq("--no-notes") { }
+        else if a.starts_with("--date=") { q.dates = lib.parse_dates(a[7..].clone(), mut q.pattern)? }
+        else if a.eq("--oneline") {
+            q.layout = .Oneline
+            q.short_ids = true
+            q.ends = true
+        }
+        else if a.eq("--abbrev-commit") { q.short_ids = true }
+        else if a.starts_with("--format=") { set_format(mut q, a[9..].clone())? }
+        else if a.starts_with("--pretty=") { set_format(mut q, a[9..].clone())? }
+        else if a.eq("--check") || a.eq("--quiet") || a.eq("--exit-code") || a.starts_with("--abbrev=") || a.eq("--no-abbrev") || !q.shape.take(a)? { fail lib.Pass {} }
+        if both { k += 1 }
+    }
+    q.shape.finish(kind == .Show)?
+    // Merges then show what they changed for their first parent.
+    if q.first_parent && (q.shape.any() || q.shape.filter.len() > 0 || q.seek.needle.len() > 0) { fail lib.Pass {} }
+    if kind == .Show && (q.seek.any() || q.shape.filter.len() > 0) { fail lib.Pass {} }
+    // Without a list of files, git shows nothing at all for these.
+    if q.shape.filter.len() > 0 && q.shape.filter.byte(0) >= 'a' { fail lib.Pass {} }
+    if q.left_right && !q.count || q.parents && (q.count || q.paths.len() > 0) { fail lib.Pass {} }
+    if q.no_walk && (q.words.len() != 1 || q.paths.len() > 0 || q.seek.any()) { fail lib.Pass {} }
+    q
+}
+
+priv fn set_format(mut q: LogQuery, value: str) fails { lib.Pass } {
+    q.ends = false
+    let custom: bool = true
+    if value.starts_with("format:") {
+        q.format = std.bytes.of_str(value[7..])
+    } else if value.starts_with("tformat:") {
+        q.format = std.bytes.of_str(value[8..])
+        q.ends = true
+    } else if value.contains("%") || value.len() == 0 {
+        q.format = std.bytes.of_str(value)
+        q.ends = true
+    } else {
+        custom = false
+        q.layout = if value.eq("oneline") { .Oneline } else if value.eq("short") { .Short } else if value.eq("medium") { .Medium }
+            else if value.eq("full") { .Full } else if value.eq("fuller") { .Fuller } else { fail lib.Pass {} }
+        if q.layout == .Oneline { q.ends = true }
+    }
+    if custom { q.layout = .Custom }
+}
+
+pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    // `show` gains with all it can print. The others only do without lists, paths, searches and names of commits.
+    if q.paths.len() > 0 || (q.kind != .Show && (q.shape.any() || q.shape.filter.len() > 0 || q.seek.any())) || q.shows_names() { lib.leave_slow()? }
+    for w in q.words { if w.starts_with("--") { lib.leave_slow()? } }
+    let repo: lib.Repo = lib.open_work(start)?
+    repo.config.plain()?
+    if q.shape.any() { lib.check_top_attributes(repo)? }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    // Notes are printed below the message, and a mail map changes names.
+    if q.kind != .RevList {
+        if lib.read_ref(repo, packed, "refs/notes/commits")?.is_some() { fail lib.Pass {} }
+        if (q.layout != .Oneline || q.seek.any()) && lib.named("${repo.root}/.mailmap") { fail lib.Pass {} }
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try { .Some(print_log(mut q, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+/// Whether the branches and tags of each commit are printed too, which takes reading all of them.
+priv fn LogQuery.shows_names(q: LogQuery) -> bool {
+    if q.decorate != 0 { return true }
+    let f: [u8] = q.format
+    q.layout == .Custom && (std.bytes.find(f, 0, f.len, b"%d") < f.len || std.bytes.find(f, 0, f.len, b"%D") < f.len)
+}
+
+/// Seconds since 1970.
+pub fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Whether local time is UTC, now and half a year ago.
+priv fn is_utc() -> bool needs { std.sys.Clock } fails { lib.Pass } {
+    let here: std.time.Timestamp = std.sys.Clock.wall()
+    for back in [0i64, 15_724_800_000_000_000i64] {
+        let when: std.time.Timestamp = std.time.Timestamp { ns: here.ns - back }
+        if (std.sys.Clock.zone_offset(when) catch { std.sys.IoError { .. } => fail lib.Pass {} }) != 0 { return false }
+    }
+    true
+}
+
+/// Sorts words into starting points, things to leave out, and paths.
+pub fn read_words(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, words: Vec<str>, early: u64, split: bool, paths: Vec<str>, mut walk: lib.Walk) -> u64 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let starts: Vec<(lib.Oid, bool)> = []
+    let shown: u64 = 0
+    let in_paths: bool = false
+    let seen: u64 = 0
+    for word in words {
+        seen += 1
+        if word.starts_with("--") {
+            if in_paths { fail lib.Pass {} }
+            let refs: lib.Refs = lib.list_refs(repo, packed, if word.eq("--all") { "refs/" } else if word.eq("--tags") { "refs/tags/" } else if word.eq("--remotes") { "refs/remotes/" } else { "refs/heads/" })?
+            for i in 0..refs.list.len() { starts.push((refs.list[i].id, false)) }
+            if word.eq("--all") {
+                starts.push((lib.resolve(repo, packed, mut store, "HEAD")?, false))
+                for id in lib.other_heads(repo, packed)? { starts.push((id, false)) }
+            }
+            if starts.len() == 0 { fail lib.Pass {} }
+            shown += 1
+            continue
+        }
+        if !in_paths && word.starts_with("^") && word.len() > 1 {
+            starts.push((lib.resolve_rev(repo, packed, mut store, mut history, word[1..].clone())?, true))
+            continue
+        }
+        let dots: u64 = std.bytes.find(word, 0, word.len(), "..")
+        if !in_paths && dots < word.len() {
+            if !split && repo.has(word) { fail lib.Pass {} }
+            if word[dots + 2..].starts_with(".") {
+                // What only one of the two has.
+                let left: str = if dots == 0 { "HEAD" } else { word[0..dots].clone() }
+                let right: str = if dots + 3 == word.len() { "HEAD" } else { word[dots + 3..].clone() }
+                let a: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, left)?)?
+                let b: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, right)?)?
+                // Looking for them marks commits, so nothing may be marked yet.
+                for id in lib.merge_bases(mut store, mut history, a, b)? { starts.push((id, true)) }
+                starts.push((a, false))
+                starts.push((b, false))
+                shown += 1
+                continue
+            }
+            let left: str = if dots == 0 { "HEAD" } else { word[0..dots].clone() }
+            let right: str = if dots + 2 == word.len() { "HEAD" } else { word[dots + 2..].clone() }
+            starts.push((lib.resolve_rev(repo, packed, mut store, mut history, left)?, true))
+            starts.push((lib.resolve_rev(repo, packed, mut store, mut history, right)?, false))
+            shown += 1
+            continue
+        }
+        if split || (!in_paths && is_rev(repo, packed, word)?) {
+            starts.push((lib.resolve_rev(repo, packed, mut store, mut history, word)?, false))
+            shown += 1
+            continue
+        }
+        in_paths = true
+        if seen <= early { fail lib.Pass {} }
+        let spec: lib.Spec = repo.spec(word)?
+        if !repo.has(word) || spec.fixed < spec.text.len() { fail lib.Pass {} }
+        walk.specs.push(move spec)
+    }
+    if walk.specs.len() > 0 { lib.leave_slow()? }
+    for typed in paths { walk.specs.push(repo.spec(typed)?) }
+    if starts.len() == 0 {
+        starts.push((lib.resolve(repo, packed, mut store, "HEAD")?, false))
+        shown = 1
+    }
+    // Order matters: what is hidden first hides less of what comes later.
+    for (id, hide) in starts { walk.start(mut store, mut history, id, hide)? }
+    shown
+}
+
+/// The commits to print, best answered from the commit graph alone.
+priv fn pick(q: LogQuery, repo: lib.Repo, ready: Ready, mut store: lib.Store, mut history: lib.History, mut walk: lib.Walk) -> Vec<u64> needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let picked: Vec<u64> = []
+    let skipped: u64 = 0
+    let judges: bool = ready.reads_text() || q.seek.needle.len() > 0 || q.shape.filter.len() > 0
+    let by_changes: bool = q.seek.needle.len() > 0 || q.shape.filter.len() > 0
+    let counts: Map<lib.Oid, u64> = Map.new()
+    let size: u64 = 128
+    let end: bool = false
+    // In reverse, git counts commits before it looks at their changes.
+    let taken: u64 = 0
+    while !end && picked.len() < q.most {
+        let batch: Vec<u64> = []
+        while if judges { batch.len() < size } else { picked.len() < q.most } {
+            let .Some(i) = walk.step(mut store, mut history)? else {
+                end = true
+                break
+            }
+            if q.merges is .Some(only) && only != (history.commits[i].parents.len() > 1) { continue }
+            if history.commits[i].date > ready.until { continue }
+            if judges {
+                batch.push(i)
+                continue
+            }
+            if skipped < q.skip {
+                skipped += 1
+                continue
+            }
+            picked.push(i)
+        }
+        if !judges { break }
+        // The first few are looked at on one thread, which is often all it takes.
+        size = std.num.min(size * 16, 32768)
+        let cases: Vec<Case> = []
+        for i in batch {
+            // The walk may have cut parents off where paths don't change, so the first one is looked up again.
+            let parents: Vec<lib.Oid> = history.commits[i].parents.clone()
+            if by_changes && walk.specs.len() > 0 { parents = lib.read_commit(mut store, history.commits[i].id)?.parents }
+            let before: Option<lib.Oid> = if by_changes && parents.len() == 1 {
+                let p: u64 = history.load(mut store, parents[0])?
+                .Some(history.commits[p].tree)
+            } else { .None }
+            cases.push(Case { id: history.commits[i].id, tree: history.commits[i].tree, before, changes: parents.len() < 2 })
+        }
+        let said: Vec<u8> = judge(repo.common, mut store, cases, ready, q.seek.needle, q.shape.filter, walk.specs, mut counts)
+        for k in 0..batch.len() {
+            if (if q.reverse { taken } else { picked.len() }) >= q.most {
+                end = true
+                break
+            }
+            if said[k] == UNSURE { fail lib.Pass {} }
+            if said[k] == NO { continue }
+            if skipped < q.skip {
+                skipped += 1
+                continue
+            }
+            taken += 1
+            if by_changes {
+                if said[k] == TEXT_ONLY || changes_of(q, cases[k].before, cases[k].tree, mut store, walk, mut counts)?.list.len() == 0 { continue }
+            }
+            picked.push(batch[k])
+        }
+    }
+    picked
+}
+
+/// What a commit changed, as far as the options ask for it.
+priv fn changes_of(q: LogQuery, before: Option<lib.Oid>, tree: lib.Oid, mut store: lib.Store, walk: lib.Walk, mut counts: Map<lib.Oid, u64>) -> lib.Changes needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let changes: lib.Changes = lib.Changes.new()
+    lib.compare_trees(mut store, before, .Some(tree), b"", walk.specs, mut changes)?
+    if changes.list.len() == 0 { return changes }
+    if q.shape.renames { lib.find_renames(mut store, mut changes)? }
+    if q.seek.needle.len() > 0 { keep_seeking(mut store, mut changes, q.seek.needle, mut counts)? }
+    changes.only(q.shape.filter)
+    changes
+}
+
+priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let history: lib.History = lib.open_history(repo)?
+    let walk: lib.Walk = lib.Walk.new()
+    walk.first_parent = q.first_parent
+    let time: u64 = now()
+    let ready: Ready = q.seek.ready(time, (q.seek.since.is_some() || q.seek.until.is_some()) && is_utc()?)?
+    walk.oldest = ready.since
+    let ranged: bool = for w in q.words { if w.contains("..") || w.starts_with("^") { break true } } else { false }
+    if q.left_right {
+        let dots: u64 = if q.words.len() == 1 { std.bytes.find(q.words[0], 0, q.words[0].len(), "...") } else { 0 }
+        if dots == 0 || dots + 3 >= q.words[0].len() || q.seek.any() || q.paths.len() > 0 || q.merges.is_some() || q.first_parent || q.most != std.u64.MAX || q.skip > 0 { fail lib.Pass {} }
+        let a: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, q.words[0][0..dots].clone())?)?
+        let b: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, q.words[0][dots + 3..].clone())?)?
+        let (left, right): (u64, u64) = lib.ahead_behind(mut store, mut history, a, b)?
+        return lib.write_out("$left\t$right\n")?
+    }
+    // A whole history is printed while it is read, which this can't take back.
+    let finds: bool = q.seek.any() || q.shape.filter.len() > 0
+    if q.kind != .Show && !ranged && q.most > 10000 && !q.count && !finds && !q.no_walk { fail lib.Pass {} }
+    if finds || q.paths.len() > 0 { store.kept.on = true }
+    let picked: Vec<u64> = []
+    if q.kind == .Show || q.no_walk {
+        if ranged || q.words.len() > 1 && (q.split || is_rev(repo, packed, q.words[1])?) { fail lib.Pass {} }
+        for w in q.words { if w.starts_with("--") { fail lib.Pass {} } }
+        if read_words(repo, packed, mut store, mut history, q.words, q.early, q.split, q.paths, mut walk)? != 1 { fail lib.Pass {} }
+        let word: str = if q.words.len() > 0 && (q.split || is_rev(repo, packed, q.words[0])?) { q.words[0].clone() } else { "HEAD" }
+        let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, word)?
+        // Tags and other objects print differently.
+        if !(lib.read_object(mut store, id)?.kind is .Commit) || q.most != std.u64.MAX || q.skip > 0 || q.reverse || q.merges.is_some() { fail lib.Pass {} }
+        let i: u64 = history.load(mut store, id)?
+        if !walk.skips(mut store, mut history, i)? { picked.push(i) }
+    } else {
+        let _ = read_words(repo, packed, mut store, mut history, q.words, q.early, q.split, q.paths, mut walk)?
+        // Git weighs hidden first parents in a way of its own here.
+        if (q.kind == .RevList && q.words.len() == 0) || (q.first_parent && (ranged || walk.oldest > 0) && walk.specs.len() > 0) { fail lib.Pass {} }
+        picked = pick(q, repo, ready, mut store, mut history, mut walk)?
+        if q.reverse { picked.reverse() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if q.kind == .RevList {
+        if q.count { out.push_str("${picked.len()}\n") } else {
+            for i in picked {
+                lib.put_hex(history.commits[i].id, mut out)
+                if q.parents { for p in history.commits[i].parents { out.push_byte(' '); lib.put_hex(p, mut out) } }
+                out.push_byte('\n')
+            }
+        }
+        return lib.write_out(out)?
+    }
+    let named: bool = q.shows_names()
+    let wide: bool = for w in q.words { if w.starts_with("--") { break true } } else { false }
+    let look: lib.Look = lib.Look {
+        // Not knowing it only matters once a name is shortened.
+        digits: try { if q.seek.any() || q.shape.filter.len() > 0 || walk.specs.len() > 0 || q.shows_names() || wide { store.usual_length()? } else { store.likely_length()? } } catch { lib.Pass {} => 0 }, dates: q.dates, pattern: q.pattern.clone(), now: time,
+        marks: if named { .Some(lib.read_marks(repo, packed, mut store, q.decorate == 'f')?) } else { .None },
+    }
+    // One big pack is often enough to leave the length open. Better to know that before the work than after.
+    if picked.len() > 0 && store.is_unsure() {
+        store.touch(history.commits[picked[0]].id)?
+        store.settle_length()?
+    }
+    let attributes: lib.Attributes = lib.Attributes.new(repo)
+    if q.shape.any() {
+        lib.check_raw_attributes(repo)?
+    }
+    let blank: bool = q.layout == .Custom && q.format.len() == 0
+    let stop: u8 = if q.shape.style.nul { 0 } else { '\n' }
+    let counts: Map<lib.Oid, u64> = Map.new()
+    let first: bool = true
+    for i in picked {
+        // A walk with paths may have cut parents off. The commit is printed as it is.
+        let c: lib.Commit = history.whole(mut store, i)?
+        if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
+        if !first && !q.ends { out.push_byte(stop) }
+        first = false
+        if q.layout != .Custom {
+            let hex: str = c.id.hex()
+            if q.layout != .Oneline { out.push_str("commit ") }
+            let length: u64 = if q.short_ids { store.unique_length(c.id, look.digits)? } else { 40 }
+            out.push_str(hex[0..length])
+            if q.decorate != 0 && look.marks is .Some(marks) { marks.put(c.id, " (", ")", mut out) }
+            out.push_byte(if q.layout == .Oneline { ' ' } else { '\n' })
+            lib.put_commit(mut store, c, q.layout, look, mut out)?
+        } else {
+            lib.put_custom(mut store, c, q.format, look, .None, mut out)?
+        }
+        if q.ends && !blank { out.push_byte(stop) }
+        // Git compares the trees for `show -s` too. That matters only for which packs it reads from.
+        if q.kind == .Show && !q.shape.any() && store.is_unsure() && c.parents.len() < 2 {
+            let before: Option<lib.Oid> = if c.parents.len() == 1 { .Some(lib.read_commit(mut store, c.parents[0])?.tree) } else { .None }
+            let unseen: lib.Changes = lib.Changes.new()
+            lib.compare_trees(mut store, before, .Some(c.tree), b"", walk.specs, mut unseen)?
+        }
+        if !q.shape.any() { continue }
+        if c.parents.len() > 1 {
+            // `show` compares a merge with all its parents at once.
+            if q.kind == .Show { fail lib.Pass {} }
+            continue
+        }
+        let old: Option<lib.Oid> = if history.commits[i].parents.len() > 0 && c.parents.len() > 0 {
+            let p: u64 = history.load(mut store, c.parents[0])?
+            .Some(history.commits[p].tree)
+        } else { .None }
+        let changes: lib.Changes = changes_of(q, old, c.tree, mut store, walk, mut counts)?
+        if changes.list.len() == 0 { continue }
+        attributes.check(changes.touched()?)?
+        if q.layout != .Oneline && !blank { out.push_str(if q.shape.patch && q.shape.stat { "---\n" } else { "\n" }) }
+        q.shape.put(mut store, changes, mut out)?
+    }
+    if out.len() == 0 { return 0 }
+    store.settle_length()?
+    lib.write_out(out)?
+}

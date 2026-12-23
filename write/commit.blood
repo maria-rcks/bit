@@ -1,0 +1,566 @@
+/// `git commit` with the message given (`-m`, `-F`) or kept (`--amend --no-edit`): as staged, with
+/// `-a`, or only some paths.
+///
+/// A commit that would run a hook, sign, or open an editor goes to the original before anything is
+/// written, and so does one that finishes a merge, cherry-pick, revert or rebase.
+namespace bit.write.commit
+
+struct Ask {
+    quiet: bool = false
+    all: bool = false
+    no_verify: bool = false
+    amend: bool = false
+    no_edit: bool = false
+    empty: bool = false
+    empty_message: bool = false
+    message: Option<std.bytes.Bytes> = .None
+    file: Option<str> = .None
+    paths: Vec<std.bytes.Bytes> = []
+    /// How long short names were before the commit.
+    digits: u64 = 7
+}
+
+/// What the new commit stands on.
+struct Base {
+    branch: Option<str>
+    head: Option<lib.Oid>
+    /// The commit being amended or followed.
+    commit: Option<lib.Commit>
+    /// The tree the new one is compared with; `None` when there is no such commit.
+    against: Option<lib.Oid>
+}
+
+/// The index after staging. `bytes` is what to save, if it changed.
+struct Staged { tree: lib.Oid, bytes: Option<std.bytes.Bytes>, count: u64 }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+{
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let kept: Option<str> = .None
+    let r: Result<bit.Outcome, lib.Pass> = try answer(args, mut kept)
+    if r is .Ok(o) { return o }
+    lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+    let .Some(saved) = kept else { return .Original }
+    // The message came from standard input and is gone from there, so the original reads our copy.
+    let again: Vec<std.bytes.Bytes> = []
+    for k in 0..args.len() {
+        let a: [u8] = args[k]
+        let after: bool = k > 0 && std.bytes.eq(a, b"-") && args[k - 1].len() >= 2 && args[k - 1].byte(args[k - 1].len() - 1) == 'F'
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        if after { b.push_str(saved) } else { b.push_bytes(a) }
+        again.push(b)
+    }
+    .Done { status: bit.sys.run_original(again) }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let only: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let a: [u8] = args[k]
+        k += 1
+        if split || a.len < 2 || a[0] != '-' { q.paths.push(args[k - 1].clone()); continue }
+        if a[1] != '-' {
+            // Letters can share a dash; the one that takes a value ends the group.
+            let i: u64 = 1
+            while i < a.len {
+                let c: u8 = a[i]
+                i += 1
+                if c == 'q' { q.quiet = true } else if c == 'a' { q.all = true } else if c == 'n' { q.no_verify = true } else if c == 'm' || c == 'F' {
+                    let value: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if i < a.len { value.push_bytes(a[i..]) } else {
+                        if k >= args.len() { fail lib.Pass {} }
+                        value.push_bytes(args[k])
+                        k += 1
+                    }
+                    take(mut q, c, value)?
+                    i = a.len
+                } else { fail lib.Pass {} }
+            }
+            continue
+        }
+        let word: str = lib.text(a)?
+        match word {
+            "--" => { split = true },
+            "--quiet" => { q.quiet = true },
+            "--all" => { q.all = true },
+            "--no-verify" => { q.no_verify = true },
+            "--amend" => { q.amend = true },
+            "--no-edit" => { q.no_edit = true },
+            "--allow-empty" => { q.empty = true },
+            "--allow-empty-message" => { q.empty_message = true },
+            "--only" => { only = true },
+            "--message" | "--file" => {
+                if k >= args.len() { fail lib.Pass {} }
+                take(mut q, if word == "--message" { 'm' } else { 'F' }, args[k])?
+                k += 1
+            },
+            _ => {
+                if word.starts_with("--message=") { take(mut q, 'm', a[10..])? } else if word.starts_with("--file=") { take(mut q, 'F', a[7..])? } else { fail lib.Pass {} }
+            },
+        }
+    }
+    // Without paths it means to leave out what is staged.
+    if only && q.paths.len() == 0 { fail lib.Pass {} }
+    if q.message.is_some() && q.file.is_some() || (q.all && q.paths.len() > 0) { fail lib.Pass {} }
+    // Without a message an editor opens, unless an old message is kept.
+    if q.message.is_none() && q.file.is_none() && !(q.amend && q.no_edit) { fail lib.Pass {} }
+    q
+}
+
+priv fn take(mut q: Ask, letter: u8, value: [u8]) fails { lib.Pass } {
+    if letter == 'F' {
+        if q.file.is_some() || value.len == 0 { fail lib.Pass {} }
+        q.file = .Some(lib.text(value)?)
+        return
+    }
+    let all: std.bytes.Bytes = match q.message { .Some(m) => m.clone(), .None => std.bytes.Bytes.new() }
+    if all.len() > 0 { all.push_byte('\n') }
+    all.push_bytes(value)
+    if all.len() > 0 && all.byte(all.len() - 1) != '\n' { all.push_byte('\n') }
+    q.message = .Some(all)
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass }
+{
+    let q: Ask = parse(args)?
+    let repo: lib.Repo = bit.env.open_shared()?
+    let sync: bit.settings.Sync = check(repo, q)?
+    // Read before the folder changes: the name counts from where we are.
+    let text: Option<std.bytes.Bytes> = q.message.clone()
+    if q.file is .Some(name) { if name != "-" {
+        let data: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.os.read_file_bytes(name, mut data) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        text = .Some(move data)
+    } }
+    let specs: Vec<lib.Spec> = []
+    for p in q.paths {
+        if repo.prefix.len() > 0 { fail lib.Pass {} }
+        let s: lib.Spec = lib.spec_of(repo.root, p)?
+        if s.exclude || s.fixed < s.text.len() || s.text.len() == 0 { fail lib.Pass {} }
+        specs.push(s)
+    }
+    if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+    let committer: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let free: bool = !q.quiet && abbrev(repo)?.is_none()
+    let store: lib.Store = lib.open_store(repo.common)?
+    if free {
+        // The summary has a short name. If git's length for it can't be told, the call isn't ours.
+        // With a multi-pack index git's `commit` counts objects in a way of its own.
+        let known: Result<u64, lib.Pass> = try { if store.multi.len() > 0 { fail lib.Pass {} }; store.usual_length()? }
+        if known is .Ok(n) { q.digits = n } else { lib.close_store(move store); fail lib.Pass {} }
+    }
+    let r: Result<bit.Outcome, lib.Pass> = try commit(q, repo, sync, specs, committer, mut text, mut store, mut kept)
+    lib.close_store(move store)
+    r?
+}
+
+/// Everything that makes this a commit for the original.
+priv fn check(repo: lib.Repo, q: Ask) -> bit.settings.Sync needs { std.sys.Env, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    bit.commits.check(repo)?
+    bit.env.plain_index(repo)?
+    bit.settings.files(repo.config)?
+    if repo.config.flag("commit", .None, "gpgsign", false)? { fail lib.Pass {} }
+    for key in ["cleanup", "verbose"] { if repo.config.find("commit", .None, key).is_some() { fail lib.Pass {} } }
+    // How lines are counted and names shown in the summary.
+    for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "diff") { fail lib.Pass {} } }
+    let _ = abbrev(repo)?
+    let _ = repo.config.flag("core", .None, "quotepath", true)?
+    if repo.config.flag("rerere", .None, "enabled", false)? || lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
+    for hook in ["prepare-commit-msg", "post-commit", "reference-transaction"] { if bit.env.has_hook(repo, hook)? { fail lib.Pass {} } }
+    if !q.no_verify { for hook in ["pre-commit", "commit-msg"] { if bit.env.has_hook(repo, hook)? { fail lib.Pass {} } } }
+    if q.amend {
+        if bit.env.has_hook(repo, "post-rewrite")? { fail lib.Pass {} }
+        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "notes") { fail lib.Pass {} } }
+    }
+    for file in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_AUTOSTASH", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] {
+        if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} }
+    }
+    if std.sys.Env.var("GIT_LITERAL_PATHSPECS").is_some() || std.sys.Env.var("GIT_GLOB_PATHSPECS").is_some() || std.sys.Env.var("GIT_ICASE_PATHSPECS").is_some() { fail lib.Pass {} }
+    bit.settings.sync_of(repo.config)?
+}
+
+/// Reads `HEAD` and the commit an amendment replaces.
+priv fn base_of(repo: lib.Repo, q: Ask, mut store: lib.Store) -> Base needs { std.os.Libc } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Base, lib.Pass> = try {
+        if lib.replaces(packed)? { fail lib.Pass {} }
+        let branch: Option<str> = lib.current_branch(repo)?
+        let head: Option<lib.Oid> = lib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })?
+        let b: Base = Base { branch, head, commit: .None, against: .None }
+        if head is .Some(id) {
+            let c: lib.Commit = lib.read_commit(mut store, id)?
+            b.against = .Some(c.tree)
+            if q.amend {
+                // A merge has more than one side to compare with.
+                if c.parents.len() > 1 { fail lib.Pass {} }
+                b.against = if c.parents.len() == 1 { .Some(lib.read_commit(mut store, c.parents[0])?.tree) } else { .None }
+            }
+            b.commit = .Some(move c)
+        } else if q.amend { fail lib.Pass {} }
+        b
+    }
+    lib.unmap(move packed)
+    r?
+}
+
+priv fn commit(q: Ask, repo: lib.Repo, sync: bit.settings.Sync, specs: Vec<lib.Spec>, committer: [u8], mut text: Option<std.bytes.Bytes>, mut store: lib.Store, mut kept: Option<str>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass }
+{
+    let base: Base = base_of(repo, q, mut store)?
+    let path: str = bit.env.index_of(repo)?
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync.loose
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    // As staged, the index is saved first: it only learned file times. Otherwise it is saved after
+    // the commit exists, so that a failure leaves nothing staged.
+    let early: bool = !q.all && specs.len() == 0
+    let staged: Result<Staged, lib.Pass> = try {
+        let s: Staged = stage(q, repo, base, path, specs, sync, mut store, mut w)?
+        if s.bytes is .Some(b) { l.write(b) catch { _ => fail lib.Pass {} } }
+        s
+    }
+    match move staged {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(s) => {
+            if early {
+                if s.bytes.is_some() { keeper.commit(move l, sync.index) catch { _ => fail lib.Pass {} } } else { keeper.abandon(move l) }
+                let id: Result<lib.Oid, u8> = record(q, repo, base, s, committer, mut text, mut store, mut w, mut kept)?
+                return finish(q, repo, base, id, s, committer)
+            }
+            let made: Result<Result<lib.Oid, u8>, lib.Pass> = try record(q, repo, base, s, committer, mut text, mut store, mut w, mut kept)
+            match made {
+                .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+                .Ok(.Err(status)) => { keeper.abandon(move l); .Done { status } },
+                .Ok(.Ok(id)) => {
+                    let saved: Result<(), bit.lock.Error> = try keeper.commit(move l, sync.index)
+                    if saved is .Err(_) {
+                        std.sys.Stdio.eprintln("fatal: repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover.")
+                        return .Done { status: 128 }
+                    }
+                    finish(q, repo, base, .Ok(id), s, committer)
+                },
+            }
+        },
+    }
+}
+
+/// Brings the index up to date and stores its trees.
+priv fn stage(q: Ask, repo: lib.Repo, base: Base, path: str, specs: Vec<lib.Spec>, sync: bit.settings.Sync, mut store: lib.Store, mut w: bit.objects.Writer) -> Staged
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    let old: Option<bit.index.Index> = .None
+    if specs.len() > 0 {
+        if base.commit is .Some(c) {
+            let from: bit.index.Index = bit.index.Index.new(.Sha1)
+            from.expect(ix.entries.len() + 64)
+            bit.trees.read(mut from, mut store, c.tree)?
+            old = .Some(move from)
+        } else { old = .Some(bit.index.Index.new(.Sha1)) }
+        check_paths(ix, old, specs)?
+    }
+    if q.all || specs.len() > 0 {
+        let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+        let items: Vec<bit.write.add.Item> = []
+        bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items)?
+        for e in ix.entries { if lib.text(ix.path(e))?.ends_with(".gitattributes") && !lib.named(lib.text(ix.path(e))?) { fail lib.Pass {} } }
+        let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync.loose)?
+        puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        if !ix.merge(gone, puts) { fail lib.Pass {} }
+    }
+    let moved: bool = ix.refresh(repo)?
+    bit.trees.fetched(repo.config, ix, mut store, w)?
+    let whole: bool = bit.trees.complete(ix, mut store, w)?
+    let count: u64 = 0
+    for e in ix.entries { if (e.ext & bit.index.INTENT_TO_ADD) == 0 { count += 1 } }
+    let tree: git.Oid = if whole { ix.tree[0].id } else { bit.trees.store_shared(mut ix, mut store, mut w)? }
+    let save: bool = q.all || specs.len() > 0 || moved || !whole
+    let bytes: Option<std.bytes.Bytes> = .None
+    if save {
+        bit.write.add.unconverted(repo, ix.smudge_racy(repo.root, []))?
+        bytes = .Some(ix.to_bytes())
+    }
+    if old is .Some(from) {
+        // Only the named paths move on from the last commit; the rest of the index waits.
+        let only: bit.index.Index = from.clone()
+        let gone: Vec<bool> = []
+        for e in only.entries { gone.push(lib.covers(specs, only.path(e))) }
+        let puts: Vec<bit.index.Put> = []
+        for e in ix.entries { if lib.covers(specs, ix.path(e)) { puts.push(bit.index.Put { path: ix.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() }) } }
+        if !only.merge(gone, puts) { fail lib.Pass {} }
+        tree = bit.trees.store_shared(mut only, mut store, mut w)?
+        count = only.entries.len()
+    }
+    Staged { tree: bit.trees.short(tree)?, bytes: move bytes, count }
+}
+
+/// Every named path has to be known, and staged: what only the last commit has is git's to judge.
+priv fn check_paths(ix: bit.index.Index, old: Option<bit.index.Index>, specs: Vec<lib.Spec>) fails { lib.Pass } {
+    for s in specs {
+        let one: Vec<lib.Spec> = [s.clone()]
+        let hit: bool = for e in ix.entries { if lib.covers(one, ix.path(e)) { break true } } else { false }
+        if !hit { fail lib.Pass {} }
+    }
+    if old is .Some(from) {
+        let k: u64 = 0
+        for e in from.entries {
+            if !lib.covers(specs, from.path(e)) { continue }
+            while k < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[k]), from.path(e)) is .Less { k += 1 }
+            if k >= ix.entries.len() || !std.bytes.eq(ix.path(ix.entries[k]), from.path(e)) { fail lib.Pass {} }
+        }
+    }
+}
+
+/// Writes the message file and the commit, and moves `HEAD`. Answers an exit status instead when
+/// git would stop here. `Pass` is only raised while the original can still do all of it.
+priv fn record(q: Ask, repo: lib.Repo, base: Base, s: Staged, committer: [u8], mut text: Option<std.bytes.Bytes>, mut store: lib.Store, mut w: bit.objects.Writer, mut kept: Option<str>) -> Result<lib.Oid, u8>
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let changes: bool = match base.against { .Some(t) => t.raw != s.tree.raw, .None => s.count > 0 }
+    // An amendment and named paths have words of their own when there is nothing to commit.
+    if !changes && !q.empty && (q.amend || q.paths.len() > 0 || repo.prefix.len() > 0) { fail lib.Pass {} }
+    let author: std.bytes.Bytes = author_of(repo, q, base)?
+    let message: std.bytes.Bytes = match text {
+        .Some(t) => bit.messages.tidy(t),
+        .None => {
+            if q.file.is_some() {
+                let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => return .Err(128) }
+                let copy: str = "${repo.git_dir}/COMMIT_EDITMSG"
+                std.sys.Fs.write(copy, raw.view_of().to_vec()) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fatal: could not open '$copy'"); return .Err(128) } }
+                kept = .Some(copy)
+                bit.messages.tidy(raw)
+            } else if base.commit is .Some(c) { bit.messages.tidy(bit.messages.body_of(lib.message_of(c))) } else { fail lib.Pass {} }
+        },
+    }
+    if std.bytes.find_byte(message, 0, message.len(), 0u8) < message.len() { fail lib.Pass {} }
+    let file: str = "${repo.git_dir}/COMMIT_EDITMSG"
+    if kept.is_none() || !bit.messages.blank(message) {
+        std.sys.Fs.write(file, message.view_of().to_vec()) catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    }
+    if !changes && !q.empty {
+        // git has written the message down by now. Then it says what `status` says, and ends with 1.
+        std.sys.Fs.write(file, message.view_of().to_vec()) catch { std.sys.IoError { .. } => fail lib.Pass {} }
+        // With `-a` that is about the index waiting in the lock file, which nobody else may touch.
+        if q.all {
+            let next: str = "${bit.env.index_of(repo)?}.lock"
+            let _ = lib.ReadSys.setenv(lib.c_path("GIT_INDEX_FILE"), lib.c_path(next), 1)
+            let _ = lib.ReadSys.setenv("GIT_OPTIONAL_LOCKS\0", "0\0", 1)
+        }
+        return .Err(if say_status(base.head.is_none()) { 1 } else { 128 })
+    }
+    if bit.messages.blank(message) && !q.empty_message {
+        std.sys.Fs.write(file, message.view_of().to_vec()) catch { std.sys.IoError { .. } => fail lib.Pass {} }
+        std.sys.Stdio.eprintln("Aborting commit due to empty commit message.")
+        return .Err(1)
+    }
+    let parents: Vec<lib.Oid> = []
+    if base.commit is .Some(c) { if q.amend { for p in c.parents { parents.push(p) } } else { parents.push(c.id) } }
+    let body: std.bytes.Bytes = bit.commits.body(s.tree, parents, author, committer, message)
+    if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
+    let made: git.Oid = w.put_shared(mut store, .Commit, body) catch { _ => fail lib.Pass {} }
+    let id: lib.Oid = bit.trees.short(made)?
+    let action: str = match std.os.env_bytes("GIT_REFLOG_ACTION") {
+        .Some(v) => lib.text(v)?,
+        .None => if base.head.is_none() { "commit (initial)" } else if q.amend { "commit (amend)" } else { "commit" },
+    }
+    let first: [u8] = message.view_of()[0..std.bytes.find_byte(message, 0, message.len(), '\n')]
+    let note: std.bytes.Bytes = std.bytes.Bytes.new()
+    note.push_str("$action: ")
+    note.push_bytes(first)
+    let c: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(base.head ?? bit.refs.ZERO), message: note.into_vec() }
+    try { bit.refs.apply(repo, c, committer)?; .Ok(id) } catch {
+        bit.refs.Broken { text } => { std.sys.Stdio.eprintln("fatal: $text"); .Err(128) },
+        lib.Pass {} => fail lib.Pass {},
+    }
+}
+
+/// The author: of the amended commit, or whoever the settings name.
+priv fn author_of(repo: lib.Repo, q: Ask, base: Base) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
+    if !q.amend { return bit.ident.identity(repo.config, "author")? }
+    let .Some(c) = base.commit else { fail lib.Pass {} }
+    // Headers of other tools and merged tags are kept by git; so is an unusual encoding.
+    let d: [u8] = c.text.view_of()
+    let at: u64 = 0
+    let signature: bool = false
+    while at < d.len && d[at] != '\n' {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        let usual: bool = lib.starts(l, b"tree ") || lib.starts(l, b"parent ") || lib.starts(l, b"author ") || lib.starts(l, b"committer ")
+        // The old signature doesn't fit the new commit, and git drops it.
+        if !usual && !(signature && l.len > 0 && l[0] == ' ') { if lib.starts(l, b"gpgsig ") { signature = true } else { fail lib.Pass {} } } else if usual { signature = false }
+        at = end + 1
+    }
+    let .Some(line) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
+    let p: lib.Person = lib.person(line)?
+    let date: std.bytes.Bytes = std.bytes.Bytes.new()
+    date.push_byte('@')
+    date.push_bytes(line[p.mail_to + 2..])
+    bit.ident.compose(line[0..p.name_to], line[p.mail_from..p.mail_to], date)?
+}
+
+/// What follows a commit: automatic maintenance and the summary. Nothing here can undo it.
+priv fn finish(q: Ask, repo: lib.Repo, base: Base, made: Result<lib.Oid, u8>, s: Staged, committer: [u8]) -> bit.Outcome
+    needs { bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+{
+    let id: lib.Oid = match made { .Ok(i) => i, .Err(status) => return .Done { status } }
+    maintain(repo, q.quiet)
+    if q.quiet { return .Done { status: 0 } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ours: Result<bool, lib.Pass> = try summary(q, repo, base, id, s, committer, mut out)
+    let status: u8 = 0
+    if !(ours is .Ok(true)) {
+        // The commit stands; the shared diff code left counting its lines to the original. Nothing is said
+        // before that is known: when the original can't count, git prints nothing either.
+        status = counted(id, mut out)
+    }
+    if status != 0 { return .Done { status } }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return .Done { status: 128 } }
+    .Done { status: 0 }
+}
+
+/// Runs `status` as a program of its own: a reading command ends its process when it has answered.
+priv fn say_status(first: bool) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let c: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut c, "status")
+        c.stderr = .Inherit
+        let all: Vec<std.sys.BytesOutput> = std.sys.run_capture_batch([c], 1)?
+        let d: [u8] = all[0].stdout.view_of()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        // The one line in which the two differ.
+        let line: str = "\nNo commits yet\n"
+        let at: u64 = if first { std.bytes.find(d, 0, d.len, line) } else { d.len }
+        out.push_bytes(d[0..at])
+        if at < d.len { out.push_str("\nInitial commit\n"); out.push_bytes(d[at + line.len()..]) }
+        std.sys.Stdio.write_out(out)?
+        if all[0].status is .Code(code) { code == 0 } else { false }
+    } catch { _ => false }
+}
+
+/// The original's count of a commit's lines, added to `out`. Answers its exit status.
+priv fn counted(id: lib.Oid, mut out: std.bytes.Bytes) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(path) = bit.sys.original_git() else { return 127 }
+    let c: std.sys.Command = std.sys.command(path)
+    for a in ["diff-tree", "--root", "-r", "-M", "--no-commit-id", "--shortstat", "--summary", id.hex()] { std.sys.arg(mut c, a) }
+    c.stderr = .Inherit
+    try {
+        let all: Vec<std.sys.BytesOutput> = std.sys.run_capture_batch([c], 1)?
+        out.push_bytes(all[0].stdout)
+        if all[0].status is .Code(code) { code } else { 128 }
+    } catch { std.sys.IoError { .. } => 128 }
+}
+
+/// Runs the original beside us, on our streams.
+priv fn original(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let .Some(path) = bit.sys.original_git() else { return 127 }
+    let c: std.sys.Command = std.sys.command(path)
+    for a in args { std.sys.arg(mut c, a) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    try { let r: std.sys.Output = std.sys.Process.run_status(c)?; if r.status is .Code(code) { code } else { 128 } } catch { std.sys.IoError { .. } => 128 }
+}
+
+/// git looks after every commit whether enough loose objects or packs have piled up.
+priv fn maintain(repo: lib.Repo, quiet: bool) needs { bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+    if !(repo.config.flag("maintenance", .None, "auto", true) ?? true) { return }
+    let behind: bool = repo.config.flag("maintenance", .None, "autodetach", repo.config.flag("gc", .None, "autodetach", true) ?? true) ?? true
+    let words: Vec<str> = ["maintenance", "run", "--auto", if quiet { "--quiet" } else { "--no-quiet" }, if behind { "--detach" } else { "--no-detach" }]
+    let args: Vec<std.bytes.Bytes> = []
+    for one in words { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(one); args.push(b) }
+    if bit.gc.is_it(args) { if bit.gc.run(args) is .Done { .. } { return } }
+    let _ = original(words)
+}
+
+priv fn who(line: [u8]) -> [u8] {
+    let end: u64 = line.len
+    while end > 0 && line[end - 1] != '>' { end -= 1 }
+    line[0..end]
+}
+
+/// Writes what git prints about a new commit. `false` when only the header could be written.
+priv fn summary(q: Ask, repo: lib.Repo, base: Base, id: lib.Oid, s: Staged, committer: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    // Opened again: the new objects weren't there before.
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<bool, lib.Pass> = try {
+        let c: lib.Commit = lib.read_commit(mut store, id)?
+        let digits: u64 = match abbrev(repo)? { 
+            // A clean-up may have come in between; the length from before is as good then.
+            .None => store.usual_length() catch { lib.Pass {} => q.digits },
+            .Some(n) => n,
+        }
+        out.push_byte('[')
+        out.push_str(if base.branch is .Some(b) { b } else { "detached HEAD" })
+        if base.head.is_none() { out.push_str(" (root-commit)") }
+        out.push_str(" ${id.hex()[0..store.unique_length(id, digits)?]}] ")
+        let text: [u8] = lib.message_of(c)
+        let _ = lib.put_subject(text, 0, mut out)
+        out.push_byte('\n')
+        let .Some(author) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
+        if !std.bytes.eq(who(author), who(committer)) {
+            out.push_str(" Author: ")
+            out.push_bytes(who(author))
+            out.push_byte('\n')
+        }
+        if q.amend {
+            let p: lib.Person = lib.person(author)?
+            out.push_str(" Date: ")
+            lib.put_date(p.time, p.zone, mut out)?
+            out.push_byte('\n')
+        }
+        let high: bool = repo.config.flag("core", .None, "quotepath", true)?
+        let more: std.bytes.Bytes = std.bytes.Bytes.new()
+        let counted: Result<(), lib.Pass> = try {
+            let changes: lib.Changes = lib.Changes.new()
+            lib.compare_trees(mut store, base.against, .Some(s.tree), b"", [], mut changes)?
+            // What counts as text is for attributes to say. If they say anything, git does the counting.
+            if changes.list.len() > 0 { lib.check_raw_attributes(repo)? }
+            let attributes: lib.Attributes = lib.Attributes.new(repo)
+            attributes.check(changes.touched()?)?
+            lib.find_renames(mut store, mut changes)?
+            lib.put_changes(mut store, changes, lib.PatchStyle { format: .ShortStat, high }, mut more)?
+            put_kinds(changes, high, mut more)
+        }
+        if counted.is_ok() { out.push_bytes(more) }
+        counted.is_ok()
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// `core.abbrev`, when it is a number.
+priv fn abbrev(repo: lib.Repo) -> Option<u64> fails { lib.Pass } {
+    let .Some(raw) = repo.config.text("core", .None, "abbrev")? else { return .None }
+    let word: str = lib.text(raw)?
+    if word == "auto" { return .None }
+    let n: u64 = std.num.parse_u64(word) catch { _ => fail lib.Pass {} }
+    if n < 4 || n > 40 { fail lib.Pass {} }
+    .Some(n)
+}
+
+/// git's `--summary`: files that came, went, moved or changed their mode.
+pub fn put_kinds(c: lib.Changes, high: bool, mut out: std.bytes.Bytes) {
+    for i in 0..c.list.len() {
+        let e: lib.Changed = c.list[i]
+        if e.score > 0 {
+            out.push_str(" rename ")
+            lib.put_rename(c.old_name(i), c.name(i), high, mut out)
+            out.push_str(" (${e.score * 100 / lib.FULL_SCORE}%)\n")
+            if e.old.mode != e.new.mode { out.push_str(" mode change ${bit.trees.octal(e.old.mode)} => ${bit.trees.octal(e.new.mode)}\n") }
+            continue
+        }
+        if e.old.mode == e.new.mode { continue }
+        if e.old.mode == 0 { out.push_str(" create mode ${bit.trees.octal(e.new.mode)} ") }
+        else if e.new.mode == 0 { out.push_str(" delete mode ${bit.trees.octal(e.old.mode)} ") }
+        else { out.push_str(" mode change ${bit.trees.octal(e.old.mode)} => ${bit.trees.octal(e.new.mode)} ") }
+        lib.put_name("", c.name(i), high, mut out)
+        out.push_byte('\n')
+    }
+}

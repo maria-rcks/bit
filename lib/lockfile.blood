@@ -1,0 +1,246 @@
+/// git's `<file>.lock` protocol: create exclusively, write, rename over the file.
+///
+/// A lock must not outlive its process. `defer` covers errors, but a Blood trap and `SIGKILL` skip
+/// it, so the first lock starts a guardian: a child that waits on a pipe and, when this process is
+/// gone, removes the files it was told about. It compares inodes first, so it never removes a lock
+/// another process took. To leave no moment without that knowledge, a lock is made under a private
+/// name, announced, and then hard-linked to `<file>.lock`, which fails if the lock is taken. The
+/// private name is announced before the file exists, with inode 0: whatever has it is ours.
+namespace bit.lock
+
+pub extern service LockSys {
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn setsid() -> i32 = "setsid";
+    fn close_raw(fd: i32) -> i32 = "close";
+    fn leave(code: i32) = "_exit";
+}
+
+pub enum Error {
+    /// Another process holds `<path>.lock`.
+    Held { path: str }
+    Failed { path: str, code: i32 }
+}
+
+/// The locks of this process. Take it once, before any thread starts.
+pub struct Keeper {
+    /// The guardian's pipe, or -1 before the first lock.
+    priv pipe: i32
+    priv seq: u64
+}
+
+pub fn Keeper.new() -> Keeper { Keeper { pipe: -1, seq: 0 } }
+
+/// A held lock. `commit` or `abandon` it.
+pub linear struct Lock {
+    priv fd: std.os.Fd
+    priv path: str
+    priv inode: u64
+    /// The file is in place and only the descriptor is left to close.
+    priv done: bool = false
+}
+
+/// The file the lock guards.
+pub fn Lock.path(l: Lock) -> str { l.path.clone() }
+
+/// Tells the guardian about a file: `+` this file is ours, `-` it no longer needs watching.
+priv fn Keeper.tell(k: Keeper, sign: u8, inode: u64, path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if k.pipe < 0 { return }
+    let m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 16)
+    m.push_byte(sign)
+    m.push_u64_le(inode)
+    m.push_u32_le(path.len.to_u32())
+    m.push_bytes(path)
+    let done: u64 = 0
+    while done < m.len() {
+        match (try std.os.Libc.write(k.pipe, m.view_of()[done..])) {
+            .Ok(n) => done += n.to_u64(),
+            // A guardian that died can't stop the command: the locks are still removed by us.
+            .Err(e) => if e.code != std.os.EINTR { return },
+        }
+    }
+}
+
+priv fn Keeper.start(mut k: Keeper) needs { LockSys, std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    if k.pipe >= 0 { return }
+    let ends: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut ends)?
+    // Programs we start must not hold the pipe open, or the guardian would wait for them too.
+    std.sys.close_on_exec(ends.read)?
+    std.sys.close_on_exec(ends.write)?
+    // Never waits: without a guardian to read it, a full pipe would hold us up for good.
+    let _ = std.os.Libc.fcntl(ends.write, std.os.F_SETFL, std.os.O_WRONLY | std.os.O_NONBLOCK)?
+    let forked: Result<i32, std.os.Errno> = try LockSys.fork()
+    // Too many processes: go on without a guardian, as git always does.
+    let .Ok(child) = forked else {
+        let _ = LockSys.close_raw(ends.read)
+        let _ = LockSys.close_raw(ends.write)
+        return
+    }
+    if child == 0 {
+        // Own session, and no copy of the caller's streams: a reader of our output must see its
+        // end when we end, not when the guardian does.
+        let _ = LockSys.close_raw(ends.write)
+        let _ = LockSys.setsid()
+        for fd in 0..3 { let _ = LockSys.close_raw(fd.to_i32()) }
+        guard(std.os.from_raw(ends.read))
+        LockSys.leave(0)
+        return
+    }
+    // Our copy of the reading end stays open: writing to a pipe nobody reads would end us with SIGPIPE.
+    k.pipe = ends.write
+}
+
+priv fn guard(move rd: std.os.Fd) needs { std.os.Libc } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { chunk.push(0) }
+    loop {
+        let n: u64 = rd.read(mut chunk.view_of_mut()) ?? 0
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of()[0..n])
+    }
+    std.os.close_quiet(move rd)
+    let live: Vec<(u64, Vec<u8>)> = []
+    let d: [u8] = raw.view_of()
+    let at: u64 = 0
+    while d.len - at >= 13 {
+        let r: std.bytes.Reader = std.bytes.Reader.new(d[at + 1..])
+        let inode: u64 = r.u64_le() ?? 0
+        let len: u64 = (r.u32_le() ?? 0).to_u64()
+        if len > d.len - at - 13 { break }
+        let path: [u8] = d[at + 13..at + 13 + len]
+        if d[at] == '+' { live.push((inode, path.to_vec())) } else {
+            live.retain { x => !(x.0 == inode && std.bytes.eq(x.1, path)) }
+        }
+        at += 13 + len
+    }
+    for x in live {
+        let st: Result<std.sys.CStat, std.os.Errno> = try std.os.lstat_bytes(x.1)
+        if st is .Ok(s) { if x.0 == 0 || std.sys.stat_ino(s) == x.0 { std.os.unlink_bytes_quiet(x.1) } }
+    }
+}
+
+/// Takes `<path>.lock`. The caller resolves symbolic links in `path` first when git would.
+pub fn Keeper.take(mut k: Keeper, path: str, mode: u32) -> Lock
+    needs { LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } fails { Error }
+{
+    let name: str = "$path.lock"
+    let cut: u64 = 0
+    let b: [u8] = path
+    for i in 0..b.len { if b[i] == '/' { cut = i + 1 } }
+    k.seq += 1
+    // A leading dot and the `.lock` ending keep other gits from reading it as a ref.
+    let own: str = "${path[0..cut]}.lock-${bit.sys.pid()}-${k.seq}.lock"
+    let opened: Result<std.os.Fd, std.os.Errno> = try {
+        k.start()?
+        k.tell('+', 0, own)?
+        std.os.open_bytes(own, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, mode)?
+    }
+    match move opened {
+        .Err(e) => fail Error.Failed { path: path.clone(), code: e.code },
+        .Ok(fd) => {
+            let got: Result<u64, std.os.Errno> = try k.claim(fd, own, name)
+            match got {
+                .Ok(inode) => return Lock { fd: move fd, path: path.clone(), inode },
+                .Err(e) => {
+                    std.os.unlink_bytes_quiet(own)
+                    std.os.close_quiet(move fd)
+                    if e.code == std.os.EEXIST { fail Error.Held { path: path.clone() } }
+                    fail Error.Failed { path: path.clone(), code: e.code }
+                },
+            }
+        },
+    }
+}
+
+/// Announces the file, then gives it the lock's name. Answers its inode.
+priv fn Keeper.claim(k: Keeper, fd: std.os.Fd, own: str, name: str) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let inode: u64 = std.sys.stat_ino(fd.fstat()?)
+    k.tell('+', inode, name)?
+    let got: Result<(), std.os.Errno> = try std.os.link_bytes(own, name)
+    std.os.unlink_bytes_quiet(own)
+    k.tell('-', 0, own)?
+    if got is .Err(e) {
+        k.tell('-', inode, name)?
+        fail std.os.Errno { code: e.code }
+    }
+    inode
+}
+
+pub fn Lock.write(l: Lock, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    try { std.os.write_all(l.fd, bytes)? } catch {
+        std.os.Errno { code } => fail Error.Failed { path: "${l.path}.lock", code },
+    }
+}
+
+/// Makes sure what was written is on the disk.
+pub fn Lock.flush(l: Lock) needs { std.os.Libc } fails { Error } {
+    try { std.os.sync(l.fd)? } catch { std.os.Errno { code } => fail Error.Failed { path: "${l.path}.lock", code } }
+}
+
+/// Puts the written file in place of the old one. With `sync`, its bytes reach the disk first.
+pub fn Keeper.commit(k: Keeper, move l: Lock, sync: bool) needs { std.os.Libc } fails { Error } {
+    let Lock { fd, path, inode, .. } = move l
+    let name: str = "$path.lock"
+    let synced: Result<(), std.os.Errno> = try { if sync { std.os.sync(fd)? } }
+    let closed: Result<(), std.os.Errno> = try std.os.close(move fd)
+    let code: i32 = if synced is .Err(e) { e.code } else if closed is .Err(e) { e.code } else {
+        try { std.os.rename_bytes(name, path)?; 0 } catch { std.os.Errno { code } => code }
+    }
+    if code != 0 { std.os.unlink_bytes_quiet(name) }
+    let _ = try k.tell('-', inode, name)
+    if code != 0 { fail Error.Failed { path, code } }
+}
+
+/// `commit` for a lock kept in a list: puts the file in place now and leaves the closing to `abandon`.
+pub fn Keeper.publish(k: Keeper, mut l: Lock) needs { std.os.Libc } fails { Error } {
+    let name: str = "${l.path}.lock"
+    try { std.os.rename_bytes(name, l.path)? } catch {
+        std.os.Errno { code } => fail Error.Failed { path: l.path.clone(), code },
+    }
+    l.done = true
+    let _ = try k.tell('-', l.inode, name)
+}
+
+/// Gives the lock up and leaves the file as it was.
+pub fn Keeper.abandon(k: Keeper, move l: Lock) needs { std.os.Libc } {
+    let Lock { fd, path, inode, done } = move l
+    if !done { std.os.unlink_bytes_quiet("$path.lock") }
+    std.os.close_quiet(move fd)
+    if done { return }
+    let _ = try k.tell('-', inode, "$path.lock")
+}
+
+/// Replaces `path` through a second file beside its lock, as git does for `packed-refs`: the lock
+/// stays held until everything that depends on the new content is done.
+pub fn Keeper.replace(k: Keeper, path: str, side: str, bytes: [u8], sync: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    // Announced first. Only the holder of the lock may create this file, so its name is enough.
+    k.tell('+', 0, side)?
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open_bytes(side, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o666u32)
+    match move opened {
+        .Err(e) => { k.tell('-', 0, side)?; fail std.os.Errno { code: e.code } },
+        .Ok(fd) => k.fill_and_move(move fd, path, side, bytes, sync)?,
+    }
+}
+
+priv fn Keeper.fill_and_move(k: Keeper, move fd: std.os.Fd, path: str, side: str, bytes: [u8], sync: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let wrote: Result<(), std.os.Errno> = try {
+        std.os.write_all(fd, bytes)?
+        if sync { std.os.sync(fd)? }
+    }
+    let closed: Result<(), std.os.Errno> = try std.os.close(move fd)
+    let code: i32 = if wrote is .Err(e) { e.code } else if closed is .Err(e) { e.code } else {
+        try { std.os.rename_bytes(side, path)?; 0 } catch { std.os.Errno { code } => code }
+    }
+    if code != 0 { std.os.unlink_bytes_quiet(side) }
+    let _ = try k.tell('-', 0, side)
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// git's words for a lock that could not be taken; `path` is absolute.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Held { path } => "Unable to create '$path.lock': File exists.\n\nAnother git process seems to be running in this repository, e.g.\nan editor opened by 'git commit'. Please make sure all processes\nare terminated then try again. If it still fails, a git process\nmay have crashed in this repository earlier:\nremove the file manually to continue.",
+        .Failed { path, code } => "Unable to create '$path.lock': ${std.sys.io_of(code, "").kind.message()}",
+    }
+}

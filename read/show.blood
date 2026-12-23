@@ -1,0 +1,38 @@
+/// `git show`.
+namespace read
+
+/// `git show REV:PATH` for a file: its bytes and nothing else.
+priv fn show(what: str, colon: u64, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    // git refuses an argument that also names a file.
+    if repo.has(what) { fail lib.Pass {} }
+    let path: str = repo.tree_path(what[colon + 1..].clone())?
+    if path.ends_with("/") { fail lib.Pass {} }
+    repo.config.plain()?
+    let packed: std.ReadMap = match lib.map_file("${repo.common}/packed-refs")? {
+        .Some(map) => map,
+        .None => std.ReadMap.empty(),
+    }
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try {
+        let object: lib.Object = blob(repo, packed, mut store, what[0..colon].clone(), path)?
+        .Some(lib.write_out(object.data)?)
+    } catch { lib.Pass {} => .None }
+    // Leaving at once saves unmapping gigabytes piece by piece.
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+priv fn blob(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, rev: str, path: str) -> lib.Object needs { std.os.Libc } fails { lib.Pass } {
+    let id: lib.Oid = lib.resolve(repo, packed, mut store, rev)?
+    let tree: lib.Object = lib.tree_of(mut store, id)?
+    let entry: lib.Entry = lib.find_path(mut store, move tree, path)?
+    // Folders and submodules print differently.
+    if entry.mode & 0xF000 != 0x8000 && entry.mode & 0xF000 != 0xA000 { fail lib.Pass {} }
+    let object: lib.Object = lib.read_object(mut store, entry.id)?
+    if !(object.kind is .Blob) { fail lib.Pass {} }
+    object
+}

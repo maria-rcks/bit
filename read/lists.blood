@@ -1,0 +1,438 @@
+/// The small commands that list or look up: `ls-files`, `ls-tree`, `cat-file`, `remote`,
+/// `for-each-ref`, `config --get`, `symbolic-ref` and `branch --show-current`.
+namespace read
+
+/// What a small command was asked, before any file is touched.
+pub enum List {
+    Files { stage: bool, unknown: bool, nul: bool, paths: Vec<str> }
+    Tree { style: TreeStyle, rev: str, paths: Vec<str> }
+    Object { what: str, rev: str }
+    Remotes { long: bool }
+    RemoteUrl { name: str }
+    Refs { format: str, most: u64, patterns: Vec<str> }
+    Setting { name: str }
+    Head { short: bool }
+    Branch
+}
+
+@derive(Copy)
+pub struct TreeStyle { recurse: bool = false, folders: bool = false, names: bool = false, nul: bool = false, whole_tree: bool = false, whole_names: bool = false }
+
+/// Reads a small command's line, or returns `None` for a command that isn't one.
+pub fn parse_list(words: Vec<str>) -> Option<List> fails { lib.Pass } {
+    let name: str = words[0].clone()
+    let rest: Vec<str> = []
+    for k in 1..words.len() { rest.push(words[k].clone()) }
+    let n: u64 = rest.len()
+    if name.eq("branch") {
+        if n == 1 && rest[0].eq("--show-current") { return .Some(.Branch) }
+        fail lib.Pass {}
+    }
+    if name.eq("symbolic-ref") {
+        if n == 1 && rest[0].eq("HEAD") { return .Some(.Head { short: false }) }
+        if n == 2 && rest[0].eq("--short") && rest[1].eq("HEAD") { return .Some(.Head { short: true }) }
+        fail lib.Pass {}
+    }
+    if name.eq("config") {
+        if n == 2 && rest[0].eq("--get") { return .Some(.Setting { name: rest[1].clone() }) }
+        // `list`, `get` and others are commands of their own.
+        if n == 1 && !rest[0].starts_with("-") && rest[0].contains(".") { return .Some(.Setting { name: rest[0].clone() }) }
+        fail lib.Pass {}
+    }
+    if name.eq("remote") {
+        if n == 0 { return .Some(.Remotes { long: false }) }
+        if n == 1 && (rest[0].eq("-v") || rest[0].eq("--verbose")) { return .Some(.Remotes { long: true }) }
+        if n == 2 && rest[0].eq("get-url") && !rest[1].starts_with("-") { return .Some(.RemoteUrl { name: rest[1].clone() }) }
+        fail lib.Pass {}
+    }
+    if name.eq("cat-file") {
+        if n != 2 || rest[1].starts_with("-") { fail lib.Pass {} }
+        for one in ["-t", "-s", "-p", "-e", "blob", "tree", "commit", "tag"] { if rest[0].eq(one) { return .Some(.Object { what: rest[0].clone(), rev: rest[1].clone() }) } }
+        fail lib.Pass {}
+    }
+    if name.eq("for-each-ref") {
+        let format: str = "%(objectname) %(objecttype)\t%(refname)"
+        let most: u64 = std.u64.MAX
+        let patterns: Vec<str> = []
+        for w in rest {
+            if w.starts_with("--format=") { format = w[9..].clone() }
+            else if w.starts_with("--count=") { most = number(w[8..].clone())? }
+            else if w.eq("--sort=refname") { }
+            else if w.starts_with("-") { fail lib.Pass {} }
+            else { patterns.push(w.clone()) }
+        }
+        if most == 0 { fail lib.Pass {} }
+        return .Some(.Refs { format, most, patterns })
+    }
+    let split: bool = false
+    let nul: bool = false
+    let plain: Vec<str> = []
+    if name.eq("ls-files") {
+        let stage: bool = false
+        let others: bool = false
+        let standard: bool = false
+        let cached: bool = false
+        for w in rest {
+            if split { plain.push(w.clone()) }
+            else if w.eq("--") { split = true }
+            else if w.eq("-z") { nul = true }
+            else if w.eq("-c") || w.eq("--cached") { cached = true }
+            else if w.eq("-s") || w.eq("--stage") { stage = true }
+            else if w.eq("-o") || w.eq("--others") { others = true }
+            else if w.eq("--exclude-standard") { standard = true }
+            else if w.starts_with("-") { fail lib.Pass {} }
+            else { plain.push(w.clone()) }
+        }
+        // Untracked files alone, with the usual ignore rules.
+        if others != standard || (others && (stage || cached || plain.len() > 0)) { fail lib.Pass {} }
+        return .Some(.Files { stage, unknown: others, nul, paths: plain })
+    }
+    if !name.eq("ls-tree") { return .None }
+    let style: TreeStyle = TreeStyle {}
+    for w in rest {
+        if split || !w.starts_with("-") { plain.push(w.clone()) }
+        else if w.eq("--") { split = true }
+        else if w.eq("-r") { style.recurse = true }
+        else if w.eq("-d") { style.folders = true }
+        else if w.eq("-z") { style.nul = true }
+        else if w.eq("--name-only") || w.eq("--name-status") { style.names = true }
+        else if w.eq("--full-tree") { style.whole_tree = true }
+        else if w.eq("--full-name") { style.whole_names = true }
+        else { fail lib.Pass {} }
+    }
+    if plain.len() == 0 || (style.recurse && style.folders) { fail lib.Pass {} }
+    let paths: Vec<str> = []
+    for k in 1..plain.len() {
+        let p: str = plain[k].clone()
+        if p.len() == 0 || p.starts_with("/") || p.starts_with(":") { fail lib.Pass {} }
+        paths.push(p)
+    }
+    .Some(.Tree { style, rev: plain[0].clone(), paths })
+}
+
+priv fn finish_list(out: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { lib.Pass } { if out.len() == 0 { 0 } else { lib.write_out(out)? } }
+
+pub fn list(what: List, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match what {
+        .Branch => {
+            if lib.current_branch(repo)? is .Some(name) { out.push_str("$name\n") }
+            return finish_list(out)?
+        }
+        .Setting { name } => return setting(repo, name)?,
+        .Remotes { long } => return remotes(repo, long)?,
+        .RemoteUrl { name } => {
+            plain_urls(repo)?
+            let .Some(url) = first_value(repo, name, "url")? else { fail lib.Pass {} }
+            out.push_bytes(url)
+            out.push_byte('\n')
+            return finish_list(out)?
+        }
+        .Files { stage, unknown, nul, paths } => return files(repo, stage, unknown, nul, paths)?,
+        _ => {}
+    }
+    repo.config.plain()?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    if what is .Head { short } {
+        let .Some(name) = lib.current_branch(repo)? else { fail lib.Pass {} }
+        if !short { return lib.write_out("refs/heads/$name\n")? }
+        // The short form is longer when another ref has the same name.
+        for other in ["$name", "refs/$name", "refs/tags/$name"] { if lib.read_ref(repo, packed, other)?.is_some() { fail lib.Pass {} } }
+        return lib.write_out("$name\n")?
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try {
+        look_up(what, repo, packed, mut store, mut out)?
+        .Some(finish_list(out)?)
+    } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+priv fn look_up(what: List, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let history: lib.History = lib.open_history(repo)?
+    match what {
+        .Tree { style, rev, paths } => {
+            let id: lib.Oid = rev_or_path(repo, packed, mut store, mut history, rev)?
+            let tree: lib.Object = lib.tree_of(mut store, id)?
+            let wanted: Vec<str> = []
+            let top: bool = style.whole_tree || repo.prefix.len() == 0
+            for p in paths {
+                if top && (p.starts_with(".") || p.contains("//") || p.contains("/.")) { fail lib.Pass {} }
+                let full: str = if top { p.clone() } else { lib.text(repo.path(p)?)? }
+                if full.len() == 0 { fail lib.Pass {} }
+                wanted.push(full)
+            }
+            if !top && wanted.len() == 0 { wanted.push(repo.prefix.clone()) }
+            put_tree(mut store, tree.data, b"", if style.whole_tree || style.whole_names { "" } else { repo.prefix.clone() }, style, wanted, mut out)?
+        }
+        .Object { what: kind, rev } => {
+            let id: lib.Oid = rev_or_path(repo, packed, mut store, mut history, rev)?
+            let object: lib.Object = lib.read_object(mut store, id)?
+            let name: str = kind_name(object.kind)
+            if kind.eq("-t") { out.push_str("$name\n") }
+            else if kind.eq("-s") { out.push_str("${object.data.len()}\n") }
+            else if kind.eq("-e") { }
+            else if kind.eq("-p") && object.kind is .Tree { put_tree(mut store, object.data, b"", "", TreeStyle {}, [], mut out)? }
+            else if kind.eq("-p") || kind.eq(name) { out.push_bytes(object.data) }
+            else { fail lib.Pass {} }
+        }
+        .Refs { format, most, patterns } => put_refs(repo, packed, mut store, format, most, patterns, mut out)?,
+        _ => fail lib.Pass {},
+    }
+}
+
+priv fn kind_name(kind: lib.Type) -> str { match kind { .Blob => "blob", .Tree => "tree", .Commit => "commit", .Tag => "tag" } }
+
+/// `REV` or `REV:PATH`.
+priv fn rev_or_path(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, word: str) -> lib.Oid needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let colon: u64 = std.bytes.find_byte(word, 0, word.len(), ':')
+    if colon == word.len() { return lib.resolve_rev(repo, packed, mut store, mut history, word)? }
+    if colon == 0 { fail lib.Pass {} }
+    let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, word[0..colon].clone())?
+    let path: str = word[colon + 1..].clone()
+    if path.len() == 0 { return lib.peel_to_tree(mut store, id)? }
+    path = repo.tree_path(path)?
+    if path.ends_with("/") { fail lib.Pass {} }
+    let tree: lib.Object = lib.tree_of(mut store, id)?
+    lib.find_path(mut store, move tree, path)?.id
+}
+
+priv fn put_tree(mut store: lib.Store, tree: [u8], folder: [u8], prefix: str, style: TreeStyle, paths: Vec<str>, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { lib.Pass } {
+    lib.check_depth(folder)?
+    let at: u64 = 0
+    let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(folder.len + 64)
+    path.push_bytes(folder)
+    while lib.next_entry(tree, mut at)? is .Some(entry) {
+        path.truncate(folder.len)
+        path.push_bytes(tree[entry.from..entry.to])
+        let shown: bool = paths.len() == 0
+        let deeper: bool = false
+        for p in paths {
+            let want: [u8] = p
+            let inside: bool = want[want.len - 1] == '/'
+            if inside { want = want[0..want.len - 1] }
+            // The path itself, unless a slash asks for what is inside, or anything below it.
+            if (std.bytes.eq(path, want) && !inside) || (path.len() > want.len && lib.starts(path, want) && path.byte(want.len) == '/') { shown = true }
+            if p.len() > path.len() && lib.starts(p, path) && p.byte(path.len()) == '/' { deeper = true }
+        }
+        if entry.mode == 0x4000 && ((style.recurse && shown) || deeper) {
+            path.push_byte('/')
+            let below: lib.Object = lib.read_object(mut store, entry.id)?
+            if !(below.kind is .Tree) { fail lib.Pass {} }
+            put_tree(mut store, below.data, path, prefix, style, paths, mut out)?
+            continue
+        }
+        if !shown || (style.folders && entry.mode != 0x4000) { continue }
+        if !style.names {
+            lib.put_mode(entry.mode, mut out)
+            out.push_str(if entry.mode == 0x4000 { " tree " } else if entry.mode == 0xE000 { " commit " } else { " blob " })
+            lib.put_hex(entry.id, mut out)
+            out.push_byte('\t')
+        }
+        put_shown(path, prefix, style.nul, mut out)
+    }
+}
+
+/// Writes a name as seen from the folder `prefix`.
+priv fn put_shown(name: [u8], prefix: str, nul: bool, mut out: std.bytes.Bytes) {
+    if prefix.len() == 0 { put_file(name, nul, mut out) } else { put_file(lib.relative(name, prefix), nul, mut out) }
+}
+
+priv fn put_file(name: [u8], nul: bool, mut out: std.bytes.Bytes) {
+    if nul {
+        out.push_bytes(name)
+        out.push_byte(0)
+    } else {
+        lib.put_name("", name, true, mut out)
+        out.push_byte('\n')
+    }
+}
+
+priv fn files(repo: lib.Repo, stage: bool, unknown: bool, nul: bool, paths: Vec<str>) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    repo.config.plain()?
+    let specs: Vec<lib.Spec> = []
+    for p in paths { specs.push(repo.spec(p)?) }
+    let index: lib.Index = lib.open_index("${repo.git_dir}/index")?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = try {
+        put_files(repo, index, specs, stage, unknown, nul, mut out)?
+        true
+    } catch { lib.Pass {} => false }
+    lib.close_index(move index)
+    if !done { fail lib.Pass {} }
+    finish_list(out)?
+}
+
+priv fn put_files(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, stage: bool, unknown: bool, nul: bool, mut out: std.bytes.Bytes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if unknown {
+        // In a folder git doesn't know, what is ignored counts differently.
+        if repo.prefix.len() > 0 && !lib.has_tracked(index, repo.prefix) { fail lib.Pass {} }
+        for name in lib.untracked_in(repo, index, true, repo.prefix)? { put_shown(name, repo.prefix, nul, mut out) }
+        return
+    }
+    out.reserve(index.map.len())
+    let asked: bool = for s in specs { if !s.exclude { break true } } else { false }
+    // Git leaves everything out when an excluded path is shorter than what the others have in common.
+    if asked || repo.prefix.len() > 0 { for s in specs { if s.exclude { fail lib.Pass {} } } }
+    for i in 0..index.entries.len() {
+        let name: [u8] = index.name(i)
+        let e: lib.IndexEntry = index.entries[i]
+        // A submodule's name can be typed with a slash.
+        if specs.len() > 0 && e.mode & 0xF000 == 0xE000 && lib.enters(specs, name) { fail lib.Pass {} }
+        if !(if asked { lib.covers(specs, name) } else { lib.starts(name, repo.prefix) && lib.covers(specs, name) }) { continue }
+        if stage {
+            lib.put_mode(e.mode.to_u32(), mut out)
+            out.push_byte(' ')
+            lib.put_hex(e.id, mut out)
+            out.push_byte(' ')
+            out.push_byte('0' + e.stage.to_u8())
+            out.push_byte('\t')
+        }
+        put_shown(name, repo.prefix, nul, mut out)
+    }
+}
+
+/// `config --get`: the last value, or exit 1 when there is none.
+priv fn setting(repo: lib.Repo, name: str) -> u8 needs { std.os.Libc } fails { lib.Pass } {
+    let first: u64 = std.bytes.find_byte(name, 0, name.len(), '.')
+    let last: u64 = name.len()
+    while last > 0 && name.byte(last - 1) != '.' { last -= 1 }
+    if first == 0 || last == 0 || last == name.len() { fail lib.Pass {} }
+    let section: str = name[0..first].clone()
+    let key: str = name[last..].clone()
+    // Names are compared in lower case. Leave the rest to git.
+    let letters: [u8] = "$section$key"
+    for b in letters { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { fail lib.Pass {} } }
+    let sub: Option<str> = if last > first + 1 { .Some(name[first + 1..last - 1].clone()) } else { .None }
+    let .Some(found) = repo.config.find(lib.text(lib.lower(section))?, sub, lib.text(lib.lower(key))?) else { return 1 }
+    let out: std.bytes.Bytes = repo.config.value(found) ?? std.bytes.Bytes.new()
+    out.push_byte('\n')
+    lib.write_out(out)?
+}
+
+priv fn in_section(repo: lib.Repo, s: lib.Setting, name: str) -> bool {
+    let d: [u8] = repo.config.section(s)
+    d.len == name.len() && std.bytes.eq_ignore_ascii_case(d, 0, d.len, name)
+}
+
+/// Raises [[lib.Pass]] when addresses are rewritten or remotes come from old-style files.
+priv fn plain_urls(repo: lib.Repo) needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    for old in ["remotes", "branches"] {
+        // Old versions of git made an empty `branches`.
+        if !lib.named("${repo.common}/$old") { continue }
+        let inside: Vec<std.sys.DirEntry> = try { std.os.list_dir("${repo.common}/$old")? } catch { std.os.Errno { .. } => fail lib.Pass {} }
+        if inside.len() > 0 { fail lib.Pass {} }
+    }
+    for s in repo.config.settings { if in_section(repo, s, "url") { fail lib.Pass {} } }
+}
+
+priv fn first_value(repo: lib.Repo, remote: str, key: str) -> Option<std.bytes.Bytes> fails { lib.Pass } {
+    for s in repo.config.settings {
+        if repo.config.names(s, "remote", .Some(remote.clone()), key) {
+            let .Some(value) = repo.config.value(s) else { fail lib.Pass {} }
+            // An empty value forgets the ones before it.
+            if value.len() == 0 { fail lib.Pass {} }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn remotes(repo: lib.Repo, long: bool) -> u8 needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    plain_urls(repo)?
+    let names: Vec<str> = []
+    for s in repo.config.settings {
+        if !in_section(repo, s, "remote") || !s.has_sub { continue }
+        let name: str = lib.text(repo.config.sub(s))?
+        if name.len() == 0 || name.starts_with("/") { fail lib.Pass {} }
+        if !names.contains(name) { names.push(name) }
+    }
+    names.sort()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for name in names {
+        if !long {
+            out.push_str("$name\n")
+            continue
+        }
+        let .Some(url) = first_value(repo, name, "url")? else { fail lib.Pass {} }
+        out.push_str("$name\t")
+        out.push_bytes(url)
+        out.push_str(" (fetch)")
+        if repo.config.text("remote", .Some(name.clone()), "partialclonefilter")? is .Some(filter) {
+            out.push_str(" [")
+            out.push_bytes(filter)
+            out.push_byte(']')
+        }
+        out.push_byte('\n')
+        let key: str = if first_value(repo, name, "pushurl")?.is_some() { "pushurl" } else { "url" }
+        for s in repo.config.settings {
+            if !repo.config.names(s, "remote", .Some(name.clone()), key) { continue }
+            let .Some(value) = repo.config.value(s) else { fail lib.Pass {} }
+            if value.len() == 0 { fail lib.Pass {} }
+            out.push_str("$name\t")
+            out.push_bytes(value)
+            out.push_str(" (push)\n")
+        }
+    }
+    finish_list(out)?
+}
+
+/// Whether a `for-each-ref` pattern covers a name: whole, as a folder of names, or with `*`, which
+/// stops at a slash.
+priv fn covers_ref(pattern: str, name: [u8]) -> bool {
+    let p: [u8] = pattern
+    let folder: bool = p[p.len - 1] == '/'
+    let d: [u8] = if folder { p[0..p.len - 1] } else { p }
+    (std.bytes.eq(name, d) && !folder) || (name.len > d.len && lib.starts(name, d) && name[d.len] == '/') || (pattern.contains("*") && lib.wildmatch(p, name, true, false))
+}
+
+priv fn put_refs(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, format: str, most: u64, patterns: Vec<str>, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    for p in patterns { if !p.starts_with("refs/") || p.contains("[") || p.contains("\\") || p.contains("?") { fail lib.Pass {} } }
+    // One pattern can narrow what is read.
+    let prefix: str = if patterns.len() == 1 { patterns[0][0..std.bytes.find_byte(patterns[0], 0, patterns[0].len(), '*')].clone() } else { "refs/" }
+    let refs: lib.Refs = lib.list_refs(repo, packed, prefix)?
+    let shown: Vec<u64> = []
+    for i in 0..refs.list.len() {
+        let wanted: bool = patterns.len() == 0
+        for p in patterns { if covers_ref(p, refs.name(i)) { wanted = true } }
+        if !wanted { continue }
+        if shown.len() == most { break }
+        shown.push(i)
+    }
+    // The commit graph knows most of them. The others are looked up together.
+    let kinds: Map<lib.Oid, lib.Type> = Map.new()
+    if format.contains("%(objecttype)") {
+        let ask: Vec<lib.Oid> = []
+        for i in shown { if store.graph.find(refs.list[i].id)?.is_none() { ask.push(refs.list[i].id) } }
+        let found: Vec<lib.Type> = lib.kinds_of(mut store, ask)?
+        for k in 0..ask.len() { kinds.insert(ask[k], found[k]) }
+    }
+    for i in shown {
+        let name: [u8] = refs.name(i)
+        let at: u64 = 0
+        while at < format.len() {
+            let b: u8 = format.byte(at)
+            if b != '%' {
+                out.push_byte(b)
+                at += 1
+                continue
+            }
+            let close: u64 = std.bytes.find_byte(format, at, format.len(), ')')
+            if close >= format.len() || format.byte(at + 1) != '(' { fail lib.Pass {} }
+            let atom: str = format[at + 2..close].clone()
+            at = close + 1
+            if atom.eq("refname") { out.push_bytes(name) }
+            else if atom.eq("objectname") { lib.put_hex(refs.list[i].id, mut out) }
+            else if atom.eq("objecttype") {
+                out.push_str(kind_name(kinds.lookup(refs.list[i].id) ?? .Commit))
+            }
+            else { fail lib.Pass {} }
+        }
+        out.push_byte('\n')
+    }
+}

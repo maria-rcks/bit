@@ -1,0 +1,109 @@
+/// The current branch and how it stands to its upstream.
+namespace lib
+
+/// What `HEAD` is: a branch, or `None` when detached.
+pub fn current_branch(repo: Repo) -> Option<str> needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_ref_file("${repo.git_dir}/HEAD")? else { fail Pass {} }
+    let line: str = text(data)?
+    if !line.ends_with("\n") { fail Pass {} }
+    if line.starts_with("ref: ") {
+        let name: str = line[5..line.len() - 1].clone()
+        if !name.starts_with("refs/heads/") || !plain_name(name) { fail Pass {} }
+        // A branch can itself point to another, or be broken. Git looks that far even to name it.
+        if read_ref_file("${repo.common}/$name")? is .Some(next) {
+            if next.len() < 41 || next.byte(40) != '\n' || ref_id(next.view_range(0, 40)).is_none() { fail Pass {} }
+        }
+        return .Some(name[11..].clone())
+    }
+    if ref_id(line[0..line.len() - 1]).is_none() { fail Pass {} }
+    .None
+}
+
+/// The upstream's full ref name, or `None` when the branch has none.
+pub fn upstream_of(repo: Repo, branch: str) -> Option<str> fails { Pass } {
+    let remote: Option<std.bytes.Bytes> = repo.config.text("branch", .Some(branch.clone()), "remote")?
+    let merge: Option<std.bytes.Bytes> = repo.config.text("branch", .Some(branch.clone()), "merge")?
+    let .Some(from) = remote else { return .None }
+    let .Some(name) = merge else { return .None }
+    // Several upstreams make an octopus pull.
+    let count: u64 = 0
+    for s in repo.config.settings { if repo.config.names(s, "branch", .Some(branch.clone()), "merge") { count += 1 } }
+    if count > 1 { fail Pass {} }
+    let there: str = text(name)?
+    let where_: str = text(from)?
+    if where_.eq(".") { return .Some(there) }
+    let found: Option<str> = .None
+    for s in repo.config.settings {
+        if !repo.config.names(s, "remote", .Some(where_.clone()), "fetch") { continue }
+        let .Some(raw) = repo.config.value(s) else { fail Pass {} }
+        let spec: str = text(raw)?
+        let start: u64 = if spec.starts_with("+") { 1 } else { 0 }
+        if spec.starts_with("^") { fail Pass {} }
+        let colon: u64 = std.bytes.find_byte(spec, 0, spec.len(), ':')
+        if colon == spec.len() { continue }
+        let left: str = spec[start..colon].clone()
+        let right: str = spec[colon + 1..].clone()
+        if left.eq(there) { return .Some(right) }
+        if left.ends_with("/*") && right.ends_with("/*") && there.starts_with(left[0..left.len() - 1]) {
+            return .Some("${right[0..right.len() - 1]}${there[left.len() - 1..]}")
+        }
+        if left.contains("*") && !left.ends_with("/*") { fail Pass {} }
+    }
+    // Without a mapping git says nothing, or an error for an unknown remote.
+    if repo.config.find("remote", .Some(where_.clone()), "url").is_none() { fail Pass {} }
+    found
+}
+
+/// The short form of a remote branch, when no other ref shares it.
+pub fn short_remote(repo: Repo, packed: std.ReadMap, full: str) -> str needs { std.os.Libc } fails { Pass } {
+    let short: str = if full.starts_with("refs/remotes/") { full[13..].clone() } else if full.starts_with("refs/heads/") { full[11..].clone() } else { fail Pass {} }
+    if !plain_name(short) || short.ends_with("/HEAD") { fail Pass {} }
+    for other in ["$short", "refs/$short", "refs/tags/$short", "refs/heads/$short"] {
+        if !other.eq(full) && read_ref(repo, packed, other)?.is_some() { fail Pass {} }
+    }
+    short
+}
+
+/// How many commits only `ours` has and only `theirs` has.
+pub fn ahead_behind(mut store: Store, mut h: History, ours: Oid, theirs: Oid) -> (u64, u64) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if ours == theirs { return (0, 0) }
+    for k in 0..h.flags.len() { h.flags[k] = 0 }
+    let x: u64 = h.load(mut store, ours)?
+    let y: u64 = h.load(mut store, theirs)?
+    h.flags[x] = LEFT
+    h.flags[y] = RIGHT
+    let w: Walk = Walk.new()
+    w.insert(h, x)
+    w.insert(h, y)
+    while true {
+        let open: bool = for q in w.queue { if h.flags[q] & (LEFT | RIGHT) != LEFT | RIGHT { break true } } else { false }
+        if !open { break }
+        let i: u64 = w.take()
+        let marks: u8 = h.flags[i] & (LEFT | RIGHT)
+        for id in h.commits[i].parents.clone() {
+            let p: u64 = h.load(mut store, id)?
+            // With wrong clocks a commit can turn up before all that lead to it.
+            if h.commits[p].date > h.commits[i].date { fail Pass {} }
+            if h.flags[p] & marks == marks { continue }
+            h.flags[p] = h.flags[p] | marks
+            w.insert(h, p)
+        }
+    }
+    // What is left leads from both. Pass that on to commits seen from one side only.
+    while w.queue.len() > 0 {
+        let i: u64 = w.take()
+        for id in h.commits[i].parents.clone() {
+            let .Some(p) = h.index.lookup(id) else { continue }
+            if h.flags[p] & (LEFT | RIGHT) == LEFT | RIGHT { continue }
+            h.flags[p] = LEFT | RIGHT
+            w.insert(h, p)
+        }
+    }
+    let left: u64 = 0
+    let right: u64 = 0
+    for f in h.flags {
+        if f & (LEFT | RIGHT) == LEFT { left += 1 }
+        if f & (LEFT | RIGHT) == RIGHT { right += 1 }
+    }
+    (left, right)
+}

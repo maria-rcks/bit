@@ -1,0 +1,394 @@
+/// Git's configuration, read only. Values stay in the files' own bytes and are decoded when asked
+/// for, because a busy clone has thousands of branch keys and most commands want five.
+namespace lib
+
+/// Where a setting came from. Later ones win.
+@derive(Copy, Eq)
+pub enum Level { System, Global, Local, Worktree, Command }
+
+/// One `key = value` line as spans in its file. `sub` is empty when there is none, and
+/// `has_sub` tells an empty subsection from no subsection.
+@derive(Copy)
+pub struct Setting {
+    pub level: Level
+    pub file: u64
+    section: Span
+    sub: Span
+    pub has_sub: bool
+    key: Span
+    value: Span
+    /// False for a key alone on its line, which means true.
+    pub has_value: bool
+}
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+pub struct Config {
+    /// Every file read, in order: its path and its bytes.
+    pub paths: Vec<str>
+    pub files: Vec<std.bytes.Bytes>
+    pub settings: Vec<Setting>
+    /// The repository's folder and the user's, for conditional includes. Empty when unknown.
+    pub git_dir: str
+    pub home: str
+}
+
+pub fn Config.empty() -> Config { Config { paths: [], files: [], settings: [], git_dir: "", home: "" } }
+
+/// Adds one file and the files it includes. A missing file adds nothing.
+pub fn Config.add_file(mut c: Config, level: Level, path: str) -> bool needs { std.os.Libc, StatSys, ReadSys, std.sys.Env } fails { Pass } {
+    c.add_nested(level, path, 0)?
+}
+
+priv fn Config.add_nested(mut c: Config, level: Level, path: str, depth: u64) -> bool needs { std.os.Libc, StatSys, ReadSys, std.sys.Env } fails { Pass } {
+    if depth > 10 { fail Pass {} }
+    let .Some(data) = read_small(path, 67108864)? else { return false }
+    let found: Vec<Setting> = parse_settings(level, c.files.len(), data)?
+    c.paths.push(path.clone())
+    c.files.push(move data)
+    // What a file includes counts where the include stands.
+    for s in found {
+        c.settings.push(s)
+        if is_include(c.section(s)) && c.follows(s)? {
+            let .Some(value) = c.value(s) else { fail Pass {} }
+            let to: str = text(value)?
+            if to.starts_with("~/") && c.home.len() > 0 { to = "${c.home}/${to[2..]}" }
+            if to.len() == 0 || to.starts_with("~") || to.starts_with("%") { fail Pass {} }
+            if !to.starts_with("/") {
+                let end: u64 = path.len()
+                while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+                to = "${path[0..end]}$to"
+            }
+            let _ = c.add_nested(level, to, depth + 1)?
+        }
+    }
+    true
+}
+
+priv fn is_include(section: [u8]) -> bool { same_name(section, "include") || same_name(section, "includeif") }
+
+/// Whether an include's condition holds here. Knows none and `gitdir`.
+priv fn Config.follows(c: Config, s: Setting) -> bool needs { StatSys, ReadSys, std.sys.Env } fails { Pass } {
+    if !same_name(c.key(s), "path") { return false }
+    if same_name(c.section(s), "include") { return !s.has_sub }
+    if !s.has_sub { return false }
+    let condition: str = text(c.sub(s))?
+    let fold: bool = condition.starts_with("gitdir/i:")
+    if !fold && !condition.starts_with("gitdir:") { fail Pass {} }
+    let skip: u64 = if fold { 9 } else { 7 }
+    let want: str = condition[skip..].clone()
+    if want.len() == 0 || want.starts_with(".") || c.git_dir.len() == 0 { fail Pass {} }
+    if want.starts_with("~") {
+        if !want.starts_with("~/") || !is_real(c.home) { fail Pass {} }
+        want = "${c.home}/${want[2..]}"
+    } else if !want.starts_with("/") { want = "**/$want" }
+    if want.ends_with("/") { want = "$want**" }
+    if !is_real(c.git_dir) { fail Pass {} }
+    if wildmatch(want, c.git_dir, true, fold) { return true }
+    // Git also tries the path by which the shell came here.
+    if std.os.env_bytes("PWD") is .Some(shell) && !std.bytes.eq(shell, cwd()?) { fail Pass {} }
+    false
+}
+
+/// Whether a path is written out in full and leads through no link.
+pub fn is_real(path: str) -> bool needs { StatSys } {
+    if !path.starts_with("/") || path.contains("//") || path.contains("/./") || path.contains("/../") || path.ends_with("/") { return false }
+    let at: u64 = 1
+    while at <= path.len() {
+        at = std.bytes.find_byte(path, at, path.len(), '/')
+        let st: std.sys.CStat = std.sys.zero_stat()
+        if StatSys.lstat(c_path(path[0..at].clone()), mut st) != 0 || std.sys.stat_mode(st) & 0xF000 != 0x4000 { return false }
+        at += 1
+    }
+    true
+}
+
+/// Adds settings from text in config syntax. Raises [[Pass]] for an include or a syntax error, so
+/// that git reports it or follows it.
+pub fn Config.add_text(mut c: Config, level: Level, path: str, move data: std.bytes.Bytes) fails { Pass } {
+    let found: Vec<Setting> = parse_settings(level, c.files.len(), data)?
+    c.paths.push(path.clone())
+    c.files.push(move data)
+    for s in found {
+        if is_include(c.section(s)) { fail Pass {} }
+        c.settings.push(s)
+    }
+}
+
+priv fn parse_settings(level: Level, file: u64, data: std.bytes.Bytes) -> Vec<Setting> fails { Pass } {
+    let found: Vec<Setting> = []
+    let d: [u8] = data.view_of()
+    let at: u64 = if d.len >= 3 && std.bytes.eq(d[0..3], b"\xef\xbb\xbf") { 3 } else { 0 }
+    let section: Span = Span { from: 0, to: 0 }
+    let sub: Span = Span { from: 0, to: 0 }
+    let has_sub: bool = false
+    while at < d.len {
+        let b: u8 = d[at]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            at += 1
+        } else if b == '#' || b == ';' {
+            at = std.bytes.find_byte(d, at, d.len, '\n')
+        } else if b == '[' {
+            at += 1
+            let start: u64 = at
+            while at < d.len && (is_name(d[at]) || d[at] == '.') { at += 1 }
+            section = Span { from: start, to: at }
+            has_sub = false
+            sub = Span { from: at, to: at }
+            // `[name.sub]` is an old spelling that folds the case of `sub`.
+            if start == at || std.bytes.find_byte(d, start, at, '.') < at { fail Pass {} }
+            if at < d.len && (d[at] == ' ' || d[at] == '\t') {
+                while at < d.len && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+                if at >= d.len || d[at] != '"' { fail Pass {} }
+                at += 1
+                let from: u64 = at
+                let line: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+                at = std.bytes.find_byte(d, at, d.len, '"')
+                if std.bytes.find_byte(d, from, std.num.min(at, d.len), '\\') < at {
+                    at = from
+                    while at < line && d[at] != '"' { at += if d[at] == '\\' { 2 } else { 1 } }
+                }
+                if at >= line { fail Pass {} }
+                sub = Span { from, to: at }
+                has_sub = true
+                at += 1
+            }
+            if at >= d.len || d[at] != ']' { fail Pass {} }
+            at += 1
+        } else {
+            let start: u64 = at
+            while at < d.len && is_name(d[at]) { at += 1 }
+            if at == start || section.from == section.to || !is_letter(d[start]) { fail Pass {} }
+            let key: Span = Span { from: start, to: at }
+            while at < d.len && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+            let has_value: bool = at < d.len && d[at] == '='
+            let from: u64 = at
+            if has_value {
+                at += 1
+                while at < d.len && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+                from = at
+                skip_value(d, mut at)?
+            } else if at < d.len && d[at] != '\n' && !(d[at] == '\r' && at + 1 < d.len && d[at + 1] == '\n') {
+                fail Pass {}
+            }
+            found.push(Setting { level, file, section, sub, has_sub, key, value: Span { from, to: at }, has_value })
+        }
+    }
+    found
+}
+
+/// Steps over a value to the end of its last line, through quotes, escapes and joined lines.
+priv fn skip_value(d: [u8], mut at: u64) fails { Pass } {
+    let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+    if std.bytes.find_byte(d, at, end, '"') == end && std.bytes.find_byte(d, at, end, '\\') == end {
+        at = end
+        return
+    }
+    let quoted: bool = false
+    while at < d.len && d[at] != '\n' {
+        if d[at] == '"' {
+            quoted = !quoted
+        } else if d[at] == '\\' {
+            at += 1
+            if at < d.len && d[at] == '\r' && at + 1 < d.len && d[at + 1] == '\n' { at += 1 }
+            else if at >= d.len || !(d[at] == '\n' || d[at] == '"' || d[at] == '\\' || d[at] == 'n' || d[at] == 't' || d[at] == 'b') { fail Pass {} }
+        } else if !quoted && (d[at] == '#' || d[at] == ';') {
+            at = std.bytes.find_byte(d, at, d.len, '\n')
+            return
+        }
+        at += 1
+    }
+    if quoted || at > d.len { fail Pass {} }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_name(b: u8) -> bool { is_letter(b) || (b >= '0' && b <= '9') || b == '-' }
+
+/// Compares a section or key, whose case doesn't matter. `want` is in lower case.
+priv fn same_name(d: [u8], want: str) -> bool {
+    d.len == want.len() && std.bytes.eq_ignore_ascii_case(d, 0, d.len, want)
+}
+
+pub fn Config.section(c: Config, s: Setting) -> [u8] from { c } { c.files[s.file].view_range(s.section.from, s.section.to) }
+
+pub fn Config.key(c: Config, s: Setting) -> [u8] from { c } { c.files[s.file].view_range(s.key.from, s.key.to) }
+
+/// The subsection with its escapes undone.
+pub fn Config.sub(c: Config, s: Setting) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw: [u8] = c.files[s.file].view_range(s.sub.from, s.sub.to)
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] == '\\' && i + 1 < raw.len { i += 1 }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// The value as git gives it: quotes and escapes undone, comment and outer spaces gone. A key
+/// without `=` has none.
+pub fn Config.value(c: Config, s: Setting) -> Option<std.bytes.Bytes> {
+    if !s.has_value { return .None }
+    let d: [u8] = c.files[s.file].view_range(s.value.from, s.value.to)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
+    let quoted: bool = false
+    // Spaces at the end count only when quoted or followed by more.
+    let solid: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        let b: u8 = d[i]
+        i += 1
+        if b == '"' {
+            quoted = !quoted
+            solid = out.len()
+        } else if b == '\\' && i < d.len {
+            let e: u8 = d[i]
+            i += 1
+            if e == '\n' { continue }
+            if e == '\r' {
+                i += 1
+                continue
+            }
+            out.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'b' { 8 } else { e })
+            solid = out.len()
+        } else if !quoted && (b == '#' || b == ';') {
+            break
+        } else if !quoted && (b == ' ' || b == '\t' || b == '\r') {
+            if out.len() > 0 { out.push_byte(b) }
+        } else {
+            out.push_byte(b)
+            solid = out.len()
+        }
+    }
+    out.truncate(solid)
+    .Some(out)
+}
+
+/// The last setting named `section.key` or `section.sub.key`. `section` and `key` in lower case.
+pub fn Config.find(c: Config, section: str, sub: Option<str>, key: str) -> Option<Setting> {
+    let i: u64 = c.settings.len()
+    while i > 0 {
+        i -= 1
+        if c.names(c.settings[i], section, sub, key) { return .Some(c.settings[i]) }
+    }
+    .None
+}
+
+/// Whether a setting has this full name.
+pub fn Config.names(c: Config, s: Setting, section: str, sub: Option<str>, key: str) -> bool {
+    if !same_name(c.key(s), key) || !same_name(c.section(s), section) { return false }
+    match sub {
+        .None => !s.has_sub,
+        .Some(want) => s.has_sub && std.bytes.eq(c.sub(s), want),
+    }
+}
+
+/// The text of a setting, or `None` when it isn't set. A key without `=` raises [[Pass]]: git
+/// reports it as an error where it needs text.
+pub fn Config.text(c: Config, section: str, sub: Option<str>, key: str) -> Option<std.bytes.Bytes> fails { Pass } {
+    let .Some(s) = c.find(section, sub, key) else { return .None }
+    let .Some(value) = c.value(s) else { fail Pass {} }
+    .Some(value)
+}
+
+/// A yes or no setting. Raises [[Pass]] when the value is neither.
+pub fn Config.flag(c: Config, section: str, sub: Option<str>, key: str, unset: bool) -> bool fails { Pass } {
+    let .Some(s) = c.find(section, sub, key) else { return unset }
+    let .Some(value) = c.value(s) else { return true }
+    let v: [u8] = value.view_of()
+    if v.len == 0 { return false }
+    for word in ["true", "yes", "on", "1"] { if same_name(v, word) { return true } }
+    for word in ["false", "no", "off", "0"] { if same_name(v, word) { return false } }
+    fail Pass {}
+}
+
+/// Raises [[Pass]] unless every setting is one that `idle` knows to be without effect here.
+/// `idle` gets the section and key in lower case and whether there is a subsection.
+pub fn Config.only(c: Config, idle: |[u8], bool, [u8]| -> bool) fails { Pass } {
+    let last: [u8] = b""
+    let skip: bool = false
+    for s in c.settings {
+        let section: [u8] = c.section(s)
+        // Most of a large file is one section after another of the same kind.
+        if !std.bytes.eq(section, last) {
+            last = section
+            skip = false
+            for one in IDLE { if same_name(section, one) { skip = true } }
+        }
+        if !skip && !idle(lower(section), s.has_sub, lower(c.key(s))) && !c.is_default(s) { fail Pass {} }
+    }
+}
+
+/// Whether a setting says what git does anyway.
+priv fn Config.is_default(c: Config, s: Setting) -> bool {
+    if s.has_sub { return false }
+    let .Some(value) = c.value(s) else { return false }
+    for (section, key, words) in DEFAULTS {
+        if !same_name(c.section(s), section) || !same_name(c.key(s), key) { continue }
+        for word in words.split(" ") { if same_name(value, word) { return true } }
+    }
+    false
+}
+
+/// Output here never goes to a terminal, so `auto` colours are none.
+priv const DEFAULTS: [(str, str, str); 14] = [
+    // How the index is written. `plain_disk` asks for these where a reading command may write it.
+    ("core", "splitindex", "false no off 0 true yes on 1"), ("core", "untrackedcache", "false no off 0 true yes on 1 keep"),
+    ("core", "autocrlf", "false no off 0"), ("core", "quotepath", "true yes on 1"), ("core", "sparsecheckout", "false no off 0"),
+    ("core", "ignorestat", "false no off 0"), ("log", "showsignature", "false no off 0"), ("color", "ui", "auto true false never"),
+    ("color", "diff", "auto true false never"), ("color", "status", "auto true false never"), ("diff", "renames", "true yes on 1"),
+    ("diff", "external", ""), ("status", "relativepaths", "true yes on 1"), ("feature", "manyfiles", "false no off 0 true yes on 1"),
+]
+
+/// Sections that never change what a reading command prints.
+priv const IDLE: [str; 41] = [
+    // Includes have been followed, and the next four are about how an index is written.
+    "include", "includeif", "sparse", "splitindex", "index", "protocol",
+    "user", "author", "committer", "remote", "branch", "url", "push", "init", "credential", "http", "https",
+    "filter", "rerere", "gc", "fetch", "pull", "merge", "mergetool", "difftool", "rebase", "vp", "alias", "commit",
+    "tag", "gpg", "lfs", "maintenance", "advice", "help", "coderabbit", "github", "hub", "clone", "receive",
+    // Only for repositories of other owners, which `open_repo` refuses.
+    "safe",
+]
+
+pub fn lower(d: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
+    for b in d { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out
+}
+
+/// [[Config.only]] for commands that no `core` setting but the unusual ones can change.
+pub fn Config.plain(c: Config) fails { Pass } {
+    c.only { section, has_sub, key =>
+        if std.bytes.eq(section, b"extensions") { return true }
+        if has_sub || !std.bytes.eq(section, b"core") { return false }
+        for one in IDLE_CORE { if std.bytes.eq(key, one) { return true } }
+        false
+    }?
+}
+
+/// `lib/repo.blood` has judged the first two.
+priv const IDLE_CORE: [str; 20] = [
+    // Only for Windows.
+    "longpaths",
+    "fsync", "fsyncmethod",
+    "repositoryformatversion", "bare", "filemode", "logallrefupdates", "hookspath", "ignorecase", "precomposeunicode",
+    "symlinks", "sshcommand", "editor", "pager", "excludesfile", "preloadindex", "commitgraph", "fsmonitor",
+    // How file times are compared. Commands that compare them have to ask for these two.
+    "checkstat", "trustctime",
+]
+
+/// Raises [[Pass]] when a setting changes how git looks for changed files on disk.
+pub fn Config.plain_disk(c: Config) needs { std.sys.Env } fails { Pass } {
+    // Turned on, these make git write the index in another form when it brings that up to date, unless it is told not to.
+    if locks_wanted() {
+        if c.flag("core", .None, "splitindex", false)? || c.flag("feature", .None, "manyfiles", false)? { fail Pass {} }
+        if c.find("core", .None, "untrackedcache") is .Some(s) && !(c.value(s) is .Some(v) && std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "keep")) && c.flag("core", .None, "untrackedcache", false)? { fail Pass {} }
+    }
+    for key in ["fsmonitor", "ignorestat"] { if c.flag("core", .None, key, false)? { fail Pass {} } }
+    // Turned off, executable bits and links on disk mean nothing.
+    for key in ["filemode", "symlinks"] { if !c.flag("core", .None, key, true)? { fail Pass {} } }
+}

@@ -1,0 +1,93 @@
+/// What stands before a command (`-C`, `-c` and a few switches), and settings from the environment.
+namespace lib
+
+/// A command line taken apart. `at` is where the command's name is.
+pub struct Start { pub at: u64, pub folders: Vec<str>, pub sets: Vec<str> }
+
+pub fn Start.none() -> Start { Start { at: 0, folders: [], sets: [] } }
+
+/// Reads the options before the command. Raises [[Pass]] for any it doesn't know.
+pub fn read_start(args: Vec<std.bytes.Bytes>) -> Start needs { ReadSys } fails { Pass } {
+    let s: Start = Start.none()
+    while s.at < args.len() {
+        let a: str = text(args[s.at])?
+        if !a.starts_with("-") { return s }
+        s.at += 1
+        if a.eq("--no-pager") || a.eq("-P") { continue }
+        if a.eq("--no-optional-locks") || a.eq("--no-lazy-fetch") {
+            // Git sets the same variables, so the original may see them too.
+            let _ = ReadSys.setenv(c_path(if a.eq("--no-lazy-fetch") { "GIT_NO_LAZY_FETCH" } else { "GIT_OPTIONAL_LOCKS" }), c_path(if a.eq("--no-lazy-fetch") { "1" } else { "0" }), 1)
+            continue
+        }
+        if s.at >= args.len() { fail Pass {} }
+        let value: str = text(args[s.at])?
+        s.at += 1
+        // Git ignores an empty folder.
+        if a.eq("-C") { if value.len() > 0 { s.folders.push(value) } }
+        else if a.eq("-c") { s.sets.push(value) }
+        else { fail Pass {} }
+    }
+    fail Pass {}
+}
+
+/// Goes to the folders of `-C`.
+pub fn Start.enter(s: Start) needs { ReadSys } fails { Pass } {
+    for to in s.folders { try { ReadSys.chdir(c_path(to))? } catch { std.os.Errno { .. } => fail Pass {} } }
+}
+
+/// Adds the settings of `GIT_CONFIG_COUNT` and then those of `-c`. Later ones win.
+pub fn Start.apply(s: Start, mut c: Config) needs { std.sys.Env } fails { Pass } {
+    if std.os.env_bytes("GIT_CONFIG_COUNT") is .Some(raw) && raw.len() > 0 {
+        let count: u64 = try { std.num.parse_u64(text(raw)?)? } catch { _ => fail Pass {} }
+        if count > 1000 { fail Pass {} }
+        for i in 0..count {
+            let .Some(name) = std.os.env_bytes("GIT_CONFIG_KEY_$i") else { fail Pass {} }
+            let .Some(value) = std.os.env_bytes("GIT_CONFIG_VALUE_$i") else { fail Pass {} }
+            c.add_command(text(name)?, .Some(text(value)?))?
+        }
+    }
+    for one in s.sets {
+        let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+        c.add_command(one[0..cut].clone(), if cut < one.len() { .Some(one[cut + 1..].clone()) } else { .None })?
+    }
+}
+
+/// Adds one setting as if it were a file of its own. Without a value it means true.
+pub fn Config.add_command(mut c: Config, name: str, value: Option<str>) fails { Pass } {
+    let d: [u8] = name
+    let first: u64 = std.bytes.find_byte(d, 0, d.len, '.')
+    let last: u64 = d.len
+    while last > 0 && d[last - 1] != '.' { last -= 1 }
+    // Git words its complaints about other names itself.
+    if first == 0 || first >= d.len || last == d.len { fail Pass {} }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    out.push_bytes(d[0..first])
+    if last > first + 1 {
+        out.push_str(" \"")
+        put_escaped(d[first + 1..last - 1], false, mut out)?
+        out.push_byte('"')
+    }
+    out.push_str("]\n")
+    out.push_bytes(d[last..])
+    if value is .Some(v) {
+        out.push_str(" = \"")
+        put_escaped(v, true, mut out)?
+        out.push_byte('"')
+    }
+    out.push_byte('\n')
+    c.add_text(.Command, "command line", move out)?
+    if c.settings[c.settings.len() - 1].level != .Command { fail Pass {} }
+}
+
+priv fn put_escaped(d: [u8], lines: bool, mut out: std.bytes.Bytes) fails { Pass } {
+    for b in d {
+        if b == '\n' {
+            if !lines { fail Pass {} }
+            out.push_str("\\n")
+            continue
+        }
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+}

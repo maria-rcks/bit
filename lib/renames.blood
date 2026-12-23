@@ -1,0 +1,287 @@
+/// Finds which new files are deleted ones under another name, exactly as git pairs them.
+namespace lib
+
+/// Scores go up to this for equal files.
+pub const FULL_SCORE: u64 = 60000
+
+priv const LEAST: u64 = 30000
+/// Files with the same last part of their name have to be this alike to be paired early.
+priv const LEAST_SAME_NAME: u64 = 45000
+/// Git doesn't compare everything with everything beyond this many squared.
+priv const MOST_FILES: u64 = 1000
+/// How many candidates git remembers for each new file.
+priv const REMEMBERED: u64 = 4
+
+/// How often each piece of a file occurs, by the piece's hash, sorted. Pieces end at a newline or
+/// after 64 bytes.
+priv struct Pieces { counts: Vec<(u32, u64)>, size: u64, bad: bool }
+
+@derive(Copy)
+priv struct Candidate { score: u64, same_name: bool, from: u64, used: bool }
+
+/// Replaces new and deleted files in `c` by renames where they match.
+pub fn find_renames(mut store: Store, mut c: Changes) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let gone: Vec<u64> = []
+    let come: Vec<u64> = []
+    for i in 0..c.list.len() {
+        let e: Changed = c.list[i]
+        if e.old.mode == 0 { come.push(i) } else if e.new.mode == 0 { gone.push(i) }
+        if e.new.on_disk && e.old.mode == 0 { fail Pass {} }
+    }
+    if gone.len() == 0 || come.len() == 0 { return }
+    // For each change: the deleted file it came from and the score.
+    let from: Map<u64, (u64, u64)> = Map.new()
+    let used: Set<u64> = Set.new()
+    exact(c, gone, come, mut from, mut used)
+    let left: Vec<u64> = []
+    for g in gone { if !used.contains(g) { left.push(g) } }
+    let open: Vec<u64> = []
+    for n in come { if !from.contains(n) { open.push(n) } }
+    if left.len() > 0 && open.len() > 0 {
+        let wanted: Vec<u64> = []
+        for g in left { wanted.push(g) }
+        for n in open { wanted.push(n) }
+        let pieces: Vec<Pieces> = cut_all(mut store, c, wanted)?
+        by_base_name(c, left, open, pieces, mut from, mut used)?
+        by_content(c, left, open, pieces, mut from, mut used)?
+    }
+    let list: Vec<Changed> = []
+    for i in 0..c.list.len() {
+        if used.contains(i) { continue }
+        let e: Changed = c.list[i]
+        if from.lookup(i) is .Some(match_) {
+            let source: Changed = c.list[match_.0]
+            e = Changed { old_at: source.old_at, old_to: source.old_to, old: source.old, score: match_.1, ..e }
+        }
+        list.push(e)
+    }
+    c.list = move list
+}
+
+priv fn base_name(name: [u8]) -> [u8] {
+    let i: u64 = name.len
+    while i > 0 && name[i - 1] != '/' { i -= 1 }
+    name[i..]
+}
+
+/// Pairs equal contents, best a deleted file with the same last part of its name.
+priv fn exact(c: Changes, gone: Vec<u64>, come: Vec<u64>, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) {
+    let by_id: Map<Oid, Vec<u64>> = Map.new()
+    for g in gone {
+        let id: Oid = c.list[g].old.id
+        let same: Vec<u64> = by_id.remove(id) ?? []
+        same.push(g)
+        by_id.insert(id, move same)
+    }
+    for n in come {
+        let .Some(sources) = by_id.get_view(c.list[n].new.id) else { continue }
+        let best: Option<u64> = .None
+        let looked: u64 = 0
+        for at in 0..sources.len() {
+            let g: u64 = sources[at]
+            let a: Version = c.list[g].old
+            let b: Version = c.list[n].new
+            let plain: bool = a.mode & 0xF000 == 0x8000 && b.mode & 0xF000 == 0x8000
+            if (!plain && a.mode != b.mode) || used.contains(g) { continue }
+            if std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n))) {
+                best = .Some(g)
+                break
+            }
+            if best.is_none() { best = .Some(g) }
+            looked += 1
+            // Git stops looking after this many equal files.
+            if looked == 100 { break }
+        }
+        if best is .Some(g) {
+            from.insert(n, (g, FULL_SCORE))
+            used.insert(g)
+        }
+    }
+}
+
+priv fn cut_all(mut store: Store, c: Changes, wanted: Vec<u64>) -> Vec<Pieces> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let ids: Vec<Oid> = []
+    for i in wanted { ids.push(if c.list[i].old.mode == 0 { c.list[i].new.id } else { c.list[i].old.id }) }
+    let places: Vec<Place> = place_all(mut store, ids)?
+    let all: Vec<Pieces> = []
+    let parts: Vec<(u64, u64)> = runs(wanted.len(), 8)
+    if parts.len() == 1 { all = cut_some(store.packs, store.dir, ids, places, parts[0]) } else {
+        let made: Vec<Vec<Pieces>> = std.tasks.par_map_dynamic(parts, 1) { part => cut_some(store.packs, store.dir, ids, places, part) }
+        for some in move made { for one in move some { all.push(move one) } }
+    }
+    for p in all { if p.bad { fail Pass {} } }
+    all
+}
+
+priv fn cut_some(packs: Vec<Pack>, dir: str, ids: Vec<Oid>, places: Vec<Place>, part: (u64, u64)) -> Vec<Pieces> needs { std.os.Libc } {
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let out: Vec<Pieces> = []
+    for k in part.0..part.1 {
+        out.push(try {
+            let object: Object = if places[k].pack == LOOSE { loose_object(dir, ids[k])? } else { unpack_with(packs[places[k].pack], places[k].offset, mut scratch)? }
+            cut(object.data)
+        } catch { Pass {} => Pieces { counts: [], size: 0, bad: true } })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn cut(d: [u8]) -> Pieces {
+    let raw: Vec<(u32, u64)> = []
+    let window: u64 = std.num.min(d.len, 8000)
+    let text: bool = std.bytes.find_byte(d, 0, window, 0) == window
+    let a: u32 = 0
+    let b: u32 = 0
+    let n: u64 = 0
+    for i in 0..d.len {
+        let byte: u8 = d[i]
+        if text && byte == '\r' && i + 1 < d.len && d[i + 1] == '\n' { continue }
+        let old: u32 = a
+        a = ((a << 7) ^ (b >> 25)) + byte.to_u32()
+        b = (b << 7) ^ (old >> 25)
+        n += 1
+        if n < 64 && byte != '\n' { continue }
+        raw.push(((a + b * 0x61) % 107927, n))
+        n = 0
+        a = 0
+        b = 0
+    }
+    if n > 0 { raw.push(((a + b * 0x61) % 107927, n)) }
+    raw.sort_by { x, y => std.Ord.cmp(x.0, y.0) }
+    let counts: Vec<(u32, u64)> = []
+    for (hash, count) in raw {
+        let last: u64 = counts.len()
+        if last > 0 && counts[last - 1].0 == hash { counts[last - 1] = (hash, counts[last - 1].1 + count) } else { counts.push((hash, count)) }
+    }
+    Pieces { counts, size: d.len, bad: false }
+}
+
+/// How much of the larger file comes from the other one.
+priv fn likeness(c: Changes, g: u64, n: u64, a: Pieces, b: Pieces, least: u64) -> u64 {
+    // Links are only ever paired when equal.
+    if c.list[g].old.mode & 0xF000 != 0x8000 || c.list[n].new.mode & 0xF000 != 0x8000 { return 0 }
+    let large: u64 = std.num.max(a.size, b.size)
+    let small: u64 = std.num.min(a.size, b.size)
+    if large * (FULL_SCORE - least) < (large - small) * FULL_SCORE || b.size == 0 { return 0 }
+    let copied: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.counts.len() && j < b.counts.len() {
+        let (x, p) = a.counts[i]
+        let (y, q) = b.counts[j]
+        if x < y { i += 1 } else if x > y { j += 1 } else {
+            copied += std.num.min(p, q)
+            i += 1
+            j += 1
+        }
+    }
+    copied * FULL_SCORE / large
+}
+
+/// Pairs files whose last part of the name is the same and occurs once on either side.
+priv fn by_base_name(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pieces>, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) fails { Pass } {
+    // The place in `left` or `open`, or the largest number when the name occurs more than once.
+    let sources: Map<Vec<u8>, u64> = Map.new()
+    let targets: Map<Vec<u8>, u64> = Map.new()
+    for k in 0..left.len() {
+        let base: Vec<u8> = std.slice.to_vec(base_name(c.old_name(left[k])))
+        let again: bool = sources.contains(base)
+        sources.insert(move base, if again { std.u64.MAX } else { k })
+    }
+    for k in 0..open.len() {
+        let base: Vec<u8> = std.slice.to_vec(base_name(c.name(open[k])))
+        let again: bool = targets.contains(base)
+        targets.insert(move base, if again { std.u64.MAX } else { k })
+    }
+    for k in 0..left.len() {
+        let base: Vec<u8> = std.slice.to_vec(base_name(c.old_name(left[k])))
+        let .Some(target) = targets.lookup(base) else { continue }
+        // Git then guesses from where other files of the folder went.
+        if target == std.u64.MAX || sources.lookup(base) == .Some(std.u64.MAX) { fail Pass {} }
+        let score: u64 = likeness(c, left[k], open[target], pieces[k], pieces[left.len() + target], LEAST_SAME_NAME)
+        if score < LEAST_SAME_NAME { continue }
+        from.insert(open[target], (left[k], score))
+        used.insert(left[k])
+    }
+}
+
+/// Whether `a` comes before `b` when candidates are sorted, best first.
+priv fn compare_candidates(a: Candidate, b: Candidate) -> std.Ordering {
+    if !a.used { return if b.used { .Greater } else { .Equal } }
+    if !b.used { return .Less }
+    if a.score != b.score { return std.Ord.cmp(b.score, a.score) }
+    std.Ord.cmp(b.same_name, a.same_name)
+}
+
+/// Compares every file still open with every one still left and takes the best pairs first.
+priv fn by_content(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pieces>, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) needs { std.tasks.Tasks } fails { Pass } {
+    let sources: Vec<u64> = []
+    for k in 0..left.len() { if !used.contains(left[k]) { sources.push(k) } }
+    let targets: Vec<u64> = []
+    for k in 0..open.len() { if !from.contains(open[k]) { targets.push(k) } }
+    if sources.len() == 0 || targets.len() == 0 { return }
+    // Git says so on standard error when it skips this.
+    if sources.len() * targets.len() > MOST_FILES * MOST_FILES { fail Pass {} }
+    let best: Vec<[Candidate; 4]> = std.tasks.par_map_dynamic(targets, 1) { t =>
+        let kept: [Candidate; 4] = [Candidate { score: 0, same_name: false, from: 0, used: false }; 4]
+        for k in sources {
+            let next: Candidate = Candidate {
+                score: likeness(c, left[k], open[t], pieces[k], pieces[left.len() + t], LEAST),
+                same_name: std.bytes.eq(base_name(c.old_name(left[k])), base_name(c.name(open[t]))),
+                from: left[k], used: true,
+            }
+            let worst: u64 = 0
+            for i in 1..REMEMBERED { if compare_candidates(kept[i], kept[worst]) is .Greater { worst = i } }
+            if compare_candidates(kept[worst], next) is .Greater { kept[worst] = next }
+        }
+        kept
+    }
+    let all: Vec<(u64, Candidate)> = []
+    for k in 0..targets.len() {
+        for one in best[k] { all.push((open[targets[k]], one)) }
+    }
+    // The order of equals matters, so this has to be a stable sort.
+    all.sort_by { a, b => compare_candidates(a.1, b.1) }
+    for (n, one) in all {
+        if !one.used || one.score < LEAST { break }
+        if from.contains(n) || used.contains(one.from) { continue }
+        from.insert(n, (one.from, one.score))
+        used.insert(one.from)
+    }
+}
+
+/// `dir/{old => new}/file`, as `--stat` shows a rename.
+pub fn put_rename(a: [u8], b: [u8], high: bool, mut out: std.bytes.Bytes) {
+    if needs_quotes(a, high) || needs_quotes(b, high) {
+        put_name("", a, high, mut out)
+        out.push_str(" => ")
+        put_name("", b, high, mut out)
+        return
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < a.len && i < b.len && a[i] == b[i] {
+        i += 1
+        if a[i - 1] == '/' { start = i }
+    }
+    // Both ends may share the slash that ends the start.
+    let least: u64 = if start > 0 { start - 1 } else { 0 }
+    let end: u64 = 0
+    let k: u64 = 1
+    while a.len >= least + k && b.len >= least + k && a[a.len - k] == b[b.len - k] {
+        if a[a.len - k] == '/' { end = k }
+        k += 1
+    }
+    let braces: bool = start + end > 0
+    if braces {
+        out.push_bytes(a[0..start])
+        out.push_byte('{')
+    }
+    if a.len > start + end { out.push_bytes(a[start..a.len - end]) }
+    out.push_str(" => ")
+    if b.len > start + end { out.push_bytes(b[start..b.len - end]) }
+    if braces {
+        out.push_byte('}')
+        out.push_bytes(a[a.len - end..])
+    }
+}

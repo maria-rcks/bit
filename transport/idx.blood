@@ -1,0 +1,79 @@
+/// Writes the files beside a pack: `.idx` version 2 and `.rev` version 1.
+namespace transport.idx
+
+/// The objects of one pack, in pack order. `oids` holds `width` bytes for each.
+pub struct Entries {
+    pub width: u64
+    pub oids: Vec<u8>
+    pub crcs: Vec<u32>
+    pub offsets: Vec<u64>
+}
+
+pub fn Entries.new(width: u64) -> Entries { Entries { width, oids: [], crcs: [], offsets: [] } }
+
+pub fn Entries.len(e: Entries) -> u64 { e.offsets.len() }
+
+pub fn Entries.oid(e: Entries, i: u64) -> [u8] from { e } { e.oids.view_of()[i * e.width..(i + 1) * e.width] }
+
+@derive(Copy)
+priv struct Key { hi: u64, at: u32 }
+
+/// Pack positions in the order of their object names.
+pub fn Entries.by_oid(e: Entries) -> Vec<u32> {
+    let keys: Vec<Key> = Vec.with_capacity<Key>(e.len())
+    let raw: [u8] = e.oids
+    for i in 0..e.len() { keys.push(Key { hi: std.bytes.load_u64_be(raw, i * e.width), at: i.to_u32() }) }
+    keys.sort_unstable_by({ (a: Key, b: Key) -> std.Ordering =>
+        if a.hi != b.hi { a.hi.cmp(b.hi) } else { std.bytes.cmp(e.oid(a.at.to_u64()), e.oid(b.at.to_u64())) }
+    })
+    let order: Vec<u32> = Vec.with_capacity<u32>(keys.len())
+    for k in keys { order.push(k.at) }
+    order
+}
+
+/// The bytes of `.idx`. `order` comes from `by_oid`; `pack_sum` is the pack's own trailer.
+pub fn idx_bytes(e: Entries, order: Vec<u32>, pack_sum: [u8]) -> Vec<u8> {
+    let n: u64 = e.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(1032 + n * (e.width + 8) + 2 * e.width)
+    out.push_u32_be(0xff74_4f63)
+    out.push_u32_be(2)
+    let at: u64 = 0
+    for b in 0..256 {
+        while at < n && e.oids[order[at].to_u64() * e.width].to_u64() == b { at += 1 }
+        out.push_u32_be(at.to_u32())
+    }
+    for i in order { out.push_bytes(e.oid(i.to_u64())) }
+    for i in order { out.push_u32_be(e.crcs[i.to_u64()]) }
+    let large: Vec<u64> = []
+    for i in order {
+        let off: u64 = e.offsets[i.to_u64()]
+        if off < 0x8000_0000 {
+            out.push_u32_be(off.to_u32())
+        } else {
+            out.push_u32_be((0x8000_0000 | large.len()).to_u32())
+            large.push(off)
+        }
+    }
+    for off in large { out.push_u64_be(off) }
+    out.push_bytes(pack_sum)
+    let sum: Vec<u8> = []
+    transport.hash.sum_into(e.width, [], out, mut sum)
+    out.push_bytes(sum)
+    out
+}
+
+/// The bytes of `.rev`: for each object in pack order, its place in the `.idx`.
+pub fn rev_bytes(e: Entries, order: Vec<u32>, pack_sum: [u8]) -> Vec<u8> {
+    let place: Vec<u32> = Vec.filled<u32>(e.len(), 0)
+    for i in 0..order.len() { place[order[i].to_u64()] = i.to_u32() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(12 + e.len() * 4 + 2 * e.width)
+    out.push_u32_be(0x5249_4458)
+    out.push_u32_be(1)
+    out.push_u32_be(if e.width == 32 { 2 } else { 1 })
+    for p in place { out.push_u32_be(p) }
+    out.push_bytes(pack_sum)
+    let sum: Vec<u8> = []
+    transport.hash.sum_into(e.width, [], out, mut sum)
+    out.push_bytes(sum)
+    out
+}

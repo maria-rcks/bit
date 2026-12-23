@@ -1,0 +1,45 @@
+/// The names `--decorate` and `%d` show beside commits.
+namespace lib
+
+/// For each commit, its names as git lists them, ready to print.
+pub struct Marks { of: Map<Oid, Vec<str>> }
+
+/// Collects branches, tags, remote branches and the stash, and where `HEAD` is. With `whole`, full names.
+pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool) -> Marks needs { std.os.Libc } fails { Pass } {
+    let m: Marks = Marks { of: Map.new() }
+    let refs: Refs = list_refs(repo, packed, "refs/")?
+    let branch: Option<str> = current_branch(repo)?
+    let current: str = if branch is .Some(name) { "refs/heads/$name" } else { "" }
+    let head: Oid = resolve(repo, packed, mut store, "HEAD")?
+    // Git adds each name in front of those a commit already has, and `HEAD` last.
+    for i in 0..refs.list.len() {
+        let name: str = text(refs.name(i))?
+        let tag: bool = name.starts_with("refs/tags/")
+        if !tag && !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") && !name.eq("refs/stash") { continue }
+        if name.eq(current) { continue }
+        let cut: u64 = if whole { 0 } else if tag { 10 } else if name.starts_with("refs/heads/") { 11 } else if name.starts_with("refs/remotes/") { 13 } else { 0 }
+        let shown: str = name[cut..].clone()
+        let id: Oid = refs.list[i].id
+        if tag && store.graph.find(id)?.is_none() { id = peel(mut store, id)? }
+        m.add(id, if tag { "tag: $shown" } else { shown })
+    }
+    if branch is .Some(name) { m.add(head, if whole { "HEAD -> refs/heads/$name" } else { "HEAD -> $name" }) } else { m.add(head, "HEAD") }
+    m
+}
+
+priv fn Marks.add(mut m: Marks, id: Oid, move name: str) {
+    let names: Vec<str> = m.of.remove(id) ?? []
+    names.push(name)
+    m.of.insert(id, names)
+}
+
+/// Writes a commit's names between `before` and `after`, or nothing when it has none.
+pub fn Marks.put(m: Marks, id: Oid, before: str, after: str, mut out: std.bytes.Bytes) {
+    let .Some(names) = m.of.get_view(id) else { return }
+    out.push_str(before)
+    for k in 0..names.len() {
+        if k > 0 { out.push_str(", ") }
+        out.push_str(names[names.len() - 1 - k])
+    }
+    out.push_str(after)
+}

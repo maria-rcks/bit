@@ -1,0 +1,224 @@
+/// Turns an index into tree objects, reusing every folder of the cached tree that is still valid.
+namespace bit.trees
+
+/// An object a tree is going to name. `node` is the cached folder it came from, if it is one.
+pub struct Need { pub id: git.Oid, pub node: Option<u64> }
+
+/// A tree to store: its name, and where its content is in the plan's `bodies`.
+pub struct Made { pub id: git.Oid, pub from: u64, pub to: u64 }
+
+pub struct Plan { pub root: git.Oid, pub needs: Vec<Need>, pub made: Vec<Made>, pub bodies: std.bytes.Bytes, tree: Vec<bit.index.Node> }
+
+
+/// One folder while it is being built.
+struct Dir {
+    name: Vec<u8>
+    count: i64
+    id: git.Oid
+    subs: Vec<Dir>
+}
+
+struct Work {
+    /// For each old node, the position just past its descendants.
+    ends: Vec<u64>
+}
+
+priv fn measure(tree: Vec<bit.index.Node>, at: u64, mut ends: Vec<u64>) -> u64 {
+    let next: u64 = at + 1
+    for _ in 0..tree[at].subs { next = measure(tree, next, mut ends) }
+    ends[at] = next
+    next
+}
+
+/// git knows the empty tree without storing it.
+pub fn empty(id: git.Oid) -> bool { id == git.Oid.hash_object(id.format(), .Tree, b"") }
+
+/// Works out the trees of an index without storing anything. [[Plan.keep]] puts the result into the
+/// index once they are stored.
+pub fn plan(ix: bit.index.Index) -> Plan {
+    let work: Work = Work { ends: [] }
+    for _ in ix.tree { work.ends.push(0) }
+    let old: Option<u64> = .None
+    if ix.tree.len() > 0 { let _ = measure(ix.tree, 0, mut work.ends); old = .Some(0) }
+    let at: u64 = 0
+    let out: Plan = Plan { root: git.Oid.zero(ix.fmt), needs: [], made: [], bodies: std.bytes.Bytes.with_capacity(ix.entries.len() * 40 + 256), tree: [] }
+    let spare: Vec<std.bytes.Bytes> = []
+    let root: Dir = build(ix, work, old, mut at, 0, mut out, mut spare)
+    out.root = root.id
+    flatten(move root, mut out.tree)
+    out
+}
+
+/// Records the planned trees as the index's cached tree.
+pub fn Plan.keep(mut p: Plan, mut ix: bit.index.Index) { ix.tree = std.mem.take(mut p.tree) }
+
+/// Forgets cached folders whose objects are gone, so that the next plan builds them.
+pub fn drop_nodes(mut ix: bit.index.Index, nodes: Vec<u64>) { for n in nodes { ix.tree[n].count = -1 } }
+
+priv fn flatten(move d: Dir, mut out: Vec<bit.index.Node>) {
+    let Dir { name, count, id, subs } = move d
+    // git keeps cached folders by length first, then by bytes.
+    subs.sort_by(|a: Dir, b: Dir| -> std.Ordering {
+        if a.name.len() != b.name.len() { a.name.len().cmp(b.name.len()) } else { std.bytes.cmp(a.name, b.name) }
+    })
+    out.push(bit.index.Node { name: move name, count, subs: subs.len(), id })
+    for s in move subs { flatten(move s, mut out) }
+}
+
+/// Copies a valid old node and everything below it.
+priv fn keep(tree: Vec<bit.index.Node>, mut at: u64) -> Dir {
+    let i: u64 = at
+    at += 1
+    let subs: Vec<Dir> = []
+    for _ in 0..tree[i].subs { subs.push(keep(tree, mut at)) }
+    Dir { name: tree[i].name.clone(), count: tree[i].count, id: tree[i].id, subs: move subs }
+}
+
+priv fn build(ix: bit.index.Index, work: Work, old: Option<u64>, mut at: u64, base: u64, mut out: Plan, mut spare: Vec<std.bytes.Bytes>) -> Dir {
+    if old is .Some(i) {
+        let n: i64 = ix.tree[i].count
+        // An empty index can know its tree, the empty one, too.
+        if (n > 0 || (n == 0 && base == 0 && ix.entries.len() == 0)) && n.to_u64() <= ix.entries.len() - at {
+            out.needs.push(Need { id: ix.tree[i].id, node: .Some(i) })
+            at += n.to_u64()
+            let from: u64 = i
+            return keep(ix.tree, mut from)
+        }
+    }
+    let first: u64 = at
+    let skipped: i64 = 0
+    let stale: bool = false
+    let subs: Vec<Dir> = []
+    // One buffer for each level of folders, used again and again.
+    let body: std.bytes.Bytes = try { spare.pop()? } catch { _ => std.bytes.Bytes.with_capacity(4096) }
+    // Subfolders arrive in index order, which is also the order of a tree's own entries.
+    while at < ix.entries.len() {
+        let e: bit.index.Entry = ix.entries[at]
+        let path: [u8] = ix.path(e)
+        if base > 0 {
+            let lead: [u8] = ix.path(ix.entries[first])
+            if path.len <= base || !std.bytes.eq(path[0..base], lead[0..base]) { break }
+        }
+        let slash: u64 = std.bytes.find_byte(path, base, path.len, '/')
+        let name: [u8] = path[base..slash]
+        if slash < path.len {
+            let below: Option<u64> = child(ix, work, old, name)
+            let start: u64 = at
+            let d: Dir = build(ix, work, below, mut at, slash + 1, mut out, mut spare)
+            let covered: i64 = (at - start).to_i64()
+            if d.count < 0 { stale = true } else { skipped += covered - d.count }
+            let empty: bool = d.count < 0 && d.id == bit.objects.name_of(ix.fmt, .Tree, b"")
+            if !empty { line(mut body, 0o040000u32, name, d.id) }
+            let own: Dir = move d
+            own.name = name.to_vec()
+            subs.push(move own)
+            continue
+        }
+        at += 1
+        if (e.ext & bit.index.INTENT_TO_ADD) != 0 { stale = true; continue }
+        // A submodule's commit lives in its own repository.
+        if (e.mode & 0o170000u32) != 0o160000u32 || e.id.is_zero() { out.needs.push(Need { id: e.id, node: .None }) }
+        line(mut body, e.mode, name, e.id)
+    }
+    let id: git.Oid = bit.objects.name_of(ix.fmt, .Tree, body)
+    let from: u64 = out.bodies.len()
+    out.bodies.push_bytes(body)
+    out.made.push(Made { id, from, to: out.bodies.len() })
+    body.clear()
+    spare.push(move body)
+    Dir { name: [], count: if stale { -1 } else { (at - first).to_i64() - skipped }, id, subs: move subs }
+}
+
+priv fn child(ix: bit.index.Index, work: Work, old: Option<u64>, name: [u8]) -> Option<u64> {
+    let .Some(i) = old else { return .None }
+    let c: u64 = i + 1
+    for _ in 0..ix.tree[i].subs {
+        if std.bytes.eq(ix.tree[c].name, name) { return .Some(c) }
+        c = work.ends[c]
+    }
+    .None
+}
+
+/// `mode` in octal, at least six digits.
+pub fn octal(mode: u32) -> str {
+    let s: str = ""
+    for i in 0..6u32 { s.push("${((mode >> ((5 - i) * 3)) & 7)}") }
+    s
+}
+
+priv fn line(mut body: std.bytes.Bytes, mode: u32, name: [u8], id: git.Oid) {
+    match mode {
+        0o100644u32 => body.push_str("100644"),
+        0o040000u32 => body.push_str("40000"),
+        0o100755u32 => body.push_str("100755"),
+        _ => body.push_str(octal(mode)),
+    }
+    body.push_byte(' ')
+    body.push_bytes(name)
+    body.push_byte(0u8)
+    for i in 0..id.raw_len() { body.push_byte(id.byte(i)) }
+}
+
+/// Plans and stores an index's trees through the shared object store. Raises `Pass` when an object
+/// is missing or can't be stored: nothing but unused objects has been written then.
+pub fn store_shared(mut ix: bit.index.Index, mut store: lib.Store, mut w: bit.objects.Writer) -> git.Oid
+    needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } { store_all(mut ix, mut store, mut w, false)? }
+
+/// [[store_shared]] that with `missing_ok` takes files whose objects aren't here.
+pub fn store_all(mut ix: bit.index.Index, mut store: lib.Store, mut w: bit.objects.Writer, missing_ok: bool) -> git.Oid
+    needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    for _ in 0..2 {
+        let p: Plan = plan(ix)
+        let ids: Vec<lib.Oid> = []
+        for n in p.needs { ids.push(short(n.id)?) }
+        let packed: Vec<Option<lib.Place>> = lib.known_all(mut store, ids)?
+        let gone: Vec<u64> = []
+        for k in 0..ids.len() {
+            if packed[k].is_some() || empty(p.needs[k].id) || w.has_loose(p.needs[k].id) { continue }
+            let .Some(node) = p.needs[k].node else { if missing_ok && !p.needs[k].id.is_zero() { continue }; fail lib.Pass {} }
+            gone.push(node)
+        }
+        if gone.len() > 0 { drop_nodes(mut ix, gone); continue }
+        let names: Vec<lib.Oid> = []
+        for m in p.made { names.push(short(m.id)?) }
+        let there: Vec<Option<lib.Place>> = lib.known_all(mut store, names)?
+        for k in 0..p.made.len() {
+            if there[k] is .Some(at) { if w.renew(store, at) { continue } }
+            w.put_named(p.made[k].id, .Tree, p.bodies.view_of()[p.made[k].from..p.made[k].to]) catch { _ => fail lib.Pass {} }
+        }
+        let root: git.Oid = p.root
+        p.keep(mut ix)
+        return root
+    }
+    fail lib.Pass {}
+}
+
+/// Raises `Pass` in a partial clone that lacks the content of any file in the index. git fetches all of it
+/// before it builds a tree, unchanged folders included, so what a commit or checkpoint names is here.
+pub fn fetched(c: lib.Config, ix: bit.index.Index, mut store: lib.Store, w: bit.objects.Writer) needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if !bit.settings.partial(c)? { return }
+    let ids: Vec<lib.Oid> = []
+    for e in ix.entries { if (e.mode & 0o170000u32) != 0o160000u32 { ids.push(short(e.id)?) } }
+    let packed: Vec<Option<lib.Place>> = lib.known_all(mut store, ids)?
+    for k in 0..ids.len() { if packed[k].is_none() && !w.has_loose(git.Oid.from_sha1(ids[k].raw)) { fail lib.Pass {} } }
+}
+
+/// Whether every folder of the cached tree is current and stored.
+pub fn complete(ix: bit.index.Index, mut store: lib.Store, w: bit.objects.Writer) -> bool needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } { stored(ix.tree, mut store, w)? }
+
+pub fn stored(tree: Vec<bit.index.Node>, mut store: lib.Store, w: bit.objects.Writer) -> bool needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if tree.len() == 0 { return false }
+    let ids: Vec<lib.Oid> = []
+    for n in tree { if n.count < 0 { return false }; ids.push(short(n.id)?) }
+    let packed: Vec<Option<lib.Place>> = lib.known_all(mut store, ids)?
+    for k in 0..ids.len() { if packed[k].is_none() && !empty(tree[k].id) && !w.has_loose(tree[k].id) { return false } }
+    true
+}
+
+pub fn short(id: git.Oid) -> lib.Oid fails { lib.Pass } {
+    if id.raw_len() != 20 { fail lib.Pass {} }
+    let raw: [u8; 20] = [0; 20]
+    for i in 0..20u64 { raw[i] = id.byte(i) }
+    lib.Oid { raw }
+}

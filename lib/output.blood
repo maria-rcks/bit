@@ -1,0 +1,64 @@
+/// How git writes names and object names.
+namespace lib
+
+/// Whether git would put `name` in quotes. `high` also quotes bytes above ASCII (`core.quotePath`).
+pub fn needs_quotes(name: [u8], high: bool) -> bool {
+    let i: u64 = 0
+    // Eight bytes at a time while all are plain. A byte's top bit is set below when it may not be.
+    while i + 8 <= name.len {
+        let w: u64 = std.bytes.load_u64_be(name, i)
+        let quote: u64 = w ^ 0x2222222222222222
+        let slash: u64 = w ^ 0x5C5C5C5C5C5C5C5C
+        let odd: u64 = w | ((w | 0x8080808080808080) - 0x2020202020202020 ^ 0x8080808080808080) | (((w & 0x7F7F7F7F7F7F7F7F) + 0x0101010101010101))
+            | (((quote | 0x8080808080808080) - 0x0101010101010101) ^ 0x8080808080808080) | (((slash | 0x8080808080808080) - 0x0101010101010101) ^ 0x8080808080808080)
+        if odd & 0x8080808080808080 != 0 { break }
+        i += 8
+    }
+    for k in i..name.len {
+        let b: u8 = name[k]
+        if b < ' ' || b == 127 || b == '"' || b == '\\' || (high && b > 127) { return true }
+    }
+    false
+}
+
+/// Writes a name, in quotes with C escapes when it needs them. `before` goes inside the quotes.
+pub fn put_name(before: str, name: [u8], high: bool, mut out: std.bytes.Bytes) {
+    if !needs_quotes(name, high) {
+        out.push_str(before)
+        out.push_bytes(name)
+        return
+    }
+    out.push_byte('"')
+    out.push_str(before)
+    for b in name {
+        let letter: u8 = if b == 7 { 'a' } else if b == 8 { 'b' } else if b == 9 { 't' } else if b == 10 { 'n' }
+            else if b == 11 { 'v' } else if b == 12 { 'f' } else if b == 13 { 'r' } else if b == '"' || b == '\\' { b } else { 0 }
+        if letter != 0 {
+            out.push_byte('\\')
+            out.push_byte(letter)
+        } else if b < ' ' || b == 127 || (high && b > 127) {
+            out.push_byte('\\')
+            out.push_byte('0' + (b >> 6))
+            out.push_byte('0' + ((b >> 3) & 7))
+            out.push_byte('0' + (b & 7))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Six octal digits.
+pub fn put_mode(mode: u32, mut out: std.bytes.Bytes) {
+    if mode == 0x81A4 {
+        out.push_str("100644")
+        return
+    }
+    for i in 0..6u32 { out.push_byte('0' + ((mode >> (15 - i * 3)) & 7).to_u8()) }
+}
+
+pub fn put_padded(n: u64, width: u64, mut out: std.bytes.Bytes) {
+    let digits: str = "$n"
+    for _i in digits.len()..std.num.max(width, digits.len()) { out.push_byte(' ') }
+    out.push_str(digits)
+}
