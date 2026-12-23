@@ -16,14 +16,17 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `fuzz_{read,diff,log,status,lists,short,remote}.py` | random commands in random repositories |
 | `add.py`, `commit.py`, `checkout.py`, `read_tree.py`, `commit_tree.py`, `hash_object.sh`, `write_tree.sh`, `update_ref.sh`, `index.sh` | one command each: files, index, refs, reflogs, output, status |
 | `front.py`, `hooks.py`, `fsync.py`, `renew.py`, `partial.py`, `links.py` | `-C` and `-c`, hooks, what is flushed, old objects used again, partial clones, refs that are links |
-| `init.py`, `worktree.py`, `populate.py`, `names.py` | new repositories and worktrees, filling an empty one, the length of short names; `init.py` also works on a machine without git |
+| `apply.py`, `marks.py`, `merge.py`, `merge_both.py`, `merge_file.py` | random patches, branches and tags, merges |
+| `live.sh BIN` | which calls the normal build answers itself, and which go to git |
+| `populate.py` | filling an empty working tree, for `clone`, which isn't here yet; `all.sh` leaves it out |
+| `init.py`, `worktree.py`, `names.py` | new repositories and worktrees, the length of short names; `init.py` also works on a machine without git |
 | `kill.py`, `race.py` | `SIGKILL` at every system call; both gits at once in one working tree |
 | `packed_damage.py` | every byte of `packed-refs` damaged in turn |
 | `ship.sh BIN` | bit first on `PATH` as `git`: hooks, aliases, helpers, a missing original |
 | `noproc.sh` | a system without `/proc`: what bit cannot do ends with 127 and never starts itself again |
 | `trial.py` | hours of made-up sessions in a real project's clone |
 | `gc/gcdiff.py`, `gc/pcdiff.py` SEED SECONDS | random repositories, whole and partial, after both `gc`s |
-| `gc/torn.py`, `gc/damage.sh`, `gc/locks.py`, `gc/leftovers.py`, `gc/links.py` | damaged roots, damaged objects, what killed commands left behind, the time limit, refs that are links |
+| `gc/torn.py`, `gc/damage.sh`, `gc/locks.py`, `gc/leftovers.py`, `gc/notes.py`, `gc/links.py` | damaged roots, damaged objects, what killed commands left behind, the time limit, refs that are links |
 | `gc/writers.py` SECONDS | `gc` again and again beside eight gits that commit |
 | `gc/kill.py`, `gc/failures.sh`, `gc/background.sh` | a `gc` killed at random, on a full disk, and in the background; they need `gc/mkcase.py` |
 | `gc/mkcase.py`, `gc/mkpartial.py` | the clones for the timings: 7,400 packs, 143,000 loose objects, 216 worktrees |

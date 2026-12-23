@@ -3,7 +3,7 @@ Compares every file's content and mode, the index, HEAD, refs, reflogs, messages
 import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile, time
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
 d = tempfile.mkdtemp(prefix='sw-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
-base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand, 'GIT_AUTHOR_NAME': 'A', 'GIT_AUTHOR_EMAIL': 'a@b', 'GIT_AUTHOR_DATE': '1700000000 +0100', 'GIT_COMMITTER_NAME': 'C O', 'GIT_COMMITTER_EMAIL': 'c@d', 'GIT_COMMITTER_DATE': '1700000001 -0930'}
+base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand, 'GIT_AUTHOR_NAME': 'A', 'GIT_AUTHOR_EMAIL': 'a@b', 'GIT_AUTHOR_DATE': '1700000000 +0100', 'GIT_COMMITTER_NAME': 'C O', 'GIT_COMMITTER_EMAIL': 'c@d', 'GIT_COMMITTER_DATE': '1700000001 -0930'}
 # FRONT=1 runs every command as a program does: from elsewhere, with `-C` and settings in front.
 FRONT = ['-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=fsync', '-c', 'core.fsmonitor=false', '-c', 'sparse.expectFilesOutsideOfPatterns=false'] if os.environ.get('FRONT') else []
 def git(*a, cwd, exe=R, env={}): r = subprocess.run([exe, *(["-C", cwd, *FRONT] if FRONT else []), *a], cwd="/" if FRONT else cwd, env={**base, **env}, capture_output=True, stdin=subprocess.DEVNULL); return r.returncode, r.stdout, r.stderr
@@ -40,6 +40,12 @@ def edit(r, g, n, wild=True):
     for _ in range(n):
         p = f'{g}/{r.choice(NAMES)}'; x = r.random()
         try:
+            # A folder becomes a link to a copy of itself: the same names are still there, seen through it.
+            if r.random() < .06:
+                q = f'{g}/{r.choice(["d", "e", "e/f"])}'
+                if os.path.islink(q): os.unlink(q)
+                elif os.path.isdir(q): shutil.rmtree(q + '-2', ignore_errors=True); shutil.copytree(q, q + '-2', symlinks=True); shutil.rmtree(q); os.symlink(os.path.basename(q) + '-2', q)
+                continue
             if os.path.islink(p) and x < .5: os.unlink(p)
             if x < .55:
                 if os.path.isdir(p): shutil.rmtree(p)
@@ -96,7 +102,7 @@ def case(seed):
             if fresh: git('update-index', '-q', '--refresh', cwd=t)
         x_, y_ = git(*a, cwd=g, env=e), git(*a, cwd=o, exe=O, env=e); s, t = shape(g), shape(o)
         if x_ != y_ or s != t: out.append(tell(f'DIFF seed {seed} step {step} {a} fresh {fresh}:', x_, y_, s, t))
-        elif os.environ.get('WHY'): out.append('WHY ' + ('error ' if x_[0] else 'ok ') + ('handed ' if git(*a, cwd=m, exe=O, env={**e, 'BLOOD_GIT_ORIGINAL': '/bin/false'})[0] else 'ours ') + ' '.join(k if k.startswith('-') or k in ('checkout', 'switch', 'restore', 'reset') else 'X' for k in a))
+        elif os.environ.get('WHY'): out.append('WHY ' + ('error ' if x_[0] else 'ok ') + ('handed ' if git(*a, cwd=m, exe=O, env={**e, 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': '/bin/false'})[0] else 'ours ') + ' '.join(k if k.startswith('-') or k in ('checkout', 'switch', 'restore', 'reset') else 'X' for k in a))
         shutil.rmtree(m); os.rename(g, m); os.path.exists(m + '/.git/MERGE_HEAD') and git('merge', '--abort', cwd=m)
     shutil.rmtree(w); return out
 if __name__ == '__main__':

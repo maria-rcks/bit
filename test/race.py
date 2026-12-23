@@ -6,7 +6,7 @@ loses such adds, so `git alone` is there to compare, and ours runs without an or
 where none may be lost. usage: race.py [SECONDS]"""
 import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile, time
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='race-', dir='/dev/shm'); seconds = float(sys.argv[1]) if sys.argv[1:] else 12
-env = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EDITOR': 'true', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'))}}
+env = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EDITOR': 'true', 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'))}}
 def git(*a, cwd, exe=R, e={}): r = subprocess.run([exe, *a], cwd=cwd, env={**env, **e}, capture_output=True, text=True, stdin=subprocess.DEVNULL); return r.returncode, r.stdout, r.stderr
 # The last one: all commits of a repository share one message file, in git too.
 BUSY = ('.lock', 'cannot lock ref', 'unable to write new index', 'unable to update HEAD', 'index file', 'nothing to commit', 'nothing added', 'no changes added', 'untracked files present', 'empty commit message')
@@ -24,7 +24,7 @@ def chain(w, bad, name):
 def commits(name, exes, adds):
     """Committers and adders in one working tree."""
     # Ours alone: a commit that loses the race for the branch goes to the original, which would lose adds. Here it just fails.
-    alone = {'BLOOD_GIT_ORIGINAL': '/bin/false'} if R not in exes else {}
+    alone = {'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': '/bin/false'} if R not in exes else {}
     w = f'{d}/{name}'; make(w); bad = []; end = time.time() + seconds; done, added, odd = [], [], collections.Counter()
     def commit(x):
         k, exe = x; r = random.Random(k); n = 0

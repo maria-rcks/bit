@@ -40,7 +40,8 @@ ROOTS = dict(lent=f_lent, ref=f_ref, deep=f_deep, packed=f_packed, HEAD=f_head, 
 def f_cdir(b, c, o): f_whead(b, c, o); return W + 'commondir'
 def f_gdir(b, c, o): f_whead(b, c, o); return W + 'gitdir'
 ROOTS.update(commondir=f_cdir, gitdir=f_gdir)
-for n in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_HEAD', 'AUTO_MERGE', 'rebase-merge/orig-head', 'rebase-merge/autostash', 'rebase-apply/orig-head', 'rebase-apply/autostash'): ROOTS[n] = state(n)
+NOTES = 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISECT_HEAD', 'AUTO_MERGE'
+for n in (*NOTES, 'rebase-merge/orig-head', 'rebase-merge/autostash', 'rebase-apply/orig-head', 'rebase-apply/autostash'): ROOTS[n] = state(n)
 def w(p, s): os.makedirs(os.path.dirname(p), exist_ok=True); os.path.exists(p) and os.chmod(p, 0o644); open(p, 'wb').write(s)
 def rd(p): return open(p, 'rb').read()
 HURT = {'empty': lambda p: w(p, b''), 'half': lambda p: w(p, rd(p)[:len(rd(p)) // 2]), 'last bytes gone': lambda p: w(p, rd(p)[:-9]), 'zeros': lambda p: w(p, b'\0' * len(rd(p))), 'zero tail': lambda p: w(p, rd(p)[:-6] + b'\0' * 6), 'garbage': lambda p: w(p, b'\x93garbage\n' * 4), 'no permission': lambda p: os.chmod(p, 0), 'folder closed': lambda p: os.chmod(os.path.dirname(p), 0), 'folder not listed': lambda p: os.chmod(os.path.dirname(p), 0o311), 'lender gone': lambda p: os.rename(rd(p).decode().strip()[:-8], rd(p).decode().strip()[:-8] + '.away')}
@@ -75,6 +76,10 @@ with ThreadPoolExecutor(14) as ex:
         n += 1; (root, hurt), (o, gg) = z; why = []
         read_all = o[0] == 0 and o[3] and hurt == 'folder not listed'              # every file in it was still readable by name
         if read_all or root == 'alternates' and hurt in ('empty', 'lender gone') and o[3]: continue  # nothing borrowed was needed, so an empty file is fine
+        if root in NOTES:                                                         # git's gc doesn't read these: ours goes on too, and keeps what git keeps
+            if o[0] == 128 and o[2] and hurt in ('no permission', 'folder closed', 'folder not listed'): continue  # what can't be read stops it, unharmed
+            if o[0] != gg[0] or gg[3] and not o[3]: bad += 1; print(root, hurt, 'exit', o[0], gg[0], 'kept', o[3], gg[3])
+            continue
         if o[0] != 128: why.append('exit %d' % o[0])
         if not o[2]: why.append('changed .git')
         if not o[3]: why.append('LOST')

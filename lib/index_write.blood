@@ -89,8 +89,14 @@ pub fn Index.append(mut ix: Index, mode: u32, id: git.Oid, path: [u8]) {
     })
 }
 
-priv fn be32(d: [u8], at: u64) -> u32 {
-    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+priv fn be32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_be(d, at) }
+
+/// The fixed part of an entry, put together here so that it goes out in one piece.
+priv fn set32(mut head: [u8; 76], at: u64, v: u32) {
+    head[at] = (v >> 24).to_u8()
+    head[at + 1] = ((v >> 16) & 0xFF).to_u8()
+    head[at + 2] = ((v >> 8) & 0xFF).to_u8()
+    head[at + 3] = (v & 0xFF).to_u8()
 }
 
 priv fn be16(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
@@ -243,13 +249,27 @@ pub fn Index.to_bytes(ix: Index) -> std.bytes.Bytes {
     out.push_u32_be(version)
     out.push_u32_be(ix.entries.len().to_u32())
     let before: Option<Entry> = .None
+    let head: [u8; 76] = [0u8; 76]
+    let zeros: [u8; 8] = [0u8; 8]
     for e in ix.entries {
         let start: u64 = out.len()
-        for word in [e.ctime_s, e.ctime_ns, e.mtime_s, e.mtime_ns, e.dev, e.ino, e.mode, e.uid, e.gid, e.size] { out.push_u32_be(word) }
-        put_id(mut out, e.id)
+        set32(mut head, 0, e.ctime_s)
+        set32(mut head, 4, e.ctime_ns)
+        set32(mut head, 8, e.mtime_s)
+        set32(mut head, 12, e.mtime_ns)
+        set32(mut head, 16, e.dev)
+        set32(mut head, 20, e.ino)
+        set32(mut head, 24, e.mode)
+        set32(mut head, 28, e.uid)
+        set32(mut head, 32, e.gid)
+        set32(mut head, 36, e.size)
+        for i in 0..width { head[40 + i] = e.id.byte(i) }
         let name: [u8] = ix.path(e)
         let short: u16 = if name.len >= 0xFFF { 0xFFF } else { name.len.to_u16() }
-        out.push_u16_be(e.flags | short | (if e.ext != 0 { EXTENDED } else { 0 }))
+        let flags: u16 = e.flags | short | (if e.ext != 0 { EXTENDED } else { 0 })
+        head[40 + width] = (flags >> 8).to_u8()
+        head[41 + width] = (flags & 0xFF).to_u8()
+        out.push_bytes(head[0..42 + width])
         if e.ext != 0 { out.push_u16_be(e.ext) }
         if version == 4 {
             let same: u64 = 0
@@ -266,7 +286,7 @@ pub fn Index.to_bytes(ix: Index) -> std.bytes.Bytes {
         } else {
             out.push_bytes(name)
             let pad: u64 = 8 - ((out.len() - start) & 7)
-            for _ in 0..pad { out.push_byte(0u8) }
+            out.push_bytes(zeros[0..pad])
         }
     }
     if ix.tree.len() > 0 {
@@ -330,6 +350,34 @@ pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fai
             ix
         },
     }
+}
+
+/// Whether the index at `path` has entries in conflict, without building the index. `None` when only a full
+/// read can tell.
+pub fn conflicts_in(path: str) -> Option<bool> needs { std.os.Libc } {
+    let map: std.ReadMap = std.os.mmap_ro_bytes(path) catch { std.os.Errno { .. } => return .None }
+    let got: Option<bool> = conflicts(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    got
+}
+
+priv fn conflicts(d: [u8]) -> Option<bool> {
+    if d.len < 32 || !std.bytes.eq(d[0..4], b"DIRC") { return .None }
+    let version: u32 = be32(d, 4)
+    if version != 2 && version != 3 { return .None }
+    let end: u64 = d.len - 20
+    let at: u64 = 12
+    for _ in 0..be32(d, 8) {
+        if at + 64 > end { return .None }
+        let flags: u16 = be16(d, at + 60)
+        if ((flags >> 12) & 3) != 0 { return .Some(true) }
+        let name: u64 = if (flags & EXTENDED) != 0 { 64 } else { 62 }
+        let len: u64 = (flags & 0xFFF).to_u64()
+        if len == 0xFFF || len == 0 { return .None }
+        at += (name + len + 8) & ~7u64
+        if at > end || d[at - 1] != 0 { return .None }
+    }
+    .Some(false)
 }
 
 /// How many entries an index file declares, to size memory by. A guess: 0 when it can't be read, and
@@ -400,14 +448,14 @@ priv fn find_tree(fmt: git.ObjectFormat, d: [u8]) -> Vec<Node> {
 }
 
 /// Files compared with the index byte by byte. Rules about line ends can only matter for the `odd`
-/// ones, which differ or hold a carriage return; a filter can matter for all.
+/// ones, which hold a carriage return or couldn't be read; a filter can matter for all.
 pub struct Racy { pub odd: Vec<Vec<u8>>, pub same: Vec<Vec<u8>> }
 
 /// Marks entries whose file changed in the same instant the index was written: their recorded
 /// size becomes 0, so every git looks at the content next time. Call before saving. Entries about to
 /// be replaced by `puts`, sorted by path, are left out. Bytes are compared as they are; only the caller
 /// can tell whether a filter or converted line ends make that wrong, so it gets the names.
-pub fn Index.smudge_racy(mut ix: Index, root: str, puts: Vec<Put>) -> Racy needs { std.os.Libc, lib.ReadSys } {
+pub fn Index.smudge_racy(mut ix: Index, root: str, puts: Vec<Put>) -> Racy needs { std.os.Libc, wlib.ReadSys } {
     let seen: Racy = Racy { odd: [], same: [] }
     if ix.stamp_s == 0 { return seen }
     let next: u64 = 0
@@ -436,7 +484,7 @@ pub fn Index.smudge_racy(mut ix: Index, root: str, puts: Vec<Put>) -> Racy needs
             if read is .Err(_) { continue }
             let equal: bool = git.Oid.hash_object(ix.fmt, .Blob, now) == e.id
             if !equal { ix.entries[i].size = 0 }
-            if equal && std.bytes.find_byte(now, 0, now.len(), '\r') == now.len() { seen.same.push(ix.path(e).to_vec()) } else { seen.odd.push(ix.path(e).to_vec()) }
+            if std.bytes.find_byte(now, 0, now.len(), '\r') == now.len() { seen.same.push(ix.path(e).to_vec()) } else { seen.odd.push(ix.path(e).to_vec()) }
         }
     }
     seen
@@ -538,7 +586,13 @@ pub fn Index.merge(mut ix: Index, gone: Vec<bool>, puts: Vec<Put>) -> bool {
     let kept_paths: u64 = ix.paths.len()
     let i: u64 = 0
     for p in puts {
-        while i < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[i]), p.path) is .Less {
+        let low: u64 = i
+        let high: u64 = ix.entries.len()
+        while low < high {
+            let mid: u64 = low + (high - low) / 2
+            if std.bytes.cmp(ix.path(ix.entries[mid]), p.path) is .Less { low = mid + 1 } else { high = mid }
+        }
+        while i < low {
             if gone[i] { stale.push(ix.path(ix.entries[i]).to_vec()) } else { next.push(ix.entries[i]); fresh.push(knows && ix.fresh[i]) }
             i += 1
         }
@@ -627,4 +681,33 @@ priv fn Index.forget(mut ix: Index, path: [u8]) {
         at = child
         from = end + 1
     }
+}
+
+/// What the index holds of a path in conflict: its version in the old tree, in ours and in theirs, each with
+/// its mode, where there is one.
+pub struct Clash { pub path: Vec<u8>, pub old: Option<(u32, git.Oid)>, pub ours: Option<(u32, git.Oid)>, pub theirs: Option<(u32, git.Oid)> }
+
+/// Puts conflicts, sorted by path, in the place of the merged entries. The last step before saving: what was
+/// known about the files is dropped.
+pub fn Index.clash(mut ix: Index, clashes: Vec<Clash>) {
+    if clashes.len() == 0 { return }
+    let next: Vec<Entry> = Vec.with_capacity(ix.entries.len() + clashes.len() * 2)
+    let i: u64 = 0
+    for c in clashes {
+        while i < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[i]), c.path) is .Less { next.push(ix.entries[i]); i += 1 }
+        while i < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[i]), c.path) { i += 1 }
+        let off: u32 = ix.paths.len().to_u32()
+        ix.paths.push_bytes(c.path)
+        let stage: u16 = 1
+        for one in [c.old, c.ours, c.theirs] {
+            if one is .Some((mode, id)) {
+                next.push(Entry { ctime_s: 0, ctime_ns: 0, mtime_s: 0, mtime_ns: 0, dev: 0, ino: 0, mode, uid: 0, gid: 0, size: 0, id, flags: stage << 12, ext: 0, path_off: off, path_len: c.path.len().to_u32() })
+            }
+            stage += 1
+        }
+    }
+    while i < ix.entries.len() { next.push(ix.entries[i]); i += 1 }
+    ix.entries = move next
+    ix.fresh = []
+    if ix.tree.len() > 0 { for c in clashes { ix.forget(c.path) } }
 }

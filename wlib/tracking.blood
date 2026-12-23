@@ -1,0 +1,184 @@
+/// The current branch and how it stands to its upstream.
+namespace wlib
+
+/// What `HEAD` is: a branch, or `None` when detached.
+pub fn current_branch(repo: Repo) -> Option<str> needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_ref_file("${repo.git_dir}/HEAD")? else { fail Pass {} }
+    let line: str = text(data)?
+    if !line.ends_with("\n") { fail Pass {} }
+    if line.starts_with("ref: ") {
+        let name: str = line[5..line.len() - 1].clone()
+        if !name.starts_with("refs/heads/") || !plain_name(name) { fail Pass {} }
+        // A branch can itself point to another, or be broken. Git looks that far even to name it.
+        if read_ref_file("${repo.common}/$name")? is .Some(next) {
+            if next.len() < 41 || next.byte(40) != '\n' || ref_id(next.view_range(0, 40)).is_none() { fail Pass {} }
+        }
+        return .Some(name[11..].clone())
+    }
+    if ref_id(line[0..line.len() - 1]).is_none() { fail Pass {} }
+    .None
+}
+
+/// The upstream's full ref name, or `None` when the branch has none.
+pub fn upstream_of(repo: Repo, branch: str) -> Option<str> fails { Pass } {
+    let remote: Option<std.bytes.Bytes> = repo.config.text("branch", .Some(branch.clone()), "remote")?
+    let merge: Option<std.bytes.Bytes> = repo.config.text("branch", .Some(branch.clone()), "merge")?
+    let .Some(from) = remote else { return .None }
+    let .Some(name) = merge else { return .None }
+    // Several upstreams make an octopus pull.
+    let count: u64 = 0
+    for s in repo.config.settings { if repo.config.names(s, "branch", .Some(branch.clone()), "merge") { count += 1 } }
+    if count > 1 { fail Pass {} }
+    let there: str = text(name)?
+    let where_: str = text(from)?
+    if where_.eq(".") { return .Some(there) }
+    let found: Option<str> = .None
+    for s in repo.config.settings {
+        if !repo.config.names(s, "remote", .Some(where_.clone()), "fetch") { continue }
+        let .Some(raw) = repo.config.value(s) else { fail Pass {} }
+        let spec: str = text(raw)?
+        let start: u64 = if spec.starts_with("+") { 1 } else { 0 }
+        if spec.starts_with("^") { fail Pass {} }
+        let colon: u64 = std.bytes.find_byte(spec, 0, spec.len(), ':')
+        if colon == spec.len() { continue }
+        let left: str = spec[start..colon].clone()
+        let right: str = spec[colon + 1..].clone()
+        if left.eq(there) { return .Some(right) }
+        if left.ends_with("/*") && right.ends_with("/*") && there.starts_with(left[0..left.len() - 1]) {
+            return .Some("${right[0..right.len() - 1]}${there[left.len() - 1..]}")
+        }
+        if left.contains("*") && !left.ends_with("/*") { fail Pass {} }
+    }
+    // Without a mapping git says nothing, or an error for an unknown remote.
+    if repo.config.find("remote", .Some(where_.clone()), "url").is_none() { fail Pass {} }
+    found
+}
+
+/// The short form of a remote branch, when no other ref shares it.
+pub fn short_remote(repo: Repo, packed: std.ReadMap, full: str) -> str needs { std.os.Libc } fails { Pass } {
+    let short: str = if full.starts_with("refs/remotes/") { full[13..].clone() } else if full.starts_with("refs/heads/") { full[11..].clone() } else { fail Pass {} }
+    if !plain_name(short) || short.ends_with("/HEAD") { fail Pass {} }
+    for other in ["$short", "refs/$short", "refs/tags/$short", "refs/heads/$short"] {
+        if !other.eq(full) && read_ref(repo, packed, other)?.is_some() { fail Pass {} }
+    }
+    short
+}
+
+/// How many commits only `ours` has and only `theirs` has.
+pub fn ahead_behind(mut store: Store, mut h: History, ours: Oid, theirs: Oid) -> (u64, u64) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    if ours == theirs { return (0, 0) }
+    for k in 0..h.flags.len() { h.flags[k] = 0 }
+    let x: u64 = h.load(mut store, ours)?
+    let y: u64 = h.load(mut store, theirs)?
+    h.flags[x] = LEFT
+    h.flags[y] = RIGHT
+    let w: Walk = Walk.new()
+    w.insert(h, x)
+    w.insert(h, y)
+    while true {
+        let open: bool = for q in w.queue { if h.flags[q] & (LEFT | RIGHT) != LEFT | RIGHT { break true } } else { false }
+        if !open { break }
+        let i: u64 = w.take()
+        let marks: u8 = h.flags[i] & (LEFT | RIGHT)
+        for id in h.commits[i].parents.clone() {
+            let p: u64 = h.load(mut store, id)?
+            // With wrong clocks a commit can turn up before all that lead to it.
+            if h.commits[p].date > h.commits[i].date { fail Pass {} }
+            if h.flags[p] & marks == marks { continue }
+            h.flags[p] = h.flags[p] | marks
+            w.insert(h, p)
+        }
+    }
+    // What is left leads from both. Pass that on to commits seen from one side only.
+    while w.queue.len() > 0 {
+        let i: u64 = w.take()
+        for id in h.commits[i].parents.clone() {
+            let .Some(p) = h.index.lookup(id) else { continue }
+            if h.flags[p] & (LEFT | RIGHT) == LEFT | RIGHT { continue }
+            h.flags[p] = LEFT | RIGHT
+            w.insert(h, p)
+        }
+    }
+    let left: u64 = 0
+    let right: u64 = 0
+    for f in h.flags {
+        if f & (LEFT | RIGHT) == LEFT { left += 1 }
+        if f & (LEFT | RIGHT) == RIGHT { right += 1 }
+    }
+    (left, right)
+}
+
+/// The branches checked out in other worktrees, each with where that is, or with nothing unless `places`.
+pub fn checked_out(repo: Repo, places: bool) -> Map<str, str> needs { std.os.Libc, StatSys } fails { Pass } {
+    let found: Map<str, str> = Map.new()
+    let folders: Vec<str> = if repo.git_dir.eq(repo.common) { [] } else { [repo.common.clone()] }
+    if named("${repo.common}/worktrees") {
+        let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir("${repo.common}/worktrees")? } catch { std.os.Errno { .. } => fail Pass {} }
+        for entry in entries { if !repo.git_dir.ends_with("/worktrees/${entry.name}") { folders.push("${repo.common}/worktrees/${entry.name}") } }
+    }
+    for folder in folders {
+        let .Some(data) = read_ref_file("$folder/HEAD")? else { fail Pass {} }
+        let line: str = text(data)?
+        if !line.starts_with("ref: refs/heads/") || !line.ends_with("\n") { continue }
+        let place: str = ""
+        if places {
+            // Where the main one is takes more than a file to know.
+            if folder.eq(repo.common) { fail Pass {} }
+            let .Some(link) = read_small("$folder/gitdir", 65536)? else { fail Pass {} }
+            place = text(link)?
+            if !place.starts_with("/") || !place.ends_with("/.git\n") { fail Pass {} }
+            place = place[0..place.len() - 6].clone()
+        }
+        // Checked out twice, by force.
+        let branch: str = line[16..line.len() - 1].clone()
+        if found.contains(branch) { fail Pass {} }
+        found.insert(branch, place)
+    }
+    found
+}
+
+/// Where a detached `HEAD` came from, as `at NAME`, or `from NAME` once it has moved: the reflog has the last checkout.
+pub fn detached_name(repo: Repo, packed: std.ReadMap, mut store: Store, head: Oid) -> str needs { std.os.Libc, StatSys } fails { Pass } {
+    for busy in ["rebase-merge", "rebase-apply", "BISECT_LOG"] { if named("${repo.git_dir}/$busy") { fail Pass {} } }
+    let .Some(log) = read_small("${repo.git_dir}/logs/HEAD", 268435456)? else { fail Pass {} }
+    let d: [u8] = log.view_of()
+    let end: u64 = d.len
+    while end > 0 {
+        let from: u64 = end - 1
+        while from > 0 && d[from - 1] != '\n' { from -= 1 }
+        let line: [u8] = d[from..end - 1]
+        if d[end - 1] != '\n' || line.len < 84 { fail Pass {} }
+        end = from
+        let tab: u64 = std.bytes.find_byte(line, 0, line.len, '\t')
+        let start: [u8] = b"\tcheckout: moving from "
+        if tab == line.len || !starts(line[tab..], start) { continue }
+        let words: str = text(line[tab + start.len..])?
+        let cut: u64 = std.bytes.find(words, 0, words.len(), " to ")
+        if cut == words.len() || words[cut + 4..].contains(" ") { fail Pass {} }
+        let .Some(there) = ref_id(line[41..81]) else { fail Pass {} }
+        let word: str = words[cut + 4..].clone()
+        let side: str = if there == head { "at" } else { "from" }
+        return "$side ${came_from(repo, packed, mut store, word, there)?}"
+    }
+    fail Pass {}
+}
+
+/// The name of a checkout: the ref that was typed if it still stands for that commit, or else the commit.
+priv fn came_from(repo: Repo, packed: std.ReadMap, mut store: Store, word: str, there: Oid) -> str needs { std.os.Libc } fails { Pass } {
+    if plain_name(word) && !word.eq("HEAD") {
+        if word.starts_with("refs/") || word.starts_with("heads/") || word.starts_with("tags/") || word.starts_with("remotes/") { fail Pass {} }
+        let hits: u64 = 0
+        let stands: bool = false
+        for start in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+            let .Some((id, full)) = follow_ref(repo, packed, "$start$word")? else { continue }
+            if start.len() < 6 || !full.eq("$start$word") { fail Pass {} }
+            hits += 1
+            if id == there || peel(mut store, id)? == there { stands = true }
+        }
+        if hits > 1 { fail Pass {} }
+        // Git writes a branch with its whole name here.
+        if stands { return if read_ref(repo, packed, "refs/heads/$word")?.is_some() { "refs/heads/$word" } else { word.clone() } }
+    }
+    store.use_all()
+    there.hex()[0..store.short_length(there)?].clone()
+}

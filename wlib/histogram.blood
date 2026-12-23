@@ -1,0 +1,155 @@
+/// The histogram diff, which merges use. A port of git's `xhistogram.c` (written by the JGit authors and
+/// Tay Ray Chuan, BSD): it cuts the files at the longest run of lines that are rare in the first one,
+/// and goes on with what lies before and after. Splitting, sliding and the fallback are those of `xdiff`.
+namespace wlib
+
+/// More often than this in the first file, and a line is no landmark.
+priv const RARE: u32 = 64
+
+/// The diff merges look at: by histogram or by the usual search, and without regard for indentation.
+pub fn diff_for_merge(a: [u8], b: [u8], minimal: bool, histogram: bool) -> Diff {
+    if histogram { return diff_lines_by_histogram(a, b, minimal) }
+    let guess: u64 = (a.len + b.len) / 32 + 16
+    let size: u64 = 16
+    while size < guess { size *= 2 }
+    let c: Classes = Classes { heads: Vec.filled(size, NONE), next: [], hash: [], side: [], at: [], end: [], first: [], second: [] }
+    let x: Side = split_lines(a, b, 0, mut c)
+    let y: Side = split_lines(a, b, 1, mut c)
+    drop_ends_and_noise(mut x, mut y, c)
+    mark(mut x, mut y, minimal)
+    slide_by(mut x, mut y, a, false)
+    slide_by(mut y, mut x, b, false)
+    let changes: Vec<Change> = collect(x, y)
+    Diff { a: x, b: y, changes }
+}
+
+priv fn diff_lines_by_histogram(a: [u8], b: [u8], minimal: bool) -> Diff {
+    let guess: u64 = (a.len + b.len) / 32 + 16
+    let size: u64 = 16
+    while size < guess { size *= 2 }
+    let c: Classes = Classes { heads: Vec.filled(size, NONE), next: [], hash: [], side: [], at: [], end: [], first: [], second: [] }
+    let x: Side = split_lines(a, b, 0, mut c)
+    let y: Side = split_lines(a, b, 1, mut c)
+    let t: Table = Table { record: Vec.filled(c.hash.len(), NONE), at: [], count: [], next: Vec.filled(x.class.len() + 1, 0) }
+    // Lines count from 1 here, as in the original; 0 is no line.
+    let todo: Vec<(u64, u64, u64, u64)> = [(1, x.class.len(), 1, y.class.len())]
+    while todo.len() > 0 {
+        let (line1, count1, line2, count2) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if count1 == 0 || count2 == 0 {
+            for k in 0..count1 { x.changed[line1 + k] = 1 }
+            for k in 0..count2 { y.changed[line2 + k] = 1 }
+            continue
+        }
+        let end1: u64 = line1 + count1 - 1
+        let end2: u64 = line2 + count2 - 1
+        match landmark(x.class, y.class, mut t, line1, end1, line2, end2) {
+            .Common => {
+                let sub_a: [u8] = a[x.starts[line1 - 1]..x.starts[end1]]
+                let sub_b: [u8] = b[y.starts[line2 - 1]..y.starts[end2]]
+                classic(sub_a, sub_b, minimal, mut x, line1, mut y, line2)
+            },
+            .Nothing => {
+                for k in line1..end1 + 1 { x.changed[k] = 1 }
+                for k in line2..end2 + 1 { y.changed[k] = 1 }
+            },
+            .Run { from1, to1, from2, to2 } => {
+                todo.push((to1 + 1, end1 - to1, to2 + 1, end2 - to2))
+                todo.push((line1, from1 - line1, line2, from2 - line2))
+            },
+        }
+    }
+    slide_by(mut x, mut y, a, false)
+    slide_by(mut y, mut x, b, false)
+    let changes: Vec<Change> = collect(x, y)
+    Diff { a: x, b: y, changes }
+}
+
+/// `record` leads from a line's number to its first place and count in the part of the first file being
+/// looked at; `next` from one place to the next.
+priv struct Table { record: Vec<u32>, at: Vec<u32>, count: Vec<u32>, next: Vec<u32> }
+
+priv enum Found {
+    /// Only lines that are too common: the usual search has to do.
+    Common
+    Nothing
+    Run { from1: u64, to1: u64, from2: u64, to2: u64 }
+}
+
+priv fn landmark(a: Vec<u32>, b: Vec<u32>, mut t: Table, line1: u64, end1: u64, line2: u64, end2: u64) -> Found {
+    t.at.clear()
+    t.count.clear()
+    let p: u64 = end1
+    while p >= line1 {
+        let class: u64 = a[p - 1].to_u64()
+        let r: u32 = t.record[class]
+        if r == NONE {
+            t.record[class] = t.at.len().to_u32()
+            t.at.push(p.to_u32())
+            t.count.push(1)
+            t.next[p] = 0
+        } else {
+            t.next[p] = t.at[r.to_u64()]
+            t.at[r.to_u64()] = p.to_u32()
+            t.count[r.to_u64()] += 1
+        }
+        p -= 1
+    }
+    let rarest: u32 = RARE + 1
+    let common: bool = false
+    let best: (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let q: u64 = line2
+    while q <= end2 {
+        let next_q: u64 = q + 1
+        let r: u32 = t.record[b[q - 1].to_u64()]
+        if r != NONE {
+            common = true
+            if t.count[r.to_u64()] <= rarest {
+                let start: u64 = t.at[r.to_u64()].to_u64()
+                loop {
+                    let after: u64 = t.next[start].to_u64()
+                    let from1: u64 = start
+                    let from2: u64 = q
+                    let to1: u64 = start
+                    let to2: u64 = q
+                    let count: u32 = t.count[r.to_u64()]
+                    while line1 < from1 && line2 < from2 && a[from1 - 2] == b[from2 - 2] {
+                        from1 -= 1
+                        from2 -= 1
+                        if count > 1 { count = std.num.min(count, t.count[t.record[a[from1 - 1].to_u64()].to_u64()]) }
+                    }
+                    while to1 < end1 && to2 < end2 && a[to1] == b[to2] {
+                        to1 += 1
+                        to2 += 1
+                        if count > 1 { count = std.num.min(count, t.count[t.record[a[to1 - 1].to_u64()].to_u64()]) }
+                    }
+                    if next_q <= to2 { next_q = to2 + 1 }
+                    if best.1 - best.0 < to1 - from1 || count < rarest {
+                        best = (from1, to1, from2, to2)
+                        rarest = count
+                    }
+                    // Places inside the run just seen can't start a longer one.
+                    while after != 0 && after <= to1 { after = t.next[after].to_u64() }
+                    if after == 0 { break }
+                    start = after
+                }
+            }
+        }
+        q = next_q
+    }
+    for k in line1..end1 + 1 { t.record[a[k - 1].to_u64()] = NONE }
+    if common && rarest > RARE { return .Common }
+    if best.0 == 0 { return .Nothing }
+    .Run { from1: best.0, to1: best.1, from2: best.2, to2: best.3 }
+}
+
+/// Marks what the usual search finds between two parts.
+priv fn classic(a: [u8], b: [u8], minimal: bool, mut x: Side, line1: u64, mut y: Side, line2: u64) {
+    let c: Classes = Classes { heads: Vec.filled(1024, NONE), next: [], hash: [], side: [], at: [], end: [], first: [], second: [] }
+    let p: Side = split_lines(a, b, 0, mut c)
+    let q: Side = split_lines(a, b, 1, mut c)
+    drop_ends_and_noise(mut p, mut q, c)
+    mark(mut p, mut q, minimal)
+    for k in 0..p.class.len() { x.changed[line1 + k] = p.changed[k + 1] }
+    for k in 0..q.class.len() { y.changed[line2 + k] = q.changed[k + 1] }
+}

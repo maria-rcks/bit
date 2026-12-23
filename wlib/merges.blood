@@ -1,0 +1,100 @@
+/// What `show` has to say about a merge: only what differs from all of its parents, which is mostly nothing.
+namespace wlib
+
+/// A file of a merge that no parent has like this, and what it is in each parent.
+priv struct Mixed { name: Vec<u8>, now: Entry, was: Vec<Entry> }
+
+/// Lines between two changes from different parents that make them separate for certain. Git shows three lines
+/// around each, and may place a change a little higher or lower than we do.
+priv const APART: u64 = 24
+
+/// The files that differ from every parent. Walks all trees at once and skips what is equal in one of them, where
+/// git compares the merge with each parent. Raises [[Pass]] for a file that some parent doesn't have.
+pub fn merged_names(mut store: Store, parents: Vec<Oid>, tree: Oid) -> Vec<str> needs { std.os.Libc } fails { Pass } {
+    let found: Vec<Mixed> = mixed_files(mut store, parents, tree)?
+    let names: Vec<str> = []
+    for m in found { names.push(text(m.name)?) }
+    names
+}
+
+/// Whether git shows no hunk at all: each change comes from one parent and is far from those of the other.
+pub fn merge_is_plain(mut store: Store, parents: Vec<Oid>, tree: Oid) -> bool needs { std.os.Libc } fails { Pass } {
+    let found: Vec<Mixed> = mixed_files(mut store, parents, tree)?
+    for m in found {
+        if m.was.len() != 2 { return false }
+        let now: Object = read_object(mut store, m.now.id)?
+        if is_binary(now.data) { return false }
+        let spans: Vec<Vec<(u64, u64)>> = []
+        for e in m.was {
+            // Another mode is shown too.
+            if e.mode != m.now.mode || m.now.mode & 0xF000 != 0x8000 { return false }
+            let old: Object = read_object(mut store, e.id)?
+            if is_binary(old.data) { return false }
+            let diff: Diff = diff_lines(old.data, now.data, false)
+            spans.push([(c.new, c.new + c.new_count) for c in diff.changes])
+        }
+        for (a, b) in spans[0] { for (c, d) in spans[1] { if a < d + APART && c < b + APART { return false } } }
+    }
+    true
+}
+
+priv fn mixed_files(mut store: Store, parents: Vec<Oid>, tree: Oid) -> Vec<Mixed> needs { std.os.Libc } fails { Pass } {
+    let found: Vec<Mixed> = []
+    for p in parents { if p == tree { return found } }
+    walk_merge(mut store, [.Some(p) for p in parents], tree, b"", mut found)?
+    found
+}
+
+priv fn walk_merge(mut store: Store, parents: Vec<Option<Oid>>, tree: Oid, folder: [u8], mut found: Vec<Mixed>) needs { std.os.Libc } fails { Pass } {
+    check_depth(folder)?
+    let d: Vec<u8> = store.tree(tree)?
+    let olds: Vec<Vec<u8>> = []
+    let at: Vec<u64> = []
+    let heads: Vec<Option<Entry>> = []
+    for p in parents {
+        olds.push(load_tree(mut store, p)?)
+        let i: u64 = 0
+        heads.push(next_entry(olds[olds.len() - 1], mut i)?)
+        at.push(i)
+    }
+    let j: u64 = 0
+    while true {
+        let now: Option<Entry> = next_entry(d, mut j)?
+        // What comes before it in every parent is gone in the merge, and git shows that.
+        let gone: Map<Vec<u8>, u64> = Map.new()
+        let was: Vec<Option<Entry>> = []
+        for k in 0..olds.len() {
+            let old: [u8] = olds[k].view_of()
+            let same: Option<Entry> = .None
+            while heads[k] is .Some(e) {
+                let side: std.Ordering = if now is .Some(f) { order(old[e.from..e.to], e.mode == 0x4000, d[f.from..f.to], f.mode == 0x4000) } else { std.Ordering.Less }
+                if side is .Greater { break }
+                if side is .Equal { same = .Some(e) } else {
+                    let name: Vec<u8> = std.slice.to_vec(old[e.from..e.to])
+                    let n: u64 = (gone.lookup(name) ?? 0) + 1
+                    if n == olds.len() { fail Pass {} }
+                    gone.insert(name, n)
+                }
+                let i: u64 = at[k]
+                heads[k] = next_entry(old, mut i)?
+                at[k] = i
+                if side is .Equal { break }
+            }
+            was.push(same)
+        }
+        let .Some(f) = now else { return }
+        let equal: bool = for e in was { if same_entry(e, now) { break true } } else { false }
+        if equal { continue }
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        name.push_bytes(folder)
+        name.push_bytes(d[f.from..f.to])
+        if f.mode == 0x4000 {
+            name.push_byte('/')
+            walk_merge(mut store, [if e is .Some(x) && x.mode == 0x4000 { .Some(x.id) } else { .None } for e in was], f.id, name, mut found)?
+            continue
+        }
+        let all: Vec<Entry> = []
+        for e in was { if e is .Some(x) { all.push(x) } else { fail Pass {} } }
+        found.push(Mixed { name: std.slice.to_vec(name), now: f, was: all })
+    }
+}

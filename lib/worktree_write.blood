@@ -3,7 +3,7 @@
 namespace bit.files
 
 /// A file to write. `crlf`: with CRLF line ends, whatever the object has.
-pub struct Write { pub path: Vec<u8>, pub mode: u32, pub id: lib.Oid, pub crlf: bool = false }
+pub struct Write { pub path: Vec<u8>, pub mode: u32, pub id: wlib.Oid, pub crlf: bool = false }
 
 /// What became of the writes: each file's new facts, and git's words for what failed.
 pub struct Written { pub facts: Vec<std.sys.CStat>, pub errors: Vec<str> }
@@ -56,12 +56,25 @@ priv fn make_folders(writes: Vec<Write>) -> Result<(), str> needs { std.os.Libc 
     .Ok(())
 }
 
+/// Makes the folders above `path`.
+pub fn make_way(path: Vec<u8>) -> Result<(), str> needs { std.os.Libc } { make_folders([Write { path: path.clone(), mode: 0, id: wlib.Oid { raw: [0u8; 20] } }]) }
+
+/// Makes an empty folder for a submodule and answers its facts, or git's words when that fails.
+pub fn make_module(path: Vec<u8>) -> Result<std.sys.CStat, str> needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if make_folders([Write { path: path.clone(), mode: 0o160000u32, id: wlib.Oid { raw: [0u8; 20] } }]) is .Err(text) { return .Err(text.clone()) }
+    let r: Result<(), std.os.Errno> = try std.os.mkdir_bytes(path, 0o777u32)
+    if r is .Err(e) { if e.code != std.os.EEXIST { return .Err("error: cannot create submodule directory ${std.text.from_utf8_lossy(path)}") } }
+    if kind_of(path, mut st) != 0o040000u32 { return .Err("error: cannot create submodule directory ${std.text.from_utf8_lossy(path)}") }
+    .Ok(st)
+}
+
 /// Finds the objects of all writes, before anything changes. Raises `Pass` when one is missing.
-pub fn find(mut store: lib.Store, writes: Vec<Write>) -> Vec<lib.Place> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } { lib.place_all(mut store, [w.id for w in writes])? }
+pub fn find(mut store: wlib.Store, writes: Vec<Write>) -> Vec<wlib.Place> needs { std.os.Libc, wlib.ReadSys, wlib.StatSys } fails { wlib.Pass } { wlib.place_all(mut store, [w.id for w in writes])? }
 
 /// Writes files from their objects, on several threads, one folder to a thread. An old file is
 /// removed first, as git does, so that the new one gets its rights from the umask.
-pub fn write(store: lib.Store, writes: Vec<Write>, places: Vec<lib.Place>) -> Written needs { std.os.Libc, std.tasks.Tasks } {
+pub fn write(store: wlib.Store, writes: Vec<Write>, places: Vec<wlib.Place>) -> Written needs { std.os.Libc, std.tasks.Tasks } {
     let out: Written = Written { facts: Vec.filled(writes.len(), std.sys.zero_stat()), errors: [] }
     if writes.len() == 0 { return out }
     if make_folders(writes) is .Err(text) { out.errors.push(text.clone()); return out }
@@ -83,9 +96,9 @@ priv fn folder(p: Vec<u8>) -> [u8] {
     p.view_of()[0..end]
 }
 
-priv fn write_some(store: lib.Store, writes: Vec<Write>, places: Vec<lib.Place>, groups: Vec<(u64, u64)>, turn: std.sync.Atomic<u64>) -> Vec<(u64, std.sys.CStat, Option<str>)> needs { std.os.Libc } {
+priv fn write_some(store: wlib.Store, writes: Vec<Write>, places: Vec<wlib.Place>, groups: Vec<(u64, u64)>, turn: std.sync.Atomic<u64>) -> Vec<(u64, std.sys.CStat, Option<str>)> needs { std.os.Libc } {
     let out: Vec<(u64, std.sys.CStat, Option<str>)> = []
-    let desk: Desk = Desk { raw: std.bytes.Bytes.new(), data: [], ends: [], scratch: std.compress.deflate.InflateScratch.new(), packed: lib.Unpacker.new() }
+    let desk: Desk = Desk { raw: std.bytes.Bytes.new(), data: [], ends: [], scratch: std.compress.deflate.InflateScratch.new(), packed: wlib.Unpacker.new() }
     loop {
         let g: u64 = turn.fetch_add(1, .Relaxed)
         if g >= groups.len() { return out }
@@ -99,10 +112,10 @@ priv fn write_some(store: lib.Store, writes: Vec<Write>, places: Vec<lib.Place>,
 
 /// What one worker reuses from file to file. With buffers of their own for every file, workers spend
 /// their time waiting for each other in the kernel.
-priv struct Desk { raw: std.bytes.Bytes, data: Vec<u8>, ends: Vec<u8>, scratch: std.compress.deflate.InflateScratch, packed: lib.Unpacker }
+priv struct Desk { raw: std.bytes.Bytes, data: Vec<u8>, ends: Vec<u8>, scratch: std.compress.deflate.InflateScratch, packed: wlib.Unpacker }
 
 /// Reads a loose blob onto the desk and answers where its content starts.
-priv fn read_blob(dir: str, id: lib.Oid, mut desk: Desk) -> u64 needs { std.os.Libc } fails { lib.Pass } {
+priv fn read_blob(dir: str, id: wlib.Oid, mut desk: Desk) -> u64 needs { std.os.Libc } fails { wlib.Pass } {
     let hex: str = id.hex()
     desk.raw.clear()
     desk.data.clear()
@@ -122,14 +135,14 @@ priv fn read_blob(dir: str, id: lib.Oid, mut desk: Desk) -> u64 needs { std.os.L
         }
         std.os.close_quiet(move fd)
         r?
-    } catch { std.os.Errno { .. } => fail lib.Pass {} }
+    } catch { std.os.Errno { .. } => fail wlib.Pass {} }
     try {
         let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(desk.raw, std.compress.deflate.Options { max_out: 1073741824, size_hint: desk.raw.len() * 4 + 64 }, mut desk.scratch, mut desk.data)?
-    } catch { _ => fail lib.Pass {} }
+    } catch { _ => fail wlib.Pass {} }
     let d: [u8] = desk.data
     let end: u64 = std.bytes.find_byte(d, 0, std.num.min(d.len, 32), 0)
-    if end < 6 || end >= std.num.min(d.len, 32) || !std.bytes.eq(d[0..5], b"blob ") { fail lib.Pass {} }
-    if !std.bytes.eq(d[5..end], std.bytes.of_str("${d.len - end - 1}")) { fail lib.Pass {} }
+    if end < 6 || end >= std.num.min(d.len, 32) || !std.bytes.eq(d[0..5], b"blob ") { fail wlib.Pass {} }
+    if !std.bytes.eq(d[5..end], std.bytes.of_str("${d.len - end - 1}")) { fail wlib.Pass {} }
     end + 1
 }
 
@@ -147,10 +160,10 @@ priv fn with_crlf(d: [u8], mut out: Vec<u8>) {
     }
 }
 
-priv fn write_one(store: lib.Store, w: Write, place: lib.Place, mut desk: Desk, mut st: std.sys.CStat) -> Option<str> needs { std.os.Libc } {
+priv fn write_one(store: wlib.Store, w: Write, place: wlib.Place, mut desk: Desk, mut st: std.sys.CStat) -> Option<str> needs { std.os.Libc } {
     let name: str = std.text.from_utf8_lossy(w.path)
-    let got: Result<u64, lib.Pass> = try {
-        if place.pack == lib.LOOSE { read_blob(store.dir, w.id, mut desk)? } else {
+    let got: Result<u64, wlib.Pass> = try {
+        if place.pack == wlib.LOOSE { read_blob(store.dir, w.id, mut desk)? } else {
             let _ = desk.packed.read(store.packs[place.pack], place.offset)?
             std.mem.swap(mut desk.data, mut desk.packed.data)
             0
@@ -165,7 +178,7 @@ priv fn write_one(store: lib.Store, w: Write, place: lib.Place, mut desk: Desk, 
     if kind_of(w.path, mut st) != 0 { std.os.unlink_bytes_quiet(w.path) }
     let code: i32 = try {
         if w.mode == 0o120000u32 {
-            std.os.symlink(lib.text(desk.data.view_of()[from..]) catch { lib.Pass {} => fail std.os.Errno { code: std.os.EINVAL } }, lib.text(w.path) catch { lib.Pass {} => fail std.os.Errno { code: std.os.EINVAL } })?
+            std.os.symlink(wlib.text(desk.data.view_of()[from..std.bytes.find_byte(desk.data, from, desk.data.len(), 0)]) catch { wlib.Pass {} => fail std.os.Errno { code: std.os.EINVAL } }, wlib.text(w.path) catch { wlib.Pass {} => fail std.os.Errno { code: std.os.EINVAL } })?
             st = std.os.lstat_bytes(w.path)?
             0
         } else {

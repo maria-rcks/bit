@@ -1,0 +1,173 @@
+/// `git branch NAME [START]`, `-f`, `-d` and `-D`, and `git tag NAME [OBJECT]`, `-a -m`, `-f` and `-d`:
+/// making and deleting one name. Renaming, following another branch, signing and lists of names go to
+/// the original.
+namespace bit.write.marks
+
+struct Ask {
+    tag: bool
+    delete: bool = false
+    force: bool = false
+    quiet: bool = false
+    no_track: bool = false
+    annotate: bool = false
+    message: Option<std.bytes.Bytes> = .None
+    words: Vec<str> = []
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys }
+{
+    try { .Done { status: answer(parse(args)?)? } } catch { wlib.Pass {} => .Original }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { wlib.Pass } {
+    let q: Ask = Ask { tag: std.bytes.eq(args[0], b"tag") }
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = wlib.text(args[k])?
+        k += 1
+        if a == "-f" || a == "--force" { q.force = true }
+        else if a == "-d" || a == "--delete" { q.delete = true }
+        else if a == "-D" && !q.tag { q.delete = true; q.force = true }
+        else if (a == "-q" || a == "--quiet") && !q.tag { q.quiet = true }
+        else if a == "--no-track" && !q.tag { q.no_track = true }
+        else if (a == "-a" || a == "--annotate") && q.tag { q.annotate = true }
+        else if (a == "-m" || a == "-am") && q.tag {
+            if k >= args.len() { fail wlib.Pass {} }
+            let all: std.bytes.Bytes = match q.message { .Some(m) => m.clone(), .None => std.bytes.Bytes.new() }
+            if all.len() > 0 { all.push_str("\n\n") }
+            all.push_bytes(args[k])
+            q.message = .Some(all)
+            k += 1
+        }
+        else if a.len() == 0 || a.starts_with("-") { fail wlib.Pass {} }
+        else { q.words.push(a) }
+    }
+    if q.words.len() == 0 || q.words.len() > (if q.delete { 1 } else { 2 }) { fail wlib.Pass {} }
+    // Without a message an editor opens.
+    if q.annotate && q.message.is_none() { fail wlib.Pass {} }
+    if q.delete && (q.message.is_some() || q.no_track || (q.tag && q.force)) { fail wlib.Pass {} }
+    q
+}
+
+priv fn answer(q: Ask) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass }
+{
+    if q.delete && !q.tag { wlib.leave_slow()? }
+    let name: str = q.words[0].clone()
+    let full: str = if q.tag { "refs/tags/$name" } else { "refs/heads/$name" }
+    if name == "HEAD" || !wlib.plain_name(full) || name.contains("@{") { fail wlib.Pass {} }
+    let repo: wlib.Repo = bit.env.open_shared()?
+    bit.commits.check(repo)?
+    // git refuses to start with values here that it can't read.
+    let _ = repo.config.flag("core", .None, "quotepath", true)?
+    if repo.config.find("core", .None, "abbrev").is_some() { fail wlib.Pass {} }
+    // Branches in submodules too.
+    for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "submodule") && repo.config.sub(s).len() == 0 { fail wlib.Pass {} } }
+    if q.tag {
+        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "tag") { fail wlib.Pass {} } }
+        // Its words in a reflog, which tags don't have by default, are git's.
+        if wlib.named("${repo.common}/logs/$full") { fail wlib.Pass {} }
+        if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) { if v.len() == 6 { fail wlib.Pass {} } }
+    }
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let packed: std.ReadMap = wlib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let was: Result<Option<wlib.Oid>, wlib.Pass> = try {
+        if wlib.replaces(packed)? || bit.refs.linked("${repo.common}/$full") { fail wlib.Pass {} }
+        if bit.refs.symbolic("${repo.common}/$full")? { fail wlib.Pass {} }
+        wlib.read_ref(repo, packed, full)?
+    }
+    let found: Result<bool, wlib.Pass> = try { !q.delete && (bit.names.doubtful(repo, start_of(q, repo)?)? || (!q.tag && follows(q, repo, packed)?)) }
+    wlib.unmap(move packed)
+    let old: Option<wlib.Oid> = was?
+    if found? { fail wlib.Pass {} }
+    if !q.tag {
+        // A branch with settings of its own takes them along, and may be judged against another one.
+        for s in repo.config.settings { if repo.config.section(s).len == 6 && std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, 6, "branch") { if q.delete || repo.config.sub(s).len() == 0 { fail wlib.Pass {} } } }
+        // That one leaves out the branch we are on ourselves.
+        if old.is_some() { if (wlib.current_branch(repo)? ?? "") == name || bit.write.checkout.in_use(repo, name)? { fail wlib.Pass {} } }
+    }
+    // Missing, or there already: git has the words.
+    if q.delete { if old.is_none() { fail wlib.Pass {} } } else if old.is_some() && !q.force { fail wlib.Pass {} }
+    let store: wlib.Store = wlib.open_store(repo.common)?
+    let r: Result<u8, wlib.Pass> = try change(q, repo, mut store, full, old, who)
+    wlib.close_store(move store)
+    r?
+}
+
+/// What the new name stands for. Without a word a branch starts at the current one, by its name.
+priv fn start_of(q: Ask, repo: wlib.Repo) -> str needs { std.os.Libc } fails { wlib.Pass } {
+    if q.words.len() > 1 { q.words[1].clone() } else if q.tag { "HEAD" } else { wlib.current_branch(repo)? ?? "HEAD" }
+}
+
+/// Whether the new branch would follow the one it starts from.
+priv fn follows(q: Ask, repo: wlib.Repo, packed: std.ReadMap) -> bool needs { std.os.Libc } fails { wlib.Pass } {
+    if q.no_track || q.words.len() < 2 { return false }
+    let start: str = q.words[1].clone()
+    for full in [start.clone(), "refs/$start", "refs/remotes/$start", "refs/remotes/$start/HEAD"] {
+        if full.starts_with("refs/remotes/") && wlib.plain_name(full) { if wlib.read_ref(repo, packed, full)?.is_some() { return true } }
+    }
+    false
+}
+
+priv fn change(q: Ask, repo: wlib.Repo, mut store: wlib.Store, full: str, old: Option<wlib.Oid>, who: [u8]) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass }
+{
+    let name: str = q.words[0].clone()
+    let out: str = ""
+    let c: bit.refs.Change = bit.refs.Change { name: full.clone(), new: .None, old: .Some(old ?? bit.refs.ZERO), itself: true }
+    // Counted before anything changes, like git.
+    let short: str = if old is .Some(id) { let n: u64 = store.usual_length()?; id.hex()[0..store.unique_length(id, n)?].clone() } else { "" }
+    if q.delete {
+        let .Some(id) = old else { fail wlib.Pass {} }
+        if !q.tag && !q.force { if !merged(repo, mut store, id)? { fail wlib.Pass {} } }
+        out = if q.tag { "Deleted tag '$name' (was $short)\n" } else { "Deleted branch $name (was $short).\n" }
+    } else {
+        let start: str = start_of(q, repo)?
+        let id: wlib.Oid = bit.names.one(repo, mut store, start)?
+        // It has to be there.
+        let kind: wlib.Type = wlib.read_object(mut store, id)?.kind
+        if q.tag {
+            if q.message is .Some(m) { id = annotated(q, repo, mut store, id, kind, name, m, who)? }
+            if old is .Some(before) { if before.raw != id.raw { out = "Updated tag '$name' (was $short)\n" } }
+        } else {
+            id = wlib.peel_to_commit(mut store, id)?
+            c.message = std.bytes.of_str(if old.is_some() { "branch: Reset to $start" } else { "branch: Created from $start" })
+        }
+        c.new = .Some(id)
+    }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    try { bit.refs.apply(repo, mut keeper, c, who)? } catch {
+        bit.refs.Broken { text } => { std.sys.Stdio.eprintln("${if q.delete { "error" } else { "fatal" }}: $text"); return if q.delete { 1 } else { 128 } },
+        wlib.Pass {} => fail wlib.Pass {},
+    }
+    if out.len() > 0 && !q.quiet { if !bit.sys.say(out) { return 128 } }
+    0
+}
+
+/// Whether `HEAD` has this commit in its past.
+priv fn merged(repo: wlib.Repo, mut store: wlib.Store, id: wlib.Oid) -> bool needs { std.os.Libc } fails { wlib.Pass } {
+    let head: wlib.Oid = wlib.peel_to_commit(mut store, bit.names.one(repo, mut store, "HEAD")?)?
+    if head.raw == id.raw { return true }
+    let h: wlib.History = wlib.open_history(repo)?
+    let bases: Vec<wlib.Oid> = provide { std.tasks.Tasks.Deterministic } { wlib.merge_bases(mut store, mut h, id, head)? }
+    bases.len() == 1 && bases[0].raw == id.raw
+}
+
+/// Stores the tag's own object.
+priv fn annotated(q: Ask, repo: wlib.Repo, mut store: wlib.Store, id: wlib.Oid, kind: wlib.Type, name: str, message: [u8], who: [u8]) -> wlib.Oid
+    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass }
+{
+    // git has advice about a tag of a tag.
+    let word: str = match kind { .Commit => "commit", .Tree => "tree", .Blob => "blob", .Tag => fail wlib.Pass {} }
+    for key in ["commentchar", "commentstring"] { if repo.config.find("core", .None, key).is_some() { fail wlib.Pass {} } }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str("object ${id.hex()}\ntype $word\ntag $name\ntagger ")
+    body.push_bytes(who)
+    body.push_str("\n\n")
+    // Lines with `#` go, here even without an editor.
+    body.push_bytes(bit.messages.tidy(bit.write.edit.uncommented(message)))
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    bit.trees.short(w.put_shared(mut store, .Tag, body) catch { _ => fail wlib.Pass {} })?
+}

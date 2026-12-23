@@ -92,7 +92,9 @@ pub fn gc_words(git: Git, e: transport.repack.Error, common: str, promisor: bool
     let (fine, _out, said) = git.ask(words)
     if fine { return .None }
     if said == LATE { return .Some(own_words(e)) }
-    .Some("${dead_refs(common)}${said}fatal: failed to run $last\n")
+    // git doesn't say where the object is needed, and that is what one has to know.
+    let hint: str = if e is .Db { e: .Missing { oid, by } } && !by.is_empty() { "hint: $oid is missing, named by $by\n" } else { "" }
+    .Some("${dead_refs(common)}${said}fatal: failed to run $last\n$hint")
 }
 
 /// `pack-refs` runs first in git's gc, and names each loose ref whose object is missing.
@@ -114,16 +116,21 @@ priv fn dead_refs(common: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     out
 }
 
-/// Our words, for damage that git doesn't notice or passes over.
-pub fn own_words(e: transport.repack.Error) -> str {
+/// What is wrong, and where, in a few words.
+pub fn reason(e: transport.repack.Error) -> str {
     let (path, what): (str, str) = match e {
         .Roots { e: r } => match r { .Distrust { path, what } => (path.clone(), what.clone()), .Held { path, .. } => (path.clone(), "is locked"), .Unknown { what } => (what.clone(), "isn't supported") }
-        .Db { e: d } => match d { .Damaged { path, what } => (path.clone(), what.clone()), .Missing { oid } => (oid.clone(), "is missing"), .Unreadable { path } => (path.clone(), "can't be read"), .Vanished { path } => (path.clone(), "keeps changing"), .Halted { during } => ("", "stopped while $during") }
+        .Db { e: d } => match d { .Damaged { path, what } => (path.clone(), what.clone()), .Missing { oid, by } => (oid.clone(), if by.is_empty() { "is missing" } else { "is missing, named by $by" }), .Unreadable { path } => (path.clone(), "can't be read"), .Vanished { path } => (path.clone(), "keeps changing"), .Halted { during } => ("", "stopped while $during") }
         .Write { path, .. } => (path.clone(), "can't be written")
         .Stopped => ("", "was stopped")
         .Late { during } => ("", "ran out of time while $during")
     }
-    "fatal: $path $what\nfatal: nothing was cleaned up: objects that are still needed could look unused\n"
+    if path.is_empty() { what } else { "$path $what" }
+}
+
+/// Our words, for damage that git doesn't notice or passes over.
+pub fn own_words(e: transport.repack.Error) -> str {
+    "fatal: ${reason(e)}\nfatal: nothing was cleaned up: objects that are still needed could look unused\n"
 }
 
 /// Whether a second look won't help any more: after ten, or after two that took three seconds.

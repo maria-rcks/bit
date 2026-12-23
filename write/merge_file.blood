@@ -1,0 +1,69 @@
+/// `git merge-file OURS OLD THEIRS`: merges the changes from OLD to THEIRS into OURS.
+namespace bit.write.merge_file
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Env, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } {
+    try { .Done { status: answer(args)? } } catch { wlib.Pass {} => .Original }
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass } {
+    let way: wlib.MergeWay = wlib.MergeWay { words_only: true, histogram: false }
+    let shown: bool = false
+    let names: Vec<Vec<u8>> = []
+    let labels: Vec<Vec<u8>> = []
+    let styled: bool = false
+    let split: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = wlib.text(args[k])?
+        k += 1
+        if split || !a.starts_with("-") || a == "-" { names.push(args[k - 1].view_of().to_vec()); continue }
+        match a {
+            "--" => { split = true },
+            "-p" | "--stdout" => { shown = true },
+            "-q" | "--quiet" => {},
+            "--diff3" => { way.style = .Diff3; styled = true },
+            "--zdiff3" => { way.style = .Zealous; styled = true },
+            "--ours" => { way.favor = .Ours },
+            "--theirs" => { way.favor = .Theirs },
+            "--union" => { way.favor = .Union },
+            "--diff-algorithm=histogram" => { way.histogram = true; way.minimal = false },
+            "--diff-algorithm=myers" | "--diff-algorithm=default" => { way.histogram = false },
+            "--diff-algorithm=minimal" => { way.histogram = false; way.minimal = true },
+            "-L" => { if k >= args.len() || labels.len() == 3 { fail wlib.Pass {} }; labels.push(args[k].view_of().to_vec()); k += 1 },
+            _ => {
+                if a.starts_with("--marker-size=") { way.marker = std.num.parse_u64(a[14..]) catch { _ => fail wlib.Pass {} } } else { fail wlib.Pass {} }
+            },
+        }
+    }
+    if names.len() != 3 || way.marker > 10000 { fail wlib.Pass {} }
+    let repo: wlib.Repo = bit.env.open_shared()?
+    if !styled { if style_of(repo.config)? is .Some(s) { way.style = s } }
+    let texts: Vec<Vec<u8>> = []
+    for n in names {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.os.read_file_bytes(n, mut raw) catch { std.os.Errno { .. } => fail wlib.Pass {} }
+        // git doesn't merge what it takes for binary.
+        if raw.len() > 1072693248 || std.bytes.find_byte(raw, 0, std.num.min(raw.len(), 8000), 0u8) < std.num.min(raw.len(), 8000) { fail wlib.Pass {} }
+        texts.push(raw.into_vec())
+    }
+    while labels.len() < 3 { labels.push(names[labels.len()].clone()) }
+    way.ours = .Some(labels[0].clone())
+    way.old = .Some(labels[1].clone())
+    way.theirs = .Some(labels[2].clone())
+    let (data, conflicts): (Vec<u8>, u64) = wlib.merge_lines(texts[1], texts[0], texts[2], way)
+    if shown { if !bit.sys.say(data) { return 255 } } else {
+        let file: str = wlib.text(names[0])?
+        bit.sys.write_file(file, data) catch { std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("error: Could not open $file for writing: ${std.sys.io_of(code, "").kind.message()}")
+            return 255
+        } }
+    }
+    std.num.min(conflicts, 127).to_u8()
+}
+
+/// `merge.conflictStyle`.
+pub fn style_of(c: wlib.Config) -> Option<wlib.MergeStyle> fails { wlib.Pass } {
+    let .Some(v) = c.text("merge", .None, "conflictstyle")? else { return .None }
+    let word: str = wlib.text(v)?
+    match word { "merge" => .Some(.Plain), "diff3" => .Some(.Diff3), "zdiff3" => .Some(.Zealous), _ => fail wlib.Pass {} }
+}

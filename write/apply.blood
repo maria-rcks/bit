@@ -1,0 +1,568 @@
+/// `git apply` for patches as `git diff` writes them: to the files, with `--index` to both, with
+/// `--cached` to the index alone, `-R` backwards, and `--check` without changing anything.
+///
+/// The whole patch is read and every result is computed before the first change. Whatever git would
+/// refuse or remark on goes to the original, which then finds everything as it was: binary and copied
+/// files, links, submodules, patches without a `diff --git` line, and white space git warns about.
+namespace bit.write.apply
+
+struct Ask {
+    check: bool = false
+    index: bool = false
+    cached: bool = false
+    back: bool = false
+    /// `--whitespace=nowarn`
+    calm: bool = false
+    file: Option<str> = .None
+}
+
+/// What the patch does to one file. Modes are 0 where it doesn't say.
+struct Part {
+    old: Vec<u8> = []
+    new: Vec<u8> = []
+    old_mode: u32 = 0
+    new_mode: u32 = 0
+    makes: bool = false
+    drops: bool = false
+    moves: bool = false
+    hunks: Vec<Hunk> = []
+}
+
+/// `from..to` are its lines in the patch. `lead` and `trail` count the unchanged ones at both ends.
+@derive(Copy)
+struct Hunk { old_at: u64, new_at: u64, from: u64, to: u64, lead: u64, trail: u64 }
+
+/// A line of a result: out of the old file or out of the patch. `set` lines were put there by an earlier
+/// hunk, and a later one can't match them.
+@derive(Copy)
+struct Piece { patch: bool, set: bool, from: u64, to: u64 }
+
+/// One file to change. `data` is its new content.
+struct Job { old: Vec<u8>, new: Vec<u8>, mode: u32, drops: bool, data: Vec<u8> }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, transport.sys.DetachSys }
+{
+    let q: Ask = parse_words(args) catch { wlib.Pass {} => return .Original }
+    let patch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let piped: bool = q.file.is_none()
+    if q.file is .Some(name) {
+        std.os.read_file_bytes(name, mut patch) catch { std.os.Errno { .. } => return .Original }
+    } else { patch = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => return .Done { status: 128 } } }
+    let r: Result<u8, wlib.Pass> = try answer(q, patch)
+    if r is .Ok(status) { return .Done { status } }
+    // Standard input has been read, so the original gets it again.
+    if piped && !hand_back(patch) {
+        std.sys.Stdio.eprintln("fatal: could not pass the patch on")
+        return .Done { status: 128 }
+    }
+    .Original
+}
+
+/// Makes `data` standard input once more.
+priv fn hand_back(data: [u8]) -> bool needs { std.os.Libc, std.sys.Env, transport.sys.DetachSys } {
+    let dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let name: str = "$dir/git-apply-${bit.sys.pid()}"
+    try {
+        let out: std.os.Fd = std.os.open_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)?
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(out, data)
+        std.os.close_quiet(move out)
+        let fd: i32 = std.os.Libc.open(name, std.os.O_RDONLY, 0) catch { std.os.Errno { code } => { std.os.unlink_bytes_quiet(name); fail std.os.Errno { code } } }
+        std.os.unlink_bytes_quiet(name)
+        if wrote is .Err(_) { std.os.close_quiet(std.os.from_raw(fd)); return false }
+        let _ = transport.sys.DetachSys.dup2(fd, 0)?
+        if fd != 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn parse_words(args: Vec<std.bytes.Bytes>) -> Ask fails { wlib.Pass } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let named: bool = false
+    for k in 1..args.len() {
+        let a: str = wlib.text(args[k])?
+        if !split && a.starts_with("-") && a.len() > 1 {
+            match a {
+                "--" => { split = true },
+                "--check" => { q.check = true },
+                "--index" => { q.index = true },
+                "--cached" => { q.cached = true },
+                "-R" | "--reverse" => { q.back = true },
+                "-p1" | "--whitespace=warn" => {},
+                "--whitespace=nowarn" => { q.calm = true },
+                _ => fail wlib.Pass {},
+            }
+            continue
+        }
+        if named || a.len() == 0 { fail wlib.Pass {} }
+        named = true
+        if a != "-" { q.file = .Some(a) }
+    }
+    q
+}
+
+priv fn answer(q: Ask, d: [u8]) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass }
+{
+    let parts: Vec<Part> = read_patch(d, q)?
+    if parts.len() == 0 { fail wlib.Pass {} }
+    let repo: wlib.Repo = bit.env.open_shared()?
+    // Below the top folder only what lies there is changed.
+    if repo.prefix.len() > 0 { fail wlib.Pass {} }
+    for s in repo.config.settings {
+        let section: [u8] = repo.config.section(s)
+        if section.len == 5 && std.bytes.eq_ignore_ascii_case(section, 0, 5, "apply") { fail wlib.Pass {} }
+    }
+    if repo.config.find("core", .None, "whitespace").is_some() || repo.config.flag("core", .None, "sparsecheckout", false)? { fail wlib.Pass {} }
+    if !repo.config.flag("core", .None, "filemode", true)? || !repo.config.flag("core", .None, "symlinks", true)? { fail wlib.Pass {} }
+    bit.settings.objects(repo.config)?
+    bit.settings.files(repo.config)?
+    check_names(parts)?
+    if !q.index && !q.cached {
+        let jobs: Vec<Job> = [plan(d, q, p, from_disk(p)?)? for p in parts]
+        check_rules(repo, parts, jobs)?
+        return if q.check { 0 } else { write_files(jobs) }
+    }
+    bit.env.plain_index(repo)?
+    let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
+    let path: str = bit.env.index_of(repo)?
+    if q.check {
+        let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail wlib.Pass {} }
+        let _ = from_index(d, q, repo, mut ix, parts)?
+        return 0
+    }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail wlib.Pass {} }
+    let ready: Result<(bit.index.Index, Vec<Job>, Vec<git.Oid>), wlib.Pass> = try {
+        let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail wlib.Pass {} }
+        let jobs: Vec<Job> = from_index(d, q, repo, mut ix, parts)?
+        // Objects nobody refers to do no harm when it stops here.
+        let ids: Vec<git.Oid> = store_all(repo, jobs, sync.loose)?
+        (move ix, move jobs, move ids)
+    }
+    match move ready {
+        .Err(_) => { keeper.abandon(move l); fail wlib.Pass {} },
+        .Ok((ix, jobs, ids)) => {
+            let status: u8 = if q.cached { 0 } else { write_files(jobs) }
+            if status != 0 { keeper.abandon(move l); return status }
+            let done: bool = if update(repo, mut ix, jobs, ids, q.cached) { (try l.write(ix.to_bytes())).is_ok() } else { false }
+            if !done { keeper.abandon(move l) } else { done = (try keeper.commit(move l, sync.index)).is_ok() }
+            if !done { std.sys.Stdio.eprintln("error: Unable to write new index file"); return 1 }
+            0
+        },
+    }
+}
+
+// The patch
+
+priv fn line_at(d: [u8], at: u64) -> [u8] { d[at..std.bytes.find_byte(d, at, d.len, '\n')] }
+
+/// Reads the whole patch. Text around the parts is skipped, as git does.
+priv fn read_patch(d: [u8], q: Ask) -> Vec<Part> fails { wlib.Pass } {
+    let out: Vec<Part> = []
+    let at: u64 = 0
+    while at < d.len {
+        let l: [u8] = line_at(d, at)
+        if wlib.starts(l, b"diff --git ") {
+            let p: Part = read_part(d, mut at, q)?
+            if q.back { turn(mut p) }
+            out.push(move p)
+            continue
+        }
+        // A patch of another kind, or a part that lost its beginning.
+        if wlib.starts(l, b"@@ -") || wlib.starts(l, b"+++ ") || wlib.starts(l, b"GIT binary patch") { fail wlib.Pass {} }
+        at += l.len + 1
+    }
+    out
+}
+
+/// Without the first folder, `a/` or `b/`.
+priv fn strip(name: [u8]) -> [u8] fails { wlib.Pass } {
+    let cut: u64 = std.bytes.find_byte(name, 0, name.len, '/')
+    if name.len == 0 || name[0] == '"' || name[0] == '/' || cut + 1 >= name.len { fail wlib.Pass {} }
+    name[cut + 1..]
+}
+
+/// The name in `a/NAME b/NAME`, or nothing when the two halves differ.
+priv fn same_name(rest: [u8]) -> Vec<u8> fails { wlib.Pass } {
+    if rest.len == 0 || rest[0] == '"' || rest[rest.len - 1] == '"' { fail wlib.Pass {} }
+    let found: Vec<u8> = []
+    for k in 1..rest.len {
+        if rest[k] != ' ' || k + 1 >= rest.len { continue }
+        let a: Result<[u8], wlib.Pass> = try strip(rest[0..k])
+        let b: Result<[u8], wlib.Pass> = try strip(rest[k + 1..])
+        if a is .Ok(x) { if b is .Ok(y) { if std.bytes.eq(x, y) {
+            if found.len() > 0 { fail wlib.Pass {} }
+            found = x.to_vec()
+        } } }
+    }
+    found
+}
+
+/// The name behind `--- ` or `+++ `. Empty stands for `/dev/null`.
+priv fn side(rest: [u8]) -> Vec<u8> fails { wlib.Pass } {
+    let end: u64 = std.bytes.find_byte(rest, 0, rest.len, '\t')
+    let name: [u8] = rest[0..end]
+    if std.bytes.eq(name, b"/dev/null") { return [] }
+    if end < rest.len && end + 1 < rest.len { fail wlib.Pass {} }
+    strip(name)?.to_vec()
+}
+
+priv fn mode_in(rest: [u8]) -> u32 fails { wlib.Pass } {
+    if std.bytes.eq(rest, b"100644") { return 0o100644u32 }
+    if std.bytes.eq(rest, b"100755") { return 0o100755u32 }
+    fail wlib.Pass {}
+}
+
+priv fn read_part(d: [u8], mut at: u64, q: Ask) -> Part fails { wlib.Pass } {
+    let p: Part = Part {}
+    let first: [u8] = line_at(d, at)
+    let both: Vec<u8> = same_name(first[11..])?
+    at += first.len + 1
+    let from: Vec<u8> = []
+    let to: Vec<u8> = []
+    let sides: u64 = 0
+    while at < d.len {
+        let l: [u8] = line_at(d, at)
+        if l.len > 0 && l[l.len - 1] == '\r' { fail wlib.Pass {} }
+        if wlib.starts(l, b"--- ") { if sides != 0 { fail wlib.Pass {} }; from = side(l[4..])?; sides = 1 }
+        else if wlib.starts(l, b"+++ ") { if sides != 1 { fail wlib.Pass {} }; to = side(l[4..])?; sides = 2 }
+        else if sides > 0 { break }
+        else if wlib.starts(l, b"old mode ") { p.old_mode = mode_in(l[9..])? }
+        else if wlib.starts(l, b"new mode ") { p.new_mode = mode_in(l[9..])? }
+        else if wlib.starts(l, b"deleted file mode ") { p.old_mode = mode_in(l[18..])?; p.drops = true }
+        else if wlib.starts(l, b"new file mode ") { p.new_mode = mode_in(l[14..])?; p.makes = true }
+        else if wlib.starts(l, b"rename from ") { p.old = l[12..].to_vec(); p.moves = true }
+        else if wlib.starts(l, b"rename to ") { p.new = l[10..].to_vec(); p.moves = true }
+        else if wlib.starts(l, b"similarity index ") || wlib.starts(l, b"dissimilarity index ") {}
+        else if wlib.starts(l, b"index ") {
+            let gap: u64 = std.bytes.find_byte(l, 6, l.len, ' ')
+            if gap < l.len { p.old_mode = mode_in(l[gap + 1..])? }
+        }
+        else if wlib.starts(l, b"copy ") || wlib.starts(l, b"rename ") || wlib.starts(l, b"GIT binary") || wlib.starts(l, b"Binary ") || wlib.starts(l, b"Files ") { fail wlib.Pass {} }
+        else { break }
+        at += l.len + 1
+    }
+    if sides == 1 || (p.makes && p.drops) || (p.moves && (p.makes || p.drops)) { fail wlib.Pass {} }
+    if p.moves {
+        if p.old.len() == 0 || p.new.len() == 0 || p.old[0] == '"' || p.new[0] == '"' || p.old == p.new { fail wlib.Pass {} }
+        if sides == 2 && (from != p.old || to != p.new) { fail wlib.Pass {} }
+    } else {
+        let name: Vec<u8> = if both.len() > 0 { both } else if to.len() > 0 { to.clone() } else { from.clone() }
+        if name.len() == 0 { fail wlib.Pass {} }
+        // The three places have to agree, and `/dev/null` belongs to new and deleted files.
+        if sides == 2 && ((from.len() == 0) != p.makes || (to.len() == 0) != p.drops || (from.len() > 0 && from != name) || (to.len() > 0 && to != name)) { fail wlib.Pass {} }
+        p.old = name.clone()
+        p.new = name
+    }
+    while at < d.len && wlib.starts(line_at(d, at), b"@@ -") {
+        // Lines without names before them.
+        if sides != 2 { fail wlib.Pass {} }
+        p.hunks.push(read_hunk(d, mut at, q, p.makes, p.drops)?)
+    }
+    // git takes a part that changes nothing for garbage.
+    let says: bool = p.makes || p.drops || p.moves || (p.old_mode != 0 && p.new_mode != 0 && p.old_mode != p.new_mode)
+    if p.hunks.len() == 0 && (!says || sides == 2) { fail wlib.Pass {} }
+    // The mode behind `index` is that of both sides.
+    if p.new_mode == 0 && !p.drops { p.new_mode = p.old_mode }
+    p
+}
+
+priv fn number(l: [u8], mut at: u64) -> u64 fails { wlib.Pass } {
+    let from: u64 = at
+    let n: u64 = 0
+    while at < l.len && l[at] >= '0' && l[at] <= '9' { n = n * 10 + (l[at] - '0').to_u64(); at += 1; if at - from > 9 { fail wlib.Pass {} } }
+    if at == from { fail wlib.Pass {} }
+    n
+}
+
+priv fn range(l: [u8], mut at: u64) -> (u64, u64) fails { wlib.Pass } {
+    let start: u64 = number(l, mut at)?
+    let count: u64 = 1
+    if at < l.len && l[at] == ',' { at += 1; count = number(l, mut at)? }
+    (start, count)
+}
+
+priv fn read_hunk(d: [u8], mut at: u64, q: Ask, makes: bool, drops: bool) -> Hunk fails { wlib.Pass } {
+    let l: [u8] = line_at(d, at)
+    let k: u64 = 4
+    let (old_at, old_left): (u64, u64) = range(l, mut k)?
+    if k + 2 > l.len || l[k] != ' ' || l[k + 1] != '+' { fail wlib.Pass {} }
+    k += 2
+    let (new_at, new_left): (u64, u64) = range(l, mut k)?
+    if k + 3 > l.len || !std.bytes.eq(l[k..k + 3], b" @@") { fail wlib.Pass {} }
+    if (makes && old_left > 0) || (drops && new_left > 0) { fail wlib.Pass {} }
+    at = std.num.min(at + l.len + 1, d.len)
+    let h: Hunk = Hunk { old_at, new_at, from: at, to: at, lead: 0, trail: 0 }
+    let changed: bool = false
+    let blank: bool = false
+    while old_left > 0 || new_left > 0 {
+        if at >= d.len { fail wlib.Pass {} }
+        let one: [u8] = line_at(d, at)
+        // The file ends in the middle of a line.
+        if at + one.len >= d.len { fail wlib.Pass {} }
+        let sign: u8 = if one.len == 0 { ' ' } else { one[0] }
+        match sign {
+            ' ' => {
+                if old_left == 0 || new_left == 0 { fail wlib.Pass {} }
+                old_left -= 1
+                new_left -= 1
+                if !changed { h.lead += 1 }
+                h.trail += 1
+                blank = false
+            },
+            '-' | '+' => {
+                if sign == '-' { if old_left == 0 { fail wlib.Pass {} }; old_left -= 1 } else { if new_left == 0 { fail wlib.Pass {} }; new_left -= 1 }
+                changed = true
+                h.trail = 0
+                if (sign == '+') != q.back {
+                    if !q.calm && marks_space(one[1..]) { fail wlib.Pass {} }
+                    blank = one.len == 1
+                }
+            },
+            '\\' => { if one.len < 12 || one[1] != ' ' { fail wlib.Pass {} } },
+            _ => fail wlib.Pass {},
+        }
+        at += one.len + 1
+    }
+    if at < d.len { let last: [u8] = line_at(d, at); if last.len >= 12 && last[0] == '\\' && last[1] == ' ' { at = std.num.min(at + last.len + 1, d.len) } }
+    // git warns about new empty lines at the end of a file.
+    if !changed || (blank && !q.calm) { fail wlib.Pass {} }
+    h.to = at
+    h
+}
+
+/// Whether git remarks on the white space of an added line: at its end, or a space before a tab at its start.
+priv fn marks_space(l: [u8]) -> bool {
+    if l.len > 0 && (l[l.len - 1] == ' ' || l[l.len - 1] == '\t' || l[l.len - 1] == '\r') { return true }
+    let space: bool = false
+    for b in l { if b == ' ' { space = true } else if b == '\t' { if space { return true } } else { return false } }
+    false
+}
+
+/// For `-R`: what was new is old.
+priv fn turn(mut p: Part) {
+    std.mem.swap(mut p.old, mut p.new)
+    let mode: u32 = p.old_mode
+    p.old_mode = p.new_mode
+    p.new_mode = mode
+    let makes: bool = p.makes
+    p.makes = p.drops
+    p.drops = makes
+    for k in 0..p.hunks.len() { let at: u64 = p.hunks[k].old_at; p.hunks[k].old_at = p.hunks[k].new_at; p.hunks[k].new_at = at }
+}
+
+// The results
+
+/// Every name once, and none that git refuses or that is a folder for another.
+priv fn check_names(parts: Vec<Part>) fails { wlib.Pass } {
+    let seen: Set<Vec<u8>> = Set.new()
+    for p in parts {
+        for name in [p.old.clone(), p.new.clone()] {
+            if bit.trees.risky_path(name) || name.len() >= 4096 || wlib.text(name)?.ends_with(".gitattributes") { fail wlib.Pass {} }
+        }
+        if !seen.insert(p.old.clone()) || (p.moves && !seen.insert(p.new.clone())) { fail wlib.Pass {} }
+    }
+    for name in seen.items_view() { for k in 0..name.len() { if name[k] == '/' && seen.contains(name.view_of()[0..k].to_vec()) { fail wlib.Pass {} } } }
+}
+
+/// The file as it is, with its mode. Raises `Pass` when something isn't as the patch needs it.
+priv fn from_disk(p: Part) -> (Vec<u8>, u32) needs { std.os.Libc } fails { wlib.Pass } {
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if bit.write.add.through_link(p.old, mut known) || (p.moves && bit.write.add.through_link(p.new, mut known)) { fail wlib.Pass {} }
+    if (p.makes || p.moves) && std.os.lstat_bytes_code(p.new, mut st) != std.os.ENOENT { fail wlib.Pass {} }
+    if p.makes { return ([], 0) }
+    if std.os.lstat_bytes_code(p.old, mut st) != 0 { fail wlib.Pass {} }
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    if (mode & 0o170000u32) != 0o100000u32 { fail wlib.Pass {} }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.os.read_file_bytes(p.old, mut raw) catch { std.os.Errno { .. } => fail wlib.Pass {} }
+    (raw.into_vec(), if (mode & 0o100u32) != 0 { 0o100755u32 } else { 0o100644u32 })
+}
+
+/// The same with the index's word for it. With `--index` the files have to agree with that.
+priv fn from_index(d: [u8], q: Ask, repo: wlib.Repo, mut ix: bit.index.Index, parts: Vec<Part>) -> Vec<Job> needs { std.sys.Env, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass } {
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail wlib.Pass {} } }
+    for e in ix.entries { if e.stage() != 0 { fail wlib.Pass {} } }
+    let store: wlib.Store = wlib.open_store(repo.common)?
+    let jobs: Result<Vec<Job>, wlib.Pass> = try {
+        let out: Vec<Job> = []
+        for p in parts {
+            if (p.makes || p.moves) && ix.at(p.new).is_some() { fail wlib.Pass {} }
+            // A link, or any file, where the patch wants a folder.
+            for k in 0..p.new.len() { if p.new[k] == '/' && ix.at(p.new.view_of()[0..k]).is_some() { fail wlib.Pass {} } }
+            if !q.cached { let _ = from_disk(p)? }
+            if p.makes { out.push(plan(d, q, p, ([], 0))?); continue }
+            let .Some(i) = ix.at(p.old) else { fail wlib.Pass {} }
+            let e: bit.index.Entry = ix.entries[i]
+            if e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) != 0o100000u32 { fail wlib.Pass {} }
+            if !q.cached {
+                let st: std.sys.CStat = std.os.lstat_bytes(p.old) catch { std.os.Errno { .. } => fail wlib.Pass {} }
+                if !ix.settled(e, st) { fail wlib.Pass {} }
+            }
+            let o: wlib.Object = wlib.read_object(mut store, bit.trees.short(e.id)?)?
+            if !(o.kind is .Blob) { fail wlib.Pass {} }
+            out.push(plan(d, q, p, (o.data.view_of().to_vec(), e.mode))?)
+        }
+        out
+    }
+    wlib.close_store(move store)
+    let all: Vec<Job> = jobs?
+    if !q.cached { check_rules(repo, parts, all)? }
+    all
+}
+
+/// Files that something converts on their way in or out are the original's.
+priv fn check_rules(repo: wlib.Repo, parts: Vec<Part>, jobs: Vec<Job>) needs { std.sys.Env, std.os.Libc } fails { wlib.Pass } {
+    let paths: Vec<Vec<u8>> = []
+    for p in parts { paths.push(p.old.clone()); if p.moves { paths.push(p.new.clone()) } }
+    bit.outgoing.entering(repo, paths)?
+    bit.outgoing.leaves_plain(repo, paths)?
+    for j in jobs { if std.bytes.find_byte(j.data, 0, j.data.len(), '\r') < j.data.len() { if bit.write.add.converts(repo, j.new)? { fail wlib.Pass {} } } }
+}
+
+priv fn plan(d: [u8], q: Ask, p: Part, was: (Vec<u8>, u32)) -> Job fails { wlib.Pass } {
+    // git remarks on a mode that isn't the expected one.
+    if !p.makes && p.old_mode != 0 && p.old_mode != was.1 { fail wlib.Pass {} }
+    let data: Vec<u8> = patched(was.0, d, p.hunks, q.back)?
+    if p.drops && data.len() > 0 { fail wlib.Pass {} }
+    let mode: u32 = if p.new_mode != 0 { p.new_mode } else { was.1 }
+    if mode == 0 { fail wlib.Pass {} }
+    Job { old: p.old.clone(), new: p.new.clone(), mode, drops: p.drops, data }
+}
+
+priv fn split(d: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        out.push(Piece { patch: false, set: false, from: at, to: end })
+        at = end
+    }
+    out
+}
+
+priv fn bytes_of(old: [u8], patch: [u8], p: Piece) -> [u8] { if p.patch { patch[p.from..p.to] } else { old[p.from..p.to] } }
+
+/// The content after all hunks. Each is looked for where it says it belongs, then further and further
+/// away, one line after and one before in turn, as git does.
+priv fn patched(old: [u8], d: [u8], hunks: Vec<Hunk>, back: bool) -> Vec<u8> fails { wlib.Pass } {
+    let image: Vec<Piece> = split(old)
+    for h in hunks {
+        let before: Vec<Piece> = []
+        let after: Vec<Piece> = []
+        let at: u64 = h.from
+        while at < h.to {
+            let l: [u8] = line_at(d, at)
+            let next: u64 = std.num.min(at + l.len + 1, d.len)
+            if l.len > 0 && l[0] == '\\' { at = next; continue }
+            // An empty line stands for an empty line that stays.
+            let from: u64 = if l.len == 0 { at } else { at + 1 }
+            let to: u64 = if next < h.to && d[next] == '\\' { next - 1 } else { next }
+            let one: Piece = Piece { patch: true, set: true, from, to }
+            let sign: u8 = if l.len == 0 { ' ' } else { l[0] }
+            if sign == ' ' || (sign == '-') != back { before.push(one) }
+            if sign == ' ' || (sign == '+') != back { after.push(one) }
+            at = next
+        }
+        let .Some(spot) = place(old, d, image, before, h) else { fail wlib.Pass {} }
+        let next: Vec<Piece> = Vec.with_capacity(image.len() + after.len())
+        for k in 0..spot { next.push(image[k]) }
+        for a in after { next.push(a) }
+        for k in spot + before.len()..image.len() { next.push(image[k]) }
+        image = move next
+    }
+    let out: Vec<u8> = Vec.with_capacity(old.len + 256)
+    for p in image { out.push_bytes(bytes_of(old, d, p)) }
+    out
+}
+
+priv fn fits(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, at: u64) -> bool {
+    if at + before.len() > image.len() { return false }
+    for i in 0..before.len() {
+        let p: Piece = image[at + i]
+        if p.set || !std.bytes.eq(bytes_of(old, d, p), bytes_of(old, d, before[i])) { return false }
+    }
+    true
+}
+
+/// Where the lines `before` a hunk are. One that starts at the first line, or has no unchanged lines after
+/// it, belongs to that end of the file.
+priv fn place(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, h: Hunk) -> Option<u64> {
+    let first: bool = h.old_at <= 1
+    let last: bool = h.trail == 0
+    if before.len() > image.len() { return .None }
+    let room: u64 = image.len() - before.len()
+    let start: u64 = if first { 0 } else if last { room } else { std.num.min(if h.new_at > 0 { h.new_at - 1 } else { 0 }, image.len()) }
+    if (!first || !last || room == 0) && fits(old, d, image, before, start) { return .Some(start) }
+    if first || last { return .None }
+    let low: u64 = start
+    let high: u64 = start
+    while low > 0 || high < image.len() {
+        if high < image.len() { high += 1; if fits(old, d, image, before, high) { return .Some(high) } }
+        if low > 0 { low -= 1; if fits(old, d, image, before, low) { return .Some(low) } }
+    }
+    .None
+}
+
+// The changes
+
+priv fn store_all(repo: wlib.Repo, jobs: Vec<Job>, sync: bool) -> Vec<git.Oid> needs { std.sys.Fs, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass } {
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync
+    let store: wlib.Store = wlib.open_store(repo.common)?
+    let r: Result<Vec<git.Oid>, wlib.Pass> = try {
+        let out: Vec<git.Oid> = []
+        for j in jobs { out.push(if j.drops { git.Oid.zero(.Sha1) } else { w.put_shared(mut store, .Blob, j.data) catch { _ => fail wlib.Pass {} } }) }
+        out
+    }
+    wlib.close_store(move store)
+    r?
+}
+
+/// Every file is written beside its place and moved over the old one, so that no moment has neither.
+priv fn write_files(jobs: Vec<Job>) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let gone: Vec<Vec<u8>> = []
+    for k in 0..jobs.len() {
+        let j: Job = jobs[k]
+        if j.drops { gone.push(j.old.clone()); continue }
+        if j.old != j.new { gone.push(j.old.clone()) }
+        if bit.files.make_way(j.new) is .Err(text) { std.sys.Stdio.eprintln(text); return 1 }
+        let side: Vec<u8> = j.new.clone()
+        side.push_str(".apply-${bit.sys.pid()}")
+        let r: Result<(), std.os.Errno> = try {
+            let fd: std.os.Fd = std.os.open_bytes(side, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, if j.mode == 0o100755u32 { 0o777u32 } else { 0o666u32 })?
+            let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, j.data)
+            std.os.close(move fd)?
+            wrote?
+            std.os.rename_bytes(side, j.new)?
+        }
+        if r is .Err(e) {
+            std.os.unlink_bytes_quiet(side)
+            std.sys.Stdio.eprintln("error: unable to write file '${std.text.from_utf8_lossy(j.new)}' mode ${if j.mode == 0o100755u32 { "100755" } else { "100644" }}: ${std.sys.io_of(e.code, "").kind.message()}")
+            return 1
+        }
+    }
+    for text in bit.files.remove(gone) { std.sys.Stdio.eprintln(text) }
+    0
+}
+
+/// Enters the results. `false` when they don't go together with what is there.
+priv fn update(repo: wlib.Repo, mut ix: bit.index.Index, jobs: Vec<Job>, ids: Vec<git.Oid>, cached: bool) -> bool needs { std.os.Libc, wlib.ReadSys } {
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let puts: Vec<bit.index.Put> = []
+    for k in 0..jobs.len() {
+        let j: Job = jobs[k]
+        if j.drops || j.old != j.new { if ix.at(j.old) is .Some(i) { gone[i] = true } }
+        if j.drops { continue }
+        let st: std.sys.CStat = std.sys.zero_stat()
+        if !cached { if std.os.lstat_bytes_code(j.new, mut st) != 0 { return false } }
+        puts.push(bit.index.Put { path: j.new.clone(), mode: j.mode, id: ids[k], st })
+    }
+    puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let _ = ix.smudge_racy(repo.root, puts)
+    ix.merge(gone, puts)
+}

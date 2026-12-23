@@ -20,7 +20,7 @@ def case(seed):
         if kind == 'crlf': open(s + '/.gitattributes', 'w').write('* text=auto eol=lf\n*.bat* text eol=crlf\n')
         if kind in ('filter', 'ident'): open(s + '/.gitattributes', 'w').write('a0 ' + ('filter=nope\n' if kind == 'filter' else 'ident\n'))
         git('add', '-A', cwd=s); git('commit', '-qm', f'c{c}', '--allow-empty', cwd=s)
-    if kind == 'submodule': git('update-index', '--add', '--cacheinfo', '160000,' + git('rev-parse', 'HEAD', cwd=s)[1].strip() + ',sub', cwd=s); git('commit', '-qm', 'sub', cwd=s)
+    if kind == 'submodule': [git('update-index', '--add', '--cacheinfo', '160000,' + git('rev-parse', 'HEAD', cwd=s)[1].strip() + ',' + sub, cwd=s) for sub in ['sub', *['deep/er/sub'] * (r.random() < .5)]]; git('commit', '-qm', 'sub', cwd=s)
     if r.random() < .5: git('gc', '-q', cwd=s)
     w = [f'{d}/{seed}/{k}/w' for k in 'ro']; git('clone', '-q', s, w[0]); git('clone', '-q', '-n', s, w[1]); before = view(w[1]); x = git('blood-populate', cwd=w[1], exe=O); a, b = view(w[0]), view(w[1]); shutil.rmtree(f'{d}/{seed}')
     # Handed over: nothing may have changed.

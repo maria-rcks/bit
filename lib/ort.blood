@@ -1,0 +1,333 @@
+/// Merges two trees that come from one, as git's `merge-ort.c` does (GPL-2.0, Elijah Newren and the git
+/// authors). Raises `Pass` for what isn't here yet: renamed folders, files against folders, two kinds of thing
+/// at one path, and submodules.
+namespace bit.ort
+
+/// One side of a path. Mode 0 means it isn't there.
+@derive(Copy)
+priv struct Version { mode: u32, id: wlib.Oid }
+
+/// A path that differs somewhere. The three stages are the old tree, ours and theirs; `files` has a bit for
+/// each that is there, and `match_mask` for those that were equal before renames came in. `names` are the paths the
+/// stages come from. `torn`: a rename makes it a conflict whatever the content. `moved`: its content is
+/// elsewhere now.
+priv struct Info { path: Vec<u8>, stages: [Version; 3], files: u8, match_mask: u8, names: Vec<Vec<u8>>, torn: bool = false, moved: bool = false }
+
+/// What the sides are called in conflict markers and messages, and what settles conflicts.
+pub struct Names { pub ours: str = "HEAD", pub theirs: str, pub old: str, pub style: wlib.MergeStyle = .Plain, pub favor: wlib.MergeFavor = .None }
+
+/// `tree` holds everything, conflict markers included. `clashes` is what the index gets instead of the merged
+/// entry, and `words` what to print.
+pub struct Merged { pub tree: wlib.Oid, pub clashes: Vec<bit.index.Clash>, pub words: str }
+
+priv const NOTHING: Version = Version { mode: 0, id: bit.refs.ZERO }
+
+priv fn same(a: Version, b: Version) -> bool { a.mode == b.mode && a.id.raw == b.id.raw }
+
+priv struct Item { name: Vec<u8>, side: u8, v: Version }
+
+/// The merge under way. `folders` are those that differ, with a bit for each tree that has them.
+priv struct Work { infos: Vec<Info>, at: Map<Vec<u8>, u64>, folders: Map<Vec<u8>, u8>, words: Vec<(Vec<u8>, str)>, names: Names }
+
+priv fn Work.say(mut k: Work, path: [u8], text: str) { k.words.push((path.to_vec(), text.clone())) }
+
+priv fn Work.side(k: Work, side: u64) -> str { if side == 1 { k.names.ours.clone() } else { k.names.theirs.clone() } }
+
+/// `ix` is the index, and it holds exactly our tree; afterwards it holds the merged one.
+pub fn merge(repo: wlib.Repo, mut store: wlib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, old: wlib.Oid, ours: wlib.Oid, theirs: wlib.Oid, move names: Names) -> Merged
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, wlib.ReadSys, wlib.StatSys, std.tasks.Tasks } fails { wlib.Pass }
+{
+    let k: Work = Work { infos: [], at: Map.new(), folders: Map.new(), words: [], names: move names }
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    walk(mut store, .Some(old), .Some(ours), .Some(theirs), mut path, mut k, 0)?
+    k.infos.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    for i in 0..k.infos.len() { k.at.insert(k.infos[i].path.clone(), i) }
+    if folder_moves(k) { fail wlib.Pass {} }
+    let pairs: Vec<Pair> = find(mut store, k)?
+    follow(repo, mut store, mut w, ix, mut k, pairs)?
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let puts: Vec<bit.index.Put> = []
+    let clashes: Vec<bit.index.Clash> = []
+    for i in 0..k.infos.len() {
+        let (result, clean): (Version, bool) = if k.infos[i].moved { (NOTHING, true) } else { decide(repo, mut store, mut w, ix, mut k, i)? }
+        let r: Info = k.infos[i]
+        if !clean { clashes.push(bit.index.Clash { path: r.path.clone(), old: entry(r, 0), ours: entry(r, 1), theirs: entry(r, 2) }) }
+        let there: Option<u64> = ix.at(r.path)
+        if result.mode == 0 { if there is .Some(e) { gone[e] = true }; continue }
+        let id: git.Oid = git.Oid.from_sha1(result.id.raw)
+        if there is .Some(e) { if ix.entries[e].mode == result.mode && ix.entries[e].id == id { continue } }
+        puts.push(bit.index.Put { path: r.path.clone(), mode: result.mode, id, st: std.sys.zero_stat() })
+    }
+    if !ix.merge(gone, puts) { fail wlib.Pass {} }
+    let tree: wlib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
+    k.words.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let words: str = ""
+    for (_, text) in k.words { words = "$words$text\n" }
+    Merged { tree, clashes, words }
+}
+
+priv fn entry(r: Info, stage: u64) -> Option<(u32, git.Oid)> {
+    if (r.files & (1u8 << stage.to_u8())) == 0 { return .None }
+    .Some((r.stages[stage].mode, git.Oid.from_sha1(r.stages[stage].id.raw)))
+}
+
+priv fn list(mut store: wlib.Store, tree: Option<wlib.Oid>, side: u8, mut out: Vec<Item>) needs { std.os.Libc } fails { wlib.Pass } {
+    let .Some(id) = tree else { return }
+    let o: wlib.Object = wlib.read_object(mut store, id)?
+    if !(o.kind is .Tree) { fail wlib.Pass {} }
+    let d: [u8] = o.data.view_of()
+    let at: u64 = 0
+    while at < d.len {
+        let .Some(e) = wlib.next_entry(d, mut at)? else { break }
+        if bit.trees.risky_path(d[e.from..e.to]) { fail wlib.Pass {} }
+        let kind: u32 = e.mode & 0o170000u32
+        let mode: u32 = if kind == 0o040000u32 { kind } else if kind == 0o120000u32 { kind } else if kind == 0o100000u32 { if (e.mode & 0o100u32) != 0 { 0o100755u32 } else { 0o100644u32 } } else { fail wlib.Pass {} }
+        out.push(Item { name: d[e.from..e.to].to_vec(), side, v: Version { mode, id: e.id } })
+    }
+}
+
+/// Collects the paths that differ. Folders that are the same three times aren't opened.
+priv fn walk(mut store: wlib.Store, old: Option<wlib.Oid>, ours: Option<wlib.Oid>, theirs: Option<wlib.Oid>, mut path: std.bytes.Bytes, mut k: Work, depth: u64) needs { std.os.Libc } fails { wlib.Pass } {
+    if depth > 512 { fail wlib.Pass {} }
+    let items: Vec<Item> = []
+    list(mut store, old, 0, mut items)?
+    list(mut store, ours, 1, mut items)?
+    list(mut store, theirs, 2, mut items)?
+    items.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    let base: u64 = path.len()
+    let i: u64 = 0
+    while i < items.len() {
+        let first: u64 = i
+        let v: [Version; 3] = [NOTHING, NOTHING, NOTHING]
+        while i < items.len() && items[i].name == items[first].name { v[items[i].side.to_u64()] = items[i].v; i += 1 }
+        if same(v[0], v[1]) && same(v[1], v[2]) { continue }
+        path.push_bytes(items[first].name)
+        if path.len() >= 4096 { fail wlib.Pass {} }
+        let folders: u8 = 0
+        let files: u8 = 0
+        for s in 0..3 { if v[s].mode == 0o040000u32 { folders |= 1u8 << s.to_u8() } else if v[s].mode != 0 { files |= 1u8 << s.to_u8() } }
+        if folders != 0 {
+            if files != 0 { fail wlib.Pass {} }
+            k.folders.insert(path.view_of().to_vec(), folders)
+            path.push_byte('/')
+            walk(mut store, folder(v[0]), folder(v[1]), folder(v[2]), mut path, mut k, depth + 1)?
+        } else {
+            let one: bool = (files & 3) == 3 && same(v[0], v[1])
+            let two: bool = (files & 5) == 5 && same(v[0], v[2])
+            let both: bool = (files & 6) == 6 && same(v[1], v[2])
+            let name: Vec<u8> = path.view_of().to_vec()
+            k.infos.push(Info { path: name.clone(), stages: v, files, match_mask: if one { 3 } else if two { 5 } else if both { 6 } else { 0 }, names: [name.clone(), name.clone(), name.clone()] })
+        }
+        path.truncate(base)
+    }
+}
+
+priv fn folder(v: Version) -> Option<wlib.Oid> { if v.mode == 0 { .None } else { .Some(v.id) } }
+
+/// Whether one side added a file to a folder that the other side removed. Then git asks where the folder went.
+priv fn folder_moves(k: Work) -> bool {
+    for r in k.infos {
+        if r.files != 2 && r.files != 4 { continue }
+        for i in 0..r.path.len() {
+            if r.path[i] != '/' { continue }
+            if k.folders.lookup(r.path.view_of()[0..i].to_vec()) is .Some(mask) { if mask == (r.files | 1) { return true } }
+        }
+    }
+    false
+}
+
+/// A rename on one side, by the places of both paths.
+@derive(Copy)
+priv struct Pair { side: u64, from: u64, to: u64 }
+
+/// Finds the renames that matter, sorted by where they come from.
+priv fn find(mut store: wlib.Store, k: Work) -> Vec<Pair> needs { std.os.Libc, wlib.ReadSys, wlib.StatSys, std.tasks.Tasks } fails { wlib.Pass } {
+    let out: Vec<Pair> = []
+    let empty: wlib.Oid = bit.trees.short(git.Oid.hash_object(.Sha1, .Blob, b""))?
+    for side in 1..3 {
+        let bit: u8 = 1u8 << side.to_u8()
+        let gone: Vec<u64> = []
+        let wanted: Vec<bool> = []
+        let come: Vec<u64> = []
+        for i in 0..k.infos.len() {
+            let r: Info = k.infos[i]
+            // Empty files are never taken for renamed.
+            if (r.files & 1) != 0 && (r.files & bit) == 0 { if r.stages[0].id.raw != empty.raw { gone.push(i); wanted.push(r.match_mask == 0) } }
+            else if (r.files & 1) == 0 && (r.files & bit) != 0 { if r.stages[side].id.raw != empty.raw { come.push(i) } }
+        }
+        let asked: bool = for one in wanted { if one { break true } } else { false }
+        if !asked || come.len() == 0 { continue }
+        let c: wlib.Changes = wlib.Changes.new()
+        for i in gone { c.add(k.infos[i].path, plain(k.infos[i].stages[0]), wlib.NOTHING) }
+        for i in come { c.add(k.infos[i].path, wlib.NOTHING, plain(k.infos[i].stages[side])) }
+        let removed: Set<Vec<u8>> = Set.new()
+        for name in k.folders.keys_view() { let mask: u8 = k.folders.lookup(name) ?? 0; if (mask & 1) != 0 && (mask & bit) == 0 { removed.insert(name.clone()) } }
+        for (g, n) in wlib.renames_for_merge(mut store, c, gone.len(), wanted, removed)? { out.push(Pair { side, from: gone[g], to: come[n - gone.len()] }) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.from, b.from) }
+    out
+}
+
+priv fn plain(v: Version) -> wlib.Version { wlib.Version { mode: v.mode, id: v.id, on_disk: false } }
+
+/// Lets the content follow the renames.
+priv fn follow(repo: wlib.Repo, mut store: wlib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, pairs: Vec<Pair>) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { wlib.Pass } {
+    let i: u64 = 0
+    while i < pairs.len() {
+        let p: Pair = pairs[i]
+        i += 1
+        let from: str = wlib.text(k.infos[p.from].path)?
+        let to: str = wlib.text(k.infos[p.to].path)?
+        if i < pairs.len() && pairs[i].from == p.from {
+            let q: Pair = pairs[i]
+            i += 1
+            if q.to == p.to {
+                // Both sides gave it the same new name.
+                k.infos[p.to].stages[0] = k.infos[p.from].stages[0]
+                k.infos[p.to].files |= 1
+                k.infos[p.from].moved = true
+                continue
+            }
+            let other: str = wlib.text(k.infos[q.to].path)?
+            let names: Vec<Vec<u8>> = [k.infos[p.from].path.clone(), k.infos[p.to].path.clone(), k.infos[q.to].path.clone()]
+            let one: Version = k.infos[p.to].stages[1]
+            let two: Version = k.infos[q.to].stages[2]
+            let (merged, clean): (Version, bool) = content(repo, mut store, mut w, ix, mut k, names[0], k.infos[p.from].stages[0], one, two, names, 1)?
+            // Of a binary file each side keeps its own.
+            let split: bool = !clean && same(merged, one)
+            k.infos[p.to].stages[1] = merged
+            k.infos[q.to].stages[2] = if split { two } else { merged }
+            for at in [p.from, p.to, q.to] { k.infos[at].torn = true }
+            k.say(names[0], "CONFLICT (rename/rename): $from renamed to $to in ${k.side(1)} and to $other in ${k.side(2)}.")
+            continue
+        }
+        let away: u64 = 3 - p.side
+        let away_bit: u8 = 1u8 << away.to_u8()
+        let deleted: bool = k.infos[p.from].files == 1
+        let collides: bool = (k.infos[p.to].files & away_bit) != 0
+        let was: Version = k.infos[p.from].stages[away]
+        // A link where a file was, or the other way round, is for later.
+        if !deleted && (was.mode & 0o170000u32) != (k.infos[p.to].stages[p.side].mode & 0o170000u32) { fail wlib.Pass {} }
+        if collides && !deleted {
+            let names: Vec<Vec<u8>> = [k.infos[p.from].path.clone(), k.infos[p.from].path.clone(), k.infos[p.from].path.clone()]
+            names[p.side] = k.infos[p.to].path.clone()
+            let here: Version = k.infos[p.to].stages[p.side]
+            let (one, two): (Version, Version) = if p.side == 1 { (here, was) } else { (was, here) }
+            let (merged, clean): (Version, bool) = content(repo, mut store, mut w, ix, mut k, names[0], k.infos[p.from].stages[0], one, two, names, 1)?
+            k.infos[p.to].stages[p.side] = merged
+            if !clean { k.say(k.infos[p.to].path.clone(), "CONFLICT (rename involved in collision): rename of $from -> $to has content conflicts AND collides with another path; this may result in nested conflict markers.") }
+        } else {
+            if !collides {
+                k.infos[p.to].stages[0] = k.infos[p.from].stages[0]
+                k.infos[p.to].files |= 1
+                k.infos[p.to].names[0] = k.infos[p.from].path.clone()
+            }
+            if deleted {
+                k.infos[p.to].torn = true
+                k.say(k.infos[p.to].path.clone(), "CONFLICT (rename/delete): $from renamed to $to in ${k.side(p.side)}, but deleted in ${k.side(away)}.")
+            } else {
+                k.infos[p.to].stages[away] = was
+                k.infos[p.to].files |= away_bit
+                k.infos[p.to].names[away] = k.infos[p.from].path.clone()
+            }
+        }
+        k.infos[p.from].moved = true
+    }
+}
+
+/// The outcome for one path, and whether it is settled.
+priv fn decide(repo: wlib.Repo, mut store: wlib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, i: u64) -> (Version, bool) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { wlib.Pass } {
+    let (stages, files, equal, torn): ([Version; 3], u8, u8, bool) = (k.infos[i].stages, k.infos[i].files, k.infos[i].match_mask, k.infos[i].torn)
+    let path: Vec<u8> = k.infos[i].path.clone()
+    if equal == 6 { return (stages[1], !torn) }
+    if equal != 0 {
+        let left: Version = if equal == 3 { stages[2] } else { stages[1] }
+        return (left, left.mode == 0 || !torn)
+    }
+    let name: str = wlib.text(path)?
+    if (files & 6) == 6 {
+        if (stages[1].mode & 0o170000u32) != (stages[2].mode & 0o170000u32) { fail wlib.Pass {} }
+        let (merged, clean): (Version, bool) = content(repo, mut store, mut w, ix, mut k, path, stages[0], stages[1], stages[2], k.infos[i].names.clone(), 0)?
+        if !clean { k.say(path, "CONFLICT (${if files == 6 { "add/add" } else { "content" }}): Merge conflict in $name") }
+        return (merged, clean && !torn)
+    }
+    if files == 3 || files == 5 {
+        let side: u64 = if files == 5 { 2 } else { 1 }
+        // Untouched after a rename that the other side answered with a deletion: said already.
+        if !(torn && stages[0].id.raw == stages[side].id.raw) {
+            let (kept, went): (str, str) = (k.side(side), k.side(3 - side))
+            k.say(path, "CONFLICT (modify/delete): $name deleted in $went and modified in $kept.  Version $kept of $name left in tree.")
+        }
+        return (stages[side], false)
+    }
+    if files == 2 || files == 4 { return (if files == 4 { stages[2] } else { stages[1] }, !torn) }
+    (NOTHING, !torn)
+}
+
+/// Merges modes and contents of one file. `path` is asked for its attributes, and `names` say where each version
+/// comes from. `more` makes the markers longer, for conflicts that may end up inside others.
+priv fn content(repo: wlib.Repo, mut store: wlib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, path: Vec<u8>, old: Version, ours: Version, theirs: Version, names: Vec<Vec<u8>>, more: u64) -> (Version, bool)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { wlib.Pass }
+{
+    if (ours.mode & 0o170000u32) != (theirs.mode & 0o170000u32) { fail wlib.Pass {} }
+    let out: Version = theirs
+    let clean: bool = true
+    if ours.mode != theirs.mode && ours.mode != old.mode { out.mode = ours.mode; clean = theirs.mode == old.mode }
+    if ours.id.raw == theirs.id.raw || ours.id.raw == old.id.raw { return (out, clean) }
+    if theirs.id.raw == old.id.raw { out.id = ours.id; return (out, clean) }
+    if (ours.mode & 0o170000u32) == 0o120000u32 {
+        // Links can't be merged.
+        return match k.names.favor { .Ours => (Version { mode: out.mode, id: ours.id }, true), .Theirs => (out, true), _ => (Version { mode: out.mode, id: ours.id }, false) }
+    }
+    plain_rules(repo, ix, path)?
+    let name: str = wlib.text(path)?
+    let alike: bool = names[0] == names[1] && names[1] == names[2]
+    let (label_old, label_ours, label_theirs): (str, str, str) = if alike { (k.names.old.clone(), k.names.ours.clone(), k.names.theirs.clone()) } else { ("${k.names.old}:${wlib.text(names[0])?}", "${k.names.ours}:${wlib.text(names[1])?}", "${k.names.theirs}:${wlib.text(names[2])?}") }
+    let a: Vec<u8> = if (old.mode & 0o170000u32) != 0o100000u32 { [] } else { blob(mut store, old.id)? }
+    let b: Vec<u8> = blob(mut store, ours.id)?
+    let c: Vec<u8> = blob(mut store, theirs.id)?
+    if binary(a) || binary(b) || binary(c) {
+        match k.names.favor {
+            .Ours => { out.id = ours.id },
+            .Theirs => {},
+            _ => { k.say(path, "warning: Cannot merge binary files: $name ($label_ours vs. $label_theirs)"); clean = false; out.id = ours.id },
+        }
+    } else {
+        let way: wlib.MergeWay = wlib.MergeWay { style: k.names.style, favor: k.names.favor, marker: 7 + more, ours: .Some(std.bytes.of_str(label_ours)), old: .Some(std.bytes.of_str(label_old)), theirs: .Some(std.bytes.of_str(label_theirs)) }
+        let (text, conflicts): (Vec<u8>, u64) = wlib.merge_lines(a, b, c, way)
+        if conflicts > 0 { clean = false }
+        out.id = bit.trees.short(w.put_shared(mut store, .Blob, text) catch { _ => fail wlib.Pass {} })?
+    }
+    k.say(path, "Auto-merging $name")
+    (out, clean)
+}
+
+priv fn blob(mut store: wlib.Store, id: wlib.Oid) -> Vec<u8> needs { std.os.Libc } fails { wlib.Pass } {
+    let o: wlib.Object = wlib.read_object(mut store, id)?
+    if !(o.kind is .Blob) || o.data.len() > 1072693248 { fail wlib.Pass {} }
+    o.data.view_of().to_vec()
+}
+
+priv fn binary(d: [u8]) -> bool { let n: u64 = std.num.min(d.len, 8000); std.bytes.find_byte(d, 0, n, 0u8) < n }
+
+/// Raises `Pass` when an attributes file that can speak for `path` says anything about merging.
+priv fn plain_rules(repo: wlib.Repo, ix: bit.index.Index, path: [u8]) needs { std.sys.Env, std.os.Libc } fails { wlib.Pass } {
+    let files: Vec<str> = ["/etc/gitattributes", "${repo.common}/info/attributes"]
+    if std.os.env_bytes("XDG_CONFIG_HOME") is .Some(v) { files.push("${wlib.text(v)?}/git/attributes") }
+    if std.os.env_bytes("HOME") is .Some(v) { files.push("${wlib.text(v)?}/.config/git/attributes") }
+    for f in files { if wlib.read_small(f, 1048576)? is .Some(d) { if speaks(d) { fail wlib.Pass {} } } }
+    let end: u64 = 0
+    loop {
+        let f: Vec<u8> = path[0..end].to_vec()
+        f.push_str(".gitattributes")
+        if wlib.read_small(wlib.text(f)?, 1048576)? is .Some(d) { if speaks(d) { fail wlib.Pass {} } } else if ix.at(f).is_some() { fail wlib.Pass {} }
+        end = std.bytes.find_byte(path, end, path.len, '/')
+        if end == path.len { return }
+        end += 1
+    }
+}
+
+priv fn speaks(d: [u8]) -> bool {
+    for word in ["merge", "binary", "conflict-marker-size", "[attr]"] { if std.bytes.find(d, 0, d.len, word) < d.len { return true } }
+    false
+}

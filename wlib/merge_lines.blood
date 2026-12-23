@@ -1,0 +1,247 @@
+/// Merges two versions of a text that come from the same one. A port of git's `xmerge.c` (LGPL-2.1,
+/// Davide Libenzi, Johannes Schindelin and the git authors): which lines end up inside a conflict depends
+/// on each of its steps.
+namespace wlib
+
+/// How conflicts are looked at and shown.
+pub struct MergeWay {
+    /// A conflict takes in the lines between it and the next one, also when there are more than three of
+    /// them, if none has a letter or digit. `merge-file` does this, merges of trees don't.
+    pub words_only: bool = false
+    pub style: MergeStyle = .Plain
+    pub favor: MergeFavor = .None
+    pub marker: u64 = 7
+    pub histogram: bool = true
+    pub minimal: bool = false
+    /// The names behind the markers: ours, the old one, theirs.
+    pub ours: Option<Vec<u8>> = .None
+    pub old: Option<Vec<u8>> = .None
+    pub theirs: Option<Vec<u8>> = .None
+}
+
+@derive(Copy, std.Eq)
+pub enum MergeStyle { Plain, Diff3, Zealous }
+
+@derive(Copy, std.Eq)
+pub enum MergeFavor { None, Ours, Theirs, Union }
+
+priv const CONFLICT: u8 = 0
+priv const OURS: u8 = 1
+priv const THEIRS: u8 = 2
+priv const UNTOUCHED: u8 = 4
+
+/// A region somebody changed: where it is in the old text, in ours and in theirs, and how long.
+@derive(Copy)
+priv struct Region { mode: u8, i0: i64, n0: i64, i1: i64, n1: i64, i2: i64, n2: i64 }
+
+priv fn compare(a: [u8], b: [u8], way: MergeWay) -> Diff { diff_for_merge(a, b, way.minimal, way.histogram) }
+
+/// The merged text and how many conflicts are in it.
+pub fn merge_lines(old: [u8], ours: [u8], theirs: [u8], way: MergeWay) -> (Vec<u8>, u64) {
+    let one: Diff = compare(old, ours, way)
+    let two: Diff = compare(old, theirs, way)
+    if one.changes.len() == 0 { return (theirs.to_vec(), 0) }
+    if two.changes.len() == 0 { return (ours.to_vec(), 0) }
+    let regions: Vec<Region> = join(one, two, ours, theirs)
+    if way.style == .Zealous { trim_conflicts(mut regions, one, two, ours, theirs) }
+    else if way.style == .Plain {
+        regions = refine(regions, one, two, ours, theirs, way)
+        regions = simplify(regions, one, ours, way.words_only)
+    }
+    let mode: u8 = match way.favor { .None => CONFLICT, .Ours => OURS, .Theirs => THEIRS, .Union => OURS | THEIRS }
+    let left: u64 = 0
+    for k in 0..regions.len() { if regions[k].mode == CONFLICT { if mode == CONFLICT { left += 1 } else { regions[k].mode = mode } } }
+    (fill(regions, one, two, old, ours, theirs, way), left)
+}
+
+priv fn add(mut out: Vec<Region>, r: Region) {
+    if out.len() > 0 {
+        let last: u64 = out.len() - 1
+        let m: Region = out[last]
+        // Regions that touch are one.
+        if r.i1 <= m.i1 + m.n1 || r.i2 <= m.i2 + m.n2 {
+            if r.mode != m.mode { m.mode = CONFLICT }
+            m.n0 = r.i0 + r.n0 - m.i0
+            m.n1 = r.i1 + r.n1 - m.i1
+            m.n2 = r.i2 + r.n2 - m.i2
+            out[last] = m
+            return
+        }
+    }
+    out.push(r)
+}
+
+@derive(Copy)
+priv struct Step { old: i64, new: i64, less: i64, more: i64 }
+
+priv fn step(c: Change) -> Step { Step { old: c.old.to_i64(), new: c.new.to_i64(), less: c.old_count.to_i64(), more: c.new_count.to_i64() } }
+
+/// Lays the two lists of changes over each other.
+priv fn join(one: Diff, two: Diff, ours: [u8], theirs: [u8]) -> Vec<Region> {
+    let out: Vec<Region> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < one.changes.len() && k < two.changes.len() {
+        let x: Step = step(one.changes[i])
+        let y: Step = step(two.changes[k])
+        if x.old + x.less < y.old {
+            add(mut out, Region { mode: OURS, i0: x.old, n0: x.less, i1: x.new, n1: x.more, i2: y.new - y.old + x.old, n2: x.less })
+            i += 1
+            continue
+        }
+        if y.old + y.less < x.old {
+            add(mut out, Region { mode: THEIRS, i0: y.old, n0: y.less, i1: x.new - x.old + y.old, n1: y.less, i2: y.new, n2: y.more })
+            k += 1
+            continue
+        }
+        let same: bool = x.old == y.old && x.less == y.less && x.more == y.more && equal(one, x.new, ours, two, y.new, theirs, x.more)
+        if !same {
+            let off: i64 = x.old - y.old
+            let tail: i64 = off + x.less - y.less
+            let r: Region = Region { mode: CONFLICT, i0: x.old, n0: 0, i1: x.new, n1: 0, i2: y.new, n2: 0 }
+            if off > 0 { r.i0 -= off; r.i1 -= off } else { r.i2 += off }
+            r.n0 = x.old + x.less - r.i0
+            r.n1 = x.new + x.more - r.i1
+            r.n2 = y.new + y.more - r.i2
+            if tail < 0 { r.n0 -= tail; r.n1 -= tail } else { r.n2 += tail }
+            add(mut out, r)
+        }
+        let end1: i64 = x.old + x.less
+        let end2: i64 = y.old + y.less
+        if end1 >= end2 { k += 1 }
+        if end2 >= end1 { i += 1 }
+    }
+    while i < one.changes.len() {
+        let x: Step = step(one.changes[i])
+        add(mut out, Region { mode: OURS, i0: x.old, n0: x.less, i1: x.new, n1: x.more, i2: x.old + two.b.count().to_i64() - two.a.count().to_i64(), n2: x.less })
+        i += 1
+    }
+    while k < two.changes.len() {
+        let y: Step = step(two.changes[k])
+        add(mut out, Region { mode: THEIRS, i0: y.old, n0: y.less, i1: y.old + one.b.count().to_i64() - one.a.count().to_i64(), n1: y.less, i2: y.new, n2: y.more })
+        k += 1
+    }
+    out
+}
+
+priv fn equal(one: Diff, from1: i64, ours: [u8], two: Diff, from2: i64, theirs: [u8], count: i64) -> bool {
+    std.bytes.eq(lines(one.b, ours, from1, count), lines(two.b, theirs, from2, count))
+}
+
+/// `count` lines of a text in one piece.
+priv fn lines(s: Side, d: [u8], from: i64, count: i64) -> [u8] from { d } { d[s.starts[from.to_u64()]..s.starts[(from + count).to_u64()]] }
+
+/// Takes equal lines at both ends out of conflicts.
+priv fn trim_conflicts(mut regions: Vec<Region>, one: Diff, two: Diff, ours: [u8], theirs: [u8]) {
+    for k in 0..regions.len() {
+        let m: Region = regions[k]
+        if m.mode != CONFLICT { continue }
+        while m.n1 > 0 && m.n2 > 0 && equal(one, m.i1, ours, two, m.i2, theirs, 1) { m.n1 -= 1; m.n2 -= 1; m.i1 += 1; m.i2 += 1 }
+        while m.n1 > 0 && m.n2 > 0 && equal(one, m.i1 + m.n1 - 1, ours, two, m.i2 + m.n2 - 1, theirs, 1) { m.n1 -= 1; m.n2 -= 1 }
+        regions[k] = m
+    }
+}
+
+/// Compares the two sides of a conflict and keeps only what differs.
+priv fn refine(regions: Vec<Region>, one: Diff, two: Diff, ours: [u8], theirs: [u8], way: MergeWay) -> Vec<Region> {
+    let out: Vec<Region> = []
+    for m in regions {
+        if m.mode != CONFLICT || m.n1 == 0 || m.n2 == 0 { out.push(m); continue }
+        let d: Diff = compare(lines(one.b, ours, m.i1, m.n1), lines(two.b, theirs, m.i2, m.n2), way)
+        if d.changes.len() == 0 { let same: Region = m; same.mode = UNTOUCHED; out.push(same); continue }
+        for c in d.changes {
+            let s: Step = step(c)
+            out.push(Region { mode: CONFLICT, i0: m.i0, n0: m.n0, i1: m.i1 + s.old, n1: s.less, i2: m.i2 + s.new, n2: s.more })
+        }
+    }
+    out
+}
+
+/// Joins conflicts with only a few lines between them.
+priv fn simplify(regions: Vec<Region>, one: Diff, ours: [u8], words_only: bool) -> Vec<Region> {
+    let out: Vec<Region> = []
+    for m in regions {
+        if out.len() > 0 {
+            let last: u64 = out.len() - 1
+            let p: Region = out[last]
+            let gap: i64 = m.i1 - p.i1 - p.n1
+            let apart: bool = p.mode != CONFLICT || m.mode != CONFLICT || (gap > 3 && (!words_only || has_words(lines(one.b, ours, p.i1 + p.n1, gap))))
+            if !apart {
+                p.n1 = m.i1 + m.n1 - p.i1
+                p.n2 = m.i2 + m.n2 - p.i2
+                out[last] = p
+                continue
+            }
+        }
+        out.push(m)
+    }
+    out
+}
+
+priv fn has_words(d: [u8]) -> bool {
+    for b in d { if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return true } }
+    false
+}
+
+/// 1 when line `i` ends in CRLF, 0 when it doesn't, -1 when the text doesn't tell.
+priv fn ends_crlf(s: Side, d: [u8], i: i64) -> i64 {
+    let n: i64 = s.count().to_i64()
+    if n == 0 { return -1 }
+    let l: [u8] = lines(s, d, i, 1)
+    if i == n - 1 && l[l.len - 1] != '\n' {
+        // The last one has no end, so the one before it speaks.
+        if i == 0 { return -1 }
+        l = lines(s, d, i - 1, 1)
+    }
+    if l.len > 1 && l[l.len - 2] == '\r' { 1 } else { 0 }
+}
+
+priv fn wants_return(m: Region, one: Diff, two: Diff, old: [u8], ours: [u8], theirs: [u8]) -> bool {
+    let r: i64 = ends_crlf(one.b, ours, if m.i1 > 0 { m.i1 - 1 } else { 0 })
+    if r != 0 { r = ends_crlf(two.b, theirs, if m.i2 > 0 { m.i2 - 1 } else { 0 }) }
+    if r != 0 { r = ends_crlf(one.a, old, 0) }
+    r > 0
+}
+
+/// Copies lines. With `close`, a last line without an end gets one.
+priv fn put(mut out: Vec<u8>, s: Side, d: [u8], from: i64, count: i64, ret: bool, close: bool) {
+    if count < 1 { return }
+    let text: [u8] = lines(s, d, from, count)
+    out.push_bytes(text)
+    if close && (text.len == 0 || text[text.len - 1] != '\n') { if ret { out.push('\r') }; out.push('\n') }
+}
+
+priv fn put_marker(mut out: Vec<u8>, sign: u8, size: u64, name: Option<Vec<u8>>, ret: bool) {
+    for _ in 0..size { out.push(sign) }
+    if name is .Some(n) { out.push(' '); out.push_bytes(n) }
+    if ret { out.push('\r') }
+    out.push('\n')
+}
+
+priv fn fill(regions: Vec<Region>, one: Diff, two: Diff, old: [u8], ours: [u8], theirs: [u8], way: MergeWay) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ours.len + theirs.len / 4 + 256)
+    let size: u64 = if way.marker == 0 { 7 } else { way.marker }
+    let at: i64 = 0
+    for m in regions {
+        if m.mode == UNTOUCHED { continue }
+        put(mut out, one.b, ours, at, m.i1 - at, false, false)
+        if m.mode == CONFLICT {
+            let ret: bool = wants_return(m, one, two, old, ours, theirs)
+            put_marker(mut out, '<', size, way.ours, ret)
+            put(mut out, one.b, ours, m.i1, m.n1, ret, true)
+            if way.style != .Plain {
+                put_marker(mut out, '|', size, way.old, ret)
+                put(mut out, one.a, old, m.i0, m.n0, ret, true)
+            }
+            put_marker(mut out, '=', size, .None, ret)
+            put(mut out, two.b, theirs, m.i2, m.n2, ret, true)
+            put_marker(mut out, '>', size, way.theirs, ret)
+        } else {
+            if (m.mode & OURS) != 0 { put(mut out, one.b, ours, m.i1, m.n1, wants_return(m, one, two, old, ours, theirs), (m.mode & THEIRS) != 0) }
+            if (m.mode & THEIRS) != 0 { put(mut out, two.b, theirs, m.i2, m.n2, false, false) }
+        }
+        at = m.i1 + m.n1
+    }
+    put(mut out, one.b, ours, at, one.b.count().to_i64() - at, false, false)
+    out
+}

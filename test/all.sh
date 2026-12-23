@@ -3,10 +3,10 @@
 cd "$(dirname "$0")";  s=${1:-45}; export BIT=${BIT:-$(realpath ../dist/git)} BLOOD_GIT_ORIGINAL=/opt/git-2.47.3/bin/git; o=$(mktemp -d); J=$(( $(nproc) / 8 + 1 ))
 r() { n=$1; shift; ( "$@" > "$o/$n" 2>&1; echo "exit $?" >> "$o/$n" ) & }
 for t in add commit checkout; do r $t python3 -I $t.py; done; wait
-for t in commit_tree read_tree renew hooks front partial links fsync init populate names worktree; do r $t python3 -I $t.py; done; r race python3 -I race.py 12; r hash_object bash hash_object.sh; r index bash index.sh
+for t in commit_tree read_tree renew hooks front partial links fsync init names worktree marks apply merge; do r $t python3 -I $t.py; done; r race python3 -I race.py 12; r hash_object bash hash_object.sh; r index bash index.sh
 for p in same race; do r write_tree-$p bash write_tree.sh $p; r update_ref-$p bash update_ref.sh $p; done; wait
 for t in read diff log status lists short; do r fuzz_$t python3 fuzz_$t.py "$BIT" "$s" $J; done; r fuzz_remote python3 -I fuzz_remote.py 1 "$s"; r packed_damage python3 packed_damage.py "$BIT"; wait
 r noproc env -u BLOOD_GIT_ORIGINAL bash noproc.sh "$BIT"; r ship env -u BLOOD_GIT_ORIGINAL bash ship.sh "$BIT"; wait
-for i in 1 2 3; do r gcdiff-$i python3 -I gc/gcdiff.py $i "$s"; r pcdiff-$i python3 -I gc/pcdiff.py $i "$s"; done; r torn python3 -I gc/torn.py; r locks python3 -I gc/locks.py; r leftovers python3 -I gc/leftovers.py; r writers python3 -I gc/writers.py 25; r gc-links python3 -I gc/links.py; r damage bash gc/damage.sh; wait
+for i in 1 2 3; do r gcdiff-$i python3 -I gc/gcdiff.py $i "$s"; r pcdiff-$i python3 -I gc/pcdiff.py $i "$s"; done; r torn python3 -I gc/torn.py; r locks python3 -I gc/locks.py; r leftovers python3 -I gc/leftovers.py; r notes python3 -I gc/notes.py; r writers python3 -I gc/writers.py 25; r gc-links python3 -I gc/links.py; r damage bash gc/damage.sh; wait
 for c in write-tree read-tree update-ref add; do r kill-$c python3 -I kill.py $c; done; wait
 for f in "$o"/*; do echo "$(basename "$f"): $(grep -a '^writers\|DIFF\|WRONG\|LOST\|GONE\|^same:\|^kill:\|^race:\|differ$\|ALL GOOD\|mismatches\|bad' "$f" | grep -v 'WRONG 0' | head -4 | cut -c1-200 | tr '\n' ';') $(tail -2 "$f" | cut -c1-200 | tr '\n' ' ')"; done

@@ -1,0 +1,216 @@
+/// Git's untracked cache, read only: for each folder, which untracked names git found in it and how the
+/// folder looked then. A folder that still looks the same needn't be listed.
+///
+/// The format is described in gitformat-index(5) under "Untracked cache". Nothing here is taken on trust: a
+/// folder counts only when its times, its inode, and the content of its ignore file are what they were, and
+/// when the folder didn't change in the second the index was written in.
+namespace wlib
+
+/// One folder of the cache.
+priv struct Shelfed {
+    /// Its untracked names in the extension's bytes; a folder's ends in a slash.
+    names: Vec<(u64, u64)>
+    /// The folders below it that git looked into, by number.
+    below: Vec<u64>
+    /// Its own name.
+    from: u64
+    to: u64
+    valid: bool
+    /// Looked into only to see whether there is anything in it, so what is said about it shows in the
+    /// folder above.
+    checked: bool
+    /// The nine numbers of its `lstat`, where they are in the bytes, and its ignore file's hash.
+    stat: Option<u64>
+    ignore: Oid
+}
+
+pub struct Unseen { data: std.bytes.Bytes, folders: Vec<Shelfed>, mtime: u64 }
+
+/// Reads the cache of an index, or `None` when there is none that speaks for this place, these rules and this
+/// way of listing. `every` is `--untracked-files=all`.
+pub fn read_unseen(repo: Repo, index: Index, every: bool) -> Option<Unseen> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } {
+    let .Some((from, to)) = index.extension(b"UNTR") else { return .None }
+    let u: Unseen = Unseen { data: std.bytes.Bytes.new(), folders: [], mtime: index.mtime }
+    u.data.push_bytes(index.map.view_of()[from..to])
+    // A cache this can't read is as good as none.
+    if try { u.fill(repo, every)? } catch { Pass {} => false } { .Some(u) } else { .None }
+}
+
+priv fn varint(d: [u8], mut at: u64) -> u64 fails { Pass } {
+    let n: u64 = 0
+    let first: bool = true
+    while true {
+        if at >= d.len || n > 0xFFFFFFFF { fail Pass {} }
+        let b: u8 = d[at]
+        at += 1
+        n = (if first { 0 } else { (n + 1) << 7 }) | (b & 127).to_u64()
+        first = false
+        if b < 128 { return n }
+    }
+    fail Pass {}
+}
+
+priv fn Unseen.fill(mut u: Unseen, repo: Repo, every: bool) -> bool needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let bytes: std.bytes.Bytes = u.data.clone()
+    let d: [u8] = bytes.view_of()
+    let at: u64 = 0
+    let place: u64 = varint(d, mut at)?
+    let system: str = if std.os.target() is .Linux { "Linux" } else { "Darwin" }
+    let here: std.bytes.Bytes = std.bytes.Bytes.new()
+    here.push_str("Location ${repo.root}, system $system")
+    here.push_byte(0)
+    if at + place + 118 > d.len || !std.bytes.eq(d[at..at + place], here) { return false }
+    at += place
+    let user: str = text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
+    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
+        .Some(value) if value.len() > 0 => text(value)?,
+        _ => "$user/.config",
+    }
+    let shared: Oid = Oid.at(d, at + 76)?
+    let own: Oid = Oid.at(d, at + 96)?
+    // The rules that hold everywhere, by content.
+    if !is_hash_of("${repo.common}/info/exclude", shared)? || !is_hash_of("$xdg/git/ignore", own)? { return false }
+    // Folders as one entry, and none that is empty; or each file.
+    if be32(d, at + 72)? != (if every { 0 } else { 6 }) { return false }
+    at += 116
+    let end: u64 = std.bytes.find_byte(d, at, d.len, 0)
+    if !std.bytes.eq(d[at..end], b".gitignore") { return false }
+    at = end + 1
+    let count: u64 = varint(d, mut at)?
+    if count == 0 || count > d.len { return false }
+    // Depth first: the folders still short of some below them.
+    let open: Vec<(u64, u64)> = []
+    for i in 0..count {
+        let some: u64 = varint(d, mut at)?
+        let below: u64 = varint(d, mut at)?
+        let stop: u64 = std.bytes.find_byte(d, std.num.min(at, d.len), d.len, 0)
+        if stop >= d.len || some > d.len || below > count || (i == 0) != (stop == at) { return false }
+        let f: Shelfed = Shelfed { names: [], below: [], from: at, to: stop, valid: false, checked: false, stat: .None, ignore: NO_ID }
+        at = stop + 1
+        for _k in 0..some {
+            let close: u64 = std.bytes.find_byte(d, std.num.min(at, d.len), d.len, 0)
+            if close >= d.len || close == at { return false }
+            f.names.push((at, close))
+            at = close + 1
+        }
+        if i > 0 {
+            while open.len() > 0 && open[open.len() - 1].1 == 0 { open.truncate(open.len() - 1) }
+            if open.len() == 0 { return false }
+            let last: u64 = open.len() - 1
+            let above: u64 = open[last].0
+            open[last] = (above, open[last].1 - 1)
+            u.folders[above].below.push(i)
+        }
+        u.folders.push(move f)
+        open.push((i, below))
+    }
+    for o in open { if o.1 != 0 { return false } }
+    let valid: Vec<u64> = ewah(d, mut at, count)?
+    let checked: Vec<u64> = ewah(d, mut at, count)?
+    let known: Vec<u64> = ewah(d, mut at, count)?
+    for i in valid { u.folders[i].valid = true }
+    for i in checked { u.folders[i].checked = true }
+    // One `lstat` for each valid folder, then one hash for each folder whose ignore file git has read. The
+    // documentation ties both to the last bitmap, but the sizes only add up this way.
+    if at + valid.len() * 36 + known.len() * 20 + 1 != d.len { return false }
+    for k in 0..valid.len() { u.folders[valid[k]].stat = .Some(at + k * 36) }
+    at += valid.len() * 36
+    for k in 0..known.len() { u.folders[known[k]].ignore = Oid.at(d, at + k * 20)? }
+    true
+}
+
+/// Whether an ignore file still has the content git noted. Git takes the file's name from the index when it is
+/// unchanged there. Otherwise it hashes the file with a newline added, unless it is empty.
+priv fn is_hash_of(path: str, noted: Oid) -> bool needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_small(path, 16777216)? else { return noted == NO_ID }
+    if noted == NO_ID { return false }
+    if hash_blob(data) == noted { return true }
+    data.push_byte('\n')
+    data.len() > 1 && hash_blob(data) == noted
+}
+
+/// The set bits of one compressed bitmap: a word that says how many words of one kind of bit follow and how
+/// many plain words after those, over and over.
+priv fn ewah(d: [u8], mut at: u64, most: u64) -> Vec<u64> fails { Pass } {
+    let out: Vec<u64> = []
+    let words: u64 = be32(d, at + 4)?
+    if words > d.len / 8 || at + 12 + words * 8 > d.len { fail Pass {} }
+    let bit: u64 = 0
+    let k: u64 = 0
+    while k < words {
+        let head: u64 = std.bytes.load_u64_be(d, at + 8 + k * 8)
+        k += 1
+        let run: u64 = (head >> 1) & 0xFFFFFFFF
+        let plain: u64 = head >> 33
+        if run > most / 64 + 1 || plain > words - k { fail Pass {} }
+        if head & 1 != 0 { for b in bit..bit + run * 64 { if b < most { out.push(b) } } }
+        bit += run * 64
+        for _w in 0..plain {
+            let word: u64 = std.bytes.load_u64_be(d, at + 8 + k * 8)
+            k += 1
+            for b in 0..64u64 { if (word >> b) & 1 != 0 { if bit + b >= most { fail Pass {} }; out.push(bit + b) } }
+            bit += 64
+        }
+    }
+    at += 12 + words * 8
+    out
+}
+
+/// Whether a folder, with its path ending in a slash, still looks as it did, and so do those below it that its
+/// list depends on.
+pub fn Unseen.holds(u: Unseen, i: u64, path: [u8]) -> bool needs { std.os.Libc, StatSys } {
+    if !u.folders[i].valid || !u.looks_same(i, path) { return false }
+    for k in u.folders[i].below {
+        if !u.folders[k].checked { continue }
+        let deeper: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 64)
+        deeper.push_bytes(path)
+        deeper.push_bytes(u.name(k))
+        deeper.push_byte('/')
+        if !u.holds(k, deeper) { return false }
+    }
+    true
+}
+
+priv fn Unseen.looks_same(u: Unseen, i: u64, path: [u8]) -> bool needs { std.os.Libc, StatSys } {
+    let .Some(row) = u.folders[i].stat else { return false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let there: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 2)
+    if path.len == 0 { there.push_byte('.') } else { there.push_bytes(path[0..path.len - 1]) }
+    there.push_byte(0)
+    if StatSys.lstat(there, mut st) != 0 || std.sys.stat_mode(st) & 0xF000 != 0x4000 { return false }
+    let m: std.os.Timespec = std.sys.stat_mtime(st)
+    let c: std.os.Timespec = std.sys.stat_ctime(st)
+    // Changed in the second the index was written: it may have changed again since.
+    if m.sec.to_u64() >= u.mtime || c.sec.to_u64() >= u.mtime { return false }
+    let now: [u64; 9] = [c.sec.to_u64(), c.nsec.to_u64(), m.sec.to_u64(), m.nsec.to_u64(), std.sys.stat_dev(st), std.sys.stat_ino(st), std.sys.stat_uid(st).to_u64(), std.sys.stat_gid(st).to_u64(), std.sys.stat_size(st).to_u64()]
+    let d: [u8] = u.data.view_of()
+    for k in 0..9u64 { if std.bytes.load_u32_be(d, row + k * 4).to_u64() != now[k] & 0xFFFFFFFF { return false } }
+    // An ignore file can change without its folder noticing. Without a hash git never needed it: everything in the
+    // folder was tracked, and still is.
+    u.folders[i].ignore == NO_ID || u.same_rules(i, path)
+}
+
+pub fn Unseen.has_rules(u: Unseen, i: u64) -> bool { u.folders[i].ignore != NO_ID }
+
+/// Whether a folder's ignore file says what git noted. False when there is one that git never needed.
+pub fn Unseen.same_rules(u: Unseen, i: u64, path: [u8]) -> bool needs { std.os.Libc } {
+    if u.folders[i].stat.is_none() { return false }
+    let file: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 12)
+    file.push_bytes(path)
+    file.push_str(".gitignore")
+    try { is_hash_of(text(file)?, u.folders[i].ignore)? } catch { Pass {} => false }
+}
+
+pub fn Unseen.name(u: Unseen, i: u64) -> [u8] from { u } { u.data.view_of()[u.folders[i].from..u.folders[i].to] }
+
+/// The untracked names directly in folder `i`.
+pub fn Unseen.names(u: Unseen, i: u64) -> Vec<Vec<u8>> { [std.slice.to_vec(u.data.view_of()[n.0..n.1]) for n in u.folders[i].names] }
+
+/// The folders below folder `i` that have lists of their own.
+pub fn Unseen.deeper(u: Unseen, i: u64) -> Vec<u64> { [k for k in u.folders[i].below if !u.folders[k].checked] }
+
+/// The folder `name` directly below folder `i`.
+pub fn Unseen.find(u: Unseen, i: u64, name: [u8]) -> Option<u64> {
+    for k in u.folders[i].below { if std.bytes.eq(u.name(k), name) { return .Some(k) } }
+    .None
+}

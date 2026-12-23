@@ -43,10 +43,10 @@ priv fn index_mode(mode: u32) -> u32 {
 }
 
 /// Reads `tree` and everything below it into an empty index.
-pub fn read(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid) needs { std.os.Libc } fails { lib.Pass } { read_beside(mut ix, mut store, tree, bit.index.Index.new(.Sha1))? }
+pub fn read(mut ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid) needs { std.os.Libc } fails { wlib.Pass } { read_beside(mut ix, mut store, tree, bit.index.Index.new(.Sha1))? }
 
 /// [[read]] for a tree much like the one in `old`: a folder whose tree `old` knows is copied from there.
-pub fn read_beside(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, old: bit.index.Index) needs { std.os.Libc } fails { lib.Pass } {
+pub fn read_beside(mut ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid, old: bit.index.Index) needs { std.os.Libc } fails { wlib.Pass } {
     let known: Map<git.Oid, Spot> = Map.new()
     let at: u64 = 0
     let name: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -54,39 +54,117 @@ pub fn read_beside(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid,
     let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
     let root: Dir = read_dir(mut ix, mut store, tree, b"", mut path, 0, old, known)?
     // A damaged tree can name a file twice, or out of order. git refuses to make an index of it.
-    for i in 1..ix.entries.len() { if !(std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) is .Less) { fail lib.Pass {} } }
+    for i in 1..ix.entries.len() { if !(std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) is .Less) { fail wlib.Pass {} } }
     let flat: Vec<bit.index.Node> = []
     flatten(move root, mut flat)
     ix.tree = move flat
 }
 
-/// Reads only what `specs` cover, plain paths each, and opens only the folders on the way there. The cached
-/// tree stays empty.
-pub fn read_covered(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, specs: Vec<lib.Spec>) needs { std.os.Libc } fails { lib.Pass } {
+/// What has to change in an index to make it a tree: which entries go, and what comes in or gets another
+/// content, in order. Folders the cached tree knows to be the same are not looked into. The index has no
+/// conflicts.
+pub fn changes(ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid) -> (Vec<bool>, Vec<bit.index.Put>) needs { std.os.Libc } fails { wlib.Pass } {
+    let c: Changes = Changes { gone: Vec.filled(ix.entries.len(), false), puts: [], at: 0, after: Vec.filled(ix.tree.len(), 0u64) }
+    let k: u64 = 0
+    if ix.tree.len() > 0 { let _ = ends_of(ix.tree, 0, mut c.after) }
     let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
-    covered(mut ix, mut store, tree, specs, mut path, 0)?
-    for i in 1..ix.entries.len() { if !(std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) is .Less) { fail lib.Pass {} } }
+    compare(ix, mut store, tree, if ix.tree.len() > 0 { .Some(0) } else { .None }, mut path, 0, mut c)?
+    k = c.at
+    while k < c.gone.len() { c.gone[k] = true; k += 1 }
+    // A name can't be a file and a folder at once.
+    for i in 1..c.puts.len() { if !(std.bytes.cmp(c.puts[i - 1].path, c.puts[i].path) is .Less) { fail wlib.Pass {} } }
+    (c.gone.clone(), c.puts.clone())
 }
 
-priv fn covered(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, specs: Vec<lib.Spec>, mut path: std.bytes.Bytes, depth: u64) needs { std.os.Libc } fails { lib.Pass } {
-    if depth > 512 { fail lib.Pass {} }
-    let object: lib.Object = lib.read_object(mut store, tree)?
-    if !(object.kind is .Tree) { fail lib.Pass {} }
+/// `at` is the next entry to judge. `after` says for every cached folder which node follows all of its own.
+priv struct Changes { gone: Vec<bool>, puts: Vec<bit.index.Put>, at: u64, after: Vec<u64> }
+
+priv fn ends_of(tree: Vec<bit.index.Node>, at: u64, mut after: Vec<u64>) -> u64 {
+    let next: u64 = at + 1
+    for _ in 0..tree[at].subs { next = ends_of(tree, next, mut after) }
+    after[at] = next
+    next
+}
+
+priv fn compare(ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid, node: Option<u64>, mut path: std.bytes.Bytes, depth: u64, mut c: Changes) needs { std.os.Libc } fails { wlib.Pass } {
+    if depth > 512 { fail wlib.Pass {} }
+    let n: u64 = ix.entries.len()
+    if node is .Some(i) {
+        let count: i64 = ix.tree[i].count
+        if count > 0 && ix.tree[i].id == git.Oid.from_sha1(tree.raw) {
+            let end: u64 = c.at + count.to_u64()
+            let whole: bool = end <= n && wlib.starts(ix.path(ix.entries[c.at]), path) && wlib.starts(ix.path(ix.entries[end - 1]), path) && (end == n || !wlib.starts(ix.path(ix.entries[end]), path))
+            if whole { c.at = end; return }
+        }
+    }
+    let object: wlib.Object = wlib.read_object(mut store, tree)?
+    if !(object.kind is .Tree) { fail wlib.Pass {} }
+    let d: [u8] = object.data.view_of()
+    // git leaves an empty folder out of the cached tree.
+    if d.len == 0 && depth > 0 { fail wlib.Pass {} }
+    let base: u64 = path.len()
+    let at: u64 = 0
+    let last: std.bytes.Bytes = std.bytes.Bytes.new()
+    while at < d.len {
+        let .Some(e) = wlib.next_entry(d, mut at)? else { break }
+        let own: [u8] = d[e.from..e.to]
+        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail wlib.Pass {} }
+        path.push_bytes(own)
+        if path.len() >= 4096 { fail wlib.Pass {} }
+        let folder: bool = (e.mode & 0o170000u32) == 0o040000u32
+        if folder { path.push_byte('/') }
+        // A damaged tree can name a file twice, or out of order. git refuses to make an index of it.
+        if last.len() > 0 && !(std.bytes.cmp(last, path) is .Less) { fail wlib.Pass {} }
+        last.clear()
+        last.push_bytes(path)
+        while c.at < n && std.bytes.cmp(ix.path(ix.entries[c.at]), path) is .Less { c.gone[c.at] = true; c.at += 1 }
+        if folder {
+            let below: Option<u64> = .None
+            if node is .Some(i) {
+                let sub: u64 = i + 1
+                for _ in 0..ix.tree[i].subs { if std.bytes.eq(ix.tree[sub].name, own) { below = .Some(sub); break }; sub = c.after[sub] }
+            }
+            compare(ix, mut store, e.id, below, mut path, depth + 1, mut c)?
+            // What the index has in there beyond the tree.
+            while c.at < n && wlib.starts(ix.path(ix.entries[c.at]), path) { c.gone[c.at] = true; c.at += 1 }
+        } else {
+            let id: git.Oid = git.Oid.from_sha1(e.id.raw)
+            let mode: u32 = index_mode(e.mode)
+            let there: bool = c.at < n && std.bytes.eq(ix.path(ix.entries[c.at]), path)
+            if there { c.at += 1 }
+            if !there || ix.entries[c.at - 1].mode != mode || ix.entries[c.at - 1].id != id { c.puts.push(bit.index.Put { path: path.view_of().to_vec(), mode, id, st: std.sys.zero_stat() }) }
+        }
+        path.truncate(base)
+    }
+}
+
+/// Reads only what `specs` cover, plain paths each, and opens only the folders on the way there. The cached
+/// tree stays empty.
+pub fn read_covered(mut ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid, specs: Vec<wlib.Spec>) needs { std.os.Libc } fails { wlib.Pass } {
+    let path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    covered(mut ix, mut store, tree, specs, mut path, 0)?
+    for i in 1..ix.entries.len() { if !(std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) is .Less) { fail wlib.Pass {} } }
+}
+
+priv fn covered(mut ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid, specs: Vec<wlib.Spec>, mut path: std.bytes.Bytes, depth: u64) needs { std.os.Libc } fails { wlib.Pass } {
+    if depth > 512 { fail wlib.Pass {} }
+    let object: wlib.Object = wlib.read_object(mut store, tree)?
+    if !(object.kind is .Tree) { fail wlib.Pass {} }
     let d: [u8] = object.data.view_of()
     let base: u64 = path.len()
     let at: u64 = 0
     while at < d.len {
-        let .Some(e) = lib.next_entry(d, mut at)? else { break }
+        let .Some(e) = wlib.next_entry(d, mut at)? else { break }
         let own: [u8] = d[e.from..e.to]
-        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail lib.Pass {} }
+        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail wlib.Pass {} }
         path.push_bytes(own)
-        if path.len() >= 4096 { fail lib.Pass {} }
+        if path.len() >= 4096 { fail wlib.Pass {} }
         if (e.mode & 0o170000u32) == 0o040000u32 {
             path.push_byte('/')
             // Inside a wanted folder, or above something wanted.
-            let near: bool = lib.covers(specs, path) || for s in specs { if s.text.len() >= path.len() && lib.starts(s.text, path) { break true } } else { false }
+            let near: bool = wlib.covers(specs, path) || for s in specs { if s.text.len() >= path.len() && wlib.starts(s.text, path) { break true } } else { false }
             if near { covered(mut ix, mut store, e.id, specs, mut path, depth + 1)? }
-        } else if lib.covers(specs, path) { ix.append(index_mode(e.mode), git.Oid.from_sha1(e.id.raw), path) }
+        } else if wlib.covers(specs, path) { ix.append(index_mode(e.mode), git.Oid.from_sha1(e.id.raw), path) }
         path.truncate(base)
     }
 }
@@ -110,22 +188,22 @@ priv fn spots(old: bit.index.Index, mut at: u64, mut path: std.bytes.Bytes, mut 
             if std.bytes.cmp(old.path(old.entries[mid]), path) is .Less { low = mid + 1 } else { high = mid }
         }
         let end: u64 = low + count.to_u64()
-        let whole: bool = end <= old.entries.len() && lib.starts(old.path(old.entries[low]), path) && lib.starts(old.path(old.entries[end - 1]), path)
-            && (end == old.entries.len() || path.len() == 0 || !lib.starts(old.path(old.entries[end]), path))
+        let whole: bool = end <= old.entries.len() && wlib.starts(old.path(old.entries[low]), path) && wlib.starts(old.path(old.entries[end - 1]), path)
+            && (end == old.entries.len() || path.len() == 0 || !wlib.starts(old.path(old.entries[end]), path))
         if whole { out.insert(old.tree[node].id, Spot { node, first: low, skip: path.len() }) }
     }
     for _ in 0..old.tree[node].subs { spots(old, mut at, mut path, mut out) }
     path.truncate(base)
 }
 
-priv fn read_dir(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, name: [u8], mut path: std.bytes.Bytes, depth: u64, old: bit.index.Index, known: Map<git.Oid, Spot>) -> Dir needs { std.os.Libc } fails { lib.Pass } {
-    if depth > 512 { fail lib.Pass {} }
+priv fn read_dir(mut ix: bit.index.Index, mut store: wlib.Store, tree: wlib.Oid, name: [u8], mut path: std.bytes.Bytes, depth: u64, old: bit.index.Index, known: Map<git.Oid, Spot>) -> Dir needs { std.os.Libc } fails { wlib.Pass } {
+    if depth > 512 { fail wlib.Pass {} }
     if known.lookup(git.Oid.from_sha1(tree.raw)) is .Some(spot) {
         let size: u64 = path.len()
         for i in spot.first..spot.first + old.tree[spot.node].count.to_u64() {
             let e: bit.index.Entry = old.entries[i]
             path.push_bytes(old.path(e)[spot.skip..])
-            if path.len() >= 4096 { fail lib.Pass {} }
+            if path.len() >= 4096 { fail wlib.Pass {} }
             ix.append(e.mode, e.id, path)
             path.truncate(size)
         }
@@ -134,27 +212,27 @@ priv fn read_dir(mut ix: bit.index.Index, mut store: lib.Store, tree: lib.Oid, n
         same.name = name.to_vec()
         return same
     }
-    let object: lib.Object = lib.read_object(mut store, tree)?
-    if !(object.kind is .Tree) { fail lib.Pass {} }
+    let object: wlib.Object = wlib.read_object(mut store, tree)?
+    if !(object.kind is .Tree) { fail wlib.Pass {} }
     let d: [u8] = object.data.view_of()
     let first: u64 = ix.entries.len()
     let subs: Vec<Dir> = []
     let base: u64 = path.len()
     let at: u64 = 0
     while at < d.len {
-        let .Some(e) = lib.next_entry(d, mut at)? else { break }
+        let .Some(e) = wlib.next_entry(d, mut at)? else { break }
         let own: [u8] = d[e.from..e.to]
         // git refuses an all-zero name, unless told otherwise.
-        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail lib.Pass {} }
+        if risky(own, e.mode) || git.Oid.from_sha1(e.id.raw).is_zero() { fail wlib.Pass {} }
         path.push_bytes(own)
-        if path.len() >= 4096 { fail lib.Pass {} }
+        if path.len() >= 4096 { fail wlib.Pass {} }
         if (e.mode & 0o170000u32) == 0o040000u32 {
             // The same for a name that is a file and a folder at once.
-            if ix.at(path).is_some() { fail lib.Pass {} }
+            if ix.at(path).is_some() { fail wlib.Pass {} }
             path.push_byte('/')
             let below: Dir = read_dir(mut ix, mut store, e.id, own, mut path, depth + 1, old, known)?
             // git leaves an empty folder out of the cached tree.
-            if below.count == 0 { fail lib.Pass {} }
+            if below.count == 0 { fail wlib.Pass {} }
             subs.push(move below)
         } else {
             ix.append(index_mode(e.mode), git.Oid.from_sha1(e.id.raw), path)

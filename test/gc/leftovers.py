@@ -40,7 +40,7 @@ for marks in (True, False):
         r = run(d, '-c', 'repack.writeBitmaps=false', 'gc', '--quiet', p=O); check(('handed over', marks, there), not objects(d) - was, 'fetched', len(objects(d) - was))
 
 # The limit: nothing changes, and the reason is given.
-d = T + '/limit'; shutil.copytree(S, d); r = subprocess.run([G, 'fast-import', '--quiet'], cwd=d, env=env, input=b''.join(b'commit refs/heads/big\ncommitter a <a@b> %d +0000\ndata 1\nx\nM 100644 inline f%d\ndata %d\n%s\n' % (old + i, i % 900, 4000, os.urandom(2000).hex().encode()) for i in range(60000))); assert r.returncode == 0
+d = T + '/limit'; shutil.copytree(S, d); r = subprocess.run([G, 'fast-import', '--quiet'], cwd=d, env=env, input=b''.join(b'commit refs/heads/big\ncommitter a <a@b> %d +0000\ndata 1\nx\nM 100644 inline f%d\ndata %d\n%s\n' % (old + i, i % 900, 4000, os.urandom(2000).hex().encode()) for i in range(150000))); assert r.returncode == 0
 tree = lambda: sorted((p, os.path.getsize(p)) for r, _, fs in os.walk(d + '/.git') for p in (r + '/' + f for f in fs)); was = tree(); t = time.time(); r = run(d, 'gc', '--quiet', p=O, BLOOD_GIT_GC_LIMIT='1')
 check('limit', r.returncode == 128 and 'gc stopped after 1 seconds, while ' in r.stderr and 'nothing was changed' in r.stderr and tree() == was and time.time() - t < 6, r.returncode, r.stderr, '%.1f s' % (time.time() - t)); r = run(d, 'gc', '--quiet', p=O, BLOOD_GIT_GC_LIMIT='0'); check('no limit', r.returncode == 0, r.stderr)
 print(n, 'checks,', bad, 'wrong')

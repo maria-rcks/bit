@@ -146,12 +146,13 @@ priv fn add_links(t: transport.odb.Table, object: u32, kind: u8, body: [u8], mut
     } else {
         let at: u64 = 0
         let first: bool = true
+        let last: bool = kind == 1 && t.ends_at(object)
         while at < n && body[at] != '\n' {
             let end: u64 = std.bytes.find_byte(body, at, n, '\n')
             let line: [u8] = body[at..end]
             let skip: u64 = if first && kind == 1 && std.bytes.starts_with(line, "tree ") { 5 }
                 else if first && kind == 4 && std.bytes.starts_with(line, "object ") { 7 }
-                else if !first && kind == 1 && std.bytes.starts_with(line, "parent ") { 7 } else { 0 }
+                else if !first && kind == 1 && !last && std.bytes.starts_with(line, "parent ") { 7 } else { 0 }
             if skip > 0 {
                 if !hex_link(t, line[skip..], mut oid) { return false }
                 // For a tag, the second line says what it tags; the link carries that instead of a name.
@@ -446,7 +447,7 @@ pub fn reach(t: transport.odb.Table, g: Graph, roots: Vec<u32>, strict: bool, mu
         let p: Place = g.at[i]
         for k in p.from..p.to {
             let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
-            if kid == NONE { if strict && g.broken[o.to_u64()] { fail missing(t, o) }; continue }
+            if kid == NONE { if strict && g.broken[o.to_u64()] { fail missing(t, g, o) }; continue }
             let is: u8 = g.info[kid.to_u64()].kind
             let want: u8 = if kind == 4 { g.pieces[p.piece.to_u64()].names[k.to_u64()].to_u8() } else if k == p.from { 2 } else { 1 }
             if strict && is != want { fail mismatch(t, o) }
@@ -555,8 +556,68 @@ pub fn outside(g: Graph, height: Vec<u32>, tip: u32, wanted: [u32]) -> Vec<u32> 
     out
 }
 
-/// Git calls this a missing object; the name shown is the one that points at it.
-priv fn missing(t: transport.odb.Table, from: u32) -> transport.odb.Error { transport.odb.Error.Missing { oid: transport.odb.hex(t.oid(from.to_u64())) } }
+/// An object that `from` names and that is neither here nor promised.
+priv fn missing(t: transport.odb.Table, g: Graph, from: u32) -> transport.odb.Error {
+    let best: str = ""
+    let p: Piece = g.pieces[g.at[from.to_u64()].piece.to_u64()]
+    for i in 0..p.lost.len() {
+        if p.lost[i].object != from || has_key(g.promised, p.lost[i].key) || (p.lost[i].file && !best.is_empty()) { continue }
+        best = transport.odb.hex(p.lost_oids.view_of()[i * t.width..(i + 1) * t.width])
+        if !p.lost[i].file { break }
+    }
+    transport.odb.Error.Missing { oid: best, by: transport.odb.hex(t.oid(from.to_u64())) }
+}
+
+/// Where the object named `by` belongs, in words: the commit that holds it, and a ref that leads there.
+/// Looks through everything a few times, so it is only for when a clean-up has to stop.
+pub fn whereabouts(t: transport.odb.Table, g: Graph, names: transport.roots.Names, by: str) -> str {
+    let raw: Vec<u8> = []
+    if !hex_link(t, std.bytes.of_str(by), mut raw) { return by.clone() }
+    let from: u32 = t.find(raw)
+    if from == NONE { return by.clone() }
+    let refs: Vec<u32> = Vec.filled<u32>(t.len(), NONE)
+    let stack: Vec<u32> = []
+    for i in 0..names.ref_names.len() {
+        let o: u32 = t.find(names.refs.view_of()[i * t.width..(i + 1) * t.width])
+        if o == NONE || refs[o.to_u64()] != NONE { continue }
+        refs[o.to_u64()] = i.to_u32()
+        stack.push(o)
+    }
+    while stack.len() > 0 {
+        let o: u64 = stack[stack.len() - 1].to_u64()
+        stack.truncate(stack.len() - 1)
+        let p: Place = g.at[o]
+        if g.info[o].kind != 1 && g.info[o].kind != 4 { continue }
+        for k in p.from..p.to {
+            let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
+            if kid == NONE || refs[kid.to_u64()] != NONE || !(g.info[kid.to_u64()].kind == 1 || g.info[kid.to_u64()].kind == 4) { continue }
+            refs[kid.to_u64()] = refs[o]
+            stack.push(kid)
+        }
+    }
+    let words: str = "${transport.hash.kind_name(g.info[from.to_u64()].kind)} ${transport.odb.hex(t.oid(from.to_u64()))}"
+    let seen: Vec<bool> = Vec.filled<bool>(t.len(), false)
+    seen[from.to_u64()] = true
+    if refs[from.to_u64()] != NONE { return "$words, reached from ${names.label(refs[from.to_u64()].to_u64())}" }
+    let grown: bool = true
+    while grown {
+        grown = false
+        let next: Vec<u64> = []
+        for o in 0..t.len() {
+            if seen[o] || g.info[o].kind == 3 { continue }
+            let p: Place = g.at[o]
+            for k in p.from..p.to {
+                let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
+                if kid == NONE || !seen[kid.to_u64()] { continue }
+                if refs[o] != NONE { return "$words, in ${transport.hash.kind_name(g.info[o].kind)} ${transport.odb.hex(t.oid(o))}, reached from ${names.label(refs[o].to_u64())}" }
+                next.push(o)
+                break
+            }
+        }
+        for o in next { seen[o] = true; grown = true }
+    }
+    "$words, which no ref reaches, but a reflog or an index does"
+}
 
 /// An object of another type than the link says. What lies behind it may not be followed the right
 /// way, so nothing may be judged unreachable.
@@ -573,7 +634,7 @@ priv fn walk_tree(t: transport.odb.Table, g: Graph, root: u32, strict: bool, mut
         let p: Place = g.at[o.to_u64()]
         for k in p.from..p.to {
             let kid: u32 = g.pieces[p.piece.to_u64()].kids[k.to_u64()]
-            if kid == NONE { if strict && g.broken[o.to_u64()] { fail missing(t, o) }; continue }
+            if kid == NONE { if strict && g.broken[o.to_u64()] { fail missing(t, g, o) }; continue }
             let folder: bool = g.pieces[p.piece.to_u64()].names[k.to_u64()] & 1 == 1
             if strict && g.info[kid.to_u64()].kind != (if folder { 2 } else { 3 }) { fail mismatch(t, o) }
             if r.has[kid.to_u64()] { continue }

@@ -193,13 +193,26 @@ pub struct Names {
     pub packed: u64
     pub logs: Vec<Log>
     pub index: Vec<u8>
+    /// What operations under way have written down. Git's gc doesn't look at these, so what they name may be
+    /// long gone, and that is no damage.
+    pub notes: Vec<u8>
+    /// The file each of `notes` is in.
+    pub note_files: Vec<str>
     /// Whether there is an alternates file that is empty or names a folder that is gone.
     pub lent_nothing: bool
     /// The refs that have a log and are locked. Their logs can't be rewritten now.
     pub held: Vec<Taken>
+    /// The commits where a shallow clone ends, and whether that changed while we read.
+    pub ends: Vec<u8>
+    pub moved: bool
+    /// The folder of each that isn't packed: empty, or the worktree's that has it for itself.
+    priv homes: Vec<str>
     /// Where in `refs` each name's value is.
     priv at: Map<str, u64>
 }
+
+/// The file of ref `i`, for people.
+pub fn Names.label(n: Names, i: u64) -> str { if i < n.packed { n.ref_names[i].clone() } else { "${n.homes[i - n.packed]}${n.ref_names[i]}" } }
 
 /// The value of the ref `name`, one of the shared ones.
 pub fn Names.tip(n: Names, width: u64, name: str) -> Option<[u8]> from { n } {
@@ -208,13 +221,13 @@ pub fn Names.tip(n: Names, width: u64, name: str) -> Option<[u8]> from { n } {
 }
 
 @derive(Copy, Eq)
-priv enum Sort { Ref, Log, Head, State }
+priv enum Sort { Ref, Log, Head, State, Note }
 /// One file to read: a ref, a log, a worktree's `HEAD`, or a note of an operation under way.
 priv struct File { dir: str, name: str, sort: Sort, link: bool }
 
-/// Names an operation keeps while it is under way. Git's gc doesn't look at the first six.
-priv const STATE: [str; 10] = [
-    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE",
+/// Files an operation keeps while it is under way. Git's gc reads those of a rebase.
+priv const NOTES: [str; 6] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE"]
+priv const STATE: [str; 4] = [
     "rebase-apply/autostash", "rebase-apply/orig-head", "rebase-merge/autostash", "rebase-merge/orig-head",
 ]
 
@@ -241,7 +254,7 @@ priv fn files_under(dir: str, top: str, name: str, sort: Sort, mut out: Vec<File
 }
 
 /// `shared` tells the refs of the common folder from those of one worktree.
-priv struct Part { refs: Vec<u8>, names: Vec<str>, shared: Vec<bool>, logs: Vec<Log>, bad: Option<Error> }
+priv struct Part { refs: Vec<u8>, notes: Vec<u8>, note_files: Vec<str>, names: Vec<str>, homes: Vec<str>, shared: Vec<bool>, logs: Vec<Log>, bad: Option<Error> }
 
 /// Whether git takes `name` for a ref. It refuses to clean up while there is one it doesn't.
 priv fn fit_name(name: str) -> bool {
@@ -259,7 +272,7 @@ priv fn fit_name(name: str) -> bool {
 }
 
 priv fn read_files(files: [File], common: str, width: u64) -> Part needs { std.sys.Fs } {
-    let out = Part { refs: [], names: [], shared: [], logs: [], bad: .None }
+    let out = Part { refs: [], notes: [], note_files: [], names: [], homes: [], shared: [], logs: [], bad: .None }
     let w = Walk.new(width)
     try { for f in files { read_one(f, common, mut w, mut out)? } } catch { e => { out.bad = .Some(e) } }
     out.refs = w.oids
@@ -276,18 +289,31 @@ priv fn read_one(f: File, common: str, mut w: Walk, mut out: Part) needs { std.s
         if f.sort == .Head && there(f.dir)? && (f.dir == common || there("${f.dir}/gitdir")?) { fail distrust(path, "is missing") }
         return
     }
+    // Which of the worktrees has it, for whoever has to look.
+    let home: str = if f.dir == common { "" } else { "${f.dir[common.len() + 1..]}/" }
     match f.sort {
+        .Note => {
+            // `MERGE_HEAD` has a line for each side.
+            let side = Walk.new(w.width)
+            let at: u64 = 0
+            while at < text.len() {
+                let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+                if side.takes(text.view_of()[at..end]) { out.note_files.push("$home${f.name}") }
+                at = end + 1
+            }
+            out.notes.push_bytes(side.oids)
+        }
         .Log => {
             if !transport.reflog.whole(text, w.width) { fail distrust(path, "has a damaged line") }
             out.logs.push(Log { dir: f.dir.clone(), name: f.name.clone(), text })
         }
         .State => {
-            // `MERGE_HEAD` has a line for each side.
             let at: u64 = 0
             while at < text.len() || at == 0 {
                 let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
                 if !w.takes(text.view_of()[at..end]) { fail distrust(path, "holds no object name") }
                 out.names.push(f.name.clone())
+                out.homes.push(home.clone())
                 out.shared.push(false)
                 at = end + 1
             }
@@ -303,6 +329,7 @@ priv fn read_one(f: File, common: str, mut w: Walk, mut out: Part) needs { std.s
             if !w.takes(text) { fail distrust(path, if text.is_empty() { "is empty" } else { "holds no object name" }) }
             if f.sort == .Ref && !fit_name(f.name) { fail distrust(path, "has a name git doesn't allow") }
             out.names.push(f.name.clone())
+                out.homes.push(home.clone())
             out.shared.push(f.dir == common)
         }
     }
@@ -318,19 +345,22 @@ priv fn one_path(text: [u8]) -> bool {
     try { std.bytes.validate_utf8(text)?; true } catch { std.Malformed { .. } => false }
 }
 
-/// Checks the two files that say what may be missing here: where a shallow clone ends, and which other
-/// folders lend objects. True when the second lends less than it once may have: it is empty, or names
-/// a folder that is gone.
-priv fn check_borrowed(common: str, width: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    if bytes_of("$common/shallow")? is .Some(text) {
-        let w = Walk.new(width)
-        let at: u64 = 0
-        while at < text.len() || at == 0 {
-            let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
-            if end == text.len() || end - at != width * 2 || !w.takes(text.view_of()[at..end]) { fail distrust("$common/shallow", "is damaged") }
-            at = end + 1
-        }
+/// The commits where a shallow clone ends, from `shallow`: their parents don't count, here or not.
+pub fn shallow(common: str, width: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let w = Walk.new(width)
+    let .Some(text) = bytes_of("$common/shallow")? else { return [] }
+    let at: u64 = 0
+    while at < text.len() || at == 0 {
+        let end: u64 = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end == text.len() || end - at != width * 2 || !w.takes(text.view_of()[at..end]) { fail distrust("$common/shallow", "is damaged") }
+        at = end + 1
     }
+    w.oids
+}
+
+/// Checks the file that says which other folders lend objects. True when it lends less than it once
+/// may have: it is empty, or names a folder that is gone.
+priv fn check_borrowed(common: str) -> bool needs { std.sys.Fs } fails { Error } {
     if bytes_of("$common/objects/info/alternates")? is .Some(text) {
         let path: str = "$common/objects/info/alternates"
         if text.is_empty() { return true }
@@ -354,13 +384,15 @@ pub fn read(common: str, width: u64) -> Names needs { std.sys.Fs, std.tasks.Task
     if list("$common/reftable")?.len() > 0 { fail Error.Unknown { what: "reftable" } }
     let dirs: Vec<str> = [common.clone()]
     for e in list("$common/worktrees")? { if e.kind is .Dir { dirs.push("$common/worktrees/${e.name}") } }
-    let lent_nothing: bool = check_borrowed(common, width)?
+    let lent_nothing: bool = check_borrowed(common)?
+    let ends: Vec<u8> = shallow(common, width)?
     let files: Vec<File> = []
     let held: Vec<Taken> = []
     for dir in dirs {
         let locked: Vec<str> = []
         files.push(File { dir: dir.clone(), name: "HEAD", sort: .Head, link: is_link("$dir/HEAD")? })
         for name in STATE { files.push(File { dir: dir.clone(), name: name.clone(), sort: .State, link: false }) }
+        for name in NOTES { files.push(File { dir: dir.clone(), name: name.clone(), sort: .Note, link: false }) }
         if there("$dir/HEAD.lock")? { locked.push("HEAD") }
         files_under(dir, "", "refs", .Ref, mut files, mut locked)?
         let logs: u64 = files.len()
@@ -407,12 +439,19 @@ pub fn read(common: str, width: u64) -> Names needs { std.sys.Fs, std.tasks.Task
         ref_names.push(w.names[i].clone())
     }
     let packed: u64 = ref_names.len()
-    let out = Names { refs, ref_names, packed, logs: [], index: [], lent_nothing, held, at: Map.new() }
+    // A fetch writes `shallow` before the refs that need it, so a second look covers all refs read here.
+    let later: Vec<u8> = shallow(common, width)?
+    let moved: bool = !std.bytes.eq(ends, later)
+    if moved { ends.push_bytes(later) }
+    let out = Names { refs, ref_names, packed, logs: [], index: [], notes: [], note_files: [], lent_nothing, held, ends, moved, homes: [], at: Map.new() }
     for p in move parts {
-        let Part { refs, names, logs, bad, .. } = move p
+        let Part { refs, notes, note_files, names, homes, logs, bad, .. } = move p
         if bad is .Some(e) { fail e.clone() }
         out.refs.push_bytes(refs)
+        out.notes.push_bytes(notes)
+        for x in move note_files { out.note_files.push(x) }
         for x in move names { out.ref_names.push(x) }
+        for x in move homes { out.homes.push(x) }
         for x in move logs { out.logs.push(x) }
     }
     for i in move index { match move i { .Ok(x) => out.index.push_bytes(x), .Err(e) => fail e } }

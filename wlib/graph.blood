@@ -1,0 +1,244 @@
+/// Git's commit graph file: parents, trees and dates without unpacking commits.
+namespace wlib
+
+/// A mapped `commit-graph`, or nothing. A chain of files is only checked, which costs speed but no answer.
+/// `odd` is a file that git warns about.
+pub linear struct Graph { map: std.ReadMap, parts: Parts, pub odd: bool, pub chained: bool }
+
+/// Where the parts of a graph start, and how many commits it has.
+@derive(Copy)
+priv struct Parts { fan: u64, names: u64, data: u64, edges: u64, count: u64, filters: Option<(u64, u64, u64)> }
+
+priv const NO_PARTS: Parts = Parts { fan: 0, names: 0, data: 0, edges: 0, count: 0, filters: .None }
+
+pub fn no_graph() -> Graph { Graph { map: std.ReadMap.empty(), parts: NO_PARTS, odd: false, chained: false } }
+
+pub fn open_graph(common: str) -> Graph needs { std.os.Libc } {
+    let found: Option<std.ReadMap> = try { map_file("$common/objects/info/commit-graph")? } catch { Pass {} => .None }
+    let map: std.ReadMap = move found ?? {
+        let g: Graph = no_graph()
+        let chain: Result<bool, Pass> = try check_chain("$common/objects/info/commit-graphs")
+        match chain {
+            .Ok(there) => { g.chained = there }
+            .Err(_) => { g.odd = true }
+        }
+        return g
+    }
+    let g: Graph = Graph { map, parts: NO_PARTS, odd: false, chained: false }
+    let parts: Result<Parts, Pass> = try find_parts(g.map.view_of(), 0)
+    match parts {
+        .Ok(found) => { g.parts = found }
+        .Err(_) => { g.odd = true }
+    }
+    g
+}
+
+pub fn close_graph(move g: Graph) {
+    let Graph { map, parts: _, odd: _, chained: _ } = g
+    unmap(move map)
+}
+
+/// Whether there is a chain of graphs. Raises [[Pass]] when git would warn about it.
+priv fn check_chain(folder: str) -> bool needs { std.os.Libc } fails { Pass } {
+    let .Some(list) = read_small("$folder/commit-graph-chain", 1048576)? else { return false }
+    let below: u64 = 0
+    let at: u64 = 0
+    while at < list.len() {
+        let end: u64 = std.bytes.find_byte(list, at, list.len(), '\n')
+        if end - at != 40 { fail Pass {} }
+        let .Some(map) = map_file("$folder/graph-${text(list.view_range(at, end))?}.graph")? else { fail Pass {} }
+        let good: bool = try { let _ = find_parts(map.view_of(), below)?; true } catch { Pass {} => false }
+        unmap(move map)
+        if !good { fail Pass {} }
+        below += 1
+        at = end + 1
+    }
+    true
+}
+
+/// Reads the table at the start of a graph, which has `below` others under it. Raises [[Pass]] for a file this can't
+/// read, and for a part whose size doesn't fit the number of commits: git tells the user about those.
+priv fn find_parts(d: [u8], below: u64) -> Parts fails { Pass } {
+    // Version 1, SHA-1.
+    if d.len < 1100 || !std.bytes.eq(d[0..4], b"CGPH") || d[4] != 1 || d[5] != 1 || d[7].to_u64() != below { fail Pass {} }
+    let p: Parts = NO_PARTS
+    let sizes: [u64; 8] = [0; 8]
+    let dates: u64 = 0
+    let late: u64 = 0
+    let index: u64 = 0
+    let filters: u64 = 0
+    for i in 0..d[6].to_u64() {
+        let row: u64 = 8 + i * 12
+        let at: u64 = (be32(d, row + 4)? << 32) | be32(d, row + 8)?
+        let end: u64 = (be32(d, row + 16)? << 32) | be32(d, row + 20)?
+        if at < row + 24 || end < at || end > d.len - 20 { fail Pass {} }
+        let name: [u8] = d[row..row + 4]
+        let k: u64 = if std.bytes.eq(name, b"OIDF") { p.fan = at; 0 } else if std.bytes.eq(name, b"OIDL") { p.names = at; 1 }
+            else if std.bytes.eq(name, b"CDAT") { p.data = at; 2 } else if std.bytes.eq(name, b"EDGE") { p.edges = at; 3 }
+            else if std.bytes.eq(name, b"GDA2") { dates = at; 4 } else if std.bytes.eq(name, b"GDO2") { late = at; 5 }
+            else if std.bytes.eq(name, b"BIDX") { index = at; 6 } else if std.bytes.eq(name, b"BDAT") { filters = at; 7 }
+            else if std.bytes.eq(name, b"BASE") { if end - at != below * 20 { fail Pass {} }; continue }
+            else { continue }
+        sizes[k] = end - at
+    }
+    if p.fan == 0 || p.names == 0 || p.data == 0 || sizes[0] != 1024 { fail Pass {} }
+    p.count = be32(d, p.fan + 255 * 4)?
+    if sizes[1] != p.count * 20 || sizes[2] != p.count * 36 || (dates > 0 && sizes[4] != p.count * 4) || sizes[3] % 4 != 0 { fail Pass {} }
+    if late > 0 {
+        // Dates too far apart for the usual place are in a list of their own.
+        for i in 0..sizes[4] / 4 {
+            let v: u64 = be32(d, dates + i * 4)?
+            if v & 0x80000000 != 0 && (v & 0x7FFFFFFF) >= sizes[5] / 8 { fail Pass {} }
+        }
+    }
+    if (index > 0) != (filters > 0) || (index > 0 && (sizes[6] != p.count * 4 || sizes[7] < 12)) { fail Pass {} }
+    if index > 0 { p.filters = .Some((index, filters, sizes[7])) }
+    p
+}
+
+/// Raises [[Pass]] when git would look at filters of changed paths that we can't judge: it compares the settings of
+/// all files in a chain.
+pub fn Graph.check_filters(g: Graph) fails { Pass } { if g.chained { fail Pass {} } }
+
+/// The documentation prints this with its last digit missing. This one finds all changed files of 300 commits.
+priv const SECOND_SEED: u32 = 0x7e646e2c
+
+/// For each path asked for, two hashes of it and of each folder above it.
+pub struct PathKeys { list: Vec<Vec<(u32, u32)>>, tries: u32 }
+
+/// The keys to look for in the filters of changed paths. `None` when there are no filters, or when they can't answer
+/// for these paths: patterns, exclusions, everything, and names that one version of the filters hashes in another way.
+pub fn Graph.path_keys(g: Graph, specs: Vec<Spec>) -> Option<PathKeys> fails { Pass } {
+    let .Some((_, filters, _)) = g.parts.filters else { return .None }
+    let d: [u8] = g.map.view_of()
+    let version: u64 = be32(d, filters)?
+    let tries: u64 = be32(d, filters + 4)?
+    if (version != 1 && version != 2) || tries == 0 || tries > 64 || specs.len() == 0 { return .None }
+    let keys: PathKeys = PathKeys { list: [], tries: tries.to_u32() }
+    for spec in specs {
+        let path: [u8] = spec.text.view_of()
+        if path.len > 0 && path[path.len - 1] == '/' { path = path[0..path.len - 1] }
+        if spec.exclude || spec.fixed < spec.text.len() || path.len == 0 || !std.bytes.is_ascii(path) { return .None }
+        let one: Vec<(u32, u32)> = []
+        for i in 1..path.len + 1 {
+            if i == path.len || path[i] == '/' { one.push((murmur3(path[0..i], 0x293ae76f), murmur3(path[0..i], SECOND_SEED))) }
+        }
+        keys.list.push(move one)
+    }
+    .Some(keys)
+}
+
+/// Whether a commit surely has all these paths as its first parent has them. The filter of a commit holds every path
+/// it changed and the folders above. It can hold more by chance, but never less.
+/// `i` is the commit's place.
+pub fn Graph.unchanged(g: Graph, keys: PathKeys, i: u64) -> bool fails { Pass } {
+    let .Some((index, filters, size)) = g.parts.filters else { return false }
+    let d: [u8] = g.map.view_of()
+    let from: u64 = if i == 0 { 0 } else { be32(d, index + (i - 1) * 4)? }
+    let to: u64 = be32(d, index + i * 4)?
+    // Git warns about these.
+    if to < from || to > size - 12 { fail Pass {} }
+    // A filter that wasn't made.
+    if to == from { return false }
+    let f: [u8] = d[filters + 12 + from..filters + 12 + to]
+    for path in keys.list {
+        let all: bool = for key in path { if !holds(f, key, keys.tries) { break false } } else { true }
+        if all { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn holds(f: [u8], key: (u32, u32), tries: u32) -> bool {
+    let bits: u64 = f.len * 8
+    for n in 0..tries {
+        let bit: u64 = (key.0 + n * key.1).to_u64() % bits
+        if f[bit / 8] & (1u8 << (bit & 7).to_u8()) == 0 { return false }
+    }
+    true
+}
+
+/// The 32 bit MurmurHash3, which is in the public domain.
+@overflow(wrap)
+priv fn murmur3(d: [u8], seed: u32) -> u32 {
+    let h: u32 = seed
+    let at: u64 = 0
+    while at + 4 <= d.len {
+        h = h ^ murmur_part(std.bytes.load_u32_le(d, at))
+        h = ((h << 13) | (h >> 19)) * 5 + 0xe6546b64
+        at += 4
+    }
+    let rest: u32 = 0
+    let k: u64 = d.len
+    while k > at {
+        k -= 1
+        rest = (rest << 8) | d[k].to_u32()
+    }
+    if at < d.len { h = h ^ murmur_part(rest) }
+    h = h ^ d.len.to_u32()
+    h = (h ^ (h >> 16)) * 0x85ebca6b
+    h = (h ^ (h >> 13)) * 0xc2b2ae35
+    h ^ (h >> 16)
+}
+
+@overflow(wrap)
+priv fn murmur_part(k: u32) -> u32 {
+    let x: u32 = k * 0xcc9e2d51
+    ((x << 15) | (x >> 17)) * 0x1b873593
+}
+
+/// A commit's facts from the graph, without its text.
+pub fn Graph.find(g: Graph, id: Oid) -> Option<Commit> fails { Pass } {
+    if g.parts.count == 0 { return .None }
+    let d: [u8] = g.map.view_of()
+    let .Some(i) = find_name(d, g.parts.fan, g.parts.names, id)? else { return .None }
+    .Some(g.commit_at(i)?)
+}
+
+/// How many commits the graph has. Their places count from 0.
+pub fn Graph.count(g: Graph) -> u64 { g.parts.count }
+
+pub fn Graph.place_of(g: Graph, id: Oid) -> Option<u64> fails { Pass } {
+    if g.parts.count == 0 { return .None }
+    find_name(g.map.view_of(), g.parts.fan, g.parts.names, id)?
+}
+
+/// The place of the first or second parent of the commit at a place. `None` for one with more, or fewer.
+pub fn Graph.parent_place(g: Graph, i: u64, k: u64) -> Option<u64> fails { Pass } {
+    let d: [u8] = g.map.view_of()
+    let second: u64 = be32(d, g.parts.data + i * 36 + 24)?
+    if k > 1 || second & 0x80000000 != 0 { return .None }
+    let p: u64 = if k == 1 { second } else { be32(d, g.parts.data + i * 36 + 20)? }
+    if p >= g.parts.count { .None } else { .Some(p) }
+}
+
+/// The commit at a place.
+pub fn Graph.commit_at(g: Graph, i: u64) -> Commit fails { Pass } {
+    let d: [u8] = g.map.view_of()
+    let id: Oid = g.name_at(d, i)?
+    let row: u64 = g.parts.data + i * 36
+    let parents: Vec<Oid> = []
+    let first: u64 = be32(d, row + 20)?
+    let second: u64 = be32(d, row + 24)?
+    if first != 0x70000000 { parents.push(g.name_at(d, first)?) }
+    if second & 0x80000000 != 0 {
+        // Three or more parents are in a list of their own.
+        if g.parts.edges == 0 { fail Pass {} }
+        let at: u64 = g.parts.edges + (second & 0x7FFFFFFF) * 4
+        while true {
+            let next: u64 = be32(d, at)?
+            parents.push(g.name_at(d, next & 0x7FFFFFFF)?)
+            if next & 0x80000000 != 0 { break }
+            at += 4
+        }
+    } else if second != 0x70000000 {
+        parents.push(g.name_at(d, second)?)
+    }
+    let date: u64 = ((be32(d, row + 28)? & 3) << 32) | be32(d, row + 32)?
+    Commit { id, tree: Oid.at(d, row)?, parents, date, text: [] }
+}
+
+priv fn Graph.name_at(g: Graph, d: [u8], i: u64) -> Oid fails { Pass } {
+    if i >= g.parts.count { fail Pass {} }
+    Oid.at(d, g.parts.names + i * 20)?
+}

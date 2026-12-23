@@ -2,7 +2,7 @@
 /// as in git, so every part of a command and every program it starts sees the same.
 namespace bit.front
 
-priv const COMMANDS: [str; 13] = ["worktree", "init", "hash-object", "checkout", "switch", "restore", "reset", "commit", "add", "read-tree", "commit-tree", "update-ref", "write-tree"]
+priv const COMMANDS: [str; 18] = ["branch", "tag", "worktree", "init", "hash-object", "checkout", "switch", "restore", "reset", "commit", "add", "read-tree", "commit-tree", "update-ref", "write-tree", "merge", "apply", "merge-file"]
 
 /// Whether this is a call of a writing command, with options before it or without.
 pub fn writes(args: Vec<std.bytes.Bytes>) -> bool {
@@ -14,62 +14,80 @@ pub fn writes(args: Vec<std.bytes.Bytes>) -> bool {
     if at >= args.len() { return false }
     // The other forms of this one read, or aren't ours.
     if std.bytes.eq(args[at], b"worktree") { return at + 1 < args.len() && std.bytes.eq(args[at + 1], b"add") }
+    if std.bytes.eq(args[at], b"branch") || std.bytes.eq(args[at], b"tag") { if !names_one(args, at) { return false } }
     for one in COMMANDS { if std.bytes.eq(args[at], std.bytes.of_str(one)) { return true } }
     false
 }
 
+/// Whether a call of `branch` or `tag` makes or deletes a name. The others list.
+priv fn names_one(args: Vec<std.bytes.Bytes>, at: u64) -> bool {
+    let named: bool = false
+    let k: u64 = at + 1
+    while k < args.len() {
+        let a: [u8] = args[k]
+        k += 1
+        if a.len == 0 || a[0] != '-' { named = true; continue }
+        let known: bool = for one in ["-f", "--force", "-d", "--delete", "-D", "-q", "--quiet", "--no-track", "-a", "--annotate", "-m", "-am"] { if std.bytes.eq(a, std.bytes.of_str(one)) { break true } } else { false }
+        // `branch -a` lists. The word after `-m` is a message, or a branch to rename.
+        if !known || (std.bytes.eq(args[at], b"branch") && (a[1] == 'a' || a[1] == 'm')) { return false }
+        if std.bytes.eq(a, b"-m") || std.bytes.eq(a, b"-am") { k += 1 }
+    }
+    named
+}
+
 /// Runs it. When the original has to do it after all, folder and environment are as we found them.
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+    bit.sys.fill_streams()
     if args[0].byte(0) != '-' { return pick(args) }
-    let start: lib.Start = lib.read_start(args) catch { lib.Pass {} => return .Original }
+    let start: wlib.Start = wlib.read_start(args) catch { wlib.Pass {} => return .Original }
     let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let old: Option<str> = std.sys.Env.var("GIT_CONFIG_COUNT")
-    let ready: Result<(), lib.Pass> = try { start.enter()?; publish(start, old)? }
+    let ready: Result<(), wlib.Pass> = try { start.enter()?; publish(start, old)? }
     let done: bit.Outcome = if ready is .Ok(_) {
         let rest: Vec<std.bytes.Bytes> = []
         for k in start.at..args.len() { rest.push(args[k].clone()) }
         pick(rest)
     } else { .Original }
     if done is .Original {
-        lib.ReadSys.fchdir(back) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+        wlib.ReadSys.fchdir(back) catch { std.os.Errno { .. } => return .Done { status: 128 } }
         if start.sets.len() > 0 { withdraw(start, old) }
     }
     done
 }
 
-priv fn count_of(old: Option<str>) -> u64 fails { lib.Pass } {
+priv fn count_of(old: Option<str>) -> u64 fails { wlib.Pass } {
     let .Some(raw) = old else { return 0 }
     if raw.len() == 0 { return 0 }
-    let n: u64 = std.num.parse_u64(raw) catch { _ => fail lib.Pass {} }
-    if n > 1000 { fail lib.Pass {} }
+    let n: u64 = std.num.parse_u64(raw) catch { _ => fail wlib.Pass {} }
+    if n > 1000 { fail wlib.Pass {} }
     n
 }
 
 /// Adds the settings of `-c` behind those of `GIT_CONFIG_COUNT`: later ones win.
-priv fn publish(start: lib.Start, old: Option<str>) needs { lib.ReadSys } fails { lib.Pass } {
+priv fn publish(start: wlib.Start, old: Option<str>) needs { wlib.ReadSys } fails { wlib.Pass } {
     if start.sets.len() == 0 { return }
     let n: u64 = count_of(old)?
     for one in start.sets {
         let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
         // A key alone means true, which has no form in the environment.
-        if cut == one.len() { fail lib.Pass {} }
-        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_KEY_$n"), lib.c_path(one[0..cut]), 1)
-        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_VALUE_$n"), lib.c_path(one[cut + 1..]), 1)
+        if cut == one.len() { fail wlib.Pass {} }
+        let _ = wlib.ReadSys.setenv(wlib.c_path("GIT_CONFIG_KEY_$n"), wlib.c_path(one[0..cut]), 1)
+        let _ = wlib.ReadSys.setenv(wlib.c_path("GIT_CONFIG_VALUE_$n"), wlib.c_path(one[cut + 1..]), 1)
         n += 1
     }
-    let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_COUNT"), lib.c_path("$n"), 1)
+    let _ = wlib.ReadSys.setenv(wlib.c_path("GIT_CONFIG_COUNT"), wlib.c_path("$n"), 1)
 }
 
-priv fn withdraw(start: lib.Start, old: Option<str>) needs { bit.sys.ProcSys, lib.ReadSys } {
-    let n: u64 = count_of(old) catch { lib.Pass {} => return }
+priv fn withdraw(start: wlib.Start, old: Option<str>) needs { bit.sys.ProcSys, wlib.ReadSys } {
+    let n: u64 = count_of(old) catch { wlib.Pass {} => return }
     for k in 0..start.sets.len() {
-        let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_CONFIG_KEY_${n + k}"))
-        let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_CONFIG_VALUE_${n + k}"))
+        let _ = bit.sys.ProcSys.unsetenv(wlib.c_path("GIT_CONFIG_KEY_${n + k}"))
+        let _ = bit.sys.ProcSys.unsetenv(wlib.c_path("GIT_CONFIG_VALUE_${n + k}"))
     }
-    if old is .Some(v) { let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_COUNT"), lib.c_path(v), 1) } else { let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_CONFIG_COUNT")) }
+    if old is .Some(v) { let _ = wlib.ReadSys.setenv(wlib.c_path("GIT_CONFIG_COUNT"), wlib.c_path(v), 1) } else { let _ = bit.sys.ProcSys.unsetenv(wlib.c_path("GIT_CONFIG_COUNT")) }
 }
 
-priv fn pick(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+priv fn pick(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
     match args[0].to_str() ?? "" {
         "hash-object" => bit.write.hash_object.run(args),
         "checkout" => bit.write.checkout.run(.Checkout, args),
@@ -77,9 +95,14 @@ priv fn pick(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys,
         "restore" => bit.write.checkout.run(.Restore, args),
         "worktree" => bit.write.worktree.run(args),
         "init" => bit.write.init.run(args),
+        "branch" => bit.write.marks.run(args),
+        "tag" => bit.write.marks.run(args),
         "reset" => bit.write.checkout.run(.Reset, args),
         "commit" => bit.write.commit.run(args),
         "add" => bit.write.add.run(args),
+        "apply" => bit.write.apply.run(args),
+        "merge" => bit.write.merge.run(args),
+        "merge-file" => bit.write.merge_file.run(args),
         "read-tree" => bit.write.read_tree.run(args),
         "commit-tree" => bit.write.commit_tree.run(args),
         "update-ref" => bit.write.update_ref.run(args),

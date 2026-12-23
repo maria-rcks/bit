@@ -1,0 +1,181 @@
+/// The editor for a commit message, and the text git puts into the file for it.
+namespace bit.write.edit
+
+priv const PLEASE: str = "Please supply the message using either -m or -F option."
+priv const HELP: str = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored"
+
+/// What `status` answers in the folder the user is in. `index` is the one to look at instead of the usual.
+pub fn status(repo: wlib.Repo, index: Option<str>, colored: bool) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { wlib.Pass } {
+    try {
+        let argv: Vec<std.bytes.Bytes> = [word(std.sys.Process.self_path()?)]
+        // These two settings are for `status` alone.
+        if repo.config.flag("status", .None, "short", false)? { argv.push(word("-c")); argv.push(word("status.short=false")) }
+        let painted: bool = false
+        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "color") { painted = true } }
+        if colored || painted { argv.push(word("-c")); argv.push(word(if colored { "color.status=always" } else { "color.status=false" })) }
+        argv.push(word("status"))
+        let c: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+        c.cwd = "${repo.root}/${repo.prefix}"
+        if index is .Some(path) {
+            let e: std.sys.EnvMap = std.sys.Env.snapshot()
+            e = e.set("GIT_INDEX_FILE", path)?
+            e = e.set("BLOOD_GIT_INDEX", path)?
+            c.env = .Some(e.set("GIT_OPTIONAL_LOCKS", "0")?)
+        }
+        let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([c], 1)?
+        if all[0].status is .Code(code) { if code != 0 { fail wlib.Pass {} } } else { fail wlib.Pass {} }
+        // Folders it couldn't read, for example.
+        if all[0].stderr.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(all[0].stderr) }
+        initial(all[0].stdout)
+    } catch {
+        wlib.Pass {} => fail wlib.Pass {},
+        _ => fail wlib.Pass {},
+    }
+}
+
+priv fn word(s: str) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(s); b }
+
+/// `status` as `commit` says it: "Initial commit" before the first one, and no advice on how to join two
+/// branches that went different ways.
+priv fn initial(d: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len + 8)
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        let l: [u8] = d[at..end]
+        at = end
+        if wlib.starts(l, b"  (use \"git pull\" if you want to integrate the remote branch with yours)") { continue }
+        if std.bytes.eq(l, b"No commits yet\n") { out.push_str("Initial commit\n") } else { out.push_bytes(l) }
+    }
+    out
+}
+
+/// The file as the editor gets it: room for the message, then what the commit is about as comments.
+/// `status` is what [[status]] answered.
+pub fn template(status: [u8], author: [u8], committer: [u8], empty_message: bool) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(status.len + 256)
+    out.push_str(HELP)
+    out.push_str(if empty_message { ".\n" } else { ", and an empty message aborts the commit.\n" })
+    if !std.bytes.eq(author, committer) {
+        let open: u64 = std.bytes.find_byte(author, 0, author.len, '<')
+        out.push_str("#\n# Author:    ")
+        out.push_bytes(author[0..open])
+        out.push_bytes(author[open..])
+        out.push_byte('\n')
+    }
+    out.push_str("#\n")
+    let at: u64 = 0
+    let upstream: bool = false
+    while at < status.len {
+        let end: u64 = std.bytes.find_byte(status, at, status.len, '\n')
+        let l: [u8] = status[at..end]
+        at = end + 1
+        // The last line judges the whole. Of the hints only those about the upstream are left.
+        if at >= status.len && (wlib.starts(l, b"nothing ") || wlib.starts(l, b"no changes added ")) { break }
+        if wlib.starts(l, b"  (") { if !upstream { continue } } else { upstream = wlib.starts(l, b"Your branch ") || (upstream && wlib.starts(l, b"and ")) }
+        out.push_byte('#')
+        if l.len > 0 && l[0] != '\t' { out.push_byte(' ') }
+        out.push_bytes(l)
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// What git puts below the message of a merge.
+pub const MERGE_HELP: str = "\n# Please enter a commit message to explain why this merge is necessary,\n# especially if it merges an updated upstream into a topic branch.\n#\n# Lines starting with '#' will be ignored, and an empty message aborts\n# the commit.\n"
+
+/// Without the comments.
+pub fn uncommented(d: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        if d[at] != '#' { out.push_bytes(d[at..end]) }
+        at = end
+    }
+    out
+}
+
+/// Settings under which git would write another text or judge it in another way.
+pub fn check(config: wlib.Config) fails { wlib.Pass } {
+    for key in ["template", "status"] { if config.find("commit", .None, key).is_some() { fail wlib.Pass {} } }
+    for key in ["commentchar", "commentstring"] { if config.find("core", .None, key).is_some() { fail wlib.Pass {} } }
+    for key in ["displaycommentprefix", "showuntrackedfiles", "submodulesummary"] { if config.find("status", .None, key).is_some() { fail wlib.Pass {} } }
+}
+
+/// Lets the user edit `file`. `false` when that went wrong, which has been said then. `commits`: for `commit`,
+/// which also names its options for a message.
+pub fn open(config: wlib.Config, file: str, index: str, prefix: str, author: [u8], commits: bool) -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, wlib.ReadSys } fails { wlib.Pass }
+{
+    let please: str = if commits { "\n$PLEASE" } else { "" }
+    let dumb: bool = (std.sys.Env.var("TERM") ?? "dumb") == "dumb"
+    let set: Option<std.bytes.Bytes> = std.os.env_bytes("GIT_EDITOR")
+    if set.is_none() { set = config.text("core", .None, "editor")? }
+    if set.is_none() && !dumb { set = std.os.env_bytes("VISUAL") }
+    if set.is_none() { set = std.os.env_bytes("EDITOR") }
+    if set.is_none() && dumb {
+        std.sys.Stdio.eprintln("error: Terminal is dumb, but EDITOR unset$please")
+        return false
+    }
+    let editor: str = if set is .Some(e) { wlib.text(e)? } else { "vi" }
+    if editor == ":" { return true }
+    let hint: bool = wlib.ReadSys.isatty(2) != 0 && config.flag("advice", .None, "waitingforeditor", true)?
+    if hint { say("hint: Waiting for your editor to close the file...${if dumb { "\n" } else { " " }}") }
+    let ended: Result<std.sys.Exit, std.sys.IoError> = try start(editor, file, index, prefix, author)
+    if hint && !dumb { say("\r\u{1b}[K") }
+    match ended {
+        .Ok(.Code(code)) => {
+            if code == 0 { return true }
+            // The shell passes on that its command was ended by a signal; git takes it for a status.
+        },
+        .Ok(.Signal(number)) => { std.sys.Stdio.eprintln("error: $editor died of signal $number") },
+        .Ok(.Unknown) => {},
+        .Err(e) => {
+            let why: str = match e.kind { .NotFound => "No such file or directory", .Denied => "Permission denied", _ => "cannot be started" }
+            // One with a folder in its name is only looked at when it is started.
+            let first: str = if std.bytes.find_byte(editor, 0, editor.len(), '/') < editor.len() { "fatal: cannot exec '$editor'" } else { "error: cannot run $editor" }
+            std.sys.Stdio.eprintln("$first: $why\nerror: unable to start editor '$editor'$please")
+            return false
+        },
+    }
+    std.sys.Stdio.eprintln("error: there was a problem with the editor '$editor'$please")
+    false
+}
+
+/// To standard error, without a line end.
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(std.bytes.of_str(s)) catch { std.sys.IoError { .. } => {} } }
+
+priv fn start(editor: str, file: str, index: str, prefix: str, author: [u8]) -> std.sys.Exit needs { std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let plain: bool = editor.len() > 0
+    for k in 0..editor.len() { for x in b"|&;<>()$`\\\"' \t\n*?[#~=%" { if editor.byte(k) == x { plain = false } } }
+    if !plain { for one in ["/bin/sh", "-c", "$editor \"$@\""] { argv.push(word(one)) } }
+    argv.push(word(editor))
+    argv.push(word(file))
+    let c: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+    let open: u64 = std.bytes.find_byte(author, 0, author.len, '<')
+    let close: u64 = std.bytes.find_byte(author, open, author.len, '>')
+    let e: std.sys.EnvMap = std.sys.Env.snapshot()
+    try {
+        e = e.set("GIT_INDEX_FILE", index)?
+        e = e.set("GIT_PREFIX", prefix)?
+        e = e.set_bytes("GIT_AUTHOR_NAME", author[0..open - 1])?
+        e = e.set_bytes("GIT_AUTHOR_EMAIL", author[open + 1..close])?
+        let date: std.bytes.Bytes = word("@")
+        date.push_bytes(author[close + 2..])
+        e = e.set_bytes("GIT_AUTHOR_DATE", date)?
+    } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, editor) }
+    c.env = .Some(move e)
+    let r: Result<std.sys.Exit, std.sys.IoError> = try watched(c)
+    r?
+}
+
+/// Runs the editor on our streams. An interrupt is for the editor: the child gets it, we don't.
+priv fn watched(c: std.sys.RawCommand) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let watch: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Quit])?
+    let r: Result<std.sys.Exit, std.sys.IoError> = try std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })
+    while (std.sys.Signals.try_recv(watch) catch { std.sys.IoError { .. } => .None }).is_some() {}
+    watch.close() catch { std.sys.IoError { .. } => {} }
+    r?
+}

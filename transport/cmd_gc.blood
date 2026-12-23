@@ -38,12 +38,14 @@ priv fn plan(args: [std.bytes.Bytes]) -> Option<Plan> {
 priv struct Limits { loose: u64, packs: u64, detach: bool, prune: str, logs: str, lost_logs: str, trees: str, failure: str, window: u64, depth: u64, level: u64 }
 
 /// Reads the settings gc knows, and gives up on any that would change what it does.
-priv fn limits(c: lib.Config) -> Limits fails { lib.Pass } {
+/// `last` is the setting it was at.
+priv fn limits(c: lib.Config, mut last: str) -> Limits fails { lib.Pass } {
     // Git says three months for worktrees. 92 days are never less than that.
     let out = Limits { loose: 6700, packs: 50, detach: true, prune: "2.weeks.ago", logs: "90.days", lost_logs: "30.days", trees: "92.days.ago", failure: "1.day.ago", window: 10, depth: 50, level: 6 }
     for s in c.settings {
         let section: str = lower(c.section(s))
         let key: str = lower(c.key(s))
+        last = "$section.$key"
         let known: bool = false
         if section == "gc" && !s.has_sub {
             if key == "auto" { out.loose = number(c, "auto")?; continue }
@@ -135,16 +137,16 @@ priv fn needed(common: str, l: Limits) -> bool needs { std.sys.Fs } {
     loose > (l.loose + 255) / 256
 }
 
-/// Things only the original handles: shallow clones, a repository that lies across several object
-/// folders, and promisor packs that no remote stands behind any more. A doubt is a yes.
-priv fn unusual(common: str, c: lib.Config) -> bool needs { std.sys.Fs } fails { lib.Pass } {
+/// Why only the original can do it: a repository that lies across several object folders, or promisor
+/// packs that no remote stands behind any more. A doubt is a reason too.
+priv fn unusual(common: str, c: lib.Config) -> Option<str> needs { std.sys.Fs } fails { lib.Pass } {
     let files: Vec<std.sys.DirEntry> = try {
-        if transport.odb.there("$common/shallow")? || transport.odb.there("$common/objects/info/alternates")? { return true }
-        if promisor_remote(c)? { return false }
+        if transport.odb.there("$common/objects/info/alternates")? { return .Some("other folders lend it objects (objects/info/alternates)") }
+        if promisor_remote(c)? { return .None }
         std.sys.Fs.list("$common/objects/pack")?
-    } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { return false }; return true }, lib.Pass {} => fail lib.Pass {}, _ => return true }
-    for f in files { if f.name.ends_with(".promisor") { return true } }
-    false
+    } catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { return .None }; return .Some("objects/pack can't be listed") }, lib.Pass {} => fail lib.Pass {}, _ => return .Some("objects/info can't be read") }
+    for f in files { if f.name.ends_with(".promisor") { return .Some("it has .promisor files but no remote that promised them") } }
+    .None
 }
 
 /// Whether an automatic gc failed after `since`, seconds since 1970. Git then only shows what it said.
@@ -294,11 +296,11 @@ pub fn is_it(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
-    let f = try { lib.read_start(args)? } catch { lib.Pass {} => return .Original }
-    let .Some(p) = plan(args.view_of()[f.at..]) else { return if cleans(args.view_of()[f.at..]) { bit.refuse.guard(args, true) } else { .Original } }
+    let f = try { lib.read_start(args)? } catch { lib.Pass {} => return passed("an option before the command") }
+    let .Some(p) = plan(args.view_of()[f.at..]) else { if cleans(args.view_of()[f.at..]) { let _ = passed("an option of the command") }; return if cleans(args.view_of()[f.at..]) { bit.refuse.guard(args, true) } else { .Original } }
     // Whoever does the work: a clean-up never fetches what a partial clone lacks.
     if cleans(args.view_of()[f.at..]) { let _ = lib.ReadSys.setenv("GIT_NO_LAZY_FETCH\0", "1\0", 1) }
-    let old: i32 = try { transport.front.enter(f)? } catch { lib.Pass {} => return .Original }
+    let old: i32 = try { transport.front.enter(f)? } catch { lib.Pass {} => return passed("a folder of -C") }
     let out: bit.Outcome = work(f, p)
     // The original starts over with the same arguments, so it has to start where we did.
     if !(out is .Original) { return out }
@@ -322,20 +324,31 @@ priv fn cleans(args: [std.bytes.Bytes]) -> bool {
     !any
 }
 
+/// The original has to do it. That can take minutes where ours takes seconds, so whoever asks with
+/// `BLOOD_GIT_WHY=1` is told why.
+priv fn passed(why: str) -> bit.Outcome needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("BLOOD_GIT_WHY") is .Some(v) { if v == "1" { std.sys.Stdio.eprintln("handed to the original git: $why") } }
+    .Original
+}
+
 priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
+    let at: str = "a GIT_ variable in the environment that changes what gc does"
+    let last: str = ""
     let (repo, l) = try {
         transport.front.check_environment()?
+        at = "the kind of repository or its settings"
         let repo = lib.open_repo_with(f)?
-        let l = limits(repo.config)?
+        at = ""
+        let l = limits(repo.config, mut last)?
         (repo, l)
-    } catch { lib.Pass {} => return .Original }
+    } catch { lib.Pass {} => return passed(if at.is_empty() { "the setting $last" } else { at }) }
     let common: str = repo.common
     let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     // `None` for the first means no pruning at all, not even of temporary files.
     let asked: str = if p.prune is .Some(x) { x.clone() } else { l.prune.clone() }
-    let (.Some(logs), .Some(lost_logs), .Some(prune)) = (transport.when.parse(l.logs, now), transport.when.parse(l.lost_logs, now), transport.when.parse(if asked.is_empty() { "never" } else { asked }, now)) else { return .Original }
+    let (.Some(logs), .Some(lost_logs), .Some(prune)) = (transport.when.parse(l.logs, now), transport.when.parse(l.lost_logs, now), transport.when.parse(if asked.is_empty() { "never" } else { asked }, now)) else { return passed("a date that only git can read") }
     let limit: u64 = seconds_given()
     let opt = transport.repack.Options {
         limit: transport.sys.Limit { at: if limit == 0 { 0 } else { std.perf.now_ns() + limit * 1_000_000_000 } },
@@ -343,15 +356,16 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
         expire: match prune { .At { secs } => secs.to_u32(), _ => 0 }, expire_all: prune is .Now,
         logs: transport.reflog.Rules { total: seconds(logs, now), unreachable: seconds(lost_logs, now) },
     }
-    let .Some(failure) = transport.when.parse(l.failure, now) else { return .Original }
-    let odd: bool = try { unusual(common, repo.config)? } catch { lib.Pass {} => true }
-    if odd || lib.named("$common/hooks/pre-auto-gc") { return .Original }
+    let .Some(failure) = transport.when.parse(l.failure, now) else { return passed("gc.logExpiry") }
+    let odd: Option<str> = try { unusual(common, repo.config)? } catch { lib.Pass {} => .Some("a promisor setting of a remote") }
+    if odd is .Some(why) { return passed(why) }
+    if lib.named("$common/hooks/pre-auto-gc") { return passed("the hook pre-auto-gc") }
     if p.auto && !needed(common, l) { return .Done { status: 0 } }
     // `maintenance` goes to the background only when told to, and is quiet without a terminal.
     let behind: bool = if p.detach is .Some(d) { d } else { p.auto && l.detach && !p.maintenance }
     let quiet: bool = if p.quiet is .Some(q) { q } else { p.maintenance && lib.ReadSys.isatty(2) == 0 }
     if p.maintenance {
-        let taken: bool = try { transport.odb.there("$common/objects/maintenance.lock")? } catch { _ => return .Original }
+        let taken: bool = try { transport.odb.there("$common/objects/maintenance.lock")? } catch { _ => return passed("objects/maintenance.lock can't be read") }
         if taken {
             if left_behind("$common/objects/maintenance") {
                 bit.refuse.say("error: lock file '$common/objects/maintenance.lock' exists, skipping maintenance\n${bit.refuse.lock_age("$common/objects/maintenance")}")
@@ -365,14 +379,14 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
         std.sys.Stdio.eprintln(if behind { "Auto packing the repository in background for optimum performance." } else { "Auto packing the repository for optimum performance." })
         std.sys.Stdio.eprintln("See \"git help gc\" for manual housekeeping.")
     }
-    if behind && !p.maintenance && failed_lately(common, seconds(failure, now)) { return .Original }
+    if behind && !p.maintenance && failed_lately(common, seconds(failure, now)) { return passed("gc.log says that the last automatic gc failed") }
     if behind {
         let child: bool = try { transport.sys.detach()? } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => return .Done { status: 0 } }
         if !child { return .Done { status: 0 } }
     }
     let k = bit.lock.Keeper.new()
     if !p.maintenance { return collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, behind, mut k) }
-    let lock: bit.lock.Lock = try { k.take("$common/objects/maintenance", 0o666)? } catch { bit.lock.Error.Held { .. } => return .Done { status: 0 }, bit.lock.Error.Failed { .. } => return .Original }
+    let lock: bit.lock.Lock = try { k.take("$common/objects/maintenance", 0o666)? } catch { bit.lock.Error.Held { .. } => return .Done { status: 0 }, bit.lock.Error.Failed { .. } => return passed("objects/maintenance.lock can't be made") }
     let out: bit.Outcome = collect(repo, f, prune, l.trees, now, opt, p.auto, quiet, false, mut k)
     k.abandon(move lock)
     if out is .Done { status } && status != 0 {
@@ -387,7 +401,7 @@ priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
     let common: str = repo.common.clone()
-    let taken: Option<Busy> = try { take(common, mut k)? } catch { bit.lock.Error.Held { .. } | bit.lock.Error.Failed { .. } => return .Original }
+    let taken: Option<Busy> = try { take(common, mut k)? } catch { bit.lock.Error.Held { .. } | bit.lock.Error.Failed { .. } => return passed("gc.pid can't be made") }
     if taken is .Some(b) {
         // An automatic run steps back without a word, but not for ever.
         if auto && !b.left { return .Done { status: 0 } }
@@ -414,6 +428,7 @@ priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees
             empty = report.promised + report.packed == 0
             refs_packed = report.refs_packed
             for h in report.held { held.push(h.clone()) }
+            for s in report.stale { bit.refuse.say("warning: $s\n") }
         } catch {
             // Another program is moving packs about, or in the middle of writing: look again.
             transport.repack.Error.Db { e } => {
@@ -455,7 +470,7 @@ priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees
         for s in f.sets { git.globals.push("-c"); git.globals.push(s.clone()) }
         let said: Option<str> = bit.refuse.gc_words(git, e, common, promisor_remote(repo.config) ?? true)
         let known: bool = said is .Some(_)
-        if !known && (e is .Roots { e: .Unknown { .. } } || e is .Db { e: .Damaged { .. } } || e is .Db { e: .Missing { .. } } || e is .Db { e: .Vanished { .. } }) { drop_file("$common/gc.pid"); return .Original }
+        if !known && (e is .Roots { e: .Unknown { .. } } || e is .Db { e: .Damaged { .. } } || e is .Db { e: .Missing { .. } } || e is .Db { e: .Vanished { .. } }) { drop_file("$common/gc.pid"); return passed(bit.refuse.reason(e)) }
         let text: str = if said is .Some(x) { x.clone() } else { bit.refuse.own_words(e) }
         if log { try { std.sys.write_text("$common/gc.log", text)? } catch { std.sys.IoError { .. } => {} } } else { bit.refuse.say(text) }
         drop_file("$common/gc.pid")

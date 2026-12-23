@@ -1,0 +1,80 @@
+/// `.mailmap`, which gives people one name and address for all they ever used. The format is in gitmailmap(5).
+/// What that leaves open, git was asked: only `#` in the first column starts a comment, a line without a
+/// first address says nothing, and later lines win.
+namespace wlib
+
+/// One line: for commits from `mail`, and from `name` if that isn't empty. `new_name` and `new_mail` are empty
+/// where the line doesn't change them. All are places in the file.
+@derive(Copy)
+priv struct Alias { new_name: (u64, u64), new_mail: (u64, u64), name: (u64, u64), mail: (u64, u64) }
+
+pub struct MailMap { data: std.bytes.Bytes, lines: Vec<Alias> }
+
+/// Reads the file at the top of the working tree. `None` without one.
+pub fn read_mailmap(root: str) -> Option<MailMap> needs { std.os.Libc, StatSys } fails { Pass } {
+    let path: str = "$root/.mailmap"
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if StatSys.lstat(c_path(path), mut st) != 0 { return .None }
+    // Git doesn't follow a link here, and says so.
+    if std.sys.stat_mode(st) & 0xF000 != 0x8000 { fail Pass {} }
+    let .Some(data) = read_small(path, 16777216)? else { return .None }
+    let map: MailMap = MailMap { data, lines: [] }
+    let at: u64 = 0
+    while at < map.data.len() {
+        let end: u64 = std.bytes.find_byte(map.data, at, map.data.len(), '\n')
+        if map.data.byte(at) != '#' && read_line(map.data, at, end)? is .Some(line) { map.lines.push(line) }
+        at = end + 1
+    }
+    .Some(map)
+}
+
+priv fn read_line(d: [u8], from: u64, end: u64) -> Option<Alias> fails { Pass } {
+    let open: u64 = std.bytes.find_byte(d, from, end, '<')
+    let close: u64 = std.bytes.find_byte(d, open, end, '>')
+    if close >= end || close == open + 1 { return .None }
+    let name: (u64, u64) = trimmed(d, from, open)
+    let mail: (u64, u64) = (open + 1, close)
+    let second: u64 = std.bytes.find_byte(d, close + 1, end, '<')
+    let last: u64 = std.bytes.find_byte(d, second, end, '>')
+    if last >= end { return if name.0 == name.1 { .None } else { .Some(Alias { new_name: name, new_mail: (0, 0), name: (0, 0), mail }) } }
+    if last == second + 1 { fail Pass {} }
+    .Some(Alias { new_name: name, new_mail: mail, name: trimmed(d, close + 1, second), mail: (second + 1, last) })
+}
+
+priv fn trimmed(d: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a: u64 = from
+    let b: u64 = to
+    while a < b && is_space(d[a]) { a += 1 }
+    while b > a && is_space(d[b - 1]) { b -= 1 }
+    (a, b)
+}
+
+/// The name and address to show for those in a commit.
+pub fn MailMap.find(map: MailMap, name: [u8], mail: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let d: [u8] = map.data.view_of()
+    // Lines for the address add up. One for the name too counts instead of them, and alone.
+    let any_name: (u64, u64) = (0, 0)
+    let any_mail: (u64, u64) = (0, 0)
+    let own: Option<Alias> = .None
+    for line in map.lines {
+        if !same_letters(d[line.mail.0..line.mail.1], mail) { continue }
+        if line.name.1 > line.name.0 {
+            if same_letters(d[line.name.0..line.name.1], name) { own = .Some(line) }
+            continue
+        }
+        if line.new_name.1 > line.new_name.0 { any_name = line.new_name }
+        if line.new_mail.1 > line.new_mail.0 { any_mail = line.new_mail }
+    }
+    if own is .Some(line) {
+        any_name = line.new_name
+        any_mail = line.new_mail
+    }
+    (std.slice.to_vec(if any_name.1 > any_name.0 { d[any_name.0..any_name.1] } else { name }), std.slice.to_vec(if any_mail.1 > any_mail.0 { d[any_mail.0..any_mail.1] } else { mail }))
+}
+
+/// Equal but for the case of ASCII letters.
+priv fn same_letters(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] && low(a[i], true) != low(b[i], true) { return false } }
+    true
+}

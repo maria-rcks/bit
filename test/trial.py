@@ -16,7 +16,7 @@ START = int(time.time()) - 86400
 # How long a short name is follows the number of objects, which clean-ups change in one copy and not the other.
 SHORT = re.compile(rb'\b([0-9a-f]{7})[0-9a-f]{0,33}\b')
 OLD = [150 + 90 * k for k in range(12)]  # few enough that sessions meet at the same missing contents
-base = {'PATH': '/opt/git-2.47.3/bin:/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EXEC_PATH': '/opt/git-2.47.3/libexec/git-core', 'GIT_TERMINAL_PROMPT': '0', 'GIT_EDITOR': 'true', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh',
+base = {'PATH': '/opt/git-2.47.3/bin:/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EXEC_PATH': '/opt/git-2.47.3/libexec/git-core', 'GIT_TERMINAL_PROMPT': '0', 'GIT_EDITOR': 'true', 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh',
         **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'Agent'), ('EMAIL', 'agent@example.com'))}}
 def run(exe, *a, cwd, env={}, inp=None):
     r = subprocess.run([exe, *a], cwd=cwd, env={**base, 'HOME': os.path.dirname(cwd.rstrip('/')) or '/', **env}, input=inp, stdin=None if inp is not None else subprocess.DEVNULL, capture_output=True); return r.returncode, r.stdout, r.stderr

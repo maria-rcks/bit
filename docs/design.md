@@ -7,6 +7,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `lib/` | repositories, settings, objects, refs, the index, diffs, locks |
 | `read/` | commands that read |
 | `write/` | commands that write |
+| `wlib/` | the shared library as the writing commands were tested with it. `lib/` has the same files as the reading commands were tested with. They become one again with the next round of tests |
 | `transport/` | packs, clean-up, remotes |
 
 ## Handing over
@@ -53,10 +54,13 @@ Options for changes: `-p`, `-U`, `--stat`, `--shortstat`, `--numstat`, `--summar
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`; no patterns |
 | `reset` | `--hard`, `--soft`, and `-q` for the index alone |
 | `init` | an ordinary or a bare repository |
+| `branch`, `tag` | making or deleting one name: `NAME [START]`, `-f`, and for tags `-a -m`, `-d`. `branch -d` goes to git in the normal build, where it is faster |
+| `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
+| `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
 | `worktree add` | a new worktree with its files |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
 
-Submodules, filters, line ends that need converting, merges, rebases, SHA-256 and reftable go to the original.
+The normal build has no `checkout`, `switch`, `reset` and `merge`, and leaves `restore` of folders to git. Submodules, filters, line ends that need converting, rebases, SHA-256 and reftable go to the original.
 
 ### Clean-up
 
@@ -64,6 +68,7 @@ Submodules, filters, line ends that need converting, merges, rebases, SHA-256 an
 
 - **Every root is read in full before anything goes:** refs, `HEAD`, index, reflogs and the notes of an unfinished merge or rebase, in every worktree. When one is empty, damaged or can't be read, bit stops with exit 128 and has changed nothing. git goes on in many of these cases, and then deletes work that hung on that file.
 - **A locked ref** stops git's `gc` before it packs. bit packs, drops nothing, names each lock and its age, and exits 128.
+- **`log --merges --no-merges`** together find merges here, and nothing in git. **A line in `.gitattributes` that git can't use** gets no warning from `status`. Both are fixed in the reading code that is being tested now.
 - **A local commit reached only through a fetched one**, in a partial clone, stays. git 2.47.3 drops it after two weeks, even a branch tip.
 - **`worktree prune`** in git takes a worktree whose `gitdir` it fails to read for abandoned. bit doesn't.
 - **It never fetches.** In a partial clone, what is missing stays missing. git's `gc` fetches such files one after the other when a clone has lost its `.promisor` marks.

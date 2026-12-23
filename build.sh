@@ -4,16 +4,16 @@
 #   `all` is everything. `read` leaves out all that writes, deletes or sends. `checked`, the default, has the reading
 #   commands and those in the line below; the rest is cut from its source before it is compiled.
 # OUT is dist/git unless given. Needs Blood 0.0.20, clang, lld and musl-dev.
-WITH=${WITH:-gc add read-tree write-tree commit-tree hash-object}
+WITH=${WITH:-gc add read-tree write-tree commit-tree hash-object init update-ref restore worktree commit tag branch apply}
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "${1:-$here/dist/git}"); mkdir -p "$(dirname "$out")"; (cd "$here" && blood pkg fetch > /dev/null 2>&1); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mode=${2:-checked}; case $mode in checked|read|all) ;; *) echo "build.sh: checked, read or all" >&2; exit 1;; esac
 if [ "$mode" = read ]; then
-  mkdir "$w/git"; cp -r "$here"/{lib,read,transport,write,main.blood,package.blood,package.lock,.blood} "$w/git/"; here=$w/git; sed -i 's/^priv const WRITES: bool = true$/priv const WRITES: bool = false/' "$here/main.blood"
+  mkdir "$w/git"; cp -r "$here"/{lib,read,transport,wlib,write,main.blood,package.blood,package.lock,.blood} "$w/git/"; here=$w/git; sed -i 's/^priv const WRITES: bool = true$/priv const WRITES: bool = false/' "$here/main.blood"
   grep -q '^priv const WRITES: bool = false$' "$here/main.blood"
 fi
 if [ "$mode" = checked ]; then
-  mkdir "$w/git"; cp -r "$here"/{lib,read,transport,write,main.blood,package.blood,package.lock,.blood} "$w/git/"; here=$w/git; m=$here/main.blood f=$here/lib/front.blood; has() { case " $WITH " in *" $1 "*) ;; *) return 1;; esac; }
+  mkdir "$w/git"; cp -r "$here"/{lib,read,transport,wlib,write,main.blood,package.blood,package.lock,.blood} "$w/git/"; here=$w/git; m=$here/main.blood f=$here/lib/front.blood; has() { case " $WITH " in *" $1 "*) ;; *) return 1;; esac; }
   # One command per line, each naming what it calls. `prune` stands for the check before the original's own.
   has gc || sed -i '/bit\.gc\./d' "$m"; has prune || sed -i '/bit\.refuse\.deletes/d' "$m"
   has remote || { sed -i '/bit\.remote\./d' "$m"; rm "$here/transport/cmd_remote.blood" "$here/transport/remotes.blood"; }

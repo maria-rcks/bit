@@ -6,7 +6,7 @@ base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOO
         'GIT_AUTHOR_NAME': 'A U Thor', 'GIT_AUTHOR_EMAIL': 'a@b', 'GIT_AUTHOR_DATE': '1700000000 +0100', 'GIT_COMMITTER_NAME': 'C O', 'GIT_COMMITTER_EMAIL': 'c@d', 'GIT_COMMITTER_DATE': '1700000001 -0930'}
 # FRONT=1 runs every command as a program does: from elsewhere, with `-C` and settings in front.
 FRONT = ['-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=fsync', '-c', 'core.fsmonitor=false', '-c', 'sparse.expectFilesOutsideOfPatterns=false'] if os.environ.get('FRONT') else []
-def git(*a, cwd, exe=R, env={}, inp=b''): r = subprocess.run([exe, *(["-C", cwd, *FRONT] if FRONT else []), *a], cwd="/" if FRONT else cwd, env={**base, **env}, input=inp, capture_output=True); return r.returncode, r.stdout, r.stderr
+def git(*a, cwd, exe=R, env={}, inp=b''): r = subprocess.run([exe, *(["-C", cwd, *FRONT] if FRONT else []), *a], cwd="/" if FRONT else cwd, env={k: v for k, v in {**base, **env}.items() if v is not None}, input=inp, capture_output=True); return r.returncode, r.stdout, r.stderr
 def read(p): return open(p, 'rb').read() if os.path.exists(p) else None
 def entries(g, index='index'):
     p = f'{g}/.git/{index}'; out = []
@@ -49,6 +49,15 @@ def options(r):
     if '-a' not in a and r.random() < .25: a += ['--'] * (r.random() < .6) + [r.choice(NAMES + ['s', 's/t', './a', 'moved', 'nothing', '*.txt']) for _ in range(r.randint(1, 2))]
     elif r.random() < .1 and len(a) > 1 and a[0] == '-m': a = ['-qm', a[1]]
     return a
+# EDIT=1 leaves the message to an editor. This one shows what it was given.
+EDIT = bool(os.environ.get('EDIT')); SHOWS = d + '/shows'
+open(SHOWS, 'w').write('#!/bin/sh\nfor f; do echo "for ${f##*/}"; cat "$f"; done; env | grep ^GIT_ | grep -v -e GIT_EXEC_PATH -e GIT_CONFIG | sed "s#$PWD##" | sort\nprintf "typed  \\n\\n\\n# gone\\n  # stays\\nbody\\n" >"$f"\n'); os.chmod(SHOWS, 0o755)
+EDITORS = [{'GIT_EDITOR': SHOWS}] * 6 + [{'GIT_EDITOR': e} for e in ('cat', 'true', ':', 'false', 'echo typed >', 'echo "" >>', 'rm', 'exit 3;', '/nonexistent', 'no-such-editor', 'no such editor', '/etc/passwd', 'sleep .3; kill -INT $PPID; echo typed >', 'sleep .3; kill -QUIT $PPID; echo typed >', 'sh -c \'kill -9 $$\'', 'kill -9 $$;', "printf 'nul\\0' >", "printf 'latin \\351' >", SHOWS + ' -x')] + [
+    {'GIT_EDITOR': None, 'VISUAL': SHOWS, 'TERM': 'xterm'}, {'GIT_EDITOR': None, 'VISUAL': SHOWS, 'EDITOR': 'false', 'TERM': 'dumb'}, {'GIT_EDITOR': None, 'EDITOR': SHOWS}, {'GIT_EDITOR': None, 'TERM': 'dumb'}, {'GIT_EDITOR': None, 'EDITOR': None, 'VISUAL': None, 'TERM': None}, {'GIT_EDITOR': SHOWS, 'GIT_COMMITTER_NAME': 'A U Thor', 'GIT_COMMITTER_EMAIL': 'a@b'}]
+def typing(r, m):
+    if r.random() < .2: git('config', *r.choice([('core.editor', 'cat'), ('core.commentChar', ';'), ('commit.template', 'MSG'), ('commit.status', 'false'), ('status.short', 'true'), ('status.showUntrackedFiles', 'no'), ('color.ui', 'always'), ('advice.statusHints', 'false'), ('advice.waitingForEditor', 'false'), ('status.relativePaths', 'false')]), cwd=m)
+    if r.random() < .3: git('config', 'branch.main.remote', '.', cwd=m); git('config', 'branch.main.merge', 'refs/heads/side', cwd=m); r.random() < .5 and git('branch', '-f', 'side', r.choice(['HEAD', 'HEAD~']), cwd=m); r.random() < .4 and git('update-ref', 'refs/heads/side', git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD~', '-m', 'far', cwd=m)[1].decode().strip() or 'HEAD', cwd=m)
+    return [o for o, p in (('-q', .3), ('-a', .4), ('--allow-empty', .3), ('--no-verify', .1), ('--allow-empty-message', .2), ('--amend', .05), ('--no-edit', .03)) if r.random() < p]
 CALM = False
 def calm():
     """Facts about files count in whole seconds. In a repeat, both copies are made early in the same one."""
@@ -76,12 +85,13 @@ def case(seed):
         elif y < .2: git('gc', '-q', cwd=m)
         elif y < .24: git('update-index', r.choice(['--assume-unchanged', '--skip-worktree']), r.choice(NAMES), cwd=m)
         elif y < .28: git('commit', '-qm', 'side', '--allow-empty', cwd=m); git('branch', '-f', 'side', cwd=m); git('reset', '-q', '--hard', 'HEAD~', cwd=m); git('merge', '--no-commit', '--no-ff', 'side', cwd=m)
-        fresh = r.random() < .5; a = options(r); sub = r.random() < .15 and os.path.isdir(m + '/s')
+        fresh = r.random() < .5; a = typing(r, m) if EDIT else options(r); sub = r.random() < .15 and os.path.isdir(m + '/s')
         calm()
         for t in (g, o):
             shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True)
             if fresh: git('update-index', '-q', '--refresh', cwd=t)
         where = '/s' if sub else ''; inp = r.choice([b'typed\n\nbody\n', b'typed', b'', b'\n# x\n']); e = r.choice([{}] * 6 + [{'GIT_REFLOG_ACTION': 'mine'}, {'GIT_AUTHOR_NAME': 'C O', 'GIT_AUTHOR_EMAIL': 'c@d'}])
+        if EDIT: e = {**e, **r.choice(EDITORS)}
         a_, b_ = git('commit', *a, cwd=g + where, inp=inp, env=e), git('commit', *a, cwd=o + where, exe=O, inp=inp, env=e); s, t = shape(g), shape(o)
         if a_ != b_ or s != t: out.append(tell(f'DIFF seed {seed} step {step} commit {a} fresh {fresh} sub {sub} {e}:', a_, b_, s, t))
         shutil.rmtree(m); os.rename(g, m)
@@ -111,6 +121,6 @@ def special(part, of):
 if __name__ == '__main__':
     count = int(sys.argv[1]) if sys.argv[1:] else 300
     with cf.ProcessPoolExecutor(16) as pool:
-        extra = [pool.submit(special, k, 12) for k in range(12)]; bad = [b for out in pool.map(case, range(count)) for b in out]; n = sum(e.result()[0] for e in extra); wrong = [b for e in extra for b in e.result()[1]]
+        extra = [pool.submit(special, k, 12) for k in range(0 if EDIT else 12)]; bad = [b for out in pool.map(case, range(count)) for b in out]; n = sum(e.result()[0] for e in extra); wrong = [b for e in extra for b in e.result()[1]]
     seeds = sorted({int(b.split()[2]) for b in bad}); ticks = [x for x in seeds if not case(x) or not again(x)]; bad = [b for b in bad if int(b.split()[2]) not in ticks] + wrong
     print('\n'.join(bad[:int(os.environ.get('SHOW', 7))])); print(f'same: {count * 5} random and {n} special commits, {len(bad)} differences; {len(ticks)} seeds differed once across a clock tick; {len(open(hand, "rb").read().splitlines())} handed to the original'); shutil.rmtree(d, ignore_errors=True)
