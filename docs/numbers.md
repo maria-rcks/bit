@@ -12,7 +12,7 @@ Everything the [README](../README.md) quotes, and all the rest. `test/page.py` w
 
 ## Reading
 
-Fastest of all in 66 of 160 rows, level in 58, behind in 36. For 60 more rows in two repositories that nobody looks at while making bit faster: ahead in 21, level in 22, behind in 17.
+Fastest in 66 of 160 tests, tied in 58, behind in 36. For 60 more tests in two repositories that nobody looks at while making bit faster: fastest in 21, tied in 22, behind in 17.
 
 ### jq, 440 files
 

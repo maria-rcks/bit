@@ -1,6 +1,6 @@
-"""page.py: writes docs/numbers.md, the chart, and the table and the count in README.md, from docs/results/. Run it after new measurements:
+"""page.py: writes docs/numbers.md, and the picture and the count in the README, from docs/results/. Run it after new measurements:
 test/climb/climb.py for the reading commands against all rivals, test/numbers.py --json for the everyday ones, gc by hand."""
-import collections, json, os, re, statistics as st
+import collections, json, os, re, statistics as st, sys
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); D = 'docs/results/'
 load = lambda f: [json.loads(l) for l in open(D + f)]
 NAME = {'ours': 'bit', 'git247': 'git 2.47.3', 'git298': 'git 2.98.0', 'gix': 'gitoxide 0.62.0', 'libgit2': 'libgit2 2.0.0', 'jj': 'jj 0.48.0', 'sl': 'Sapling 0.2', 'got': 'Game of Trees 0.133'}
@@ -20,13 +20,12 @@ class Row:
         s.noise = max(.03, (max(a) - min(a)) / max(a)) if len(a) > 1 else max(.10, runs[0].get('spread', 0)); s.handed = runs[-1].get('handed', False)
         # An answer that git gave is never bit's win.
         s.state = 'behind' if s.gain < 1 - s.noise else 'ahead' if s.gain > 1 + s.noise and not s.handed else 'level'
-LIGHT, DARK = ('#111111', '#5c5c5c', '#808080', '#b4b4b4'), ('#f2f2f2', '#a3a3a3', '#8d8d8d', '#565656')  # text, small text, git 2.98.0, git 2.47.3
 got = collections.OrderedDict()
 for r in load('reading.jsonl'):
     if not r['cold']: got.setdefault((r['set'], r['shape'], r['row']), []).append(r)
 reading = {k: Row(v, k[2], k[1]) for k, v in got.items()}; everyday = [Row([r], r['row'], 'everyday') for r in load('everyday.jsonl')]; gc = [Row([r], r['row'], 'gc') for r in load('gc.jsonl')]; size = json.load(open(D + 'sizes.json'))
 count = lambda rows: collections.Counter(r.state for r in rows); main = [r for k, r in reading.items() if k[0] == 'main']; second = [r for k, r in reading.items() if k[0] == 'second']; c = count(main); own = sum(not r.handed for r in main)
-line = f"Fastest of all in {c['ahead']} of {len(main)} rows, level in {c['level']}, behind in {c['behind']}."
+line = f"Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}."
 def table(rows, first, mem=True):
     tools = [k for k in NAME if any(k in r.ms for r in rows)]
     out = [f'| {first} | ' + ' | '.join(NAME[k] for k in tools) + (' | Memory: bit, git 2.98.0' if mem else '') + ' | Against the best other |', '|---|' + '---:|' * len(tools) + ('---:|' if mem else '') + '---|']
@@ -35,32 +34,18 @@ def table(rows, first, mem=True):
         cells = [('**%s**' if k == min((x for x in r.ms if not (r.handed and x == 'ours')), key=r.ms.get) else '%s') % t(r.ms.get(k)) for k in tools]; m = [f"{size_of(r.mb['ours'])}, {size_of(r.mb['git298'])}" if r.mb else '–'] if mem else []
         out.append(f'| {w}{" ¹" if r.handed else ""} | ' + ' | '.join(cells + m) + f' | {times(r.gain)}{", " + NAME[r.best] if r.gain < .95 else ""} |')
     return '\n'.join(out)
-pick = lambda s, *names: [reading['main', s, n] for n in names]
-short = [*pick('t3code', 'status', 'diff', 'log', 'show', 'show file', 'grep', 'log stat', 'blame'), *[r for r in everyday if r.name in ('add -A, 20,000 new files', 'commit -am, one file', 'switch, 4,000 files differ', 'reset --hard, one file')], *gc]
-sizes = ', '.join(f'{NAME[k]} {v / 1e6:.1f} MB' for k, v in size.items())
-top = f"""{line} Those are {len({r.name for r in main})} reading commands in five repositories, each as cloned and once with all of git's own caches on, against git 2.47.3, git 2.98.0, gitoxide and libgit2. In {len(main) - own} of these rows bit doesn't know the case yet and the original git answers after a short detour. jj, Sapling and Game of Trees follow.
-
-{table(short, 'Command')}
-
-The first eight rows ran in a clone of [t3code](https://github.com/pingdotgg/t3code) with 41,216 files, the next four in a made-up project of 20,000 files. The `gc` rows are a clone with 7,400 packs, 143,000 loose objects and 216 worktrees, once whole and once partial. `commit`, `switch` and `reset` need a build with `all`. ¹ Answered by git.
-
-Size of the main program: {sizes}. git's needs shared libraries and helpers beside it, and bit needs git for what it hands over."""
-# The chart: the same rows in both colours, drawn from the same data as the table.
-chart = [('status, 41,216 files', pick('t3code', 'status')[0]), ('log --oneline -20', pick('t3code', 'log')[0]), ('grep -n, 41,216 files', pick('t3code', 'grep')[0]), ('add -A, 20,000 new files', next(r for r in everyday if r.name == 'add -A, 20,000 new files')), ('gc, 7,400 packs', gc[0]), ('log -3 --stat', pick('t3code', 'log stat')[0])]
-def plain(ms): return f'{ms / 1000:.0f} s' if ms >= 10000 else f'{ms:.0f} ms' if ms >= 10 else f'{ms:.1f} ms'
-def draw(ink, soft, grey, light):
-    out = [f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {len(chart) * 58 + 34}" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14">"""]; tools = (('ours', '#E51732'), ('git247', light), ('git298', grey))
-    for x, (k, c) in zip((230, 290.8, 404.8), tools): out.append(f'<rect x="{x}" y="8" width="10" height="10" rx="2" fill="{c}"/><text x="{x + 16}" y="17.5" fill="{ink}">{NAME[k]}</text>')
-    for n, (label, r) in enumerate(chart):
-        y = 44 + 58 * n; top = max(r.ms[k] for k, _ in tools); out.append(f'<text x="0" y="{y + 24}" fill="{ink}">{label}</text>')
-        for i, (k, c) in enumerate(tools):
-            w = max(300 * r.ms[k] / top, 4) - 3; a = y + 14 * i; out.append(f'<path fill="{c}" d="M230,{a}h{w:.1f}a3,3 0 0 1 3,3v6.0a3,3 0 0 1 -3,3h-{w:.1f}z"/><text x="{230 + w + 10:.1f}" y="{a + 10}" font-size="12" fill="{soft}">{plain(r.ms[k])}</text>')
-        out.append(f'<text x="760" y="{y + 26}" text-anchor="end" font-size="19" font-weight="600" fill="{ink}">{r.gain:.{0 if r.gain >= 10 else 1}f}×</text>')
-    return ''.join(out) + '</svg>'
-for f, colours in (('light', LIGHT), ('dark', DARK)): open(f'docs/numbers-{f}.svg', 'w').write(draw(*colours))
-alt = ' '.join(f"{label}: {'bit ' if not n else ''}{plain(r.ms['ours'])}, {NAME['git247'] + ' ' if not n else ''}{plain(r.ms['git247'])}, {NAME['git298'] + ' ' if not n else ''}{plain(r.ms['git298'])}." for n, (label, r) in enumerate(chart))
-s = re.sub(r'(numbers-light\.svg" alt=")[^"]*', lambda m: m.group(1) + alt, open('README.md').read()); lost = [r for r in main if r.state == 'behind']; print('behind and answered by bit:', [(r.where, r.name) for r in lost if not r.handed]); worst = min(main, key=lambda r: r.gain)
-print('worst:', worst.where, worst.name, round(1 / worst.gain, 1), worst.best); print(collections.Counter(r.name for r in lost)); print(collections.Counter(r.where for r in lost)); a, b = '<!-- numbers -->\n', '<!-- /numbers -->'; i = s.index(a) + len(a); j = s.index(b); open('README.md', 'w').write(s[:i] + top + '\n' + s[j:])
+# The README has one picture and three short sentences, no table.
+def title(r):
+    return {'status': 'git status, 41,216 files', 'show file': 'git show HEAD:FILE', 'grep': 'git grep, 41,216 files', 'log stat': 'git log -3 --stat', 'add -A, 20,000 new files': 'git add, 20,000 new files', 'gc, 7,400 packs': 'git gc, 7,400 packs'}[r.name]
+SHORT = {'ours': 'bit', 'git247': 'git 2.47', 'git298': 'git 2.98', 'gix': 'gitoxide', 'libgit2': 'libgit2', 'jj': 'jj', 'sl': 'Sapling', 'got': 'Game of Trees'}
+shown = [*(reading['main', 't3code', n] for n in ('status', 'show file', 'grep')), next(r for r in everyday if r.name == 'add -A, 20,000 new files'), gc[0], reading['main', 't3code', 'log stat']]
+tests = [(title(r), 'ms', {SHORT[k]: v for k, v in r.ms.items()}) for r in shown]
+sys.path.insert(0, 'test'); from races import races, words
+for mode, svg in races('bit', tests).items(): open(f'docs/numbers-{mode}.svg', 'w').write(svg)
+top = f"""Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}. Behind is mostly where git still does the work, as in `log --stat`."""
+s = re.sub(r'(numbers-light\.svg" alt=")[^"]*', lambda m: m.group(1) + words(tests), open('README.md').read())
+s, n = re.subn(r'Fastest in \d+ of \d+ tests.*', lambda m: top, s); assert n == 1; open('README.md', 'w').write(s)
+lost = [r for r in main if r.state == 'behind']; assert all(r.handed for r in lost), 'the sentence about lost tests is wrong now'
 page = [f"""# Numbers
 
 Everything the [README](../README.md) quotes, and all the rest. `test/page.py` writes this page from [results](results).
@@ -75,7 +60,7 @@ Everything the [README](../README.md) quotes, and all the rest. `test/page.py` w
 
 ## Reading
 
-{line} For {len(second)} more rows in two repositories that nobody looks at while making bit faster: ahead in {count(second)['ahead']}, level in {count(second)['level']}, behind in {count(second)['behind']}.
+{line} For {len(second)} more tests in two repositories that nobody looks at while making bit faster: fastest in {count(second)['ahead']}, tied in {count(second)['level']}, behind in {count(second)['behind']}.
 """]
 for (kind, shape) in dict.fromkeys(k[:2] for k in reading):
     base = shape.split('.')[0]; page.append(f"### {SHAPE[base]}{', with git’s caches on' if shape.endswith('.tuned') else ''}{' (second set)' if kind == 'second' else ''}\n\n{table([r for k, r in reading.items() if k[:2] == (kind, shape)], 'Command', any(r.mb for k, r in reading.items() if k[:2] == (kind, shape)))}\n")
