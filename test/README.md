@@ -20,7 +20,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `live.sh BIN` | which calls the normal build answers itself, and which go to git |
 | `populate.py` | filling an empty working tree, for `clone`, which isn't here yet; `all.sh` leaves it out |
 | `init.py`, `worktree.py`, `names.py` | new repositories and worktrees, the length of short names; `init.py` also works on a machine without git |
-| `kill.py`, `race.py` | `SIGKILL` at every system call; both gits at once in one working tree |
+| `kill.py`, `race.py`, `packing.py` | `SIGKILL` at every system call; both gits at once in one working tree; reading refs while they are packed |
 | `packed_damage.py` | every byte of `packed-refs` damaged in turn |
 | `ship.sh BIN` | bit first on `PATH` as `git`: hooks, aliases, helpers, a missing original |
 | `noproc.sh` | a system without `/proc`: what bit cannot do ends with 127 and never starts itself again |
