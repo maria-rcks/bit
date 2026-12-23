@@ -37,7 +37,7 @@ The first eight rows ran in a clone of [t3code](https://github.com/pingdotgg/t3c
 Size of the main program: bit 3.8 MB, git 2.47.3 4.4 MB, git 2.98.0 5.3 MB, gitoxide 0.62.0 27.6 MB, libgit2 2.0.0 2.2 MB. git's needs shared libraries and helpers beside it, and bit needs git for what it hands over.
 <!-- /numbers -->
 
-Behind are mostly repositories that have all of git's caches on, and `log --stat`, `log -- FOLDER` and diffs between commits elsewhere. The worst is `diff` in Linux with those caches: git 2.98.0 needs less than half the time. In every one of these rows bit still hands the call to git 2.47.3. Answering them itself, and faster, is what is being worked on. One everyday row is lost by bit's own answer: `diff HEAD~50 HEAD` in the made-up project takes it 5.1 ms, and git 2.98.0 4.3 ms.
+Behind are mostly repositories that have all of git's caches on, and elsewhere `log --stat`, `log -- FOLDER`, `status` and `diff` in the smallest one, and diffs in Linux. The worst is `diff` in Linux with those caches: git 2.98.0 needs less than half the time. In every one of these rows bit still hands the call to git 2.47.3. Answering them itself, and faster, is what is being worked on. One everyday row is lost by bit's own answer: `diff HEAD~50 HEAD` in the made-up project takes it 5.1 ms, and git 2.98.0 4.3 ms.
 
 [All rows, the machine and how to repeat it](docs/numbers.md).
 
