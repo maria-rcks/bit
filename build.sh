@@ -39,6 +39,11 @@ sed -i '/^@llvm.global_ctors = /d' "$w"/ir/*.ll
 # every thread waits for musl's one allocator lock: `add -A` on 20,000 files takes four times as long.
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
+# The mark by which our tools know each other, under any path and as a copy: none starts a file that has it as
+# "the original". A note is loaded with the program, so the linker puts it first in the file and strip keeps it.
+printf '%s\n' '__attribute__((used, section(".note.blood.tool"), aligned(4))) static const struct { int name, text, kind; char owner[12], tool[4]; } mark = {11, 4, 1, "blood.tool", "git"};' > "$w/mark.c"
+clang -c "$w/mark.c" -o "$w/o/mark.o"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
 clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,-s -Wl,--build-id=none \
   -Wl,-z,norelro -Wl,-z,noseparate-code "$m/crt1.o" "$m/crti.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$out"
+head -c 1024 "$out" | grep -aq blood.tool || { echo "build.sh: the mark isn't at the start of the file" >&2; exit 1; }

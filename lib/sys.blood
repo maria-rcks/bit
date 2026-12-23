@@ -41,27 +41,38 @@ pub fn original_git() -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.F
             std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.file_id()
         } catch { std.sys.IoError { .. } => .None }
         // A missing one is reported when it is started.
-        if named is .None || named != own { return .Some(p.clone()) }
+        if named is .None || (named != own && !is_ours(p)) { return .Some(p.clone()) }
     }
     for p in ORIGINALS {
         let id: Option<std.sys.FileId> = try {
             std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.file_id()
         } catch { std.sys.IoError { .. } => .None }
         if id is .None || !is_program(p) { continue }
-        if id == own || is_script(p) { continue }
+        if id == own || is_script(p) || is_ours(p) { continue }
         return .Some(p.clone())
     }
     .None
 }
 
-priv fn is_script(path: str) -> bool needs { std.os.Libc } {
+/// Whether the file is one of our tools, whatever its path: a copy of this program has another identity, and
+/// the two would start each other forever. `build.sh` puts the mark at the start of the file.
+priv fn is_ours(path: str) -> bool needs { std.os.Libc } {
+    let d: std.bytes.Bytes = start_of(path, 1024)
+    std.bytes.find(d, 0, d.len(), "blood.tool") < d.len()
+}
+
+priv fn is_script(path: str) -> bool needs { std.os.Libc } { let d: std.bytes.Bytes = start_of(path, 2); d.len() == 2 && std.bytes.eq(d, b"#!") }
+
+/// The first `size` bytes of a file, or nothing.
+priv fn start_of(path: str, size: u64) -> std.bytes.Bytes needs { std.os.Libc } {
     try {
         let fd: i32 = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
-        let start: std.bytes.Bytes = std.bytes.Bytes.zeroed(2)
-        let got: i64 = try { std.os.Libc.read(fd, mut start.slice_mut(0, 2))? } catch { std.os.Errno { .. } => 0 }
+        let start: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
+        let got: i64 = try { std.os.Libc.read(fd, mut start.slice_mut(0, size))? } catch { std.os.Errno { .. } => 0 }
         std.os.close_quiet(std.os.from_raw(fd))
-        got == 2 && std.bytes.eq(start, b"#!")
-    } catch { std.os.Errno { .. } => false }
+        start.truncate(got.to_u64())
+        start
+    } catch { std.os.Errno { .. } => std.bytes.Bytes.new() }
 }
 
 /// Becomes the original git with the same arguments, byte for byte. Returns only when that failed.
