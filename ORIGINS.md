@@ -24,7 +24,7 @@ Three parts were written by different agents: reading (two, one after the other)
 
 **git's `xdiff`** (LGPL-2.1-or-later, by Davide Libenzi and the git project): `lib/xdiff.blood` is a port. Which of its files were opened wasn't recorded; take all of them as read. `lib/blank.blood` uses inner functions of the port.
 
-**Blood 0.0.19** (MIT, by Anomaly): the guides, the standard library, and the packages `git`, `diff` and `regex`, which are built into the program.
+**Blood 0.0.20** (MIT, by Anomaly): the guides, the standard library, and the packages `git`, `diff` and `regex`, which are built into the program.
 
 **[T3 Code](https://github.com/pingdotgg/t3code)**: one file, `GitVcsDriver.ts`, for the order and settings of the commands with which it saves a working tree. Nothing was taken from it but that order, for the tests.
 

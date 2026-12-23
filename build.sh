@@ -3,7 +3,7 @@
 # usage: ./build.sh [OUT] [checked|read|all]
 #   `all` is everything. `read` leaves out all that writes, deletes or sends. `checked`, the default, has the reading
 #   commands and those in the line below; the rest is cut from its source before it is compiled.
-# OUT is dist/git unless given. Needs Blood 0.0.19, clang, lld and musl-dev.
+# OUT is dist/git unless given. Needs Blood 0.0.20, clang, lld and musl-dev.
 WITH=${WITH:-gc add read-tree write-tree commit-tree hash-object}
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "${1:-$here/dist/git}"); mkdir -p "$(dirname "$out")"; (cd "$here" && blood pkg fetch > /dev/null 2>&1); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT

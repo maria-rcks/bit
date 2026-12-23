@@ -18,7 +18,7 @@ Fastest in 66 of 160 tests, tied in 58, behind in 36. Behind is mostly where git
 
 ## Build
 
-You need Linux on x86-64, [Blood](https://blood-lang.org) 0.0.19, clang 16 or newer, lld and musl.
+You need Linux on x86-64, [Blood](https://blood-lang.org) 0.0.20, clang 16 or newer, lld and musl.
 
 ```sh
 ./build.sh               # dist/git, with what a second tester has passed
