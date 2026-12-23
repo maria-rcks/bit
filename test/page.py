@@ -7,7 +7,7 @@ NAME = {'ours': 'bit', 'git247': 'git 2.47.3', 'git298': 'git 2.98.0', 'gix': 'g
 SHAPE = {'jq': 'jq, 440 files', 'vite': 'vite, 3,072 files', 't3code': 't3code, 41,216 files', 'split': 't3code in 258 packs, 252 worktrees', 'linux': 'Linux, 98,139 files', 'cli': 'GitHub CLI', 'git': 'git'}
 CALL = {'status': 'status --short', 'status long': 'status', 'diff': 'diff', 'diff commits': 'diff HEAD~3 HEAD', 'diff raw': 'diff --raw HEAD~3 HEAD', 'log': 'log --oneline -20', 'log path': 'log --oneline -20 -- FOLDER', 'log stat': 'log -3 --stat', 'show': 'show HEAD', 'show file': 'show HEAD:FILE',
         'grep': 'grep -n WORD', 'blame': 'blame FILE', 'ls-files': 'ls-files', 'rev-parse': 'rev-parse HEAD', 'diff cached': 'diff --cached', 'branch name': 'branch --show-current'}
-def t(ms): return '–' if ms is None else f'{ms / 1000:.0f} s' if ms >= 10000 else f'{ms / 1000:.2f} s' if ms >= 1000 else f'{ms:.0f} ms' if ms >= 100 else f'{ms:.1f} ms'
+def t(ms): return '–' if ms is None else 'over 20 s' if ms == 20000 else f'{ms / 1000:.0f} s' if ms >= 10000 else f'{ms / 1000:.2f} s' if ms >= 1000 else f'{ms:.0f} ms' if ms >= 100 else f'{ms:.1f} ms'
 def size_of(mb): return f'{mb / 1000:.1f} GB' if mb >= 1000 else f'{mb:.0f} MB'
 def times(g): return f'{g:.1f}x faster' if g >= 1.05 else f'{1 / g:.1f}x slower' if g <= .95 else 'level'
 class Row:
@@ -15,6 +15,8 @@ class Row:
         s.name, s.where = name, where; tools = set.intersection(*(set(r['ms']) for r in runs))
         # gitoxide's command for this row lists names only, so it isn't the same work.
         if name == 'diff commits': tools.discard('gix')
+        # A merge: nobody has checked that these two show the same of it as git does.
+        if name == 'show' and where.startswith('linux'): tools -= {'jj', 'sl'}
         s.ms = {k: st.mean(r['ms'][k] for r in runs) for k in tools}; s.mb = {k: max(r['mb'][k] for r in runs) for k in runs[0].get('mb', {}) if k in tools}
         s.best = min((k for k in s.ms if k != 'ours'), key=s.ms.get); s.gain = st.mean(min(r['ms'][k] for k in tools if k != 'ours') / r['ms']['ours'] for r in runs); a = [r['ms']['ours'] for r in runs]
         s.noise = max(.03, (max(a) - min(a)) / max(a)) if len(a) > 1 else max(.10, runs[0].get('spread', 0)); s.handed = runs[-1].get('handed', False)
@@ -39,28 +41,30 @@ def title(r):
     return {'status': 'git status, 41,216 files', 'show file': 'git show HEAD:FILE', 'grep': 'git grep, 41,216 files', 'log stat': 'git log -3 --stat', 'add -A, 20,000 new files': 'git add, 20,000 new files', 'gc, 7,400 packs': 'git gc, 7,400 packs'}[r.name]
 SHORT = {'ours': 'bit', 'git247': 'git 2.47', 'git298': 'git 2.98', 'gix': 'gitoxide', 'libgit2': 'libgit2', 'jj': 'jj', 'sl': 'Sapling', 'got': 'Game of Trees'}
 shown = [*(reading['main', 't3code', n] for n in ('status', 'show file', 'grep')), next(r for r in everyday if r.name == 'add -A, 20,000 new files'), gc[0], reading['main', 't3code', 'log stat']]
-tests = [(title(r), 'ms', {SHORT[k]: v for k, v in r.ms.items()}) for r in shown]
+# Sapling runs in a plain git repository here, which it supports but isn't made for, so it only stands in the full table.
+tests = [(title(r), 'ms', {SHORT[k]: v for k, v in r.ms.items() if k != 'sl'}) for r in shown]
 sys.path.insert(0, 'test'); from races import races, words
 for mode, svg in races('bit', tests).items(): open(f'docs/numbers-{mode}.svg', 'w').write(svg)
 top = f"""Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}. Behind is mostly where git still does the work, as in `log --stat`."""
 s = re.sub(r'(numbers-light\.svg" alt=")[^"]*', lambda m: m.group(1) + words(tests), open('README.md').read())
 s, n = re.subn(r'Fastest in \d+ of \d+ tests.*', lambda m: top, s); assert n == 1; open('README.md', 'w').write(s)
-lost = [r for r in main if r.state == 'behind']; assert all(r.handed for r in lost), 'the sentence about lost tests is wrong now'
+lost = [r for r in main if r.state == 'behind']; own_lost = [r for r in lost if not r.handed]; assert len(own_lost) * 5 < len(lost), 'the sentence about lost tests is wrong now'
 page = [f"""# Numbers
 
 Everything the [README](../README.md) quotes, and all the rest. `test/page.py` writes this page from [results](results).
 
 - **The machine:** a virtual one with 16 cores of an AMD EPYC and 31 GB of memory, Linux 7.0. Two more of the same size for the everyday commands and for `gc`.
-- **The programs:** git 2.47.3; git 2.98.0, built with `-O3` for x86-64-v3 for the reading commands and with `-O2` for the others; gitoxide 0.62.0, its authors' binary; libgit2 2.0.0 through its own example program `lg2`. jj, Sapling and Game of Trees follow.
-- **How:** all programs in turn on the same files, with a warm page cache. Times are medians of up to 11 runs. The second set was measured in two passes, shown as their mean. bit's output had to be the same as git 2.47.3's, byte for byte, and was in every row. gitoxide and libgit2 print in their own form, so they are compared by work, not by bytes.
+- **The programs:** git 2.47.3; git 2.98.0, built with `-O3` for x86-64-v3 for the reading commands and with `-O2` for the others; gitoxide 0.62.0, its authors' binary; libgit2 2.0.0 through its own example program `lg2`. jj 0.48.0, Sapling 0.2 and Game of Trees 0.133.
+- **What the others do:** gitoxide, libgit2, jj, Sapling and Game of Trees print in their own form, so they are compared by task, not by bytes. jj works on its own copy with its own index, and but for `status` and `diff` it is told not to look at the files first, its fastest way. Sapling runs in a plain git repository, which it supports but isn't made for: expect it to be much faster in a clone of its own kind.
+- **How:** all programs in turn on the same files, with a warm page cache. Times are medians of up to 11 runs. bit's output had to be the same as git 2.47.3's, byte for byte, and was in every row.
 - **Noise:** two passes of one build differ by 9 to 12% in the middle row and by up to 53% in the worst. A row counts as ahead or behind only when the difference is larger than 10% and than half the spread of its own runs.
-- **bit's build:** the reading commands were measured with the code just before this one, the second set with a slightly older one; nothing in how they read has changed since.
+- **bit's build:** the reading commands were measured with the normal build of this repository at 5ab98c4; how they read hasn't changed since. The everyday commands and `gc` come from builds of the same day, before it.
 - **Memory:** the most that the largest process of a call held, by GNU time.
 - ¹ bit hands the call to git 2.47.3, so the time is git's plus the detour, about half a millisecond.
 
 ## Reading
 
-{line} For {len(second)} more tests in two repositories that nobody looks at while making bit faster: fastest in {count(second)['ahead']}, tied in {count(second)['level']}, behind in {count(second)['behind']}.
+{line}{' Behind by its own work: ' + ', '.join(f'`{CALL.get(r.name, r.name)}` in {SHAPE[r.where.split(chr(46))[0]]}' for r in own_lost) + '.' if own_lost else ''} For {len(second)} more tests in two repositories that nobody looks at while making bit faster: fastest in {count(second)['ahead']}, tied in {count(second)['level']}, behind in {count(second)['behind']}.
 """]
 for (kind, shape) in dict.fromkeys(k[:2] for k in reading):
     base = shape.split('.')[0]; page.append(f"### {SHAPE[base]}{', with git’s caches on' if shape.endswith('.tuned') else ''}{' (second set)' if kind == 'second' else ''}\n\n{table([r for k, r in reading.items() if k[:2] == (kind, shape)], 'Command', any(r.mb for k, r in reading.items() if k[:2] == (kind, shape)))}\n")

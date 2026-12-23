@@ -3,306 +3,311 @@
 Everything the [README](../README.md) quotes, and all the rest. `test/page.py` writes this page from [results](results).
 
 - **The machine:** a virtual one with 16 cores of an AMD EPYC and 31 GB of memory, Linux 7.0. Two more of the same size for the everyday commands and for `gc`.
-- **The programs:** git 2.47.3; git 2.98.0, built with `-O3` for x86-64-v3 for the reading commands and with `-O2` for the others; gitoxide 0.62.0, its authors' binary; libgit2 2.0.0 through its own example program `lg2`. jj, Sapling and Game of Trees follow.
-- **How:** all programs in turn on the same files, with a warm page cache. Times are medians of up to 11 runs. The second set was measured in two passes, shown as their mean. bit's output had to be the same as git 2.47.3's, byte for byte, and was in every row. gitoxide and libgit2 print in their own form, so they are compared by work, not by bytes.
+- **The programs:** git 2.47.3; git 2.98.0, built with `-O3` for x86-64-v3 for the reading commands and with `-O2` for the others; gitoxide 0.62.0, its authors' binary; libgit2 2.0.0 through its own example program `lg2`. jj 0.48.0, Sapling 0.2 and Game of Trees 0.133.
+- **What the others do:** gitoxide, libgit2, jj, Sapling and Game of Trees print in their own form, so they are compared by task, not by bytes. jj works on its own copy with its own index, and but for `status` and `diff` it is told not to look at the files first, its fastest way. Sapling runs in a plain git repository, which it supports but isn't made for: expect it to be much faster in a clone of its own kind.
+- **How:** all programs in turn on the same files, with a warm page cache. Times are medians of up to 11 runs. bit's output had to be the same as git 2.47.3's, byte for byte, and was in every row.
 - **Noise:** two passes of one build differ by 9 to 12% in the middle row and by up to 53% in the worst. A row counts as ahead or behind only when the difference is larger than 10% and than half the spread of its own runs.
-- **bit's build:** the reading commands were measured with the code just before this one, the second set with a slightly older one; nothing in how they read has changed since.
+- **bit's build:** the reading commands were measured with the normal build of this repository at 5ab98c4; how they read hasn't changed since. The everyday commands and `gc` come from builds of the same day, before it.
 - **Memory:** the most that the largest process of a call held, by GNU time.
 - ¹ bit hands the call to git 2.47.3, so the time is git's plus the detour, about half a millisecond.
 
 ## Reading
 
-Fastest in 66 of 160 tests, tied in 58, behind in 36. For 60 more tests in two repositories that nobody looks at while making bit faster: fastest in 21, tied in 22, behind in 17.
+Fastest in 73 of 160 tests, tied in 58, behind in 29. Behind by its own work: `diff --raw HEAD~3 HEAD` in t3code, 41,216 files. For 64 more tests in two repositories that nobody looks at while making bit faster: fastest in 20, tied in 20, behind in 24.
 
 ### jq, 440 files
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 3.7 ms | 3.5 ms | **2.8 ms** | 9.3 ms | 23.6 ms | 6 MB, 7 MB | 1.3x slower, git 2.98.0 |
-| `status` ¹ | 3.9 ms | 3.9 ms | **3.4 ms** | – | – | 6 MB, 7 MB | 1.1x slower, git 2.98.0 |
-| `diff` ¹ | 2.0 ms | 1.6 ms | **1.6 ms** | – | 17.2 ms | 5 MB, 5 MB | 1.3x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` | **4.9 ms** | 6.4 ms | 5.8 ms | – | – | 5 MB, 8 MB | 1.2x faster |
-| `log --oneline -20` | **1.1 ms** | 2.0 ms | 2.2 ms | – | 29.5 ms | 4 MB, 6 MB | 1.8x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 2.6 ms | 2.3 ms | **2.2 ms** | – | – | 5 MB, 6 MB | 1.2x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 8.0 ms | **7.6 ms** | 7.9 ms | – | – | 7 MB, 8 MB | level |
-| `show HEAD` | **5.0 ms** | 7.9 ms | 6.2 ms | – | – | 5 MB, 7 MB | 1.2x faster |
-| `show HEAD:FILE` | **1.0 ms** | 2.0 ms | 1.5 ms | 3.8 ms | – | 4 MB, 6 MB | 1.5x faster |
-| `grep -n WORD` | **4.2 ms** | 7.1 ms | 7.2 ms | – | – | 7 MB, 8 MB | 1.7x faster |
-| `blame FILE` ¹ | 32.9 ms | 35.7 ms | **30.8 ms** | 39.3 ms | 204 ms | 15 MB, 15 MB | 1.1x slower, git 2.98.0 |
-| `ls-files` | **0.8 ms** | 1.7 ms | 1.5 ms | 3.8 ms | 15.5 ms | 3 MB, 5 MB | 1.8x faster |
-| `rev-parse HEAD` | **0.6 ms** | 1.1 ms | 1.1 ms | 3.2 ms | – | 3 MB, 5 MB | 1.8x faster |
-| `diff --cached` | **1.1 ms** | 1.5 ms | 1.8 ms | – | – | 5 MB, 7 MB | 1.3x faster |
-| `branch --show-current` | **0.6 ms** | 1.0 ms | 1.1 ms | – | – | 3 MB, 5 MB | 1.7x faster |
-| `diff --raw HEAD~3 HEAD` | **0.9 ms** | 1.4 ms | 1.7 ms | 4.2 ms | – | 4 MB, 6 MB | 1.4x faster |
-
-### vite, 3,072 files
-
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 11.6 ms | **11.1 ms** | 11.7 ms | 15.3 ms | 36.4 ms | 11 MB, 12 MB | level |
-| `status` ¹ | 11.2 ms | 12.0 ms | **11.4 ms** | – | – | 11 MB, 12 MB | level |
-| `diff` ¹ | 3.9 ms | **4.0 ms** | 4.1 ms | – | 31.8 ms | 6 MB, 7 MB | level |
-| `diff HEAD~3 HEAD` | **6.0 ms** | 6.8 ms | 6.3 ms | – | – | 8 MB, 10 MB | 1.1x faster |
-| `log --oneline -20` | **1.5 ms** | 2.1 ms | 2.2 ms | – | 96.5 ms | 5 MB, 7 MB | 1.4x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 4.8 ms | 4.3 ms | **3.8 ms** | – | – | 10 MB, 10 MB | 1.2x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 7.1 ms | 6.7 ms | **5.9 ms** | – | – | 9 MB, 10 MB | 1.2x slower, git 2.98.0 |
-| `show HEAD` | **2.2 ms** | 3.3 ms | 2.6 ms | – | – | 6 MB, 8 MB | 1.2x faster |
-| `show HEAD:FILE` | **0.9 ms** | 1.9 ms | 1.7 ms | 3.2 ms | – | 4 MB, 6 MB | 1.9x faster |
-| `grep -n WORD` | **8.6 ms** | 27.4 ms | 26.5 ms | – | – | 13 MB, 12 MB | 3.1x faster |
-| `blame FILE` ¹ | 155 ms | **155 ms** | 180 ms | 216 ms | 1.36 s | 54 MB, 55 MB | level |
-| `ls-files` | **1.2 ms** | 2.2 ms | 2.2 ms | 6.1 ms | 17.2 ms | 4 MB, 6 MB | 1.8x faster |
-| `rev-parse HEAD` | **0.7 ms** | 1.1 ms | 1.0 ms | 3.2 ms | – | 3 MB, 5 MB | 1.5x faster |
-| `diff --cached` | **3.0 ms** | 5.2 ms | 4.5 ms | – | – | 10 MB, 12 MB | 1.5x faster |
-| `branch --show-current` | **0.7 ms** | 1.0 ms | 1.2 ms | – | – | 3 MB, 5 MB | 1.5x faster |
-| `diff --raw HEAD~3 HEAD` | **1.1 ms** | 1.7 ms | 1.6 ms | 3.9 ms | – | 6 MB, 9 MB | 1.4x faster |
-
-### t3code, 41,216 files
-
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` | **30.0 ms** | 65.9 ms | 77.5 ms | 78.7 ms | 209 ms | 18 MB, 19 MB | 2.2x faster |
-| `status` | **26.7 ms** | 63.6 ms | 72.2 ms | – | – | 17 MB, 19 MB | 2.4x faster |
-| `diff` | **11.7 ms** | 14.4 ms | 15.2 ms | – | 169 ms | 20 MB, 19 MB | 1.2x faster |
-| `diff HEAD~3 HEAD` | **7.7 ms** | 9.3 ms | 8.1 ms | – | – | 13 MB, 13 MB | 1.1x faster |
-| `log --oneline -20` | **1.3 ms** | 2.1 ms | 1.8 ms | – | 260 ms | 6 MB, 8 MB | 1.5x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 49.0 ms | **44.7 ms** | 48.8 ms | – | – | 46 MB, 47 MB | 1.1x slower, git 2.47.3 |
-| `log -3 --stat` ¹ | 8.4 ms | 6.9 ms | **6.3 ms** | – | – | 12 MB, 13 MB | 1.3x slower, git 2.98.0 |
-| `show HEAD` | **3.0 ms** | 4.3 ms | 3.3 ms | – | – | 9 MB, 10 MB | 1.1x faster |
-| `show HEAD:FILE` | **0.7 ms** | 1.1 ms | 1.1 ms | 3.0 ms | – | 4 MB, 7 MB | 1.6x faster |
-| `grep -n WORD` | **73.5 ms** | 339 ms | 316 ms | – | – | 84 MB, 80 MB | 4.3x faster |
-| `blame FILE` ¹ | 350 ms | 365 ms | **360 ms** | 477 ms | 8.50 s | 217 MB, 218 MB | level |
-| `ls-files` | **9.5 ms** | 11.4 ms | 10.5 ms | 39.8 ms | 48.2 ms | 16 MB, 18 MB | 1.1x faster |
-| `rev-parse HEAD` | **0.8 ms** | 1.2 ms | 1.3 ms | 3.4 ms | – | 3 MB, 5 MB | 1.4x faster |
-| `diff --cached` | 5.8 ms | 6.8 ms | **5.8 ms** | – | – | 20 MB, 19 MB | level |
-| `branch --show-current` | **0.7 ms** | 1.2 ms | 1.1 ms | – | – | 3 MB, 5 MB | 1.7x faster |
-| `diff --raw HEAD~3 HEAD` | **2.5 ms** | 2.8 ms | 2.6 ms | 13.2 ms | – | 13 MB, 11 MB | level |
-
-### t3code in 258 packs, 252 worktrees
-
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` | **37.6 ms** | 81.2 ms | 75.5 ms | 97.0 ms | 235 ms | 19 MB, 26 MB | 2.0x faster |
-| `status` | **31.7 ms** | 71.3 ms | 71.0 ms | – | – | 19 MB, 26 MB | 2.2x faster |
-| `diff` | **14.8 ms** | 18.3 ms | 18.5 ms | – | 190 ms | 24 MB, 24 MB | 1.2x faster |
-| `diff HEAD~3 HEAD` | **8.7 ms** | 10.2 ms | 9.9 ms | – | – | 15 MB, 18 MB | 1.1x faster |
-| `log --oneline -20` | **3.4 ms** | 4.2 ms | 3.8 ms | – | 265 ms | 12 MB, 14 MB | 1.1x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 49.0 ms | **48.1 ms** | 48.6 ms | – | – | 78 MB, 78 MB | level |
-| `log -3 --stat` ¹ | 9.4 ms | 9.6 ms | **9.1 ms** | – | – | 11 MB, 11 MB | level |
-| `show HEAD` | 7.0 ms | 8.8 ms | **6.8 ms** | – | – | 13 MB, 14 MB | level |
-| `show HEAD:FILE` | **1.7 ms** | 4.0 ms | 4.0 ms | 8.5 ms | – | 6 MB, 12 MB | 2.4x faster |
-| `grep -n WORD` | **61.5 ms** | 289 ms | 306 ms | – | – | 78 MB, 78 MB | 4.7x faster |
-| `blame FILE` ¹ | 405 ms | 465 ms | **403 ms** | 553 ms | 9.02 s | 554 MB, 555 MB | level |
-| `ls-files` | **9.9 ms** | 12.8 ms | 10.7 ms | 51.0 ms | 60.6 ms | 16 MB, 19 MB | 1.1x faster |
-| `rev-parse HEAD` | **0.9 ms** | 1.6 ms | 1.4 ms | 8.3 ms | – | 3 MB, 5 MB | 1.5x faster |
-| `diff --cached` | **8.8 ms** | 9.7 ms | 10.5 ms | – | – | 21 MB, 21 MB | 1.1x faster |
-| `branch --show-current` | **0.7 ms** | 1.4 ms | 1.2 ms | – | – | 3 MB, 5 MB | 1.8x faster |
-| `diff --raw HEAD~3 HEAD` | **4.8 ms** | 6.4 ms | 5.9 ms | 20.9 ms | – | 14 MB, 16 MB | 1.2x faster |
-
-### Linux, 98,139 files
-
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 118 ms | 114 ms | **113 ms** | 163 ms | 383 ms | 31 MB, 31 MB | level |
-| `status` ¹ | 123 ms | **123 ms** | 128 ms | – | – | 30 MB, 31 MB | level |
-| `diff` ¹ | 30.7 ms | 28.8 ms | **28.6 ms** | – | 307 ms | 31 MB, 31 MB | 1.1x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` ¹ | 120 ms | 121 ms | **105 ms** | – | – | 231 MB, 233 MB | 1.1x slower, git 2.98.0 |
-| `log --oneline -20` | **2.4 ms** | 3.1 ms | 3.1 ms | – | 20 s | 18 MB, 24 MB | 1.3x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 16.5 ms | 20.2 ms | **19.5 ms** | – | – | 188 MB, 189 MB | 1.2x faster |
-| `log -3 --stat` ¹ | 2.1 ms | 2.1 ms | **1.9 ms** | – | – | 8 MB, 9 MB | 1.1x slower, git 2.98.0 |
-| `show HEAD` ¹ | 494 ms | **480 ms** | 486 ms | – | – | 545 MB, 544 MB | level |
-| `show HEAD:FILE` | **1.2 ms** | 2.6 ms | 2.6 ms | 25.4 ms | – | 4 MB, 8 MB | 2.3x faster |
-| `grep -n WORD` ¹ | 735 ms | **704 ms** | 712 ms | – | – | 151 MB, 151 MB | level |
-| `blame FILE` ¹ | 1.62 s | 1.63 s | **1.62 s** | 1.91 s | 20 s | 1.7 GB, 1.7 GB | level |
-| `ls-files` | **14.4 ms** | 17.5 ms | 17.6 ms | 56.9 ms | 71.0 ms | 28 MB, 31 MB | 1.2x faster |
-| `rev-parse HEAD` | **1.1 ms** | 1.5 ms | 1.8 ms | 26.5 ms | – | 3 MB, 5 MB | 1.4x faster |
-| `diff --cached` ¹ | 10.3 ms | 9.4 ms | **9.0 ms** | – | – | 31 MB, 32 MB | 1.2x slower, git 2.98.0 |
-| `branch --show-current` | **0.7 ms** | 1.1 ms | 1.0 ms | – | – | 3 MB, 5 MB | 1.3x faster |
-| `diff --raw HEAD~3 HEAD` ¹ | 16.6 ms | **13.0 ms** | 14.6 ms | 58.1 ms | – | 171 MB, 171 MB | 1.3x slower, git 2.47.3 |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 2.6 ms | **2.1 ms** | 2.3 ms | 6.6 ms | 16.4 ms | 12.6 ms | 208 ms | – | 6 MB, 7 MB | 1.2x slower, git 2.47.3 |
+| `status` ¹ | 2.1 ms | **1.9 ms** | 1.9 ms | – | – | – | – | – | 6 MB, 7 MB | 1.1x slower, git 2.47.3 |
+| `diff` ¹ | 1.7 ms | 1.6 ms | **1.3 ms** | – | 15.9 ms | 13.2 ms | 192 ms | – | 5 MB, 5 MB | 1.3x slower, git 2.98.0 |
+| `diff HEAD~3 HEAD` | **4.7 ms** | 6.4 ms | 5.6 ms | – | – | 19.0 ms | 171 ms | – | 5 MB, 8 MB | 1.2x faster |
+| `log --oneline -20` | **1.0 ms** | 1.4 ms | 1.5 ms | – | 26.1 ms | 10.5 ms | 173 ms | 7.6 ms | 4 MB, 6 MB | 1.5x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 1.9 ms | **1.7 ms** | 1.7 ms | – | – | 11.3 ms | 188 ms | 8.9 ms | 5 MB, 6 MB | 1.1x slower, git 2.47.3 |
+| `log -3 --stat` ¹ | 6.5 ms | 6.1 ms | **5.4 ms** | – | – | – | – | – | 7 MB, 7 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` | **3.5 ms** | 5.5 ms | 5.0 ms | – | – | 18.6 ms | 174 ms | – | 4 MB, 7 MB | 1.4x faster |
+| `show HEAD:FILE` | **0.8 ms** | 1.3 ms | 1.3 ms | 3.0 ms | – | 9.1 ms | 157 ms | 7.0 ms | 3 MB, 6 MB | 1.6x faster |
+| `grep -n WORD` | **3.1 ms** | 5.0 ms | 4.9 ms | – | – | – | – | – | 6 MB, 8 MB | 1.6x faster |
+| `blame FILE` ¹ | 31.2 ms | 31.1 ms | **28.4 ms** | 36.6 ms | 179 ms | 76.4 ms | 244 ms | 86.7 ms | 15 MB, 15 MB | 1.1x slower, git 2.98.0 |
+| `ls-files` | **0.6 ms** | 1.3 ms | 1.1 ms | 3.5 ms | 14.6 ms | 11.4 ms | 167 ms | 7.5 ms | 2 MB, 5 MB | 2.0x faster |
+| `rev-parse HEAD` | **0.6 ms** | 1.0 ms | 1.0 ms | 2.9 ms | – | 10.5 ms | 8.4 ms | 2.0 ms | 3 MB, 4 MB | 1.8x faster |
+| `diff --cached` | **0.9 ms** | 1.5 ms | 1.4 ms | – | – | – | – | – | 4 MB, 7 MB | 1.5x faster |
+| `branch --show-current` | **0.4 ms** | 0.7 ms | 0.8 ms | – | – | – | – | – | 2 MB, 4 MB | 2.0x faster |
+| `diff --raw HEAD~3 HEAD` | **0.8 ms** | 1.2 ms | 1.3 ms | 3.4 ms | – | – | – | – | 3 MB, 6 MB | 1.5x faster |
 
 ### jq, 440 files, with git’s caches on
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 3.1 ms | **2.5 ms** | 3.5 ms | 8.5 ms | 19.0 ms | 6 MB, 7 MB | 1.2x slower, git 2.47.3 |
-| `status` ¹ | 2.5 ms | **2.2 ms** | 3.1 ms | – | – | 6 MB, 7 MB | 1.2x slower, git 2.47.3 |
-| `diff` ¹ | 2.4 ms | **1.9 ms** | 2.9 ms | – | 17.9 ms | 5 MB, 6 MB | 1.3x slower, git 2.47.3 |
-| `diff HEAD~3 HEAD` ¹ | 7.7 ms | 6.8 ms | **6.4 ms** | – | – | 8 MB, 8 MB | 1.2x slower, git 2.98.0 |
-| `log --oneline -20` ¹ | 2.3 ms | 2.0 ms | **1.9 ms** | – | 15.8 ms | 6 MB, 7 MB | 1.2x slower, git 2.98.0 |
-| `log --oneline -20 -- FOLDER` ¹ | 2.1 ms | 2.1 ms | **1.6 ms** | – | – | 6 MB, 7 MB | 1.3x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 7.0 ms | 7.0 ms | **5.7 ms** | – | – | 8 MB, 9 MB | 1.2x slower, git 2.98.0 |
-| `show HEAD` ¹ | 5.8 ms | 5.4 ms | **4.9 ms** | – | – | 8 MB, 8 MB | 1.2x slower, git 2.98.0 |
-| `show HEAD:FILE` | **1.0 ms** | 1.6 ms | 1.1 ms | 2.2 ms | – | 4 MB, 6 MB | 1.1x faster |
-| `grep -n WORD` | **4.3 ms** | 6.7 ms | 7.5 ms | – | – | 6 MB, 8 MB | 1.6x faster |
-| `blame FILE` ¹ | 19.8 ms | 18.2 ms | **17.4 ms** | 29.5 ms | 187 ms | 15 MB, 15 MB | 1.1x slower, git 2.98.0 |
-| `ls-files` | **0.7 ms** | 1.1 ms | 1.7 ms | 3.2 ms | 14.1 ms | 3 MB, 5 MB | 1.5x faster |
-| `rev-parse HEAD` | **0.6 ms** | 1.1 ms | 1.0 ms | 3.0 ms | – | 3 MB, 5 MB | 1.8x faster |
-| `diff --cached` ¹ | 2.1 ms | **1.5 ms** | 2.1 ms | – | – | 6 MB, 7 MB | 1.4x slower, git 2.47.3 |
-| `branch --show-current` | **0.5 ms** | 0.8 ms | 0.8 ms | – | – | 3 MB, 5 MB | 1.5x faster |
-| `diff --raw HEAD~3 HEAD` ¹ | 1.8 ms | **1.3 ms** | 1.5 ms | 3.6 ms | – | 6 MB, 7 MB | 1.4x slower, git 2.47.3 |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 3.1 ms | **2.7 ms** | 3.2 ms | 8.7 ms | 17.0 ms | 14.9 ms | 202 ms | – | 6 MB, 7 MB | 1.2x slower, git 2.47.3 |
+| `status` ¹ | 2.9 ms | **2.7 ms** | 3.5 ms | – | – | – | – | – | 6 MB, 6 MB | 1.1x slower, git 2.47.3 |
+| `diff` ¹ | 2.5 ms | **2.3 ms** | 3.0 ms | – | 25.3 ms | 18.2 ms | 235 ms | – | 4 MB, 5 MB | 1.1x slower, git 2.47.3 |
+| `diff HEAD~3 HEAD` ¹ | 7.9 ms | **7.6 ms** | 8.4 ms | – | – | 23.2 ms | 205 ms | – | 8 MB, 8 MB | level |
+| `log --oneline -20` ¹ | 2.9 ms | 2.3 ms | **2.1 ms** | – | 18.1 ms | 12.6 ms | 206 ms | 8.9 ms | 6 MB, 7 MB | 1.4x slower, git 2.98.0 |
+| `log --oneline -20 -- FOLDER` ¹ | 2.7 ms | 2.6 ms | **2.6 ms** | – | – | 13.7 ms | 205 ms | 10.9 ms | 6 MB, 7 MB | level |
+| `log -3 --stat` ¹ | 7.9 ms | 7.1 ms | **6.9 ms** | – | – | – | – | – | 8 MB, 8 MB | 1.1x slower, git 2.98.0 |
+| `show HEAD` ¹ | 7.1 ms | 6.3 ms | **6.1 ms** | – | – | 22.6 ms | 190 ms | – | 8 MB, 8 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD:FILE` | **0.9 ms** | 1.7 ms | 1.6 ms | 3.5 ms | – | 10.2 ms | 170 ms | 8.4 ms | 3 MB, 6 MB | 1.7x faster |
+| `grep -n WORD` | **4.0 ms** | 6.5 ms | 6.7 ms | – | – | – | – | – | 7 MB, 8 MB | 1.6x faster |
+| `blame FILE` ¹ | 21.2 ms | 22.0 ms | **18.8 ms** | 32.7 ms | 209 ms | 80.4 ms | 280 ms | 104 ms | 14 MB, 15 MB | 1.1x slower, git 2.98.0 |
+| `ls-files` | **0.8 ms** | 1.6 ms | 2.4 ms | 4.4 ms | 16.0 ms | 14.5 ms | 194 ms | 9.4 ms | 2 MB, 5 MB | 2.0x faster |
+| `rev-parse HEAD` | **0.8 ms** | 1.6 ms | 1.4 ms | 4.0 ms | – | 15.0 ms | 11.3 ms | 2.8 ms | 3 MB, 4 MB | 1.7x faster |
+| `diff --cached` ¹ | 2.2 ms | **1.9 ms** | 2.5 ms | – | – | – | – | – | 6 MB, 7 MB | 1.1x slower, git 2.47.3 |
+| `branch --show-current` | **0.6 ms** | 1.2 ms | 1.1 ms | – | – | – | – | – | 2 MB, 5 MB | 1.9x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 2.0 ms | 1.9 ms | **1.7 ms** | 4.1 ms | – | – | – | – | 6 MB, 7 MB | 1.1x slower, git 2.98.0 |
+
+### vite, 3,072 files
+
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 16.1 ms | **12.7 ms** | 15.9 ms | 17.3 ms | 40.7 ms | 35.2 ms | 150 ms | – | 11 MB, 12 MB | 1.3x slower, git 2.47.3 |
+| `status` ¹ | 14.4 ms | **14.1 ms** | 15.2 ms | – | – | – | – | – | 11 MB, 12 MB | level |
+| `diff` ¹ | 4.0 ms | **4.0 ms** | 4.1 ms | – | 34.0 ms | 28.7 ms | 336 ms | – | 6 MB, 7 MB | level |
+| `diff HEAD~3 HEAD` | **5.0 ms** | 6.3 ms | 6.1 ms | – | – | 25.3 ms | 201 ms | – | 8 MB, 10 MB | 1.2x faster |
+| `log --oneline -20` | **1.0 ms** | 1.8 ms | 1.7 ms | – | 96.9 ms | 13.8 ms | 194 ms | 33.1 ms | 5 MB, 7 MB | 1.7x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 5.1 ms | **3.9 ms** | 4.2 ms | – | – | 19.4 ms | 203 ms | 41.8 ms | 10 MB, 10 MB | 1.3x slower, git 2.47.3 |
+| `log -3 --stat` ¹ | 6.5 ms | 6.3 ms | **5.5 ms** | – | – | – | – | – | 9 MB, 10 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` | **1.9 ms** | 3.2 ms | 2.8 ms | – | – | 17.8 ms | 190 ms | – | 5 MB, 8 MB | 1.5x faster |
+| `show HEAD:FILE` | **0.8 ms** | 1.6 ms | 1.6 ms | 3.5 ms | – | 14.0 ms | 183 ms | 17.1 ms | 4 MB, 6 MB | 1.9x faster |
+| `grep -n WORD` | **7.6 ms** | 25.5 ms | 26.6 ms | – | – | – | – | – | 13 MB, 12 MB | 3.4x faster |
+| `blame FILE` ¹ | 149 ms | **149 ms** | 158 ms | 220 ms | 1.48 s | 508 ms | 803 ms | 760 ms | 54 MB, 54 MB | level |
+| `ls-files` | **1.1 ms** | 2.1 ms | 1.9 ms | 5.5 ms | 16.2 ms | 24.3 ms | 281 ms | 53.4 ms | 3 MB, 6 MB | 1.7x faster |
+| `rev-parse HEAD` | **0.5 ms** | 1.0 ms | 0.9 ms | 2.7 ms | – | 11.3 ms | 7.3 ms | 2.1 ms | 3 MB, 4 MB | 1.8x faster |
+| `diff --cached` | **2.6 ms** | 4.0 ms | 4.2 ms | – | – | – | – | – | 9 MB, 11 MB | 1.5x faster |
+| `branch --show-current` | **0.4 ms** | 0.8 ms | 0.8 ms | – | – | – | – | – | 2 MB, 5 MB | 2.2x faster |
+| `diff --raw HEAD~3 HEAD` | **1.1 ms** | 1.5 ms | 1.4 ms | 3.8 ms | – | – | – | – | 6 MB, 8 MB | 1.3x faster |
 
 ### vite, 3,072 files, with git’s caches on
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 5.9 ms | 4.9 ms | **4.8 ms** | 13.6 ms | 35.2 ms | 8 MB, 9 MB | 1.2x slower, git 2.98.0 |
-| `status` ¹ | 5.0 ms | 5.8 ms | **4.2 ms** | – | – | 8 MB, 9 MB | 1.2x slower, git 2.98.0 |
-| `diff` ¹ | 4.6 ms | 4.3 ms | **3.9 ms** | – | 31.9 ms | 6 MB, 7 MB | 1.2x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` ¹ | 7.7 ms | 7.0 ms | **5.6 ms** | – | – | 11 MB, 11 MB | 1.4x slower, git 2.98.0 |
-| `log --oneline -20` | **1.1 ms** | 1.8 ms | 1.8 ms | – | 18.4 ms | 6 MB, 9 MB | 1.7x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 3.4 ms | 2.6 ms | **2.6 ms** | – | – | 11 MB, 11 MB | 1.3x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 8.5 ms | 8.8 ms | **7.5 ms** | – | – | 11 MB, 12 MB | 1.1x slower, git 2.98.0 |
-| `show HEAD` | **2.3 ms** | 3.2 ms | 3.2 ms | – | – | 6 MB, 9 MB | 1.4x faster |
-| `show HEAD:FILE` | **1.1 ms** | 2.1 ms | 1.8 ms | 3.6 ms | – | 4 MB, 7 MB | 1.6x faster |
-| `grep -n WORD` | **8.4 ms** | 28.8 ms | 30.6 ms | – | – | 13 MB, 12 MB | 3.4x faster |
-| `blame FILE` ¹ | 69.8 ms | **68.6 ms** | 79.6 ms | 199 ms | 1.48 s | 48 MB, 50 MB | level |
-| `ls-files` | **1.3 ms** | 2.2 ms | 2.7 ms | 6.2 ms | 17.9 ms | 4 MB, 6 MB | 1.7x faster |
-| `rev-parse HEAD` | **0.8 ms** | 1.1 ms | 1.1 ms | 3.5 ms | – | 3 MB, 5 MB | 1.5x faster |
-| `diff --cached` ¹ | 2.5 ms | **2.2 ms** | 2.5 ms | – | – | 8 MB, 9 MB | 1.1x slower, git 2.47.3 |
-| `branch --show-current` | **0.5 ms** | 0.9 ms | 0.9 ms | – | – | 3 MB, 5 MB | 1.6x faster |
-| `diff --raw HEAD~3 HEAD` ¹ | 2.3 ms | **1.8 ms** | 2.2 ms | 4.4 ms | – | 9 MB, 10 MB | 1.3x slower, git 2.47.3 |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 4.8 ms | 5.1 ms | **4.4 ms** | 13.2 ms | 33.1 ms | 23.3 ms | 127 ms | – | 8 MB, 9 MB | 1.1x slower, git 2.98.0 |
+| `status` ¹ | 4.6 ms | 4.6 ms | **3.8 ms** | – | – | – | – | – | 8 MB, 9 MB | 1.2x slower, git 2.98.0 |
+| `diff` ¹ | 3.6 ms | 3.4 ms | **3.1 ms** | – | 29.7 ms | 25.3 ms | 278 ms | – | 7 MB, 7 MB | 1.2x slower, git 2.98.0 |
+| `diff HEAD~3 HEAD` ¹ | 6.0 ms | 6.4 ms | **5.9 ms** | – | – | 24.0 ms | 191 ms | – | 11 MB, 11 MB | level |
+| `log --oneline -20` | **1.1 ms** | 2.5 ms | 2.0 ms | – | 17.4 ms | 13.8 ms | 181 ms | 31.0 ms | 6 MB, 9 MB | 1.8x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 2.8 ms | **2.2 ms** | 2.9 ms | – | – | 17.4 ms | 187 ms | 44.6 ms | 11 MB, 11 MB | 1.3x slower, git 2.47.3 |
+| `log -3 --stat` ¹ | 7.0 ms | 7.1 ms | **6.7 ms** | – | – | – | – | – | 11 MB, 11 MB | level |
+| `show HEAD` | **1.9 ms** | 2.9 ms | 2.9 ms | – | – | 16.1 ms | 171 ms | – | 6 MB, 9 MB | 1.5x faster |
+| `show HEAD:FILE` | **0.7 ms** | 1.6 ms | 1.6 ms | 3.2 ms | – | 10.5 ms | 160 ms | 15.4 ms | 4 MB, 7 MB | 2.1x faster |
+| `grep -n WORD` | **7.7 ms** | 26.0 ms | 26.5 ms | – | – | – | – | – | 13 MB, 12 MB | 3.4x faster |
+| `blame FILE` ¹ | 63.2 ms | **62.5 ms** | 73.6 ms | 172 ms | 1.40 s | 489 ms | 786 ms | 670 ms | 48 MB, 50 MB | level |
+| `ls-files` | **1.0 ms** | 2.0 ms | 2.4 ms | 5.3 ms | 16.6 ms | 24.7 ms | 279 ms | 46.5 ms | 3 MB, 6 MB | 2.1x faster |
+| `rev-parse HEAD` | **0.6 ms** | 1.0 ms | 1.2 ms | 2.8 ms | – | 12.3 ms | 8.9 ms | 2.0 ms | 3 MB, 4 MB | 1.9x faster |
+| `diff --cached` ¹ | 2.3 ms | **2.3 ms** | 2.4 ms | – | – | – | – | – | 8 MB, 9 MB | level |
+| `branch --show-current` | **0.4 ms** | 0.8 ms | 0.7 ms | – | – | – | – | – | 2 MB, 4 MB | 1.9x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 2.4 ms | **1.7 ms** | 1.8 ms | 4.5 ms | – | – | – | – | 9 MB, 10 MB | 1.4x slower, git 2.47.3 |
+
+### t3code, 41,216 files
+
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` | **31.7 ms** | 70.2 ms | 71.2 ms | 78.8 ms | 215 ms | 49.5 ms | 2.75 s | – | 17 MB, 18 MB | 1.6x faster |
+| `status` | **32.6 ms** | 68.9 ms | 70.6 ms | – | – | – | – | – | 17 MB, 18 MB | 2.1x faster |
+| `diff` | **11.2 ms** | 13.9 ms | 13.6 ms | – | 174 ms | 49.2 ms | 2.84 s | – | 20 MB, 18 MB | 1.2x faster |
+| `diff HEAD~3 HEAD` | **5.8 ms** | 8.0 ms | 6.9 ms | – | – | 27.4 ms | 203 ms | – | 12 MB, 13 MB | 1.2x faster |
+| `log --oneline -20` | **1.0 ms** | 1.8 ms | 2.0 ms | – | 251 ms | 16.2 ms | 198 ms | 39.2 ms | 6 MB, 8 MB | 1.7x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 43.8 ms | 43.6 ms | **43.4 ms** | – | – | 133 ms | 218 ms | 201 ms | 46 MB, 46 MB | level |
+| `log -3 --stat` ¹ | 7.9 ms | 7.4 ms | **6.9 ms** | – | – | – | – | – | 13 MB, 13 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` | **4.0 ms** | 4.6 ms | 4.5 ms | – | – | 23.0 ms | 191 ms | – | 8 MB, 10 MB | 1.1x faster |
+| `show HEAD:FILE` | **0.8 ms** | 1.7 ms | 1.4 ms | 3.7 ms | – | 12.9 ms | 166 ms | 22.6 ms | 4 MB, 7 MB | 1.7x faster |
+| `grep -n WORD` | **90.8 ms** | 316 ms | 313 ms | – | – | – | – | – | 77 MB, 78 MB | 3.4x faster |
+| `blame FILE` ¹ | 376 ms | 346 ms | 349 ms | 495 ms | 7.75 s | 856 ms | **209 ms** | 1.04 s | 217 MB, 218 MB | 1.8x slower, Sapling 0.2 |
+| `ls-files` | **7.5 ms** | 9.6 ms | 9.3 ms | 33.0 ms | 39.8 ms | 168 ms | 3.90 s | 895 ms | 15 MB, 18 MB | 1.2x faster |
+| `rev-parse HEAD` | **0.5 ms** | 1.1 ms | 1.0 ms | 3.3 ms | – | 14.3 ms | 8.4 ms | 2.1 ms | 3 MB, 5 MB | 1.8x faster |
+| `diff --cached` | **4.6 ms** | 5.3 ms | 5.5 ms | – | – | – | – | – | 20 MB, 19 MB | 1.2x faster |
+| `branch --show-current` | **0.6 ms** | 1.0 ms | 1.0 ms | – | – | – | – | – | 2 MB, 4 MB | 1.7x faster |
+| `diff --raw HEAD~3 HEAD` | 2.5 ms | 2.4 ms | **2.1 ms** | 11.6 ms | – | – | – | – | 12 MB, 11 MB | 1.2x slower, git 2.98.0 |
 
 ### t3code, 41,216 files, with git’s caches on
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 30.7 ms | 31.1 ms | **30.9 ms** | 73.1 ms | 216 ms | 19 MB, 20 MB | level |
-| `status` ¹ | 28.1 ms | **29.8 ms** | 30.9 ms | – | – | 19 MB, 20 MB | 1.1x faster |
-| `diff` ¹ | 13.5 ms | **12.2 ms** | 13.9 ms | – | 177 ms | 19 MB, 20 MB | 1.1x slower, git 2.47.3 |
-| `diff HEAD~3 HEAD` ¹ | 7.8 ms | 7.5 ms | **6.5 ms** | – | – | 14 MB, 14 MB | 1.2x slower, git 2.98.0 |
-| `log --oneline -20` ¹ | 3.1 ms | 2.5 ms | **2.2 ms** | – | 22.2 ms | 10 MB, 10 MB | 1.4x slower, git 2.98.0 |
-| `log --oneline -20 -- FOLDER` ¹ | 8.7 ms | 8.6 ms | **7.8 ms** | – | – | 30 MB, 30 MB | 1.1x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 7.7 ms | 7.6 ms | **6.5 ms** | – | – | 14 MB, 15 MB | 1.2x slower, git 2.98.0 |
-| `show HEAD` ¹ | 5.2 ms | **4.3 ms** | 4.5 ms | – | – | 11 MB, 12 MB | 1.2x slower, git 2.47.3 |
-| `show HEAD:FILE` | **0.9 ms** | 1.4 ms | 1.5 ms | 3.1 ms | – | 4 MB, 7 MB | 1.6x faster |
-| `grep -n WORD` | **80.2 ms** | 300 ms | 298 ms | – | – | 76 MB, 80 MB | 3.7x faster |
-| `blame FILE` ¹ | 60.7 ms | 64.9 ms | **63.7 ms** | 360 ms | 8.01 s | 109 MB, 110 MB | 1.1x faster |
-| `ls-files` | **8.0 ms** | 10.4 ms | 10.9 ms | 35.8 ms | 44.0 ms | 16 MB, 20 MB | 1.3x faster |
-| `rev-parse HEAD` | **0.6 ms** | 1.0 ms | 1.2 ms | 3.1 ms | – | 3 MB, 5 MB | 1.6x faster |
-| `diff --cached` ¹ | 6.1 ms | **6.1 ms** | 6.7 ms | – | – | 21 MB, 21 MB | level |
-| `branch --show-current` | **0.6 ms** | 0.9 ms | 0.8 ms | – | – | 3 MB, 5 MB | 1.3x faster |
-| `diff --raw HEAD~3 HEAD` ¹ | 2.3 ms | **2.2 ms** | 2.2 ms | 12.2 ms | – | 11 MB, 12 MB | level |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 29.5 ms | **28.5 ms** | 30.1 ms | 70.5 ms | 202 ms | 41.6 ms | 2.47 s | – | 19 MB, 20 MB | level |
+| `status` ¹ | 25.8 ms | **25.5 ms** | 27.1 ms | – | – | – | – | – | 19 MB, 20 MB | level |
+| `diff` ¹ | 11.6 ms | **11.2 ms** | 12.4 ms | – | 163 ms | 42.7 ms | 2.61 s | – | 19 MB, 20 MB | level |
+| `diff HEAD~3 HEAD` ¹ | 7.6 ms | 7.1 ms | **6.4 ms** | – | – | 24.2 ms | 177 ms | – | 14 MB, 14 MB | 1.2x slower, git 2.98.0 |
+| `log --oneline -20` ¹ | 2.7 ms | **1.9 ms** | 2.4 ms | – | 21.1 ms | 15.4 ms | 178 ms | 43.8 ms | 10 MB, 10 MB | 1.4x slower, git 2.47.3 |
+| `log --oneline -20 -- FOLDER` ¹ | 7.4 ms | 7.7 ms | **7.1 ms** | – | – | 119 ms | 191 ms | 192 ms | 29 MB, 30 MB | level |
+| `log -3 --stat` ¹ | 6.8 ms | 6.2 ms | **5.8 ms** | – | – | – | – | – | 15 MB, 15 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` ¹ | 4.9 ms | 4.3 ms | **3.6 ms** | – | – | 20.0 ms | 166 ms | – | 11 MB, 11 MB | 1.4x slower, git 2.98.0 |
+| `show HEAD:FILE` | **0.9 ms** | 1.5 ms | 1.7 ms | 3.3 ms | – | 12.3 ms | 154 ms | 21.6 ms | 4 MB, 7 MB | 1.6x faster |
+| `grep -n WORD` | **87.5 ms** | 306 ms | 328 ms | – | – | – | – | – | 85 MB, 79 MB | 3.5x faster |
+| `blame FILE` ¹ | 54.4 ms | **52.9 ms** | 54.1 ms | 340 ms | 7.64 s | 827 ms | 196 ms | 1.01 s | 109 MB, 110 MB | level |
+| `ls-files` | **7.9 ms** | 10.2 ms | 11.2 ms | 34.7 ms | 42.9 ms | 176 ms | 4.05 s | 712 ms | 15 MB, 20 MB | 1.3x faster |
+| `rev-parse HEAD` | **0.6 ms** | 1.2 ms | 1.0 ms | 3.1 ms | – | 15.3 ms | 9.0 ms | 2.2 ms | 3 MB, 5 MB | 1.6x faster |
+| `diff --cached` ¹ | 5.6 ms | **5.4 ms** | 6.4 ms | – | – | – | – | – | 21 MB, 21 MB | level |
+| `branch --show-current` | **0.4 ms** | 0.7 ms | 0.8 ms | – | – | – | – | – | 2 MB, 5 MB | 2.0x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 2.4 ms | 2.3 ms | **2.3 ms** | 11.1 ms | – | – | – | – | 11 MB, 12 MB | 1.1x slower, git 2.98.0 |
+
+### t3code in 258 packs, 252 worktrees
+
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` | **28.1 ms** | 63.6 ms | 66.4 ms | 73.6 ms | 213 ms | 88.9 ms | 2.60 s | – | 18 MB, 20 MB | 2.3x faster |
+| `status` | **27.3 ms** | 62.7 ms | 64.2 ms | – | – | – | – | – | 17 MB, 21 MB | 2.3x faster |
+| `diff` | **12.6 ms** | 16.1 ms | 15.6 ms | – | 167 ms | 88.6 ms | 2.77 s | – | 21 MB, 20 MB | 1.2x faster |
+| `diff HEAD~3 HEAD` | **8.5 ms** | 10.2 ms | 9.6 ms | – | – | 52.2 ms | 439 ms | – | 12 MB, 14 MB | 1.1x faster |
+| `log --oneline -20` | **3.7 ms** | 4.7 ms | 5.2 ms | – | 255 ms | 44.5 ms | 233 ms | 26.5 ms | 10 MB, 13 MB | 1.3x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 45.3 ms | **44.0 ms** | 45.1 ms | – | – | 149 ms | 267 ms | 596 ms | 59 MB, 59 MB | level |
+| `log -3 --stat` ¹ | 9.3 ms | 8.7 ms | **7.7 ms** | – | – | – | – | – | 8 MB, 9 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` | **5.4 ms** | 7.5 ms | 7.0 ms | – | – | 50.8 ms | 238 ms | – | 12 MB, 12 MB | 1.3x faster |
+| `show HEAD:FILE` | **1.8 ms** | 4.2 ms | 4.3 ms | 7.2 ms | – | 41.1 ms | 233 ms | 23.5 ms | 4 MB, 10 MB | 2.3x faster |
+| `grep -n WORD` | **81.2 ms** | 349 ms | 344 ms | – | – | – | – | – | 77 MB, 80 MB | 4.2x faster |
+| `blame FILE` ¹ | 334 ms | 317 ms | 331 ms | 449 ms | 8.01 s | 886 ms | **272 ms** | 1.51 s | 351 MB, 352 MB | 1.2x slower, Sapling 0.2 |
+| `ls-files` | **7.5 ms** | 9.7 ms | 9.8 ms | 34.3 ms | 41.5 ms | 189 ms | 4.01 s | 937 ms | 15 MB, 18 MB | 1.3x faster |
+| `rev-parse HEAD` | **0.5 ms** | 1.0 ms | 1.1 ms | 6.5 ms | – | 41.0 ms | 9.6 ms | 2.4 ms | 3 MB, 5 MB | 1.9x faster |
+| `diff --cached` | **5.8 ms** | 6.9 ms | 6.8 ms | – | – | – | – | – | 20 MB, 19 MB | 1.2x faster |
+| `branch --show-current` | **0.4 ms** | 0.7 ms | 0.8 ms | – | – | – | – | – | 2 MB, 5 MB | 2.0x faster |
+| `diff --raw HEAD~3 HEAD` | **3.6 ms** | 3.7 ms | 4.4 ms | 16.2 ms | – | – | – | – | 10 MB, 13 MB | level |
 
 ### t3code in 258 packs, 252 worktrees, with git’s caches on
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 30.6 ms | 33.4 ms | **32.0 ms** | 85.8 ms | 217 ms | 20 MB, 20 MB | level |
-| `status` ¹ | 29.0 ms | **29.4 ms** | 30.6 ms | – | – | 20 MB, 20 MB | level |
-| `diff` ¹ | 13.2 ms | **12.1 ms** | 14.1 ms | – | 165 ms | 19 MB, 20 MB | 1.1x slower, git 2.47.3 |
-| `diff HEAD~3 HEAD` ¹ | 8.2 ms | 7.5 ms | **7.5 ms** | – | – | 14 MB, 14 MB | 1.1x slower, git 2.98.0 |
-| `log --oneline -20` | **1.8 ms** | 2.4 ms | 2.5 ms | – | 20.3 ms | 7 MB, 10 MB | 1.3x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 6.7 ms | **5.7 ms** | 6.7 ms | – | – | 27 MB, 28 MB | 1.2x slower, git 2.47.3 |
-| `log -3 --stat` ¹ | 7.5 ms | 6.8 ms | **6.5 ms** | – | – | 14 MB, 15 MB | 1.2x slower, git 2.98.0 |
-| `show HEAD` | **4.1 ms** | 4.6 ms | 5.6 ms | – | – | 10 MB, 12 MB | 1.1x faster |
-| `show HEAD:FILE` | **1.1 ms** | 2.1 ms | 2.0 ms | 7.6 ms | – | 5 MB, 7 MB | 1.7x faster |
-| `grep -n WORD` | **83.7 ms** | 319 ms | 315 ms | – | – | 89 MB, 78 MB | 3.8x faster |
-| `blame FILE` ¹ | 59.1 ms | **58.1 ms** | 58.8 ms | 329 ms | 7.68 s | 344 MB, 345 MB | level |
-| `ls-files` | **6.9 ms** | 10.2 ms | 9.9 ms | 35.3 ms | 41.9 ms | 16 MB, 20 MB | 1.4x faster |
-| `rev-parse HEAD` | **0.8 ms** | 0.8 ms | 0.8 ms | 5.0 ms | – | 4 MB, 5 MB | level |
-| `diff --cached` ¹ | 5.6 ms | **5.6 ms** | 6.2 ms | – | – | 21 MB, 22 MB | level |
-| `branch --show-current` | **0.4 ms** | 0.7 ms | 0.7 ms | – | – | 3 MB, 5 MB | 1.7x faster |
-| `diff --raw HEAD~3 HEAD` ¹ | 3.6 ms | **2.5 ms** | 3.9 ms | 16.4 ms | – | 11 MB, 12 MB | 1.4x slower, git 2.47.3 |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 30.5 ms | **30.5 ms** | 32.4 ms | 83.4 ms | 221 ms | 97.3 ms | 2.61 s | – | 20 MB, 20 MB | level |
+| `status` ¹ | 28.5 ms | **28.1 ms** | 30.9 ms | – | – | – | – | – | 19 MB, 20 MB | level |
+| `diff` ¹ | 13.6 ms | **14.0 ms** | 14.7 ms | – | 182 ms | 94.5 ms | 2.91 s | – | 19 MB, 20 MB | level |
+| `diff HEAD~3 HEAD` ¹ | 8.8 ms | **8.0 ms** | 8.8 ms | – | – | 56.3 ms | 441 ms | – | 14 MB, 14 MB | 1.1x slower, git 2.47.3 |
+| `log --oneline -20` | **1.5 ms** | 2.6 ms | 3.2 ms | – | 23.8 ms | 44.5 ms | 237 ms | 25.4 ms | 7 MB, 10 MB | 1.7x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 9.5 ms | **8.7 ms** | 10.3 ms | – | – | 154 ms | 270 ms | 604 ms | 26 MB, 26 MB | 1.1x slower, git 2.47.3 |
+| `log -3 --stat` ¹ | 7.8 ms | 7.6 ms | **6.6 ms** | – | – | – | – | – | 14 MB, 15 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` | **4.3 ms** | 5.2 ms | 5.9 ms | – | – | 54.1 ms | 235 ms | – | 10 MB, 12 MB | 1.2x faster |
+| `show HEAD:FILE` | **1.2 ms** | 2.2 ms | 2.4 ms | 7.7 ms | – | 43.4 ms | 229 ms | 26.6 ms | 4 MB, 7 MB | 1.9x faster |
+| `grep -n WORD` | **70.5 ms** | 310 ms | 305 ms | – | – | – | – | – | 95 MB, 78 MB | 4.3x faster |
+| `blame FILE` ¹ | 59.2 ms | **58.5 ms** | 60.1 ms | 354 ms | 8.28 s | 895 ms | 282 ms | 1.53 s | 120 MB, 121 MB | level |
+| `ls-files` | **8.0 ms** | 10.1 ms | 10.6 ms | 37.2 ms | 44.7 ms | 231 ms | 4.16 s | 916 ms | 16 MB, 20 MB | 1.3x faster |
+| `rev-parse HEAD` | **0.9 ms** | 1.3 ms | 1.1 ms | 7.5 ms | – | 45.7 ms | 11.6 ms | 2.4 ms | 3 MB, 5 MB | 1.3x faster |
+| `diff --cached` ¹ | 6.6 ms | **6.0 ms** | 7.6 ms | – | – | – | – | – | 21 MB, 22 MB | 1.1x slower, git 2.47.3 |
+| `branch --show-current` | **0.4 ms** | 0.9 ms | 0.9 ms | – | – | – | – | – | 2 MB, 5 MB | 2.2x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 3.1 ms | **3.2 ms** | 3.6 ms | 16.3 ms | – | – | – | – | 12 MB, 12 MB | level |
+
+### Linux, 98,139 files
+
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 105 ms | **101 ms** | 105 ms | 175 ms | 381 ms | 2.19 s | over 20 s | – | 31 MB, 31 MB | level |
+| `status` ¹ | 92.2 ms | **91.8 ms** | 97.0 ms | – | – | – | – | – | 31 MB, 31 MB | level |
+| `diff` ¹ | 23.1 ms | 23.6 ms | **22.5 ms** | – | 275 ms | 154 ms | 3.21 s | – | 31 MB, 31 MB | level |
+| `diff HEAD~3 HEAD` ¹ | 117 ms | 118 ms | **106 ms** | – | – | – | 700 ms | – | 221 MB, 223 MB | 1.1x slower, git 2.98.0 |
+| `log --oneline -20` | **2.7 ms** | 5.0 ms | 4.6 ms | – | over 20 s | 114 ms | 197 ms | 507 ms | 16 MB, 22 MB | 1.7x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 25.9 ms | **25.2 ms** | 25.8 ms | – | – | 500 ms | 289 ms | 518 ms | 178 MB, 178 MB | level |
+| `log -3 --stat` ¹ | 1.9 ms | **1.7 ms** | 1.7 ms | – | – | – | – | – | 8 MB, 8 MB | 1.1x slower, git 2.47.3 |
+| `show HEAD` ¹ | 459 ms | **461 ms** | 482 ms | – | – | – | – | – | 544 MB, 543 MB | level |
+| `show HEAD:FILE` | **0.9 ms** | 2.3 ms | 2.3 ms | 29.1 ms | – | 97.9 ms | 157 ms | 473 ms | 4 MB, 8 MB | 2.5x faster |
+| `grep -n WORD` ¹ | 705 ms | 739 ms | **721 ms** | – | – | – | – | – | 151 MB, 156 MB | level |
+| `blame FILE` ¹ | 2.24 s | 1.89 s | **1.72 s** | 2.73 s | over 20 s | over 20 s | 5.21 s | 4.84 s | 1.7 GB, 1.7 GB | 1.3x slower, git 2.98.0 |
+| `ls-files` | **14.7 ms** | 16.4 ms | 18.0 ms | 55.3 ms | 73.0 ms | 540 ms | 12 s | 1.14 s | 28 MB, 31 MB | 1.1x faster |
+| `rev-parse HEAD` | **0.7 ms** | 1.4 ms | 1.2 ms | 30.0 ms | – | 122 ms | 8.5 ms | 2.2 ms | 2 MB, 4 MB | 1.8x faster |
+| `diff --cached` ¹ | 9.1 ms | 9.3 ms | **9.3 ms** | – | – | – | – | – | 31 MB, 32 MB | level |
+| `branch --show-current` | **0.5 ms** | 0.9 ms | 1.0 ms | – | – | – | – | – | 2 MB, 4 MB | 1.8x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 13.3 ms | **13.5 ms** | 14.4 ms | 64.6 ms | – | – | – | – | 161 MB, 162 MB | level |
 
 ### Linux, 98,139 files, with git’s caches on
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Memory: bit, git 2.98.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 45.4 ms | 45.8 ms | **29.2 ms** | 118 ms | 347 ms | 37 MB, 38 MB | 1.6x slower, git 2.98.0 |
-| `status` ¹ | 45.6 ms | 44.4 ms | **27.4 ms** | – | – | 37 MB, 38 MB | 1.7x slower, git 2.98.0 |
-| `diff` ¹ | 22.9 ms | 20.9 ms | **9.6 ms** | – | 293 ms | 32 MB, 32 MB | 2.4x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` ¹ | 104 ms | 102 ms | **93.0 ms** | – | – | 463 MB, 465 MB | 1.1x slower, git 2.98.0 |
-| `log --oneline -20` ¹ | 4.2 ms | 3.9 ms | **3.2 ms** | – | 1.57 s | 86 MB, 88 MB | 1.3x slower, git 2.98.0 |
-| `log --oneline -20 -- FOLDER` ¹ | 6.9 ms | **6.3 ms** | 6.8 ms | – | – | 295 MB, 296 MB | 1.1x slower, git 2.47.3 |
-| `log -3 --stat` ¹ | 2.4 ms | 3.1 ms | **1.9 ms** | – | – | 33 MB, 34 MB | 1.3x slower, git 2.98.0 |
-| `show HEAD` ¹ | 425 ms | **428 ms** | 438 ms | – | – | 816 MB, 816 MB | level |
-| `show HEAD:FILE` | **0.7 ms** | 2.0 ms | 1.7 ms | 3.3 ms | – | 9 MB, 14 MB | 2.2x faster |
-| `grep -n WORD` ¹ | 684 ms | 652 ms | **640 ms** | – | – | 153 MB, 148 MB | 1.1x slower, git 2.98.0 |
-| `blame FILE` ¹ | 568 ms | 566 ms | **522 ms** | 1.28 s | 20 s | 1.9 GB, 1.9 GB | 1.1x slower, git 2.98.0 |
-| `ls-files` | **13.4 ms** | 14.5 ms | 14.0 ms | 53.8 ms | 64.4 ms | 29 MB, 32 MB | level |
-| `rev-parse HEAD` | **0.5 ms** | 0.8 ms | 0.7 ms | 2.3 ms | – | 3 MB, 5 MB | 1.6x faster |
-| `diff --cached` ¹ | 6.1 ms | **5.2 ms** | 6.8 ms | – | – | 36 MB, 37 MB | 1.2x slower, git 2.47.3 |
-| `branch --show-current` | **0.4 ms** | 0.8 ms | 0.8 ms | – | – | 3 MB, 5 MB | 1.8x faster |
-| `diff --raw HEAD~3 HEAD` ¹ | 8.4 ms | 8.1 ms | **7.9 ms** | 26.9 ms | – | 369 MB, 370 MB | 1.1x slower, git 2.98.0 |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 47.2 ms | 47.7 ms | **27.3 ms** | 149 ms | 408 ms | 332 ms | 3.38 s | – | 32 MB, 32 MB | 1.7x slower, git 2.98.0 |
+| `status` ¹ | 45.9 ms | 45.1 ms | **24.1 ms** | – | – | – | – | – | 32 MB, 32 MB | 1.9x slower, git 2.98.0 |
+| `diff` ¹ | 24.5 ms | 23.6 ms | **11.7 ms** | – | 300 ms | 178 ms | 3.63 s | – | 32 MB, 32 MB | 2.1x slower, git 2.98.0 |
+| `diff HEAD~3 HEAD` ¹ | 124 ms | 123 ms | **118 ms** | – | – | – | 733 ms | – | 228 MB, 230 MB | level |
+| `log --oneline -20` ¹ | 5.4 ms | **3.9 ms** | 4.2 ms | – | 1.54 s | 133 ms | 201 ms | 510 ms | 22 MB, 22 MB | 1.4x slower, git 2.47.3 |
+| `log --oneline -20 -- FOLDER` ¹ | 11.8 ms | **9.0 ms** | 10.1 ms | – | – | 625 ms | 350 ms | 533 ms | 122 MB, 122 MB | 1.3x slower, git 2.47.3 |
+| `log -3 --stat` ¹ | 2.3 ms | **1.9 ms** | 1.9 ms | – | – | – | – | – | 10 MB, 10 MB | 1.2x slower, git 2.47.3 |
+| `show HEAD` ¹ | 514 ms | **483 ms** | 493 ms | – | – | – | – | – | 584 MB, 583 MB | 1.1x slower, git 2.47.3 |
+| `show HEAD:FILE` | **1.3 ms** | 2.8 ms | 2.8 ms | 4.3 ms | – | 135 ms | 198 ms | 482 ms | 4 MB, 8 MB | 2.1x faster |
+| `grep -n WORD` ¹ | 917 ms | 988 ms | **760 ms** | – | – | – | – | – | 150 MB, 153 MB | 1.2x slower, git 2.98.0 |
+| `blame FILE` ¹ | 937 ms | 889 ms | **710 ms** | 2.47 s | over 20 s | over 20 s | 5.76 s | 5.39 s | 1.1 GB, 1.1 GB | 1.3x slower, git 2.98.0 |
+| `ls-files` | 16.8 ms | 17.6 ms | **15.9 ms** | 61.2 ms | 86.7 ms | 520 ms | 13 s | 1.18 s | 28 MB, 32 MB | 1.1x slower, git 2.98.0 |
+| `rev-parse HEAD` | **0.9 ms** | 1.2 ms | 1.2 ms | 3.9 ms | – | 150 ms | 10.5 ms | 2.5 ms | 2 MB, 5 MB | 1.3x faster |
+| `diff --cached` ¹ | 7.9 ms | 7.2 ms | **6.9 ms** | – | – | – | – | – | 33 MB, 34 MB | 1.1x slower, git 2.98.0 |
+| `branch --show-current` | **0.7 ms** | 1.0 ms | 0.8 ms | – | – | – | – | – | 2 MB, 4 MB | 1.2x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 19.5 ms | 19.6 ms | **17.8 ms** | 47.0 ms | – | – | – | – | 164 MB, 165 MB | 1.1x slower, git 2.98.0 |
 
 ### GitHub CLI (second set)
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 5.2 ms | 5.2 ms | **5.1 ms** | 7.3 ms | 21.6 ms | level |
-| `status` ¹ | 5.6 ms | 5.3 ms | **5.2 ms** | – | – | 1.1x slower, git 2.98.0 |
-| `diff` ¹ | 2.2 ms | 2.0 ms | **1.9 ms** | – | 19.1 ms | 1.2x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` | **1.3 ms** | 2.0 ms | 1.8 ms | – | – | 1.3x faster |
-| `log --oneline -20` | **0.8 ms** | 1.3 ms | 1.3 ms | – | – | 1.6x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 4.9 ms | **4.6 ms** | 4.7 ms | – | – | level |
-| `log -3 --stat` ¹ | 3.0 ms | 2.8 ms | **2.6 ms** | – | – | 1.2x slower, git 2.98.0 |
-| `show HEAD` ¹ | 2.1 ms | 1.5 ms | **1.5 ms** | – | – | 1.4x slower, git 2.98.0 |
-| `show HEAD:FILE` | **0.5 ms** | 0.9 ms | 0.9 ms | 1.9 ms | – | 1.8x faster |
-| `grep -n WORD` | **9.5 ms** | 15.7 ms | 15.2 ms | – | – | 1.6x faster |
-| `blame FILE` ¹ | 40.2 ms | 40.8 ms | **39.3 ms** | 55.4 ms | 231 ms | level |
-| `ls-files` | **0.5 ms** | 1.1 ms | 1.0 ms | 2.9 ms | 14.1 ms | 1.9x faster |
-| `rev-parse HEAD` | **0.4 ms** | 0.8 ms | 0.7 ms | 1.9 ms | – | 1.9x faster |
-| `diff --cached` | **1.7 ms** | 2.4 ms | 2.3 ms | – | – | 1.4x faster |
-| `branch --show-current` | **0.3 ms** | 0.7 ms | 0.7 ms | – | – | 2.3x faster |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 8.2 ms | **7.2 ms** | 7.8 ms | 11.5 ms | 25.1 ms | 20.0 ms | 85.1 ms | – | 13 MB, 13 MB | 1.1x slower, git 2.47.3 |
+| `status` ¹ | 6.8 ms | **6.7 ms** | 7.0 ms | – | – | – | – | – | 13 MB, 13 MB | level |
+| `diff` ¹ | 3.9 ms | 3.3 ms | **3.2 ms** | – | 30.0 ms | 22.8 ms | 263 ms | – | 6 MB, 6 MB | 1.2x slower, git 2.98.0 |
+| `diff HEAD~3 HEAD` | **2.8 ms** | 3.4 ms | 3.7 ms | – | – | – | 598 ms | – | 5 MB, 8 MB | 1.2x faster |
+| `log --oneline -20` | **1.9 ms** | 2.6 ms | 2.3 ms | – | – | 16.7 ms | 234 ms | 21.7 ms | 5 MB, 7 MB | 1.3x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 7.9 ms | 8.2 ms | **7.7 ms** | – | – | 47.1 ms | 236 ms | 38.8 ms | 11 MB, 12 MB | level |
+| `log -3 --stat` ¹ | 5.4 ms | 4.8 ms | **4.5 ms** | – | – | – | – | – | 7 MB, 8 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` ¹ | 4.6 ms | **2.9 ms** | 3.2 ms | – | – | 32.8 ms | 565 ms | – | 7 MB, 8 MB | 1.6x slower, git 2.47.3 |
+| `show HEAD:FILE` | **1.3 ms** | 2.1 ms | 1.9 ms | 4.4 ms | – | 14.3 ms | 201 ms | 17.5 ms | 3 MB, 6 MB | 1.4x faster |
+| `grep -n WORD` | **14.3 ms** | 22.9 ms | 22.4 ms | – | – | – | – | – | 22 MB, 19 MB | 1.6x faster |
+| `blame FILE` ¹ | 46.2 ms | 46.8 ms | **45.0 ms** | 65.4 ms | 255 ms | 324 ms | 278 ms | 152 ms | 31 MB, 31 MB | level |
+| `ls-files` | **1.0 ms** | 1.8 ms | 1.8 ms | 4.6 ms | 16.0 ms | 19.6 ms | 234 ms | 31.5 ms | 2 MB, 5 MB | 1.7x faster |
+| `rev-parse HEAD` | **0.9 ms** | 1.4 ms | 1.2 ms | 3.9 ms | – | 14.6 ms | 9.9 ms | 2.8 ms | 2 MB, 4 MB | 1.5x faster |
+| `diff --cached` | **3.2 ms** | 4.1 ms | 3.5 ms | – | – | – | – | – | 10 MB, 13 MB | 1.1x faster |
+| `branch --show-current` | **0.6 ms** | 1.0 ms | 0.8 ms | – | – | – | – | – | 2 MB, 4 MB | 1.4x faster |
+| `diff --raw HEAD~3 HEAD` | **1.4 ms** | 1.6 ms | 1.5 ms | 4.2 ms | – | – | – | – | 4 MB, 7 MB | 1.1x faster |
 
 ### GitHub CLI, with git’s caches on (second set)
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 3.8 ms | 3.0 ms | **2.9 ms** | 9.1 ms | 22.5 ms | 1.3x slower, git 2.98.0 |
-| `status` ¹ | 3.1 ms | 3.0 ms | **2.5 ms** | – | – | 1.3x slower, git 2.98.0 |
-| `diff` ¹ | 2.6 ms | 2.3 ms | **2.0 ms** | – | 20.8 ms | 1.3x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` ¹ | 2.2 ms | 2.1 ms | **1.9 ms** | – | – | 1.2x slower, git 2.98.0 |
-| `log --oneline -20` | **0.8 ms** | 1.5 ms | 1.6 ms | – | – | 1.9x faster |
-| `log --oneline -20 -- FOLDER` ¹ | 2.2 ms | 2.0 ms | **1.9 ms** | – | – | 1.1x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 3.2 ms | 3.2 ms | **2.9 ms** | – | – | 1.1x slower, git 2.98.0 |
-| `show HEAD` ¹ | 2.4 ms | 1.8 ms | **1.6 ms** | – | – | 1.4x slower, git 2.98.0 |
-| `show HEAD:FILE` | **0.5 ms** | 1.3 ms | 1.0 ms | 1.9 ms | – | 2.1x faster |
-| `grep -n WORD` | **10.2 ms** | 16.2 ms | 17.0 ms | – | – | 1.6x faster |
-| `blame FILE` ¹ | 12.0 ms | **12.0 ms** | 12.2 ms | 35.1 ms | 256 ms | level |
-| `ls-files` | **0.6 ms** | 1.2 ms | 1.4 ms | 3.2 ms | 14.1 ms | 2.0x faster |
-| `rev-parse HEAD` | **0.5 ms** | 0.8 ms | 0.7 ms | 1.9 ms | – | 1.3x faster |
-| `diff --cached` ¹ | 1.6 ms | **1.6 ms** | 2.0 ms | – | – | level |
-| `branch --show-current` | **0.3 ms** | 0.7 ms | 0.7 ms | – | – | 2.1x faster |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 5.3 ms | 4.8 ms | **4.3 ms** | 11.5 ms | 25.3 ms | 18.1 ms | 90.3 ms | – | 7 MB, 8 MB | 1.2x slower, git 2.98.0 |
+| `status` ¹ | 5.1 ms | 4.2 ms | **3.8 ms** | – | – | – | – | – | 7 MB, 8 MB | 1.4x slower, git 2.98.0 |
+| `diff` ¹ | 3.8 ms | **3.2 ms** | 3.4 ms | – | 23.6 ms | 20.4 ms | 237 ms | – | 6 MB, 7 MB | 1.2x slower, git 2.47.3 |
+| `diff HEAD~3 HEAD` ¹ | 3.6 ms | **2.9 ms** | 2.9 ms | – | – | – | 465 ms | – | 9 MB, 9 MB | 1.3x slower, git 2.47.3 |
+| `log --oneline -20` | **1.6 ms** | 2.3 ms | 3.0 ms | – | – | 14.4 ms | 203 ms | 19.1 ms | 6 MB, 9 MB | 1.4x faster |
+| `log --oneline -20 -- FOLDER` ¹ | 3.9 ms | 3.8 ms | **3.2 ms** | – | – | 33.0 ms | 193 ms | 33.1 ms | 12 MB, 12 MB | 1.2x slower, git 2.98.0 |
+| `log -3 --stat` ¹ | 4.1 ms | 3.5 ms | **3.4 ms** | – | – | – | – | – | 9 MB, 9 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` ¹ | 3.4 ms | **2.4 ms** | 2.5 ms | – | – | 22.0 ms | 455 ms | – | 9 MB, 9 MB | 1.4x slower, git 2.47.3 |
+| `show HEAD:FILE` | **1.1 ms** | 1.5 ms | 1.5 ms | 3.2 ms | – | 10.2 ms | 168 ms | 13.8 ms | 3 MB, 6 MB | 1.3x faster |
+| `grep -n WORD` | **11.7 ms** | 19.2 ms | 19.5 ms | – | – | – | – | – | 22 MB, 18 MB | 1.6x faster |
+| `blame FILE` ¹ | 16.1 ms | 17.4 ms | **15.7 ms** | 45.8 ms | 274 ms | 343 ms | 286 ms | 155 ms | 26 MB, 26 MB | level |
+| `ls-files` | **1.1 ms** | 1.7 ms | 2.2 ms | 4.6 ms | 16.4 ms | 19.0 ms | 226 ms | 25.8 ms | 3 MB, 5 MB | 1.5x faster |
+| `rev-parse HEAD` | **0.8 ms** | 1.3 ms | 1.3 ms | 3.6 ms | – | 15.1 ms | 9.5 ms | 2.7 ms | 2 MB, 4 MB | 1.5x faster |
+| `diff --cached` ¹ | 2.6 ms | **1.9 ms** | 2.7 ms | – | – | – | – | – | 7 MB, 8 MB | 1.4x slower, git 2.47.3 |
+| `branch --show-current` | **0.5 ms** | 1.0 ms | 1.0 ms | – | – | – | – | – | 2 MB, 5 MB | 1.8x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 2.2 ms | 1.9 ms | **1.7 ms** | 4.5 ms | – | – | – | – | 8 MB, 9 MB | 1.3x slower, git 2.98.0 |
 
 ### git (second set)
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 7.9 ms | 7.7 ms | **7.7 ms** | 11.3 ms | 31.1 ms | level |
-| `status` ¹ | 7.1 ms | **7.1 ms** | 7.2 ms | – | – | level |
-| `diff` ¹ | 4.1 ms | 4.0 ms | **3.7 ms** | – | 28.3 ms | 1.1x slower, git 2.98.0 |
-| `diff HEAD~3 HEAD` ¹ | 2.0 ms | 1.7 ms | **1.7 ms** | – | – | 1.2x slower, git 2.98.0 |
-| `log --oneline -20` ¹ | 2.8 ms | 1.5 ms | **1.4 ms** | – | – | 2.0x slower, git 2.98.0 |
-| `log --oneline -20 -- FOLDER` ¹ | 4.3 ms | 4.1 ms | **3.9 ms** | – | – | 1.1x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 2.4 ms | 2.2 ms | **1.9 ms** | – | – | 1.3x slower, git 2.98.0 |
-| `show HEAD` ¹ | 1.9 ms | 2.1 ms | **1.7 ms** | – | – | 1.1x slower, git 2.98.0 |
-| `show HEAD:FILE` | **0.8 ms** | 1.6 ms | 1.5 ms | 2.7 ms | – | 2.0x faster |
-| `grep -n WORD` ¹ | 38.9 ms | 41.2 ms | **38.0 ms** | – | – | level |
-| `blame FILE` ¹ | 915 ms | 882 ms | **801 ms** | 1.47 s | 20 s | 1.1x slower, git 2.98.0 |
-| `ls-files` | **1.3 ms** | 2.0 ms | 1.8 ms | 6.2 ms | 19.3 ms | 1.4x faster |
-| `rev-parse HEAD` | **0.4 ms** | 0.9 ms | 1.3 ms | 2.6 ms | – | 2.1x faster |
-| `diff --cached` ¹ | 4.1 ms | **3.9 ms** | 3.9 ms | – | – | 1.1x slower, git 2.47.3 |
-| `branch --show-current` | **0.4 ms** | 0.8 ms | 0.7 ms | – | – | 1.7x faster |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 8.7 ms | 8.8 ms | **8.6 ms** | 12.2 ms | 33.9 ms | 39.9 ms | 326 ms | – | 20 MB, 21 MB | level |
+| `status` ¹ | 10.3 ms | **8.6 ms** | 10.5 ms | – | – | – | – | – | 20 MB, 21 MB | 1.2x slower, git 2.47.3 |
+| `diff` ¹ | 5.4 ms | **5.1 ms** | 5.2 ms | – | 32.3 ms | 43.2 ms | 306 ms | – | 8 MB, 8 MB | level |
+| `diff HEAD~3 HEAD` ¹ | 2.8 ms | **2.3 ms** | 2.5 ms | – | – | – | 169 ms | – | 8 MB, 8 MB | 1.2x slower, git 2.47.3 |
+| `log --oneline -20` ¹ | 2.7 ms | 2.4 ms | **2.2 ms** | – | – | 17.5 ms | 191 ms | 63.8 ms | 9 MB, 10 MB | 1.2x slower, git 2.98.0 |
+| `log --oneline -20 -- FOLDER` ¹ | 8.0 ms | **6.4 ms** | 6.7 ms | – | – | 108 ms | 285 ms | 92.2 ms | 17 MB, 18 MB | 1.3x slower, git 2.47.3 |
+| `log -3 --stat` ¹ | 4.3 ms | 3.7 ms | **3.5 ms** | – | – | – | – | – | 8 MB, 8 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` ¹ | 3.8 ms | 3.7 ms | **3.3 ms** | – | – | 7.39 s | 279 ms | – | 7 MB, 8 MB | 1.1x slower, git 2.98.0 |
+| `show HEAD:FILE` | **2.0 ms** | 3.8 ms | 3.4 ms | 5.8 ms | – | 24.6 ms | 251 ms | 44.0 ms | 4 MB, 6 MB | 1.7x faster |
+| `grep -n WORD` ¹ | 48.3 ms | **45.5 ms** | 47.5 ms | – | – | – | – | – | 18 MB, 20 MB | 1.1x slower, git 2.47.3 |
+| `blame FILE` ¹ | 905 ms | 906 ms | **760 ms** | 1.38 s | over 20 s | 15 s | 8.44 s | 5.20 s | 288 MB, 288 MB | 1.2x slower, git 2.98.0 |
+| `ls-files` | **1.6 ms** | 2.3 ms | 2.3 ms | 6.4 ms | 17.6 ms | 33.5 ms | 2.05 s | 33.4 ms | 3 MB, 6 MB | 1.4x faster |
+| `rev-parse HEAD` | **0.8 ms** | 1.4 ms | 1.2 ms | 4.3 ms | – | 23.6 ms | 10.3 ms | 2.5 ms | 2 MB, 4 MB | 1.5x faster |
+| `diff --cached` ¹ | 6.2 ms | 5.7 ms | **5.4 ms** | – | – | – | – | – | 20 MB, 21 MB | 1.1x slower, git 2.98.0 |
+| `branch --show-current` | **0.7 ms** | 0.9 ms | 1.1 ms | – | – | – | – | – | 2 MB, 4 MB | 1.3x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 2.2 ms | **1.9 ms** | 2.0 ms | 4.4 ms | – | – | – | – | 7 MB, 8 MB | 1.2x slower, git 2.47.3 |
 
 ### git, with git’s caches on (second set)
 
-| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | Against the best other |
-|---|---:|---:|---:|---:|---:|---|
-| `status --short` ¹ | 4.4 ms | **4.1 ms** | 4.8 ms | 12.3 ms | 32.1 ms | 1.1x slower, git 2.47.3 |
-| `status` ¹ | 4.1 ms | **3.9 ms** | 4.2 ms | – | – | 1.1x slower, git 2.47.3 |
-| `diff` ¹ | 4.2 ms | **4.2 ms** | 4.4 ms | – | 29.6 ms | level |
-| `diff HEAD~3 HEAD` ¹ | 2.3 ms | 2.4 ms | **1.8 ms** | – | – | 1.3x slower, git 2.98.0 |
-| `log --oneline -20` ¹ | 2.3 ms | 2.3 ms | **1.8 ms** | – | – | 1.2x slower, git 2.98.0 |
-| `log --oneline -20 -- FOLDER` ¹ | 4.3 ms | 3.8 ms | **3.5 ms** | – | – | 1.2x slower, git 2.98.0 |
-| `log -3 --stat` ¹ | 2.6 ms | 2.5 ms | **2.2 ms** | – | – | 1.2x slower, git 2.98.0 |
-| `show HEAD` ¹ | 2.3 ms | **2.0 ms** | 2.2 ms | – | – | 1.1x slower, git 2.47.3 |
-| `show HEAD:FILE` | **0.9 ms** | 2.0 ms | 1.8 ms | 3.1 ms | – | 2.0x faster |
-| `grep -n WORD` ¹ | 33.5 ms | **33.7 ms** | 34.4 ms | – | – | level |
-| `blame FILE` ¹ | 640 ms | 637 ms | **492 ms** | 1.20 s | 20 s | 1.3x slower, git 2.98.0 |
-| `ls-files` | **1.1 ms** | 1.8 ms | 2.4 ms | 5.4 ms | 17.5 ms | 1.6x faster |
-| `rev-parse HEAD` | **0.4 ms** | 0.8 ms | 1.7 ms | 2.6 ms | – | 2.0x faster |
-| `diff --cached` ¹ | 3.0 ms | **2.3 ms** | 2.5 ms | – | – | 1.3x slower, git 2.47.3 |
-| `branch --show-current` | **0.4 ms** | 0.9 ms | 0.8 ms | – | – | 1.8x faster |
+| Command | bit | git 2.47.3 | git 2.98.0 | gitoxide 0.62.0 | libgit2 2.0.0 | jj 0.48.0 | Sapling 0.2 | Game of Trees 0.133 | Memory: bit, git 2.98.0 | Against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `status --short` ¹ | 4.9 ms | **4.3 ms** | 5.5 ms | 12.7 ms | 32.4 ms | 39.4 ms | 316 ms | – | 7 MB, 8 MB | 1.1x slower, git 2.47.3 |
+| `status` ¹ | 4.9 ms | **4.3 ms** | 4.8 ms | – | – | – | – | – | 7 MB, 8 MB | 1.1x slower, git 2.47.3 |
+| `diff` ¹ | 6.2 ms | **5.2 ms** | 5.7 ms | – | 34.5 ms | 41.9 ms | 317 ms | – | 8 MB, 8 MB | 1.2x slower, git 2.47.3 |
+| `diff HEAD~3 HEAD` ¹ | 3.2 ms | **2.3 ms** | 2.6 ms | – | – | – | 171 ms | – | 9 MB, 10 MB | 1.4x slower, git 2.47.3 |
+| `log --oneline -20` ¹ | 2.7 ms | **2.3 ms** | 2.5 ms | – | – | 17.3 ms | 178 ms | 59.7 ms | 13 MB, 14 MB | 1.1x slower, git 2.47.3 |
+| `log --oneline -20 -- FOLDER` ¹ | 4.6 ms | **4.7 ms** | 4.9 ms | – | – | 96.3 ms | 275 ms | 81.8 ms | 22 MB, 22 MB | level |
+| `log -3 --stat` ¹ | 2.6 ms | 2.3 ms | **2.2 ms** | – | – | – | – | – | 10 MB, 10 MB | 1.2x slower, git 2.98.0 |
+| `show HEAD` ¹ | 3.1 ms | 3.1 ms | **3.0 ms** | – | – | 6.35 s | 186 ms | – | 9 MB, 9 MB | level |
+| `show HEAD:FILE` | **1.1 ms** | 2.0 ms | 1.9 ms | 3.5 ms | – | 14.9 ms | 156 ms | 25.1 ms | 4 MB, 7 MB | 1.7x faster |
+| `grep -n WORD` ¹ | 40.2 ms | **40.3 ms** | 42.3 ms | – | – | – | – | – | 18 MB, 19 MB | level |
+| `blame FILE` ¹ | 662 ms | 649 ms | **509 ms** | 1.23 s | over 20 s | 15 s | 8.12 s | 5.25 s | 260 MB, 260 MB | 1.3x slower, git 2.98.0 |
+| `ls-files` | **1.6 ms** | 2.6 ms | 3.0 ms | 7.1 ms | 26.1 ms | 37.7 ms | 2.10 s | 34.2 ms | 3 MB, 6 MB | 1.6x faster |
+| `rev-parse HEAD` | **0.7 ms** | 1.0 ms | 1.1 ms | 3.0 ms | – | 17.2 ms | 8.2 ms | 2.2 ms | 2 MB, 4 MB | 1.3x faster |
+| `diff --cached` ¹ | 2.8 ms | **2.2 ms** | 2.6 ms | – | – | – | – | – | 8 MB, 8 MB | 1.3x slower, git 2.47.3 |
+| `branch --show-current` | **0.6 ms** | 0.8 ms | 0.7 ms | – | – | – | – | – | 2 MB, 5 MB | 1.2x faster |
+| `diff --raw HEAD~3 HEAD` ¹ | 2.4 ms | **1.8 ms** | 2.1 ms | 4.8 ms | – | – | – | – | 8 MB, 9 MB | 1.3x slower, git 2.47.3 |
 
 "With git's caches on" means a commit graph with changed paths, a multi-pack index with bitmap, the untracked cache and the file system monitor.
 
