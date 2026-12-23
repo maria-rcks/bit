@@ -20,6 +20,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `kill.py`, `race.py` | `SIGKILL` at every system call; both gits at once in one working tree |
 | `packed_damage.py` | every byte of `packed-refs` damaged in turn |
 | `ship.sh BIN` | bit first on `PATH` as `git`: hooks, aliases, helpers, a missing original |
+| `noproc.sh` | a system without `/proc`: what bit cannot do ends with 127 and never starts itself again |
 | `trial.py` | hours of made-up sessions in a real project's clone |
 | `gc/gcdiff.py`, `gc/pcdiff.py` SEED SECONDS | random repositories, whole and partial, after both `gc`s |
 | `gc/torn.py`, `gc/damage.sh`, `gc/locks.py`, `gc/leftovers.py`, `gc/links.py` | damaged roots, damaged objects, what killed commands left behind, the time limit, refs that are links |
