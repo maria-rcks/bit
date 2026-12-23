@@ -4,7 +4,7 @@ Run them on a machine you can throw away: some fill a disk, kill processes at ev
 
 ```
 test/setup.sh   # Ubuntu 24.04: packages, Blood, git 2.47.3 in /opt/git-2.47.3
-./build.sh
+./build.sh dist/git all
 test/all.sh     # about three minutes on 16 cores
 test/suite.sh   # git's own tests, about four minutes
 ```

@@ -1,17 +1,18 @@
 #!/bin/bash
 # Build the static Linux binary: Blood emits LLVM IR, clang and lld link it against musl.
-# usage: ./build.sh [OUT] [read|checked]
-#   without a second word: everything. `read` leaves out all that writes, deletes or sends. `checked` has the reading
+# usage: ./build.sh [OUT] [checked|read|all]
+#   `all` is everything. `read` leaves out all that writes, deletes or sends. `checked`, the default, has the reading
 #   commands and those in the line below; the rest is cut from its source before it is compiled.
 # OUT is dist/git unless given. Needs Blood 0.0.19, clang, lld and musl-dev.
 WITH=${WITH:-gc add read-tree write-tree commit-tree hash-object}
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "${1:-$here/dist/git}"); mkdir -p "$(dirname "$out")"; (cd "$here" && blood pkg fetch > /dev/null 2>&1); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-if [ "${2:-}" = read ]; then
+mode=${2:-checked}; case $mode in checked|read|all) ;; *) echo "build.sh: checked, read or all" >&2; exit 1;; esac
+if [ "$mode" = read ]; then
   mkdir "$w/git"; cp -r "$here"/{lib,read,transport,write,main.blood,package.blood,package.lock,.blood} "$w/git/"; here=$w/git; sed -i 's/^priv const WRITES: bool = true$/priv const WRITES: bool = false/' "$here/main.blood"
   grep -q '^priv const WRITES: bool = false$' "$here/main.blood"
 fi
-if [ "${2:-}" = checked ]; then
+if [ "$mode" = checked ]; then
   mkdir "$w/git"; cp -r "$here"/{lib,read,transport,write,main.blood,package.blood,package.lock,.blood} "$w/git/"; here=$w/git; m=$here/main.blood f=$here/lib/front.blood; has() { case " $WITH " in *" $1 "*) ;; *) return 1;; esac; }
   # One command per line, each naming what it calls. `prune` stands for the check before the original's own.
   has gc || sed -i '/bit\.gc\./d' "$m"; has prune || sed -i '/bit\.refuse\.deletes/d' "$m"
