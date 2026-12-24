@@ -46,7 +46,7 @@ tests = [(title(r), 'ms', {SHORT[k]: v for k, v in r.ms.items() if k != 'sl'}) f
 sys.path.insert(0, 'test'); from races import races, words
 for mode, svg in races('bit', tests).items(): open(f'docs/numbers-{mode}.svg', 'w').write(svg)
 made = {json.loads(l)['commit'] for l in open('docs/results/reading.jsonl')}; assert len(made) == 1, made; made = made.pop()
-top = f"""Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}. Behind is mostly where git still does the work, as in `log --stat`. Measured at commit {made}, `add` and `gc` on earlier builds of the same day."""
+top = f"""Fastest in {c['ahead']} of {len(main)} tests, tied in {c['level']}, behind in {c['behind']}. Behind is mostly where git still does the work, as in `log --stat`. [All numbers](docs/numbers.md)"""
 s = re.sub(r'(numbers-light\.svg" alt=")[^"]*', lambda m: m.group(1) + words(tests), open('README.md').read())
 s, n = re.subn(r'Fastest in \d+ of \d+ tests.*', lambda m: top, s); assert n == 1; open('README.md', 'w').write(s)
 lost = [r for r in main if r.state == 'behind']; own_lost = [r for r in lost if not r.handed]; assert len(own_lost) * 5 < len(lost), 'the sentence about lost tests is wrong now'
