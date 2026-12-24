@@ -29,7 +29,7 @@ def state(d):
         if '/objects' in r: continue
         for f in fs + [x for x in ds if os.path.islink(os.path.join(r, x))]:
             p = os.path.join(r, f); k = os.path.relpath(p, b)
-            if f in ('gc.log', 'index') or k.endswith('heads/twin') or 'tags-elsewhere' in k or k == '.git/packed-refs' and os.path.islink(b + '/.git/refs/tags'): continue                  # twin: git leaves it dangling, ours packs it like any ref
+            if f in ('gc.log', 'gc.last', 'index') or k.endswith('heads/twin') or 'tags-elsewhere' in k or k == '.git/packed-refs' and os.path.islink(b + '/.git/refs/tags'): continue                  # twin: git leaves it dangling, ours packs it like any ref
             s[k] = 'link ' + os.readlink(p) if os.path.islink(p) else open(p, 'rb').read().replace(b' +0000\n', b' +0000\t\n')
     s['packs named'] = sorted(open(b + '/.git/objects/info/packs').read().split()[1::2]) == sorted(x for x in os.listdir(b + '/.git/objects/pack') if x.endswith('.pack')); f = run(G, 'fsck', '--no-dangling', cwd=b); s['fsck'] = (f.returncode, f.stderr); return s
 bad = n = 0
