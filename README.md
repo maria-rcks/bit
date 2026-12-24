@@ -19,7 +19,7 @@ Fastest in 73 of 160 tests, tied in 58, behind in 29. Behind is mostly where git
 ## Build
 
 ```sh
-./build.sh               # needs Blood 0.0.20, clang 16 or newer, lld and musl; makes dist/git
+./build.sh               # needs Blood 0.0.22, clang 16 or newer, lld and musl; makes dist/git
 ```
 
 Keep the original git installed.
