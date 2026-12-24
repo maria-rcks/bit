@@ -237,7 +237,6 @@ pub fn store(repo: wlib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool)
             links.insert(k, bit.sys.read_link(items[k].path) catch { std.os.Errno { .. } => fail wlib.Pass {} })
         }
     }
-    linked_attributes([i.path.clone() for i in items])?
     bit.outgoing.entering(repo, [i.path.clone() for i in items])?
     let dir: str = "${repo.common}/objects"
     let lanes: Vec<u64> = [k for k in 0..std.num.min(std.tasks.Tasks.width(), items.len() / 8 + 1)]
@@ -380,38 +379,23 @@ pub fn load(path: [u8], st: std.sys.CStat, link: Option<view std.bytes.Bytes>, m
     read.is_ok() && got == size
 }
 
-/// Raises `Pass` when an attributes file is a link: git warns and doesn't follow it.
-pub fn linked_attributes(paths: Vec<Vec<u8>>) needs { std.os.Libc } fails { wlib.Pass } {
-    let seen: Set<Vec<u8>> = Set.new()
-    for path in paths {
-        let end: u64 = 0
-        while end <= path.len() {
-            let dir: Vec<u8> = path.view_of()[0..end].to_vec()
-            if seen.insert(dir.clone()) {
-                dir.push_str(if end == 0 { ".gitattributes" } else { "/.gitattributes" })
-                let st: std.sys.CStat = std.sys.zero_stat()
-                if std.os.lstat_bytes_code(dir, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o100000u32 { fail wlib.Pass {} }
-            }
-            end = std.bytes.find_byte(path, end + 1, path.len(), '/')
-            if end == path.len() { break }
-        }
-    }
-}
-
 /// Raises `Pass` when a filter or a rule about line ends could make one of these files differ from
 /// its object without having changed.
-pub fn unconverted(repo: wlib.Repo, r: bit.index.Racy) needs { std.sys.Env, std.os.Libc } fails { wlib.Pass } {
+pub fn unconverted(repo: wlib.Repo, r: bit.index.Racy) needs { std.sys.Env, std.os.Libc, wlib.ReadSys, wlib.StatSys } fails { wlib.Pass } {
     if r.odd.len() + r.same.len() == 0 { return }
+    // An attributes file that only the index has counts too.
+    if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail wlib.Pass {} }
+    wlib.check_raw_attributes(repo)?
     let paths: Vec<Vec<u8>> = [p.clone() for p in r.odd]
     for p in r.same { paths.push(p.clone()) }
-    linked_attributes(paths)?
     bit.outgoing.entering(repo, paths)?
     for p in r.odd { if converts(repo, p)? { fail wlib.Pass {} } }
 }
 
 /// Whether an attributes file that could speak for `path` mentions line ends.
-pub fn converts(repo: wlib.Repo, path: [u8]) -> bool needs { std.os.Libc } fails { wlib.Pass } {
-    let files: Vec<str> = ["${repo.common}/info/attributes", ".gitattributes", "/etc/gitattributes"]
+pub fn converts(repo: wlib.Repo, path: [u8]) -> bool needs { std.sys.Env, std.os.Libc } fails { wlib.Pass } {
+    let files: Vec<str> = bit.outgoing.shared_files(repo)?
+    files.push(".gitattributes")
     for k in 0..path.len { if path[k] == '/' { files.push("${wlib.text(path[0..k])?}/.gitattributes") } }
     for f in files {
         let .Some(data) = wlib.read_small(f, 1048576)? else { continue }

@@ -16,7 +16,8 @@ priv enum Word { Silent, Set, Unset, Auto, None, Lf, Crlf }
 
 /// Collects the patterns of lines that convert: filters, `ident`, encodings and CRLF endings.
 priv fn read(d: [u8], base: [u8], top: bool, mut out: Source) fails { wlib.Pass } {
-    let at: u64 = 0
+    wlib.check_lines(d)?
+    let at: u64 = if wlib.starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
         let l: [u8] = d[at..end]
@@ -92,7 +93,8 @@ priv fn gets_crlf(s: Source, path: [u8]) -> bool fails { wlib.Pass } {
 
 /// What a rule does to carriage returns of a file on its way in: nothing, or what `text=auto` does, which
 /// leaves them when the index has some, or turning each CRLF into LF.
-pub enum Ends { Kept, Auto, Turned }
+/// `Paired` files turn too, and have CRLF in the working tree.
+pub enum Ends { Kept, Auto, Turned, Paired }
 
 /// The [[Ends]] of each of `paths`, by the attributes files of the working tree. Raises `Pass` for filters and
 /// other conversions.
@@ -104,9 +106,9 @@ pub fn ends_of(repo: wlib.Repo, paths: Vec<Vec<u8>>) -> Vec<Ends> needs { std.sy
         let (text, eol): (Word, Word) = words_for(s, p)?
         out.push(match text {
             .Unset => .Kept,
-            .Auto => .Auto,
-            .Set => .Turned,
-            _ => if eol is .Lf || eol is .Crlf { .Turned } else { .Kept },
+            // git warns about each LF without a CR, and the content has a say.
+            .Auto => if eol is .Crlf { fail wlib.Pass {} } else { .Auto },
+            _ => if eol is .Crlf { .Paired } else if text is .Set || eol is .Lf { .Turned } else { .Kept },
         })
     }
     out
@@ -129,8 +131,10 @@ pub fn check(repo: wlib.Repo, ix: bit.index.Index, mut store: wlib.Store, paths:
                 if ix.at(file) is .Some(i) {
                     if (ix.entries[i].mode & 0o170000u32) != 0o100000u32 { fail wlib.Pass {} }
                     let o: wlib.Object = wlib.read_object(mut store, bit.trees.short(ix.entries[i].id)?)?
+                    // Only at the start of a file does git skip a byte order mark, not in an object.
+                    if wlib.starts(o.data, b"\xef\xbb\xbf") { fail wlib.Pass {} }
                     read(o.data, base, false, mut s)?
-                } else if !leaving.contains(file) { if wlib.read_small(wlib.text(file)?, 1048576)? is .Some(data) { read(data, base, false, mut s)? } }
+                } else if !leaving.contains(file) { if on_disk(file)? is .Some(data) { read(data, base, false, mut s)? } }
             }
             let next: u64 = std.bytes.find_byte(p, end, p.len(), '/')
             if next == p.len() { break }
@@ -140,6 +144,22 @@ pub fn check(repo: wlib.Repo, ix: bit.index.Index, mut store: wlib.Store, paths:
     let out: Vec<bool> = []
     for p in paths { out.push(gets_crlf(s, p)?) }
     out
+}
+
+/// Whether a path is that of an attributes file.
+pub fn speaks(path: [u8]) -> bool { path.len >= 14 && std.bytes.eq(path[path.len - 14..], b".gitattributes") }
+
+/// Raises `Pass` when the index has an attributes file that the working tree lacks: git reads the index's then.
+pub fn present(ix: bit.index.Index) needs { std.os.Libc } fails { wlib.Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for e in ix.entries { if speaks(ix.path(e)) && std.os.lstat_bytes_code(ix.path(e), mut st) != 0 { fail wlib.Pass {} } }
+}
+
+/// An attributes file of the working tree. Raises `Pass` when it is a link: git warns and doesn't follow it.
+priv fn on_disk(file: Vec<u8>) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { wlib.Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code(file, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o100000u32 { fail wlib.Pass {} }
+    wlib.read_small(wlib.text(file)?, 1048576)?
 }
 
 /// The same for files on their way in, where git reads the attributes files of the working tree.
@@ -172,7 +192,7 @@ priv fn inward(repo: wlib.Repo, paths: Vec<Vec<u8>>) -> Source needs { std.sys.E
             if seen.insert(base.clone()) {
                 let file: Vec<u8> = base.clone()
                 file.push_str(".gitattributes")
-                if wlib.read_small(wlib.text(file)?, 1048576)? is .Some(data) { read(data, base, false, mut s)? }
+                if on_disk(file)? is .Some(data) { read(data, base, false, mut s)? }
             }
             let next: u64 = std.bytes.find_byte(p, end, p.len(), '/')
             if next == p.len() { break }
@@ -182,12 +202,22 @@ priv fn inward(repo: wlib.Repo, paths: Vec<Vec<u8>>) -> Source needs { std.sys.E
     s
 }
 
+/// The attributes files that speak for every folder, the weakest first. Raises `Pass` when a setting names another
+/// one, or a commit to take them from.
+pub fn shared_files(repo: wlib.Repo) -> Vec<str> needs { std.sys.Env } fails { wlib.Pass } {
+    if repo.config.find("core", .None, "attributesfile").is_some() || repo.config.find("attr", .None, "tree").is_some() || std.os.env_bytes("GIT_ATTR_SOURCE").is_some() { fail wlib.Pass {} }
+    let user: str = wlib.text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
+    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") { .Some(v) if v.len() > 0 => wlib.text(v)?, _ => "$user/.config" }
+    let out: Vec<str> = if wlib.env_flag("GIT_ATTR_NOSYSTEM")? { [] } else { ["/etc/gitattributes"] }
+    out.push("$xdg/git/attributes")
+    out.push("${repo.common}/info/attributes")
+    out
+}
+
 /// The rules that hold for every folder.
 priv fn everywhere(repo: wlib.Repo) -> Source needs { std.sys.Env, std.os.Libc } fails { wlib.Pass } {
     let s: Source = Source { rules: [], forced: [], lines: [], top: [] }
-    let user: str = wlib.text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
-    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") { .Some(v) if v.len() > 0 => wlib.text(v)?, _ => "$user/.config" }
-    for f in ["/etc/gitattributes", "$xdg/git/attributes", "${repo.common}/info/attributes"] {
+    for f in shared_files(repo)? {
         if wlib.read_small(f, 1048576)? is .Some(data) { read(data, b"", f.ends_with("/info/attributes"), mut s)? }
     }
     s

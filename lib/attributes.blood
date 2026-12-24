@@ -53,7 +53,44 @@ pub fn check_top_attributes(repo: Repo) needs { std.sys.Env, std.os.Libc } fails
 
 priv fn check_attribute_file(path: str) needs { std.os.Libc } fails { Pass } {
     let .Some(data) = read_small(path, 1048576)? else { return }
+    check_lines(data)?
     for word in ["diff", "binary", "[attr]", "filter", "ident", "encoding", "whitespace"] {
         if std.bytes.find(data, 0, data.len(), word) < data.len() { fail Pass {} }
+    }
+}
+
+/// Raises [[Pass]] for an attributes file that git warns about, or takes for something else than it looks like: a NUL
+/// ends a line early, and a line that is too long, begins with `!` or has a wrong name in it doesn't count.
+pub fn check_lines(d: [u8]) fails { Pass } {
+    if std.bytes.find_byte(d, 0, d.len, 0u8) < d.len { fail Pass {} }
+    let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        if l.len >= 2047 { fail Pass {} }
+        let k: u64 = 0
+        while k < l.len && is_space(l[k]) { k += 1 }
+        if k == l.len || l[k] == '#' { continue }
+        if l[k] == '!' || starts(l[k..], b"\xef\xbb\xbf") { fail Pass {} }
+        if l[k] == '"' {
+            k += 1
+            while k < l.len && l[k] != '"' { k += if l[k] == '\\' { 2 } else { 1 } }
+            if k >= l.len { fail Pass {} }
+        }
+        while k < l.len && !is_space(l[k]) { k += 1 }
+        while k < l.len {
+            if is_space(l[k]) { k += 1; continue }
+            if l[k] == '-' || l[k] == '!' { k += 1 }
+            let from: u64 = k
+            while k < l.len && l[k] != '=' && !is_space(l[k]) {
+                let b: u8 = l[k]
+                let good: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || (b == '-' && k > from)
+                if !good { fail Pass {} }
+                k += 1
+            }
+            if k == from || starts(l[from..k], b"builtin_") { fail Pass {} }
+            while k < l.len && !is_space(l[k]) { k += 1 }
+        }
     }
 }

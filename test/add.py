@@ -39,7 +39,7 @@ def scramble(r, g, times):
             elif act < .7 and os.path.lexists(p): shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
             elif act < .78 and os.path.isfile(p): os.chmod(p, os.stat(p).st_mode ^ 0o111)
             elif act < .86: os.makedirs(par, exist_ok=True); os.symlink(r.choice(['a', 'nowhere', '/x', '../b']), p)
-            elif act < .92: put(os.path.join(par, '.gitignore'), r.choice([b'*.o\n!keep.o\n', b'b/\n', b'/c\n*.log\n', b'z?\n', b'c**/*\n', b'a**/b\n!.**/a\n']))
+            elif act < .92: put(os.path.join(par, '.gitignore'), r.choice([b'*.o\n!keep.o\n', b'b/\n', b'/c\n*.log\n', b'z?\n', b'c**/*\n', b'a**/b\n!.**/a\n', b'b\0\nz0\n', b'*?*?*?*?*?*?*?*?*?b\n']))
             elif act < .922 and os.path.isdir(par): os.symlink('.gitattributes', os.path.join(par, '.gitattributes'))
             elif act < .926 and os.path.isdir(par): put(os.path.join(par, 'rules'), b'*.o\nb\n'); os.symlink(r.choice(['rules', 'rules', 'nowhere', '.gitignore']), os.path.join(par, '.gitignore'))
             elif act < .94: put(os.path.join(par, '.gitattributes'), r.choice([b'* text=auto\n', b'* text=auto eol=lf\n', b'* -text\n', b'*.txt -diff -merge\n', b'* binary\n', b'b diff=foo\nc* whitespace=trailing-space\n', b'*.o filter=up\n', b'/a/** linguist-generated=true\n*.{bat,txt} text eol=crlf\n', b'c.txt export-subst\n', b'* text\nb -text\n', b'* text=auto\n*.txt text\n', b'* text=auto\nb eol=lf\n', b'*.txt eol=lf\n', b'*.txt text eol=crlf\n', b'a eol=crlf\n', b'*.o binary\n']))
@@ -54,10 +54,10 @@ def entries(g):
     if not os.path.exists(p): return out
     b = open(p, 'rb').read(); at = 12
     for _ in range(int.from_bytes(b[8:12], 'big')):
-        w = [int.from_bytes(b[at + 4 * i:at + 4 * i + 4], 'big') for i in range(10)]; end = b.index(b'\0', at + 62); name = b[at + 62:end]
+        w = [int.from_bytes(b[at + 4 * i:at + 4 * i + 4], 'big') for i in range(10)]; x = 2 if b[at + 60] & 0x40 else 0; end = b.index(b'\0', at + 62 + x); name = b[at + 62 + x:end]
         try: st = os.lstat(os.path.join(g.encode(), name)); own = [w[0] == int(st.st_ctime_ns // 10**9), w[1] == st.st_ctime_ns % 10**9, w[4] == st.st_dev & 0xFFFFFFFF, w[5] == st.st_ino & 0xFFFFFFFF]
         except OSError: own = ['no file', w[0] == 0]
-        out.append((name, own, w[2:4], w[6:], b[at + 40:at + 60].hex(), b[at + 60:at + 62].hex())); at += (end - at + 8) // 8 * 8
+        out.append((name, own, w[2:4], w[6:], b[at + 40:at + 60].hex(), b[at + 60:at + 62 + x].hex())); at += (end - at + 8) // 8 * 8
     return out
 def shape(g):
     objs = sorted(os.path.join(p, f)[len(g):] for p, _, fs in os.walk(g + '/.git/objects') for f in fs); return entries(g), objs, git('write-tree', '--missing-ok', cwd=g), git('status', '--porcelain', cwd=g), [l for l in git('fsck', '--strict', cwd=g)[1].splitlines() if not l.startswith((b'dangling', b'notice'))], sorted(f for f in os.listdir(g + '/.git') if 'lock' in f), open(g + '/.git/hooked').read().splitlines() if os.path.exists(g + '/.git/hooked') else []
@@ -71,8 +71,12 @@ def again(seed):
     CALM = True
     try: return case(seed)
     finally: CALM = False
+EVERYWHERE = [b'* text=auto\n', b'* text\n', b'* eol=lf\n', b'*.txt text eol=crlf\n', b'\xef\xbb\xbf[attr]mine text\n* mine\n', b'a b@d text\n', b'* -text\n']
 def case(seed):
-    r = random.Random(seed); w = f'{d}/{seed}'; m, g, o = w + '/m', w + '/g', w + '/o'; os.makedirs(m); git('init', '-q', cwd=m); scramble(r, m, r.randint(0, 25))
+    r = random.Random(seed); w = f'{d}/{seed}'; m, g, o = w + '/m', w + '/g', w + '/o'; os.makedirs(m); e = {}
+    # The user's own attributes, from each place they can come from.
+    if seed % 6 == 0: put(w + '/home/' + (x := r.choice(['.config', '.config', 'other'])) + '/git/attributes', r.choice(EVERYWHERE)); e = {'HOME': w + '/home', **({'XDG_CONFIG_HOME': w + '/home/other'} if x == 'other' else {}), **r.choice([{}, {}, {'GIT_ATTR_NOSYSTEM': '1'}, {'GIT_ATTR_SOURCE': 'HEAD'}])}
+    git('init', '-q', cwd=m); scramble(r, m, r.randint(0, 25))
     if r.random() < .8: git('add', '-A', cwd=m); git('commit', '-qm', 'x', '--allow-empty', cwd=m)
     if r.random() < .3: git('gc', '-q', cwd=m)
     # Among more than 32 packs objects are looked up in another way.
@@ -93,7 +97,9 @@ def case(seed):
         # Often a file git knows, by its exact name: random paths seldom hit one.
         known = [f for f in git('ls-files', '-z', cwd=m)[1].decode(errors='surrogateescape').split('\0') if f]
         if known and r.random() < .2: a = r.choice([[], ['--'], ['-A', '--'], ['-u']]) + [r.choice(known) for _ in range(r.choice([1, 1, 2]))]
-        x, y = git('add', *a, cwd=g), git('add', *a, cwd=o, exe=O); t0 = tree_ext(g), tree_ext(o); s, t = shape(g), shape(o)
+        # An ignore file only the index has still counts when it was left out of the working tree.
+        if seed % 9 == 0 and step == 1: [git('add', '-f', '.gitignore', cwd=x) and git('update-index', '--skip-worktree', '.gitignore', cwd=x)[0] == 0 and os.path.lexists(x + '/.gitignore') and os.unlink(x + '/.gitignore') for x in (g, o)]
+        x, y = git('add', *a, cwd=g, env=e), git('add', *a, cwd=o, exe=O, env=e); t0 = tree_ext(g), tree_ext(o); s, t = shape(g), shape(o)
         if x != y or s != t or t0[0] != t0[1]: out.append(f'DIFF seed {seed} step {step} add {a}: {x} {y} ' + ' | '.join(str([q for q in p if q not in v][:3] if isinstance(p, list) else (p if p != v else '')) + ' / ' + str([q for q in v if q not in p][:3] if isinstance(v, list) else (v if p != v else '')) for p, v in zip(s, t) if p != v) + (' cached tree' if t0[0] != t0[1] else ''))
         [os.path.exists(x + '/.git/hooked') and os.unlink(x + '/.git/hooked') for x in (g, o)]
         if y == x and os.environ.get('WHY'):

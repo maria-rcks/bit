@@ -12,7 +12,7 @@ priv const RETURNS: u8 = 32
 
 /// Answers whether an entry changed. Entries marked `fresh` already are taken as they are. The current folder is the top one. Raises `Pass` for conflicts,
 /// submodules, and files whose line ends may be converted.
-pub fn Index.refresh(mut ix: Index, repo: wlib.Repo) -> bool needs { std.sys.Env, std.os.Libc, wlib.ReadSys, std.tasks.Tasks } fails { wlib.Pass } {
+pub fn Index.refresh(mut ix: Index, repo: wlib.Repo) -> bool needs { std.sys.Env, std.os.Libc, wlib.ReadSys, wlib.StatSys, std.tasks.Tasks } fails { wlib.Pass } {
     for e in ix.entries { if e.stage() != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail wlib.Pass {} } }
     let knows: bool = ix.fresh.len() == ix.entries.len()
     let parts: Vec<u64> = []
@@ -55,24 +55,37 @@ pub fn Index.refresh(mut ix: Index, repo: wlib.Repo) -> bool needs { std.sys.Env
         fresh[i] = sure == FRESH || sure == TOUCHED
         if sure == TOUCHED { ix.entries[i].note(st); changed = true }
     } }
+    if paths.len() > 0 { bit.outgoing.present(ix)? }
     bit.write.add.unconverted(repo, unread)?
     if paths.len() > 0 {
-        bit.write.add.linked_attributes(paths)?
         let ends: Vec<bit.outgoing.Ends> = bit.outgoing.ends_of(repo, paths)?
         let raw: std.bytes.Bytes = std.bytes.Bytes.new()
         for k in 0..read.len() {
             let (i, returns, equal, st) = read[k]
             // Without a carriage return, or a rule about them, the bytes are all there is to it.
-            if !returns || ends[k] is .Kept { continue }
+            if ends[k] is .Kept || (!returns && !(ends[k] is .Paired)) { continue }
             // `text=auto` leaves a file as it is when the index has the same.
             if ends[k] is .Auto { if equal { continue }; fail wlib.Pass {} }
-            if equal || !bit.write.add.load(paths[k], st, .None, mut raw) || !same_turned(raw, ix.entries[i].id) { if equal { fail wlib.Pass {} }; continue }
+            // git warns when a file would come back with other line ends than it has.
+            if equal || !(ends[k] is .Paired) || !bit.write.add.load(paths[k], st, .None, mut raw) || !paired(raw) { fail wlib.Pass {} }
+            if !same_turned(raw, ix.entries[i].id) { continue }
             fresh[i] = true
             if !ix.same_facts(ix.entries[i], st) { ix.entries[i].note(st); changed = true }
         }
     }
     ix.fresh = move fresh
     changed
+}
+
+/// Whether every LF in it follows a CR.
+priv fn paired(raw: std.bytes.Bytes) -> bool {
+    let at: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+    while at < raw.len() {
+        let end: u64 = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        if end < raw.len() && raw.byte(end - 1) != '\r' { return false }
+        at = end + 1
+    }
+    true
 }
 
 /// Whether a file, as [[bit.write.add.load]] gives it, is the object `id` once each CRLF is an LF.
