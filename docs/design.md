@@ -71,6 +71,7 @@ The normal build has no `reset`, and leaves `restore` and `checkout --` of folde
 - **A locked ref** stops git's `gc` before it packs. bit packs, drops nothing, names each lock and its age, and exits 128.
 - **`log --merges --no-merges`** together find merges here, and nothing in git. **`log A...B C..D`** can, rarely, show commits that git leaves out. Both are fixed in the reading code that is being tested now.
 - **A local commit reached only through a fetched one**, in a partial clone, stays. git 2.47.3 drops it after two weeks, even a branch tip.
+- **A reflog entry dated second 0** of 1970 is broken to git, and its `gc` drops it. bit's `gc` keeps it and what it names.
 - **`worktree prune`** in git takes a worktree whose `gitdir` it fails to read for abandoned. bit doesn't.
 - **It never fetches.** In a partial clone, what is missing stays missing. git's `gc` fetches such files one after the other when a clone has lost its `.promisor` marks.
 - **It gives up after 15 minutes**, or after `BLOOD_GIT_GC_LIMIT` seconds, says what it was doing, and has changed nothing by then.
