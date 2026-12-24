@@ -5,7 +5,7 @@ BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv
 ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
 OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path.dirname(os.path.abspath(__file__)), "exit97")}
 PARTS = ["a", "b", "src", "lib", "x.log", "x.o", "build", "node_modules", "a b", "é", "foo.txt", "Foo.txt", ".env", "tmp1", "[x]", "a*b", "deep", "z.md", ".hidden", "q\"t"]
-RULES = ["*.log", "*.o", "build", "build/", "/build", "node_modules/", "!keep", "!x.log", "src/*.o", "**/lib", "lib/**", "src/**/a", "/a", "a/", "[ab]", "[!a]", "foo.*", "*", "!*/", "!*.txt", "tmp?", "\\[x\\]", "a\\*b", "# note", "", "deep/*/b", "/src/lib/", ".env", "*.md ", "x.log\\ ", "!src/", "**", "a**b", "/**/z.md", "src/", "[[:upper:]]*", "é", "F*", "\r", "/*", "!/src", "b/a", "**/src/**", "foo.txt\r"]
+RULES = ["*.log", "*.o", "build", "build/", "/build", "node_modules/", "!keep", "!x.log", "src/*.o", "**/lib", "lib/**", "src/**/a", "/a", "a/", "[ab]", "[!a]", "foo.*", "*", "!*/", "!*.txt", "tmp?", "\\[x\\]", "a\\*b", "# note", "", "deep/*/b", "/src/lib/", ".env", "*.md ", "x.log\\ ", "!src/", "**", "a**b", "b**/*", "s**/a", "a**/b", "!l**/*", ".**/a", "/**/z.md", "src/", "[[:upper:]]*", "é", "F*", "\r", "/*", "!/src", "b/a", "**/src/**", "foo.txt\r"]
 def path(r): return "/".join(r.choice(PARTS) for _ in range(r.choice([1, 1, 2, 2, 3, 4])))
 def write(d, p, r):
     f = f"{d}/{p}"

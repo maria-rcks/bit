@@ -39,7 +39,7 @@ def scramble(r, g, times):
             elif act < .7 and os.path.lexists(p): shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
             elif act < .78 and os.path.isfile(p): os.chmod(p, os.stat(p).st_mode ^ 0o111)
             elif act < .86: os.makedirs(par, exist_ok=True); os.symlink(r.choice(['a', 'nowhere', '/x', '../b']), p)
-            elif act < .92: put(os.path.join(par, '.gitignore'), r.choice([b'*.o\n!keep.o\n', b'b/\n', b'/c\n*.log\n', b'z?\n']))
+            elif act < .92: put(os.path.join(par, '.gitignore'), r.choice([b'*.o\n!keep.o\n', b'b/\n', b'/c\n*.log\n', b'z?\n', b'c**/*\n', b'a**/b\n!.**/a\n']))
             elif act < .922 and os.path.isdir(par): os.symlink('.gitattributes', os.path.join(par, '.gitattributes'))
             elif act < .926 and os.path.isdir(par): put(os.path.join(par, 'rules'), b'*.o\nb\n'); os.symlink(r.choice(['rules', 'rules', 'nowhere', '.gitignore']), os.path.join(par, '.gitignore'))
             elif act < .94: put(os.path.join(par, '.gitattributes'), r.choice([b'* text=auto\n', b'* text=auto eol=lf\n', b'* -text\n', b'*.txt -diff -merge\n', b'* binary\n', b'b diff=foo\nc* whitespace=trailing-space\n', b'*.o filter=up\n', b'/a/** linguist-generated=true\n*.{bat,txt} text eol=crlf\n', b'c.txt export-subst\n', b'* text\nb -text\n', b'* text=auto\n*.txt text\n', b'* text=auto\nb eol=lf\n', b'*.txt eol=lf\n', b'*.txt text eol=crlf\n', b'a eol=crlf\n', b'*.o binary\n']))
