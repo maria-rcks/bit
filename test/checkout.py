@@ -75,6 +75,7 @@ def again(seed):
 def case(seed):
     r = random.Random(seed); w = f'{d}/{seed}'; m, g, o = w + '/m', w + '/g', w + '/o'; os.makedirs(m); git('init', '-q', '-b', 'main', cwd=m); open(m + '/.git/info/exclude', 'w').write('ign\n*.o\n'); out = []
     if r.random() < .25: open(m + '/.gitattributes', 'w').write(r.choice(['* text=auto eol=lf\n*.bat text eol=crlf\n', '* text=auto eol=lf\n*.bat text eol=crlf\n', '*.bat text eol=crlf\nw.bat -text\n', '*.bat text eol=crlf\n*.bat eol=lf\n', '* text=auto eol=crlf\n', '* eol=crlf\nd/* !eol\n', '*.bat text eol=crlf\nc.txt binary\n', '* text\n*.bat eol=crlf\n[attr]x text\n', '*.bat eol=crlf\n', 'a filter=up\n', 'd/* ident\n'])); git('config', 'filter.up.clean', 'tr a-z A-Z', cwd=m); git('config', 'filter.up.smudge', 'tr A-Z a-z', cwd=m)
+    elif seed % 5 == 0: open(m + '/.gitattributes', 'w').write('# none\n')
     if r.random() < .08: os.makedirs(m + '/d'); open(m + '/d/.gitattributes', 'w').write(r.choice(['* text eol=crlf\n', 'x -text\n', '* !eol\n']))
     if r.random() < .06: open(m + '/.git/info/attributes', 'w').write(r.choice(['*.bat text eol=crlf\n', '*.bat -text\n', 'a eol=crlf\n']))
     for k in range(4):
@@ -95,7 +96,13 @@ def case(seed):
         elif x < .15: git('checkout', '-q', '--detach', cwd=m); git('commit', '-qm', 'lost', '--allow-empty', cwd=m)
         elif x < .17: git('update-index', r.choice(['--skip-worktree', '--assume-unchanged']), 'a', cwd=m)
         elif x < .19: git('merge', '--no-commit', '--no-ff', 'one', cwd=m)
+        # Rules nobody has committed: paths that are named go by these, a switch goes by the commit's.
+        rules = seed % 5 == 0 and r.random() < .5
+        if rules: open(m + '/.gitattributes', 'wb').write(r.choice([b'* text eol=crlf\n', b'* ident\n', b'* -text\n', b'\xef\xbb\xbf[attr]mine text eol=crlf\n* mine\n', b'# none\n'])); r.random() < .3 and git('add', '.gitattributes', cwd=m)
         fresh = r.random() < .6; a = command(r); e = r.choice([{}] * 9 + [{'GIT_REFLOG_ACTION': 'mine'}])
+        if rules and r.random() < .7:
+            f = r.choice([p for p in NAMES if os.path.isfile(f'{m}/{p}') and not os.path.islink(f'{m}/{p}')] or ['a']); a = r.choice([['restore', f], ['checkout', '--', f], ['restore', '--source=HEAD', f], ['checkout', 'v1', '--', f]])
+            if os.path.isfile(f'{m}/{f}'): open(f'{m}/{f}', 'ab').write(b'more\n')
         calm()
         for t in (g, o):
             shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True)

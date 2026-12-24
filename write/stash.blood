@@ -117,6 +117,11 @@ priv fn push(q: Ask, repo: wlib.Repo, mut store: wlib.Store) -> u8
         if kind != 0o100000u32 && kind != 0o120000u32 { fail wlib.Pass {} }
         items.push(bit.write.add.Item { path: p.path.clone(), st })
     }
+    bit.outgoing.sound(repo, ix)?
+    // Other rules count for what is put away than for what comes back.
+    for i in items { if bit.outgoing.speaks(i.path) { fail wlib.Pass {} } }
+    for p in before { if bit.outgoing.speaks(p.path) { fail wlib.Pass {} } }
+    for i in 0..gone.len() { if (gone[i] || added[i]) && bit.outgoing.speaks(ix.path(ix.entries[i])) { fail wlib.Pass {} } }
     let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync)?
     puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     let new: Vec<Vec<u8>> = []
@@ -127,7 +132,7 @@ priv fn push(q: Ask, repo: wlib.Repo, mut store: wlib.Store) -> u8
         let index: wlib.Index = wlib.open_index(path)?
         let found: Result<Vec<Vec<u8>>, wlib.Pass> = try wlib.untracked_all(repo, index)
         wlib.close_index(move index)
-        for n in found? { if n[n.len() - 1] == '/' { empty.push(n.clone()) } else { if bit.trees.risky_path(n) { fail wlib.Pass {} }; new.push(n.clone()) } }
+        for n in found? { if n[n.len() - 1] == '/' { empty.push(n.clone()) } else { if bit.trees.risky_path(n) || bit.outgoing.speaks(n) { fail wlib.Pass {} }; new.push(n.clone()) } }
     }
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = sync
@@ -249,6 +254,11 @@ priv fn apply(q: Ask, repo: wlib.Repo, mut store: wlib.Store) -> u8
     let names: bit.ort.Names = bit.ort.Names { ours: if k.base.raw == now.raw { "Version stash was based on" } else { "Updated upstream" }, theirs: "Stashed changes", old: "Stash base" }
     if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
     let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, k.base, now, k.work, names)?
+    // The rules that count for untracked files are the ones the stash brings.
+    if extra.len() > 0 {
+        for e in was.entries { if bit.outgoing.speaks(was.path(e)) { if ix.at(was.path(e)) is .Some(i) { if ix.entries[i].id != e.id { fail wlib.Pass {} } } else { fail wlib.Pass {} } } }
+        for e in ix.entries { if bit.outgoing.speaks(ix.path(e)) && was.at(ix.path(e)).is_none() { fail wlib.Pass {} } }
+    }
     // Files the index knew stay unstaged; new ones stay added.
     let back: Vec<bit.index.Put> = []
     if m.clashes.len() == 0 {
@@ -287,7 +297,7 @@ priv fn missing(repo: wlib.Repo, mut store: wlib.Store, ix: bit.index.Index, tre
         if std.os.lstat_bytes_code(name, mut st) != std.os.ENOENT || bit.write.add.through_link(name, mut known) || ix.at(name).is_some() { fail wlib.Pass {} }
         out.push(bit.files.Write { path: name.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
     }
-    if bit.outgoing.check(repo, ix, mut store, [o.path.clone() for o in out], [])?.contains(true) { fail wlib.Pass {} }
+    if bit.outgoing.restoring(repo, ix, [o.path.clone() for o in out])?.contains(true) { fail wlib.Pass {} }
     out
 }
 

@@ -55,7 +55,10 @@ def case(seed):
     # A clone made shallow later: the commits beyond are still there, but git no longer knows of them.
     if r.random() < .3: open(m + '/.git/shallow', 'wb').write(b''.join(sorted({git('rev-parse', x)[1] for x in r.sample(['HEAD', 'HEAD~1'], r.choice([1, 1, 2])) if not git('rev-parse', '-q', '--verify', x)[0]})))
     for step in range(7):
-        some = bool(git('stash', 'list')[1]); edit(r, m, r.choice([0, 0, 1, 1]) if some else r.choice([1, 2, 3])); r.random() < .15 and git('add', '-A'); r.random() < (.5 if some else .1) and git('commit', '-qam', f'step {step}'); strange = r.random() if r.random() < .03 else None; a = call(r, some); at = inside(r, m); git('update-index', '-q', '--refresh'); got = []
+        # Rules that are put away with the files they speak for, and come back with them.
+        rules = seed % 6 == 0 and step in (1, 2)
+        if rules and step == 1: open(m + '/.gitattributes', 'w').write(r.choice(['* text eol=crlf\n', '* text eol=crlf\n', '* text\n', '# none\n'])); open(m + '/fresh', 'wb').write(r.choice([b'1\n2\n', b'1\r\n2\r\n']))
+        some = bool(git('stash', 'list')[1]); edit(r, m, r.choice([0, 0, 1, 1]) if some else r.choice([1, 2, 3])); r.random() < .15 and git('add', '-A'); r.random() < (.5 if some else .1) and git('commit', '-qam', f'step {step}'); strange = r.random() if r.random() < .03 else None; a = [['stash', '-u'], ['stash', 'pop']][step - 1] if rules else call(r, some); at = inside(r, m); git('update-index', '-q', '--refresh'); got = []
         for exe, k in ((R, 'r'), (O, 'o')):
             t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); run(R, 'update-index', '-q', '--refresh', cwd=t); strange and odd(random.Random(strange), t); open(w + '/hand', 'w').close(); x = run(exe, *a, cwd=f'{t}/{at}', env={'HANDOFF': w + '/hand'}); got.append((x, shape(t)))
         what = a[1] if len(a) > 1 and a[1] in ('pop', 'apply', 'drop') else 'push' if a[-1] not in ('clear', 'list', 'create') and (len(a) == 1 or a[1] in ('push', '-u')) else 'other'; theirs = any(l.split()[:1] == ['stash'] for l in open(w + '/hand')); n[what] += got[0][0][0] == 0; n[what + ' ours'] += got[0][0][0] == 0 and not theirs; n['calls'] += 1; n['conflicts'] += b'CONFLICT' in got[0][0][1]; n['conflicts ours'] += b'CONFLICT' in got[0][0][1] and not theirs
