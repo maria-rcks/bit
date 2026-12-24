@@ -94,10 +94,24 @@ def case(seed):
         for part, i, j in (('after the merge', 0, 1), ('after ' + ' '.join(then), 2, 3)):
             if x[i] != y[i] or x[j] != y[j]: bad.append(f'DIFF seed {seed} step {step} merge {a} {part}: said {x[i]} / {y[i]} | ' + str([(k, x[j].get(k), y[j].get(k)) for k in {**x[j], **y[j]} if x[j].get(k) != y[j].get(k)][:3])[:900]); break
     shutil.rmtree(w); return n, bad
+def moved(n):
+    """n files with few contents move on one side, and some are edited on the other. Which new file gets the edit depends on the order in
+    which git goes through equal files, and with 205 of them that is another one."""
+    r = random.Random(n); w = tempfile.mkdtemp(dir=d); m = w + '/m'; os.makedirs(m + '/old'); git = lambda *a: run(R, *a, cwd=m); T = [''.join(f'line {j} {q}\n' for q in range(12)) for j in range(4)]; git('init', '-q', '-b', 'main')
+    for i in range(n): open(f'{m}/old/x{i}', 'w').write(r.choice(T))
+    git('add', '-A'); git('commit', '-qm', '0'); git('branch', 'far'); os.mkdir(m + '/new'); names = list(range(n)); r.shuffle(names)
+    for i, k in enumerate(names): os.rename(f'{m}/old/x{k}', f'{m}/new/y{i}')
+    git('add', '-A'); git('commit', '-qm', 'moved'); git('checkout', '-q', 'far')
+    for i in r.sample(range(n), 9): open(f'{m}/old/x{i}', 'a').write(f'changed {i}\n')
+    git('commit', '-qam', 'edited'); got = []
+    for exe, k in ((R, 'r'), (O, 'o')): t = f'{w}/{k}'; shutil.copytree(m, t); run(R, 'update-index', '-q', '--refresh', cwd=t); got.append((run(exe, 'merge', '--no-edit', 'main', cwd=t, env={'HANDOFF': w + '/hand'}), shape(t)))
+    return [] if got[0] == got[1] else [f'DIFF seed -1 {n} files moved: an edit is in another file than with git']
 if __name__ == '__main__':
     with cf.ProcessPoolExecutor(16) as pool: got = list(pool.map(case, range(int(sys.argv[1]) if sys.argv[1:] else 300)))
     # What depends on the second in which a file was written comes once and not twice more.
+    far = [b for n in (60, 204, 205, 206, 500) for b in moved(n)]
     seeds = sorted({int(b.split()[2]) for _, x in got for b in x}); ticks = [k for k in seeds if not case(k)[1] or not case(k)[1]]; bad = [b for _, x in got for b in x if int(b.split()[2]) not in ticks]; t = sum((n for n, _ in got), collections.Counter())
+    bad += far
     print('\n'.join(sorted(bad, key=len)[:int(os.environ.get('SHOW', 6))])); print('kinds:', {k: v for k, v in t.items() if k not in ('merges', 'conflicts', 'clean', 'conflicts ours', 'clean ours') and k[:5] not in ('then ', 'ours ')})
     print('after a stop, ours:', ', '.join(f"{k[5:]} {t['ours ' + k[5:]]} of {v}" for k, v in sorted(t.items()) if k.startswith('then ') and v))
     print(f"same: {t['merges']} merges, {len(bad)} differences, {len(ticks)} seeds differed once; ours: {t['clean ours']} of {t['clean']} clean ones, {t['conflicts ours']} of {t['conflicts']} with conflicts"); subprocess.run(['rm', '-r', d])
