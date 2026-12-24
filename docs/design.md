@@ -69,12 +69,19 @@ The normal build has no `reset`, and leaves `restore` and `checkout --` of folde
 
 - **Every root is read in full before anything goes:** refs, `HEAD`, index, reflogs and the notes of an unfinished merge or rebase, in every worktree. When one is empty, damaged or can't be read, bit stops with exit 128 and has changed nothing. git goes on in many of these cases, and then deletes work that hung on that file.
 - **A locked ref** stops git's `gc` before it packs. bit packs, drops nothing, names each lock and its age, and exits 128.
-- **`log --merges --no-merges`** together find merges here, and nothing in git. **A line in `.gitattributes` that git can't use** gets no warning from `status` and `diff`. **`log A...B C..D`** can, rarely, show commits that git leaves out. All of these are fixed in the reading code that is being tested now.
+- **`log --merges --no-merges`** together find merges here, and nothing in git. **`log A...B C..D`** can, rarely, show commits that git leaves out. Both are fixed in the reading code that is being tested now.
 - **A local commit reached only through a fetched one**, in a partial clone, stays. git 2.47.3 drops it after two weeks, even a branch tip.
 - **`worktree prune`** in git takes a worktree whose `gitdir` it fails to read for abandoned. bit doesn't.
 - **It never fetches.** In a partial clone, what is missing stays missing. git's `gc` fetches such files one after the other when a clone has lost its `.promisor` marks.
 - **It gives up after 15 minutes**, or after `BLOOD_GIT_GC_LIMIT` seconds, says what it was doing, and has changed nothing by then.
 - `prune`, `repack -d` and `reflog expire` run the original, after the same look at every root.
+
+### Known differences
+
+- **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.
+- **Warnings git prints and bit doesn't.** Files and exit status are the same:
+  - when `.git/hooks`, `.git/info/exclude` or `.git/objects/pack` is there but closed to you;
+  - about line ends, when `merge` or `stash` has just written a file that was committed with CRLF under a `text` rule. git also repeats such warnings, and those about lines in `.gitattributes`, a number of times that changes from run to run.
 
 ### Not there yet
 
