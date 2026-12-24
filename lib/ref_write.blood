@@ -85,12 +85,16 @@ priv fn check(repo: wlib.Repo) needs { std.sys.Env, std.os.Libc, wlib.ReadSys, w
 }
 
 /// The reflog to append to, if this ref has or gets one.
-priv fn log_of(repo: wlib.Repo, name: str, start: bool) -> Option<str> needs { wlib.ReadSys, wlib.StatSys } fails { wlib.Pass } {
+priv fn log_of(repo: wlib.Repo, name: str, start: bool) -> Option<str> needs { std.os.Libc, wlib.ReadSys, wlib.StatSys } fails { wlib.Pass } {
     let path: str = "${folder(repo, name)}/logs/$name"
     let kind: wlib.Kind = wlib.look(path).kind
-    if kind is .File { return .Some(path) }
+    if kind is .File { if wlib.StatSys.access(wlib.c_path(path), 2) != 0 { fail wlib.Pass {} }; return .Some(path) }
     // An empty folder left by deleted refs, or something stranger.
     if !(kind is .Missing) { fail wlib.Pass {} }
+    // Missing, or behind a folder that keeps us out.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_bytes_code(path, mut st)
+    if code != 0 && code != std.os.ENOENT && code != std.os.ENOTDIR { fail wlib.Pass {} }
     let always: bool = false
     let on: bool = true
     if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) {
@@ -173,9 +177,13 @@ pub fn apply(repo: wlib.Repo, mut keeper: bit.lock.Keeper, c: Change, who: [u8])
 /// touches the first file, because afterwards it's too late for the original.
 pub fn movable(repo: wlib.Repo) needs { std.sys.Env, std.os.Libc, wlib.ReadSys, wlib.StatSys } fails { wlib.Pass } {
     check(repo)?
+    // Folders and logs that can't be written stop git at a point of its own.
+    let files: Vec<str> = ["${repo.git_dir}/HEAD"]
+    let _ = log_of(repo, "HEAD", false)?
+    if wlib.current_branch(repo)? is .Some(b) { files.push("${repo.common}/refs/heads/$b"); let _ = log_of(repo, "refs/heads/$b", false)? }
+    bit.files.open_to([std.slice.to_vec(std.bytes.of_str(f)) for f in files])?
     if wlib.named("${repo.git_dir}/HEAD.lock") { fail wlib.Pass {} }
     let _ = target(repo, "HEAD")?
-    let _ = log_of(repo, "HEAD", false)?
 }
 
 /// Points `HEAD` at a branch, and records the move in `HEAD`'s reflog. Raises `Pass` with nothing
