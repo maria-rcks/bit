@@ -2,11 +2,16 @@
 namespace wlib
 
 /// git's shell patterns. With `pathname`, only `**` crosses a slash. `fold` ignores ASCII case.
-pub fn wildmatch(p: [u8], s: [u8], pathname: bool, fold: bool) -> bool { wild_from(p, 0, s, 0, pathname, fold) }
+pub fn wildmatch(p: [u8], s: [u8], pathname: bool, fold: bool) -> bool { wild_from(p, 0, s, 0, pathname, fold) is .Yes }
+
+/// `Segment`: no star that stops at a slash can still make it fit. `Never`: no star at all can, because a later one
+/// has tried every place up to the end. Without these two, every star would multiply the work.
+@derive(Copy)
+priv enum Fit { Yes, No, Segment, Never }
 
 priv fn low(b: u8, fold: bool) -> u8 { if fold && b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
-priv fn wild_from(p: [u8], start: u64, s: [u8], from: u64, pathname: bool, fold: bool) -> bool {
+priv fn wild_from(p: [u8], start: u64, s: [u8], from: u64, pathname: bool, fold: bool) -> Fit {
     let i: u64 = start
     let j: u64 = from
     while i < p.len {
@@ -20,39 +25,44 @@ priv fn wild_from(p: [u8], start: u64, s: [u8], from: u64, pathname: bool, fold:
                 let closes: bool = i == p.len || p[i] == '/' || (p[i] == '\\' && i + 1 < p.len && p[i + 1] == '/')
                 if opens && closes {
                     // `**/` also stands for no folder at all.
-                    if i < p.len && p[i] == '/' && wild_from(p, i + 1, s, j, pathname, fold) { return true }
+                    if i < p.len && p[i] == '/' {
+                        let none: Fit = wild_from(p, i + 1, s, j, pathname, fold)
+                        if none is .Yes || none is .Never { return none }
+                    }
                     cross = true
                 }
             }
-            if i == p.len { return cross || std.bytes.find_byte(s, j, s.len, '/') == s.len }
+            if i == p.len { return if cross || std.bytes.find_byte(s, j, s.len, '/') == s.len { .Yes } else { .Segment } }
             while true {
-                if wild_from(p, i, s, j, pathname, fold) { return true }
-                if j >= s.len || (!cross && s[j] == '/') { return false }
+                let rest: Fit = wild_from(p, i, s, j, pathname, fold)
+                if rest is .Yes || rest is .Never || (rest is .Segment && !cross) { return rest }
+                if j >= s.len { return .Never }
+                if !cross && s[j] == '/' { return .Segment }
                 j += 1
             }
         }
-        if j >= s.len { return false }
+        if j >= s.len { return .No }
         let t: u8 = low(s[j], fold)
         if c == '?' {
-            if pathname && t == '/' { return false }
+            if pathname && t == '/' { return .No }
         } else if c == '[' {
-            let .Some(next) = bracket_matches(p, i, t, fold) else { return false }
-            if !next.0 || (pathname && t == '/') { return false }
+            let .Some(next) = bracket_matches(p, i, t, fold) else { return .No }
+            if !next.0 || (pathname && t == '/') { return .No }
             i = next.1
             j += 1
             continue
         } else {
             if c == '\\' {
                 i += 1
-                if i >= p.len { return false }
+                if i >= p.len { return .No }
                 c = p[i]
             }
-            if low(c, fold) != t { return false }
+            if low(c, fold) != t { return .No }
         }
         i += 1
         j += 1
     }
-    j == s.len
+    if j == s.len { .Yes } else { .No }
 }
 
 /// Whether the bracket at `at` matches `t`, and where it ends. `None` when it never ends.
