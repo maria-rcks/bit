@@ -259,7 +259,7 @@ priv fn new_scan(repo: Repo, every: bool) -> Scan needs { std.sys.Env, std.os.Li
         _ => "$user/.config",
     }
     for file in ["$xdg/git/ignore", "${repo.common}/info/exclude"] {
-        if read_small(file, 16777216)? is .Some(data) { scan.shared.push(parse_rules(data, b"")) }
+        if read_small(file, 16777216)? is .Some(data) { check_nul(data)?; scan.shared.push(parse_rules(data, b"")) }
     }
     scan
 }
@@ -304,6 +304,7 @@ pub fn untracked_in(repo: Repo, index: Index, every: bool, start: [u8]) -> Vec<V
 pub struct Hunt { scan: Scan, memory: Option<Unseen>, level: Vec<Job> }
 
 pub fn plan_hunt(repo: Repo, index: Index, every: bool, start: [u8]) -> Hunt needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    check_left_out(index)?
     let scan: Scan = new_scan(repo, every)?
     let (open, first): (bool, Option<u64>) = enter(mut scan, start)?
     if !open { return Hunt { scan, memory: .None, level: [] } }
@@ -385,7 +386,20 @@ priv fn read_rules(folder: [u8]) -> Option<Rules> needs { std.os.Libc } fails { 
     let st: std.sys.CStat = std.sys.zero_stat()
     if std.os.lstat_bytes_code(file, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o120000u32 { fail Pass {} }
     let .Some(data) = read_small(file, 16777216)? else { return .None }
+    check_nul(data)?
     .Some(parse_rules(data, folder))
+}
+
+/// For git a NUL ends a line early.
+priv fn check_nul(d: [u8]) fails { Pass } { if std.bytes.find_byte(d, 0, d.len, 0u8) < d.len { fail Pass {} } }
+
+/// Raises [[Pass]] when the index has an ignore file that was left out of the working tree: git takes the index's.
+pub fn check_left_out(index: Index) needs { StatSys } fails { Pass } {
+    if !index.rows.marked { return }
+    for i in 0..index.count() {
+        let name: [u8] = index.name(i)
+        if name.len >= 10 && std.bytes.eq(name[name.len - 10..], b".gitignore") && !named(text(name)?) { fail Pass {} }
+    }
 }
 
 priv fn list_folder(folder: [u8]) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { Pass } {
