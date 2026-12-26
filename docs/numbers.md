@@ -1,6 +1,53 @@
 # Numbers
 
-Everything the [README](../README.md) quotes, and all the rest. `test/page.py` writes this page from [results](results).
+Everything the [README](../README.md) quotes, followed by the earlier multi-rival measurements preserved below.
+
+## Current native read commands (`a688328`)
+
+Measured directly from `bit` built at commit `a688328` (`./build.sh dist/git`, 4.9 MB static x86-64 binary) against `git 2.47.3`.
+
+- **The machine:** a virtual machine with 4 vCPUs of an AMD EPYC and Linux 7.0 (`x86_64`).
+- **The repository:** a disposable synthetic repository with 10,000 tracked `.ts` files across 200 directories, 256 commits (packed with `git repack -adq` plus 5 loose commits on top, 4 tags, 2 branches, 1 remote), 1 staged edit, and 2 unstaged edits.
+- **How:** 2 warm-up runs followed by 11 interleaved warm-cache runs per command (`git` and `bit` alternating order on each iteration), reporting medians.
+- **Parity and no fallback:** every run checked byte-for-byte equality of exit code, `stdout`, and `stderr` against `git 2.47.3`, with `BLOOD_GIT_ORIGINAL=test/exit97` so any fallback to `git` immediately exits 97. All 28 rows below ran natively with 0 fallbacks and 0 mismatches. Two other tested commands (`log --oneline -20 -- FOLDER` and `log -3 --stat`) exited 97 and are excluded because `bit` hands them to `git`.
+- **Summary (10% margin):** faster in 25 of 28 native read commands, level in 1 (`diff HEAD~3 HEAD`), and behind in 2 (`diff --stat HEAD~20 HEAD` at 1.4x slower and `grep -n useEffectEvent HEAD` at 2.6x slower).
+
+| Command | bit (`a688328`) | git 2.47.3 | bit min..max | Output bytes | Against git 2.47.3 |
+|---|---:|---:|---:|---:|---|
+| `status --short` | **8.9 ms** | 11.5 ms | 5.71..12.48 ms | 87 | 1.3x faster |
+| `status` | **8.2 ms** | 12.0 ms | 5.41..11.32 ms | 375 | 1.5x faster |
+| `diff` | **5.6 ms** | 7.3 ms | 4.23..13.48 ms | 748 | 1.3x faster |
+| `diff --cached` | **1.7 ms** | 2.4 ms | 1.45..3.54 ms | 365 | 1.4x faster |
+| `diff HEAD~3 HEAD` | 1.4 ms | 1.6 ms | 1.14..1.70 ms | 1,102 | level (within 10%) |
+| `diff --raw HEAD~3 HEAD` | **1.2 ms** | 1.4 ms | 1.06..2.00 ms | 177 | 1.2x faster |
+| `diff --stat HEAD~20 HEAD` | 3.9 ms | **2.8 ms** | 3.20..7.56 ms | 1,226 | 1.4x slower |
+| `diff --name-only HEAD~50..HEAD` | **2.6 ms** | 2.9 ms | 2.33..5.54 ms | 2,470 | 1.1x faster |
+| `log --oneline -20` | **0.8 ms** | 1.3 ms | 0.67..1.27 ms | 655 | 1.5x faster |
+| `log --oneline HEAD~200..HEAD` | **1.7 ms** | 2.3 ms | 1.56..2.11 ms | 6,911 | 1.3x faster |
+| `log -5 --format=%h%x09%an%x09%s` | **0.8 ms** | 1.4 ms | 0.65..1.21 ms | 185 | 1.6x faster |
+| `show HEAD` | **1.5 ms** | 1.8 ms | 1.26..3.24 ms | 515 | 1.2x faster |
+| `show HEAD:FILE` | **0.9 ms** | 1.2 ms | 0.63..2.11 ms | 678 | 1.4x faster |
+| `show --stat HEAD~10` | **1.4 ms** | 2.3 ms | 0.96..2.24 ms | 295 | 1.7x faster |
+| `grep -n useEffectEvent` | **20.3 ms** | 46.2 ms | 11.53..24.62 ms | 11,001 | 2.3x faster |
+| `grep -n useEffectEvent -- src/mod00` | **3.4 ms** | 7.2 ms | 2.24..6.46 ms | 559 | 2.1x faster |
+| `grep -n useEffectEvent HEAD` | 176 ms | **66.8 ms** | 116.19..525.00 ms | 11,686 | 2.6x slower |
+| `ls-files` | **1.8 ms** | 2.5 ms | 1.58..3.39 ms | 260,000 | 1.4x faster |
+| `ls-tree -r --name-only HEAD` | **3.2 ms** | 4.2 ms | 2.71..4.73 ms | 260,000 | 1.3x faster |
+| `rev-parse HEAD` | **0.6 ms** | 1.1 ms | 0.48..1.60 ms | 41 | 1.9x faster |
+| `rev-parse --show-toplevel` | **0.5 ms** | 0.8 ms | 0.39..1.43 ms | 29 | 1.7x faster |
+| `rev-list --count HEAD~200..HEAD` | **1.4 ms** | 1.8 ms | 1.32..2.76 ms | 4 | 1.3x faster |
+| `merge-base HEAD HEAD~100` | **1.0 ms** | 1.8 ms | 0.88..1.27 ms | 41 | 1.8x faster |
+| `branch --show-current` | **0.5 ms** | 0.8 ms | 0.40..0.70 ms | 5 | 1.7x faster |
+| `remote -v` | **0.4 ms** | 0.7 ms | 0.34..0.63 ms | 107 | 1.7x faster |
+| `for-each-ref` | **0.6 ms** | 0.9 ms | 0.41..1.02 ms | 398 | 1.5x faster |
+| `cat-file -p HEAD` | **0.4 ms** | 0.8 ms | 0.38..0.57 ms | 226 | 1.8x faster |
+| `config --get gc.auto` | **0.5 ms** | 0.7 ms | 0.32..0.60 ms | 2 | 1.6x faster |
+
+---
+
+## Historical multi-rival measurements (`5ab98c4` and earlier)
+
+Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.
 
 - **The machine:** a virtual one with 16 cores of an AMD EPYC and 31 GB of memory, Linux 7.0. Two more of the same size for the everyday commands and for `gc`.
 - **The programs:** git 2.47.3; git 2.98.0, built with `-O3` for x86-64-v3 for the reading commands and with `-O2` for the others; gitoxide 0.62.0, its authors' binary; libgit2 2.0.0 through its own example program `lg2`. jj 0.48.0, Sapling 0.2 and Game of Trees 0.133.

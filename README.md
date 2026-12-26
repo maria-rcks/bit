@@ -11,10 +11,10 @@ Early work, with a known fault: **don't run `gc` with it.** Where a stash was ma
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="git status, 41,216 files: bit 32 ms, jj 50 ms, git 2.47 70 ms, git 2.98 71 ms, gitoxide 79 ms, libgit2 215 ms. git show HEAD:FILE: bit 0.8 ms, git 2.98 1.4 ms, git 2.47 1.7 ms, gitoxide 3.7 ms, jj 13 ms, Game of Trees 23 ms. git grep, 41,216 files: bit 91 ms, git 2.98 313 ms, git 2.47 316 ms. git add, 20,000 new files: bit 166 ms, git 2.47 789 ms, git 2.98 867 ms. git gc, 7,400 packs: bit 15 s, git 2.98 225 s, git 2.47 306 s. git log -3 --stat: git 2.98 6.9 ms, git 2.47 7.4 ms, bit 7.9 ms." width="760">
+  <img src="docs/numbers-light.svg" alt="git grep -n WORD, 10,000 files: bit 20 ms, git 2.47 46 ms. git status, 10,000 files: bit 8.2 ms, git 2.47 12 ms. git ls-files, 10,000 files: bit 1.8 ms, git 2.47 2.5 ms. git show HEAD:FILE: bit 0.9 ms, git 2.47 1.2 ms. git diff --stat HEAD~20 HEAD: git 2.47 2.8 ms, bit 3.9 ms. git grep -n WORD HEAD: git 2.47 67 ms, bit 176 ms." width="760">
 </picture>
 
-Fastest in 73 of 160 tests, tied in 58, behind in 29. Behind is mostly where git still does the work, as in `log --stat`. [All numbers](docs/numbers.md)
+Faster than git 2.47.3 in 25 of 28 native read commands (within 10% in 1, behind in 2: `diff --stat HEAD~20 HEAD` and `grep -n WORD HEAD`), measured at `a688328` on a 10,000-file repository with byte-for-byte output parity and no fallback to git. [All numbers and historical multi-rival results](docs/numbers.md)
 
 ## Build
 
