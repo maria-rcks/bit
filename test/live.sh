@@ -7,6 +7,11 @@ fresh() { rm -rf r w2 c2; $R init -q -b main r; cd r; mkdir d; for f in a b d/e;
 # The first call that is not a background step decides.
 t() { local want=$1 made=$2; shift 2; fresh; eval "$made"; : > ../handed; "$B" "$@" > ../out 2>&1; local s=$? got=ours; grep -qx -- "${3:-$1}\|$1\|-C\|-c" ../handed && got=git; cd ..; [ $got = $want ] || { bad=$((bad+1)); echo "BAD  $* : $got, wanted $want"; }; [ $s -lt 2 ] || [ $want = git ] || { bad=$((bad+1)); echo "BAD  $* : exit $s: $(head -c 200 out)"; }; }
 for f in 'init' 'init new' 'commit -qam x' 'commit -m x --allow-empty' 'commit' 'restore a' 'restore --staged a' 'restore --staged .' 'restore a b' 'tag v1' 'tag -a v1 -m x' 'tag -d v0' 'branch n' 'branch -f side main' 'branch -d side' 'branch -D old' 'stash' 'stash push -u' 'update-ref refs/heads/x HEAD' 'update-ref -d refs/heads/old' 'add -A' 'write-tree' 'read-tree HEAD'; do t ours '$R add a' $f; done
+# The same rename appears as a deletion, an addition or a pair depending on the paths.
+for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcelain=v1 -z -- b d' '-sz -uall -- d/e'; do
+  t ours 'mv b "d/new name"; $R add -A -- b d; $R rm -q --cached d/e' status $args
+  $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
+done
 t ours '$R checkout -q a' apply ../p
 for f in 'switch -q old' 'switch -c n' 'checkout -q old' 'checkout -b n' 'checkout -- a' 'merge side' 'merge --no-edit other'; do t ours '$R checkout -q a' $f; done
 for f in 'restore .' 'restore d' 'checkout -- .' 'reset' 'reset -q' 'reset --hard' 'reset --hard HEAD~1' 'reset --soft HEAD~1' 'stash list' 'stash clear' 'branch -m side n' 'clone . ../c2' 'fetch' 'worktree list' 'worktree prune' 'cherry-pick side' 'rebase side' 'revert --no-edit HEAD' 'clean -fd' 'rm b' 'mv b c' 'merge-file a b a' 'merge-base-x' 'push' 'config user.name x' 'gc-x'; do t git '' $f; done

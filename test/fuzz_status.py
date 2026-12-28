@@ -65,7 +65,11 @@ def worker(seed):
         try:
             try: make(r, d)
             except OSError: continue
-            for a in (["--short"], [], ["-sb"], ["--porcelain"], ["-uno"], ["-s", "-uall"], ["-sb", "-uno"]):
+            names = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=d, env=e, capture_output=True).stdout.decode().split("\0")[:-1]
+            chosen = r.sample(names, min(2, len(names))) or ["."]
+            for a in (["--short"], [], ["-sb"], ["--porcelain"], ["-uno"], ["-s", "-uall"], ["-sb", "-uno"],
+                      ["--porcelain", "-z", "-b"], ["--porcelain", "--", *chosen], ["-sz", "-uall", "--", "."],
+                      ["--porcelain=v1", "-z", "--", os.path.dirname(chosen[0]) or "."], ["-s", "-uno", "--", chosen[0]]):
                 a = ["status", *a]; w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97: c["handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["lines"] += g.stdout.count(b"\n")

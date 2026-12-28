@@ -229,10 +229,15 @@ priv struct Folder { at: u64, to: u64, above: Option<u64> }
 
 priv struct Seen { rules: Option<Rules>, unknown: Vec<Vec<u8>>, folders: Vec<Vec<u8>>, bad: bool }
 
-/// Lists untracked files and folders below the current folder, sorted. A folder with nothing
-/// tracked is one entry that ends in a slash, unless `every` asks for each file.
-pub fn untracked(repo: Repo, index: Index, every: bool) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    untracked_in(repo, index, every, b"")?
+/// Lists untracked paths matching literal specs. A folder with nothing tracked is one
+/// entry ending in a slash, unless `every` or a more specific path asks for its contents.
+pub fn untracked(repo: Repo, index: Index, every: bool, specs: Vec<Spec>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    if specs.len() > 0 {
+        let tracked: bool = true
+        for spec in specs { if !index.search(spec.text).1 { tracked = false; break } }
+        if tracked { return [] }
+    }
+    scan_folders(repo, index, every, b"", specs)?
 }
 
 /// The rules that count everywhere: the user's and the repository's own.
@@ -284,6 +289,10 @@ pub fn ignored(repo: Repo, path: [u8], folder: bool) -> bool needs { std.sys.Env
 
 /// [[untracked]] below one folder, whose name ends in a slash. Nothing when the folder is ignored.
 pub fn untracked_in(repo: Repo, index: Index, every: bool, start: [u8]) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    scan_folders(repo, index, every, start, [])?
+}
+
+priv fn scan_folders(repo: Repo, index: Index, every: bool, start: [u8], specs: Vec<Spec>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     check_left_out(index)?
     let scan: Scan = new_scan(repo, every)?
     let (open, first): (bool, Option<u64>) = enter(mut scan, start)?
@@ -291,7 +300,7 @@ pub fn untracked_in(repo: Repo, index: Index, every: bool, start: [u8]) -> Vec<V
     let found: Vec<Vec<u8>> = []
     let level: Vec<(Vec<u8>, Option<u64>)> = [(std.slice.to_vec(start), first)]
     while level.len() > 0 {
-        let seen: Vec<Seen> = std.tasks.par_map_dynamic(level, 4) { job => look_into(scan, index, job.0, job.1) }
+        let seen: Vec<Seen> = std.tasks.par_map_dynamic(level, 4) { job => look_into(scan, index, job.0, job.1, specs) }
         let next: Vec<(Vec<u8>, Option<u64>)> = []
         for k in 0..seen.len() {
             if seen[k].bad { fail Pass {} }
@@ -350,7 +359,7 @@ priv fn has_entry(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
 }
 
 /// Reads one folder that has tracked files.
-priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>) -> Seen needs { std.os.Libc, StatSys } {
+priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>, specs: Vec<Spec>) -> Seen needs { std.os.Libc, StatSys } {
     let seen: Seen = Seen { rules: .None, unknown: [], folders: [], bad: false }
     let good: bool = try {
         let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
@@ -363,6 +372,17 @@ priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>) ->
                 .Dir => {
                     let slashed: Vec<u8> = path.clone()
                     slashed.push('/')
+                    // Even in normal mode, a path inside an untracked folder requires
+                    // looking inside it rather than reporting the folder itself.
+                    let deeper: bool = false
+                    if specs.len() > 0 {
+                        for spec in specs {
+                            // An explicit trailing slash selects the folder as a unit.
+                            if spec.folder && std.bytes.eq(spec.text, path) { deeper = false; break }
+                            if starts(spec.text, slashed) { deeper = true }
+                        }
+                        if !deeper && !covers(specs, slashed) { continue }
+                    }
                     let (at, known) = index.search(path)
                     // A submodule speaks for itself.
                     if known && index.entries[at].mode & 0xF000 == 0xE000 { continue }
@@ -374,7 +394,7 @@ priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>) ->
                         continue
                     }
                     if known { fail Pass {} }
-                    if scan.every {
+                    if scan.every || deeper {
                         // Another repository, or something that looks like one.
                         if named("${text(slashed)?}.git") { fail Pass {} }
                         seen.folders.push(slashed)
@@ -382,7 +402,7 @@ priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>) ->
                     else if holds_unknown(scan, slashed, seen.rules, above, [])? { seen.unknown.push(slashed) }
                 }
                 .File | .Symlink => {
-                    if !index.search(path).1 && !scan.ignores(seen.rules, above, path, false) { seen.unknown.push(path) }
+                    if (specs.len() == 0 || covers(specs, path)) && !index.search(path).1 && !scan.ignores(seen.rules, above, path, false) { seen.unknown.push(path) }
                 }
                 _ => {}
             }

@@ -1,16 +1,17 @@
 /// `git status`.
 namespace read
 
-pub struct StatusQuery { long: bool, branch: bool, untracked: u8, paths: Vec<str>, whole: bool }
+pub struct StatusQuery { long: bool, branch: bool, untracked: u8, paths: Vec<str>, whole: bool, nul: bool }
 
 pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails { lib.Pass } {
-    let q: StatusQuery = StatusQuery { long: true, branch: false, untracked: 'n', paths: [], whole: false }
+    let q: StatusQuery = StatusQuery { long: true, branch: false, untracked: 'n', paths: [], whole: false, nul: false }
     let split: bool = false
     for k in from..args.len() {
         let a: str = lib.text(args[k])?
         if split { q.paths.push(a) }
         else if a.eq("--") { split = true }
-        else if a.eq("-s") || a.eq("--short") { q.long = false }
+        else if a.eq("-s") || a.eq("--short") { q.long = false; q.whole = false }
+        else if a.eq("-z") || a.eq("-sz") || a.eq("-zs") { q.long = false; q.nul = true }
         else if a.eq("--porcelain") || a.eq("--porcelain=v1") {
             // For scripts, names always start at the top folder.
             q.long = false
@@ -19,15 +20,16 @@ pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails 
         else if a.eq("-b") || a.eq("--branch") { q.branch = true }
         else if a.eq("-sb") || a.eq("-bs") {
             q.long = false
+            q.whole = false
             q.branch = true
         }
         else if a.eq("-uno") || a.eq("--untracked-files=no") { q.untracked = '-' }
         else if a.eq("-uall") || a.eq("-u") || a.eq("--untracked-files=all") || a.eq("--untracked-files") { q.untracked = 'a' }
         else if a.eq("-unormal") || a.eq("--untracked-files=normal") { q.untracked = 'n' }
+        else if !a.starts_with("-") { q.paths.push(a) }
         else { fail lib.Pass {} }
     }
-    // Paths limit untracked files in ways of their own.
-    if q.paths.len() > 0 { fail lib.Pass {} }
+    if q.long && q.paths.len() > 0 { fail lib.Pass {} }
     q
 }
 
@@ -35,9 +37,11 @@ pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails 
 priv struct Row { name: Vec<u8>, from: Option<Vec<u8>>, staged: u8, disk: u8 }
 
 pub fn status(q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    if q.untracked == '-' { lib.leave_slow()? }
     let repo: lib.Repo = lib.open_work(start)?
-    lib.leave_small_tree(repo)?
+    if q.paths.len() == 0 {
+        if q.untracked == '-' { lib.leave_slow()? }
+        lib.leave_small_tree(repo)?
+    }
     repo.config.plain()?
     repo.config.plain_disk()?
     let attributes: lib.Attributes = lib.Attributes.new(repo)
@@ -67,6 +71,22 @@ pub fn status(q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.o
 }
 
 priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index: lib.Index, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let specs: Vec<lib.Spec> = []
+    for path in q.paths {
+        let spec: lib.Spec = repo.spec(path)?
+        // An untracked folder can stand for its contents only for literal paths.
+        if spec.exclude || spec.fixed != spec.text.len() { fail lib.Pass {} }
+        if q.untracked != '-' {
+            // Git can warn when the directory it starts in is missing or isn't a directory.
+            let end: u64 = spec.text.len()
+            if !spec.folder {
+                while end > 0 && spec.text[end - 1] != '/' { end -= 1 }
+                if end > 0 { end -= 1 }
+            }
+            if end > 0 && !(lib.look(lib.text(spec.text.view_of()[0..end])?).kind is .Dir) { fail lib.Pass {} }
+        }
+        specs.push(spec)
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let branch: Option<str> = lib.current_branch(repo)?
     let head: lib.Oid = lib.resolve(repo, packed, mut store, "HEAD")?
@@ -76,11 +96,12 @@ priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index:
     let staged: lib.Changes = lib.Changes.new()
     if !matches_tree(repo, mut store, index, head)? {
         let tree: lib.Object = lib.tree_of(mut store, head)?
-        lib.compare_index(mut store, tree, index, [], mut staged)?
+        // A rename with only one end selected is an addition or deletion.
+        lib.compare_index(mut store, tree, index, specs, mut staged)?
         lib.find_renames(mut store, mut staged)?
     }
     let disk: lib.Changes = lib.Changes.new()
-    lib.compare_disk(index, [], mut disk)?
+    lib.compare_disk(index, specs, mut disk)?
     if disk.list.len() > 0 {
         lib.check_missing_attributes(index)?
         attributes.check(disk.touched()?)?
@@ -101,7 +122,7 @@ priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index:
         if known.lookup(name) is .Some(at) { rows[at].disk = code } else { rows.push(Row { name, from: .None, staged: ' ', disk: code }) }
     }
     rows.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
-    let unknown: Vec<Vec<u8>> = if q.untracked == '-' { [] } else { lib.untracked(repo, index, q.untracked == 'a')? }
+    let unknown: Vec<Vec<u8>> = if q.untracked == '-' { [] } else { lib.untracked(repo, index, q.untracked == 'a', specs)? }
     let from: str = if q.whole { "" } else { repo.prefix.clone() }
     if q.long {
         put_long(q, rows, unknown, from, mut out)
@@ -110,6 +131,13 @@ priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index:
             out.push_byte(row.staged)
             out.push_byte(row.disk)
             out.push_byte(' ')
+            if q.nul {
+                // No quoting, and the destination comes first.
+                out.push_bytes(row.name)
+                out.push_byte(0)
+                if row.from is .Some(old) { out.push_bytes(old); out.push_byte(0) }
+                continue
+            }
             if row.from is .Some(old) {
                 put_short_name(lib.relative(old, from), mut out)
                 out.push_str(" -> ")
@@ -119,6 +147,7 @@ priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index:
         }
         for name in unknown {
             out.push_str("?? ")
+            if q.nul { out.push_bytes(name); out.push_byte(0); continue }
             put_short_name(lib.relative(name, from), mut out)
             out.push_byte('\n')
         }
@@ -143,7 +172,8 @@ priv fn put_short_name(name: [u8], mut out: std.bytes.Bytes) {
 
 priv fn put_branch(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, branch: Option<str>, head: lib.Oid, mut out: std.bytes.Bytes) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let .Some(name) = branch else {
-        out.push_str("## HEAD (no branch)\n")
+        out.push_str("## HEAD (no branch)")
+        out.push_byte(if q.nul { 0 } else { '\n' })
         return
     }
     out.push_str(if q.long { "On branch $name\n" } else { "## $name" })
@@ -175,7 +205,7 @@ priv fn put_branch(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             out.push_str("Your branch and '$short' have diverged,\nand have $ahead and $behind different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n\n")
         }
     }
-    if !q.long { out.push_byte('\n') }
+    if !q.long { out.push_byte(if q.nul { 0 } else { '\n' }) }
 }
 
 priv fn plural(n: u64) -> str { if n == 1 { "commit" } else { "commits" } }
