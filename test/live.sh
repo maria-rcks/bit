@@ -12,6 +12,11 @@ for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcela
   t ours 'mv b "d/new name"; $R add -A -- b d; $R rm -q --cached d/e' status $args
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
+# A trailing slash selects the replacement directory, even though the index still lists a file.
+for args in '--porcelain -- a/' '--porcelain -- a/sub' '--porcelain -uall -- a/' '-sz -uall -- a/ b' '--porcelain -z -uall -- d'; do
+  t ours 'mv a aa; mkdir -p a/sub; touch "a/sub/new file" a/skip.log; echo "*.log" >> .git/info/exclude; mv d dd; touch d' status $args
+  $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
+done
 t ours '$R checkout -q a' apply ../p
 for f in 'switch -q old' 'switch -c n' 'checkout -q old' 'checkout -b n' 'checkout -- a' 'merge side' 'merge --no-edit other'; do t ours '$R checkout -q a' $f; done
 for f in 'restore .' 'restore d' 'checkout -- .' 'reset' 'reset -q' 'reset --hard' 'reset --hard HEAD~1' 'reset --soft HEAD~1' 'stash list' 'stash clear' 'branch -m side n' 'clone . ../c2' 'fetch' 'worktree list' 'worktree prune' 'cherry-pick side' 'rebase side' 'revert --no-edit HEAD' 'clean -fd' 'rm b' 'mv b c' 'merge-file a b a' 'merge-base-x' 'push' 'config user.name x' 'gc-x'; do t git '' $f; done
