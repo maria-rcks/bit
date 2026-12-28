@@ -12,6 +12,8 @@ for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcela
   t ours 'mv b "d/new name"; $R add -A -- b d; $R rm -q --cached d/e' status $args
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
+t ours 'mv b "d/new name"; $R add -A -- b d' -C d status -zsuno
+$R -C r/d status -zsuno | cmp - out || { echo "BAD  -C d status -zsuno"; bad=$((bad+1)); }
 # A plain path also reports the deleted indexed file. A trailing slash selects just the directory.
 for args in '--porcelain -- a/' '--porcelain -- a/sub' '--porcelain -uall -- a/' '-sz -uall -- a/ b' '--porcelain -z -uall -- d' \
             '--porcelain -uall -- a' '--porcelain -z -uall -- a b' '--porcelain -uall -- a a/sub'; do
@@ -20,10 +22,12 @@ for args in '--porcelain -- a/' '--porcelain -- a/sub' '--porcelain -uall -- a/'
 done
 t git 'mv a aa; $R init -q a' status --porcelain -uall -- a
 # Tracked-only status reports the staged and unstaged edits and both deletions.
-for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z'; do
+for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z' \
+            '-szuno' '-uall -zsuno' '-szuno -uall -- b'; do
   t ours '$R add a; echo again >> a; mv b bb; mkdir -p b/sub; touch b/sub/new; rm d/e' status $args
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
+t git '' status -szunox
 t git 'mv a aa; ln -s b a' status --porcelain -uno
 t git '$R config status.relativePaths false' status --short -uno
 t git '$R config core.trustctime false' status --porcelain -uno
