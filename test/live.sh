@@ -104,6 +104,11 @@ t git '$R config core.checkStat minimal' status -s -uno
 # The same packed blob can appear under both revisions. Keep each match and its revision prefix.
 t ours '$R repack -adq' grep -n . HEAD HEAD~1
 $R -C r grep -n . HEAD HEAD~1 | cmp - out || { echo "BAD  grep -n . HEAD HEAD~1"; bad=$((bad+1)); }
+# A packed delta and its base must still print in the requested order.
+for revs in 'HEAD~1 HEAD' 'HEAD HEAD~1'; do
+  t ours 'seq 1 200 > a; $R commit -qam base; echo end >> a; $R commit -qam edit; $R repack -adq' diff --stat -p $revs
+  $R -C r diff --stat -p $revs | cmp - out || { echo "BAD  diff --stat -p $revs"; bad=$((bad+1)); }
+done
 t ours '$R checkout -q a' apply ../p
 for f in 'switch -q old' 'switch -c n' 'checkout -q old' 'checkout -b n' 'checkout -- a' 'merge side' 'merge --no-edit other'; do t ours '$R checkout -q a' $f; done
 for f in 'restore .' 'restore d' 'checkout -- .' 'reset' 'reset -q' 'reset --hard' 'reset --hard HEAD~1' 'reset --soft HEAD~1' 'stash list' 'stash clear' 'branch -m side n' 'clone . ../c2' 'fetch' 'worktree list' 'worktree prune' 'cherry-pick side' 'rebase side' 'revert --no-edit HEAD' 'clean -fd' 'rm b' 'mv b c' 'merge-file a b a' 'merge-base-x' 'push' 'config user.name x' 'gc-x'; do t git '' $f; done

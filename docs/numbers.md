@@ -65,6 +65,31 @@ Medians in milliseconds on one Linux core, with Blood 0.0.22, clang 19 and the s
 
 The repository had 200 directories with 50 TypeScript files each. Each file had an id, a revision and 24 scale functions shared within its directory. Every 53rd file included `useEffectEvent(onChange);` starting at file 0. After the initial commit, revision `v` updated file `37 * v % 10000` for `v` from 1 through 255. We ran `git repack -adqf --threads=1` after revision 250, then left one edit staged, two unstaged and one untracked file. The control used a copy of the same history repacked with `--window=0`.
 
+## Reusing a packed base in a diff
+
+For `diff --stat HEAD~20 HEAD`, Git stored the old blob as a delta against the new one in 15 of the 20 pairs in the 256-commit history above. The other five new blobs were loose. On a shorter history all 20 pairs shared a chain. Tracing the pairs with `git verify-pack -v` and `git cat-file --batch-check` gives 697 packed entries to decode separately versus 423 when keeping the other side during the walk, and 828 versus 424 on the shorter history. A trial with a general cache per batch increased the larger history's median from 6.45 to 7.52 ms, so we discarded it.
+
+These are medians in milliseconds for the same command, with two warm-ups per executable followed by all six orders of the three executables in rotation. Each run checked the exit status and both output streams against Git with `BLOOD_GIT_ORIGINAL=test/exit97`. The last column counts individual trials in which the changed build beat the previous build.
+
+| History | bit `e7a6bc8` | bit reusing the base | Git 2.47.3 | Faster trials |
+|---|---:|---:|---:|---:|
+| 256 commits | 6.47 | 6.02 | 5.96 | 34/36 |
+| 256 commits, repeat | 6.17 | 5.80 | 5.41 | 41/48 |
+| 256 commits, control run | 6.20 | 5.73 | 5.59 | 28/30 |
+| 256 commits, last run | 6.50 | 6.38 | 6.16 | 17/24 |
+| 32 commits | 4.85 | 4.17 | 4.04 | 31/36 |
+| 32 commits, repeat | 4.48 | 3.74 | 3.70 | 48/48 |
+| 32 commits, control run | 6.86 | 5.65 | 5.83 | 30/30 |
+| 32 commits, last run | 7.10 | 6.11 | 6.19 | 24/24 |
+| 256 commits, no deltas, repeat | 5.00 | 4.98 | 4.69 | 20/48 |
+| 32 commits, no deltas, repeat | 3.18 | 3.19 | 3.80 | 24/48 |
+
+The larger history used the packed grep setup above. The shorter one used 2,000 files in 40 directories, with edits at `37 * v % 2000` and all 32 commits packed. The controls used `git repack -adqf --window=0 --threads=1` before adding any loose commits. Both histories produced 633 bytes of diffstat output. Git still led on the larger history. The no-delta controls showed no repeatable gain.
+
+On the larger history, `grep -n useEffectEvent HEAD` took 55.85 ms before and 56.01 ms after versus Git's 199.93 ms over 30 trials. In the same run `status --porcelain -- src/mod000` went from 5.25 to 5.41 ms versus Git's 8.28 ms. The median for `status --short` increased by about 2% in both longer control runs (38.12 to 38.92 ms and 41.44 to 42.27 ms, versus Git's 39.24 and 43.71 ms). In an earlier 12-trial sample it went from 41.81 to 45.18 ms versus Git's 43.28 ms.
+
+Both builds used the static **read-only** mode of `build.sh` with Blood 0.0.22, clang and lld 19.1.7, full LTO and musl. Dependencies were resolved offline. The host ran Linux 6.18.60 on an AMD EPYC 7B13, with CPU affinity 10, nice 15, one linker thread, the shared benchmark lock and repositories on tmpfs. Commands ran with `LANG=C.UTF-8`, `GIT_CONFIG_NOSYSTEM=1`, an isolated home and `GIT_OPTIONAL_LOCKS=0`. Timings include process startup and captured output. On the larger history the median sampled peak RSS was 3,796 KiB for both builds over seven separate runs. The binary grew by 1,344 bytes.
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.
