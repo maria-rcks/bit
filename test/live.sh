@@ -101,6 +101,9 @@ t git 'mv a aa; ln -s b a' status --porcelain -uno
 t git '$R config status.relativePaths false' status --short -uno
 t git '$R config core.trustctime false' status --porcelain -uno
 t git '$R config core.checkStat minimal' status -s -uno
+# The same packed blob can appear under both revisions. Keep each match and its revision prefix.
+t ours '$R repack -adq' grep -n . HEAD HEAD~1
+$R -C r grep -n . HEAD HEAD~1 | cmp - out || { echo "BAD  grep -n . HEAD HEAD~1"; bad=$((bad+1)); }
 t ours '$R checkout -q a' apply ../p
 for f in 'switch -q old' 'switch -c n' 'checkout -q old' 'checkout -b n' 'checkout -- a' 'merge side' 'merge --no-edit other'; do t ours '$R checkout -q a' $f; done
 for f in 'restore .' 'restore d' 'checkout -- .' 'reset' 'reset -q' 'reset --hard' 'reset --hard HEAD~1' 'reset --soft HEAD~1' 'stash list' 'stash clear' 'branch -m side n' 'clone . ../c2' 'fetch' 'worktree list' 'worktree prune' 'cherry-pick side' 'rebase side' 'revert --no-edit HEAD' 'clean -fd' 'rm b' 'mv b c' 'merge-file a b a' 'merge-base-x' 'push' 'config user.name x' 'gc-x'; do t git '' $f; done

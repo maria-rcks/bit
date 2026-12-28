@@ -220,15 +220,24 @@ priv fn in_lanes(q: Query, engine: Engine, files: lib.Files, places: Vec<lib.Pla
     for i in 0..std.num.min(LANES, count / STEP + 1) { lanes.push(i) }
     std.tasks.par_map(lanes) { _ =>
         let f: Found = Found { out: std.bytes.Bytes.new(), parts: [], bad: false }
-        let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
-        while !f.bad {
-            let from: u64 = next.fetch_add(STEP, .Relaxed)
-            if from >= count { break }
-            for i in from..std.num.min(from + STEP, count) {
-                if places.len() == 0 {
+        if places.len() == 0 {
+            let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+            while !f.bad {
+                let from: u64 = next.fetch_add(STEP, .Relaxed)
+                if from >= count { break }
+                for i in from..std.num.min(from + STEP, count) {
                     search_file(q, engine, files, i, mut buffer, mut f)
-                } else {
-                    search_object(q, engine, files, i, places[i], packs, dir, mut f)
+                }
+            }
+        } else {
+            // Nearby blobs often share a delta base. Give each lane two 1 MiB shelves.
+            let kept: lib.Kept = lib.Kept.new(1048576)
+            kept.on = true
+            while !f.bad {
+                let from: u64 = next.fetch_add(STEP, .Relaxed)
+                if from >= count { break }
+                for i in from..std.num.min(from + STEP, count) {
+                    search_object(q, engine, files, i, places[i], packs, dir, mut kept, mut f)
                 }
             }
         }
@@ -236,9 +245,9 @@ priv fn in_lanes(q: Query, engine: Engine, files: lib.Files, places: Vec<lib.Pla
     }
 }
 
-priv fn search_object(q: Query, engine: Engine, files: lib.Files, i: u64, place: lib.Place, packs: Vec<lib.Pack>, dir: str, mut f: Found) needs { std.os.Libc } {
+priv fn search_object(q: Query, engine: Engine, files: lib.Files, i: u64, place: lib.Place, packs: Vec<lib.Pack>, dir: str, mut kept: lib.Kept, mut f: Found) needs { std.os.Libc } {
     let object: Option<lib.Object> = try {
-        .Some(if place.pack == lib.LOOSE { lib.loose_object(dir, files.list[i].id)? } else { lib.unpack(packs[place.pack], place.offset)? })
+        .Some(if place.pack == lib.LOOSE { lib.loose_object(dir, files.list[i].id)? } else { kept.unpack(packs[place.pack], place)? })
     } catch { lib.Pass {} => .None }
     if object is .Some(blob) { search(q, engine, files, i, blob.data, mut f) } else { f.bad = true }
 }

@@ -45,6 +45,26 @@ Measured directly from `bit` built at commit `a688328` (`./build.sh dist/git`, 4
 
 ---
 
+## Packed grep with a per-worker cache
+
+On a separate synthetic history, `grep -n useEffectEvent HEAD` ran **about 14 times faster** with the cache in both runs. The files share unusually long delta chains. Tracing the 9,995 packed blobs in `HEAD` through `git verify-pack -v` gives 191,446 visits to just 10,085 distinct entries when each file starts from scratch. Each worker now reuses its inflation tables and keeps recent objects in two 1 MiB buffers.
+
+Medians in milliseconds on one Linux core, with Blood 0.0.22, clang 19 and the static `read` build of both versions. Each row used two warm-ups and 12 interleaved trials per executable, rotating through all six orders. Every timed call matched Git's exit code, stdout and stderr with `BLOOD_GIT_ORIGINAL=test/exit97`. The earlier four-core results above remain separate.
+
+| Command | bit `46058ad` | bit with cache | Git 2.47.3 |
+|---|---:|---:|---:|
+| `grep -n useEffectEvent HEAD` | 798.51 | 56.26 | 193.13 |
+| Same command, second run | 808.54 | 57.88 | 192.86 |
+| `grep -n noSuchWord HEAD` | 830.72 | 57.03 | 213.44 |
+| `grep -n useEffectEvent HEAD` after repacking without deltas | 478.44 | 44.83 | 188.78 |
+| `grep -n useEffectEvent` | 78.22 | 75.45 | 207.78 |
+| `status --short` | 38.43 | 39.27 | 40.17 |
+| `status --porcelain -- src/mod000` | 4.90 | 4.70 | 7.86 |
+| `diff --stat HEAD~20 HEAD` | 6.48 | 6.06 | 5.49 |
+| Same diff, second run | 6.58 | 6.63 | 5.87 |
+
+The repository had 200 directories with 50 TypeScript files each. Each file had an id, a revision and 24 scale functions shared within its directory. Every 53rd file included `useEffectEvent(onChange);` starting at file 0. After the initial commit, revision `v` updated file `37 * v % 10000` for `v` from 1 through 255. We ran `git repack -adqf --threads=1` after revision 250, then left one edit staged, two unstaged and one untracked file. The control used a copy of the same history repacked with `--window=0`.
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.

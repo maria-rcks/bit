@@ -53,7 +53,7 @@ pub linear struct Store {
 /// Objects unpacked lately, by where they are in their pack: the next one is often built on one of
 /// them. They lie one after the other in `young`. When that is full it becomes `old`, and what was `old`
 /// is overwritten, so nothing is given back to the system on the way.
-pub struct Kept { pub on: bool, young: Shelf, old: Shelf, work: Vec<u8>, deltas: Vec<u8>, scratch: std.compress.deflate.InflateScratch }
+pub struct Kept { pub on: bool, limit: u64, young: Shelf, old: Shelf, work: Vec<u8>, deltas: Vec<u8>, scratch: std.compress.deflate.InflateScratch }
 
 priv struct Shelf { bytes: Vec<u8>, at: Map<Place, Spot> }
 
@@ -66,7 +66,7 @@ pub struct Held { young: bool, kind: Type, from: u64, to: u64 }
 
 priv const SHELF: u64 = 16777216
 
-fn Kept.new() -> Kept { Kept { on: false, young: Shelf { bytes: [], at: Map.new() }, old: Shelf { bytes: [], at: Map.new() }, work: [], deltas: [], scratch: std.compress.deflate.InflateScratch.new() } }
+pub fn Kept.new(limit: u64) -> Kept { Kept { on: false, limit, young: Shelf { bytes: [], at: Map.new() }, old: Shelf { bytes: [], at: Map.new() }, work: [], deltas: [], scratch: std.compress.deflate.InflateScratch.new() } }
 
 pub fn Kept.view(k: Kept, h: Held) -> [u8] from { k } { if h.young { k.young.bytes.view_of()[h.from..h.to] } else { k.old.bytes.view_of()[h.from..h.to] } }
 
@@ -78,7 +78,7 @@ priv fn Kept.find(k: Kept, at: Place) -> Option<Held> {
 
 /// Puts what is in `work` away.
 priv fn Kept.put(mut k: Kept, at: Place, kind: Type) -> Held {
-    if k.young.bytes.len() + k.work.len() > SHELF {
+    if k.young.bytes.len() + k.work.len() > k.limit {
         std.mem.swap(mut k.young, mut k.old)
         k.young.bytes.clear()
         k.young.at.clear()
@@ -103,7 +103,7 @@ priv fn hold_at(pack: Pack, at: Place, mut kept: Kept) -> Option<Held> fails { P
         if held.is_some() { break }
         if chain.len() >= DEEPEST { fail Pass {} }
         let e: PackEntry = read_entry(pack, d, start)?
-        if e.size > SHELF / 4 || kept.deltas.len() > SHELF { return .None }
+        if e.size > kept.limit / 4 || kept.deltas.len() > kept.limit { return .None }
         let .Some(next) = e.base else {
             kept.work.clear()
             inflate_entry(d, e, mut kept.scratch, mut kept.work)?
@@ -122,9 +122,9 @@ priv fn hold_at(pack: Pack, at: Place, mut kept: Kept) -> Option<Held> fails { P
         let (offset, from): (u64, u64) = chain[k]
         let work: Vec<u8> = std.mem.take(mut kept.work)
         work.clear()
-        let size: u64 = patch_into(kept.view(now), kept.deltas.view_of()[from..end], SHELF / 4, mut work)?
+        let size: u64 = patch_into(kept.view(now), kept.deltas.view_of()[from..end], kept.limit / 4, mut work)?
         kept.work = move work
-        if size > SHELF / 4 { return .None }
+        if size > kept.limit / 4 { return .None }
         now = kept.put(Place { pack: at.pack, offset }, now.kind)
         end = from
     }
@@ -155,8 +155,7 @@ priv fn inflate_entry(d: [u8], e: PackEntry, mut scratch: std.compress.deflate.I
 }
 
 priv fn Store.take(mut store: Store, at: Place) -> Object fails { Pass } {
-    if store.kept.on && hold_at(store.packs[at.pack], at, mut store.kept)? is .Some(held) { return Object { kind: held.kind, data: std.slice.to_vec(store.kept.view(held)) } }
-    unpack_with(store.packs[at.pack], at.offset, mut store.kept.scratch)?
+    store.kept.unpack(store.packs[at.pack], at)?
 }
 
 /// Where a packed object starts.
@@ -226,7 +225,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
         .Some(map) => map,
         .None => std.ReadMap.empty(),
     }
-    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, trees: Map.new(), kept: Kept.new(), room: .None, graph: open_graph(common) }
+    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, trees: Map.new(), kept: Kept.new(SHELF), room: .None, graph: open_graph(common) }
     let good: bool = !store.graph.odd && try { name_packs(mut store)?; true } catch { Pass {} => false }
     if !good {
         close_store(move store)
@@ -736,13 +735,13 @@ priv fn read_entry(pack: Pack, d: [u8], start: u64) -> PackEntry fails { Pass } 
     PackEntry { form, size, base, body: at }
 }
 
-/// Decodes the object at `offset`, following its delta chain inside the pack.
-pub fn unpack(pack: Pack, offset: u64) -> Object fails { Pass } {
-    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
-    unpack_with(pack, offset, mut scratch)?
+/// Reuse the inflater even when an object is too large to keep.
+pub fn Kept.unpack(mut kept: Kept, pack: Pack, at: Place) -> Object fails { Pass } {
+    if kept.on && hold_at(pack, at, mut kept)? is .Some(held) { return Object { kind: held.kind, data: std.slice.to_vec(kept.view(held)) } }
+    unpack_with(pack, at.offset, mut kept.scratch)?
 }
 
-/// [[unpack]] with tables used before. Making them takes longer than a small object does.
+/// Decodes the object at `offset` with tables used before. Making them takes longer than a small object does.
 pub fn unpack_with(pack: Pack, offset: u64, mut scratch: std.compress.deflate.InflateScratch) -> Object fails { Pass } {
     let d: [u8] = pack.pack.view_of()
     let deltas: Vec<Vec<u8>> = []
