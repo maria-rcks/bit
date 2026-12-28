@@ -14,6 +14,12 @@ for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcela
 done
 t ours 'mv b "d/new name"; $R add -A -- b d' -C d status -zsuno
 $R -C r/d status -zsuno | cmp - out || { echo "BAD  -C d status -zsuno"; bad=$((bad+1)); }
+# With -z, names start at the root even when short follows porcelain in a subdirectory.
+for args in '--porcelain -sz' '--porcelain -zs' '--porcelain -s -z' '-sz --porcelain' \
+            '-szuall' '--porcelain -zsuall' '-uno -szuall' '-zsuall -uno'; do
+  t ours 'echo local >> d/e; mkdir d/new; touch "d/new/a file" outside' -C d status $args -- ..
+  $R -C r/d status $args -- .. | cmp - out || { echo "BAD  -C d status $args -- .."; bad=$((bad+1)); }
+done
 # A plain path also reports the deleted indexed file. A trailing slash selects just the directory.
 for args in '--porcelain -- a/' '--porcelain -- a/sub' '--porcelain -uall -- a/' '-sz -uall -- a/ b' '--porcelain -z -uall -- d' \
             '--porcelain -uall -- a' '--porcelain -z -uall -- a b' '--porcelain -uall -- a a/sub'; do
