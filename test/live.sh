@@ -59,6 +59,14 @@ t git '' status -zub -- d
 t git '' status -bzunox -- d
 t git '' status -sbzuallz -- d
 t git '' status -sbzx -- d
+# -bu changes the branch and untracked options without selecting a format.
+# Exercise the native whole-tree comparison even on this small repository.
+for args in '-bu' '-buno' '-buall' '-bunormal' '--porcelain=v1 -buno' '--porcelain=v1 -buall' '--porcelain=v1 -bunormal'; do
+  BLOOD_GIT_SLOW=1 t ours 'echo local >> d/e; mkdir d/new; touch "d/new/a file" "outside file"' -C d status $args
+  $R -C r/d status $args | cmp - out || { echo "BAD  -C d status $args"; bad=$((bad+1)); }
+done
+t git '' status -buno
+t git '' status --porcelain=v1 -buallz -- d
 # Tracked-only status reports the staged and unstaged edits and both deletions.
 for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z' \
             '-suno' '-uall -suno -z' '-suno -uall -- b' \
