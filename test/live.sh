@@ -28,10 +28,11 @@ for args in '--porcelain -- a/' '--porcelain -- a/sub' '--porcelain -uall -- a/'
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
 t git 'mv a aa; $R init -q a' status --porcelain -uall -- a
-# Compact -u and -uall list individual files and still obey nested ignore rules.
+# The last -u mode decides whether to omit, group or list the nested files.
 for args in '-suall' '-sbuall -z' '-uno -suall' '-sbuall -uno' '-b -suall' \
             '-su' '-sbu' '-uno -sbu -z' '-su -uno' '-b -su' \
-            '-bsu' '-bsuall -z' '-uno -bsu' '-bsuall -uno'; do
+            '-bsu' '-bsuall -z' '-uno -bsu' '-bsuall -uno' \
+            '-uall -sunormal' '-uno -sbunormal' '-bsunormal -z' '-sunormal -uall'; do
   t ours 'mkdir -p d/new/sub; touch "d/new/sub/a file" d/new/sub/skip.log; echo "*.log" > d/.gitignore' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  status $args -- d"; bad=$((bad+1)); }
 done
@@ -39,11 +40,12 @@ t ours 'touch -- -su -sbu -szu -zsu' status -s -- -su -sbu -szu -zsu
 $R -C r status -s -- -su -sbu -szu -zsu | cmp - out || { echo "BAD  status -s -- -su -sbu -szu -zsu"; bad=$((bad+1)); }
 t git '' status -su
 t git '' status -sbu
-for args in '-sbuall' '-bsu' '-bsuall -z'; do
+for args in '-sbuall' '-bsu' '-bsuall -z' '-sbunormal'; do
   t git '$R init -q d/nested' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  nested status $args -- d"; bad=$((bad+1)); }
 done
 t git '' status -suallz -- d
+t git '' status -bsunormalx -- d
 # Tracked-only status reports the staged and unstaged edits and both deletions.
 for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z' \
             '-suno' '-uall -suno -z' '-suno -uall -- b' \
@@ -52,7 +54,8 @@ for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -un
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
 for args in '-bsuno' '-z -sbuno' '--porcelain -suno' '-suno --porcelain' \
-            '--porcelain -bsu -- ..' '-bsuall --porcelain -- ..'; do
+            '--porcelain -bsu -- ..' '-bsuall --porcelain -- ..' \
+            '--porcelain -bsunormal -- ..' '-sunormal --porcelain -- ..'; do
   t ours '$R update-ref --no-deref HEAD "$($R rev-parse HEAD)"; touch d/unknown' -C d status $args
   $R -C r/d status $args | cmp - out || { echo "BAD  -C d status $args"; bad=$((bad+1)); }
 done
