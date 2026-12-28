@@ -36,6 +36,33 @@ for f in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'BISEC
 d = T + '/logs'; shutil.copytree(S, d); now = '%d +0000' % (time.time() - 5); [g(d, 'update-ref', '--create-reflog', 'refs/heads/y', x, GIT_COMMITTER_DATE=now) for x in ('HEAD', 'HEAD~1', 'HEAD~2')]; g(d, 'update-ref', '-m', 'said', 'refs/heads/y', 'HEAD', GIT_COMMITTER_DATE=now); got = []
 for w, p in (('git', G), ('ours', O)): e = d + '-' + w; shutil.copytree(d, e); run(e, 'gc', '--quiet', p=p); got.append(open(e + '/.git/logs/refs/heads/y').read())
 check('logs without messages', got[0] == got[1] and got[0].count('\t') == 4, got)
+# Rewriting a missing tab must not expire stashes along with ordinary branch entries.
+d = T + '/stashes'; shutil.copytree(S, d); stashes = []
+for i, days in enumerate((210, 190, 95, 40, 2, 1)):
+    when = '%d +0000' % (time.time() - days * 86400)
+    open(d + '/g', 'w').write('change %d\n' % i)
+    stashes.append(g(d, 'stash', 'create', GIT_COMMITTER_DATE=when))
+    message = ['-m', 'entry %d' % i] if i % 2 else []
+    for ref, oid in (('refs/stash', stashes[-1]), ('refs/heads/y', 'HEAD~%d' % (5 - i))):
+        g(d, 'update-ref', '--create-reflog', *message, ref, oid, GIT_COMMITTER_DATE=when)
+age(d)
+for policy, remaining in (('default', 3), ('now', 0), ('never', 6)):
+    got = []
+    for w, p in (('git', G), ('ours', O)):
+        e = d + '-' + policy + '-' + w; shutil.copytree(d, e)
+        if policy != 'default':
+            for key in ('gc.reflogExpire', 'gc.reflogExpireUnreachable'): g(e, 'config', key, policy)
+        if os.path.exists(T + '/handed'): os.unlink(T + '/handed')
+        for turn in range(2):
+            r = run(e, 'gc', '--quiet', '--prune=now', p=p)
+            check((policy, w, turn), (r.returncode, r.stdout, r.stderr) == (0, '', ''), r.stderr)
+            check((policy, w, turn, 'stash tip'), g(e, 'rev-parse', 'refs/stash') == stashes[-1])
+            check((policy, w, turn, 'stash list'), g(e, 'stash', 'list', '--format=%H').splitlines() == stashes[::-1])
+            check((policy, w, turn, 'reachable'), set(stashes) <= set(g(e, 'rev-list', '--all', '--reflog').splitlines()))
+        got.append([open(e + '/.git/logs/refs/' + name, 'rb').read() for name in ('stash', 'heads/y')])
+        check((policy, w, 'branch expiry'), len(got[-1][1].splitlines()) == remaining)
+    check((policy, 'reflog bytes'), got[0] == got[1])
+    check((policy, 'native gc'), not os.path.exists(T + '/handed') or not any('gc' in line.split() for line in open(T + '/handed')))
 # A tree of our own that names a file nobody promised, and one that names a file only the server has.
 for what in ('lost', 'lost and packed', 'promised', 'promised and packed', 'made up', 'made up and packed'):
     d = T + '/t-' + what.replace(' ', '-'); g(T, 'clone', '-q', '--no-local', *(['--filter=blob:none', '--no-checkout'] if 'lost' not in what else []), 'file://' + S, d)

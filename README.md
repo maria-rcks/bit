@@ -5,7 +5,7 @@
 
 `git` for Linux, written in [Blood](https://blood-lang.org): the everyday commands with the output, files and exit codes of git 2.47.3. Everything else, the network included, goes to the git that is already there.
 
-Early work, with a known fault: **don't run `gc` with it.** Where a stash was made by a tool that writes no message, `gc` loses the stashes older than 90 days. Set `gc.auto` to 0 until it is fixed.
+If you built `9a3b030` or an earlier version, **rebuild before running `gc`**. Older builds can drop old stash entries when a tool omits a reflog message. Until you update, set `gc.auto` to 0.
 
 ## How much faster
 
