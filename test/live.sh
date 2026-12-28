@@ -67,6 +67,12 @@ for args in '-bu' '-buno' '-buall' '-bunormal' '--porcelain=v1 -buno' '--porcela
 done
 t git '' status -buno
 t git '' status --porcelain=v1 -buallz -- d
+# The last branch flag controls the short header, including in NUL-delimited porcelain.
+for args in '-sb --no-branch' '--porcelain -b --no-branch -z' '-sb --no-branch --branch' '--no-branch -sb'; do
+  BLOOD_GIT_SLOW=1 t ours 'echo local >> d/e; touch "d/new file"' -C d status $args
+  $R -C r/d status $args | cmp - out || { echo "BAD  -C d status $args"; bad=$((bad+1)); }
+done
+t git '' status -sb --no-branch=1 -- d
 # Tracked-only status reports the staged and unstaged edits and both deletions.
 for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z' \
             '-suno' '-uall -suno -z' '-suno -uall -- b' \
@@ -75,6 +81,7 @@ for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -un
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
 for args in '-bsuno' '-z -sbuno' '-sbz -uno' '--porcelain -suno' '-suno --porcelain' \
+            '-sb --no-branch -uno' '--porcelain -b --no-branch -z -b -- ..' \
             '--porcelain -bsu -- ..' '-bsuall --porcelain -- ..' \
             '--porcelain -bsunormal -- ..' '-sunormal --porcelain -- ..'; do
   t ours '$R update-ref --no-deref HEAD "$($R rev-parse HEAD)"; touch d/unknown' -C d status $args
@@ -82,6 +89,7 @@ for args in '-bsuno' '-z -sbuno' '-sbz -uno' '--porcelain -suno' '-suno --porcel
 done
 t git '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno -z
 $R -C r status -sbuno -z | cmp - out || { echo "BAD  unborn status -sbuno -z"; bad=$((bad+1)); }
+t git '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno --no-branch
 t git '' status -sunox
 t git '' status -bsunox
 t git '' status -szunox
