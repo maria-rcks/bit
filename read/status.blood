@@ -38,7 +38,12 @@ priv struct Row { name: Vec<u8>, from: Option<Vec<u8>>, staged: u8, disk: u8 }
 
 pub fn status(q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_work(start)?
-    if q.paths.len() == 0 {
+    if q.paths.len() == 0 && !q.long && q.untracked == '-' {
+        // The tracked-only comparison assumes the usual file timestamps and ownership.
+        if !repo.config.flag("core", .None, "trustctime", true)? || repo.config.find("core", .None, "checkstat").is_some() { fail lib.Pass {} }
+        // Git still diagnoses invalid boolean settings even when it skips the scan.
+        for key in ["ignorecase", "preloadindex", "commitgraph"] { let _ = repo.config.flag("core", .None, key, false)? }
+    } else if q.paths.len() == 0 {
         if q.untracked == '-' { lib.leave_slow()? }
         lib.leave_small_tree(repo)?
     }
@@ -102,7 +107,12 @@ priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index:
     }
     let disk: lib.Changes = lib.Changes.new()
     let replaced: bool = lib.compare_disk_with_dirs(index, specs, mut disk)?
-    if replaced && (specs.len() == 0 || q.untracked != 'a') { fail lib.Pass {} }
+    if replaced {
+        // With -uno the deletion is the entire result for the replaced file.
+        // With literal paths and -uall the scan below also lists its children.
+        let supported: bool = if specs.len() == 0 { !q.long && q.untracked == '-' } else { q.untracked == 'a' }
+        if !supported { fail lib.Pass {} }
+    }
     if disk.list.len() > 0 {
         lib.check_missing_attributes(index)?
         attributes.check(disk.touched()?)?

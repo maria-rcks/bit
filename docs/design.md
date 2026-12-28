@@ -36,7 +36,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `diff` | commits, `A..B`, `A...B`, `--cached`, a commit against the working tree; from 10,000 files up the index against it | `--no-index`, conflicts |
 | `log`, `rev-list` | limits, ranges, formats, `--date`, `--reverse`, `--first-parent`, `--left-right --count`, `--parents`, `--no-walk` | whole histories, `--graph`, `-G`, `-L` |
 | `grep` | `-n -i -l -c -w -E -F -G -e -A -B -C`, working tree and commits, paths | `-P`, `-v`, `-o`, `-h`, several patterns |
-| `status` | short and porcelain v1 (including `-z`) with literal paths. From 10,000 files up, whole-tree status including long format | path patterns, exclusions, long format with paths, porcelain v2, whole-tree status on smaller trees or with `-uno` |
+| `status` | short and porcelain v1 (including `-z`) with literal paths or `-uno`. From 10,000 files up, whole-tree status including long format with untracked files | path patterns, exclusions, long format with paths or `-uno`, porcelain v2, whole-tree status with untracked files on smaller trees |
 | `rev-parse`, `merge-base` | names, `--short`, `--verify`, `--abbrev-ref HEAD`, places such as `--show-toplevel`; two commits, `--is-ancestor` | `--symbolic-full-name`, `@{upstream}` |
 | `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `config --get`, `symbolic-ref HEAD`, `branch --show-current` | common forms | `ls-files -m`, `cat-file --batch`, listing branches |
 | `remote` | `remote`, `-v`, `get-url` | changes |
