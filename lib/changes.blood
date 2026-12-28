@@ -130,18 +130,27 @@ priv fn version_of(e: Option<Entry>) -> Version fails { Pass } {
 
 /// Compares the index with the working tree in the current folder, on a few threads.
 pub fn compare_disk(index: Index, specs: Vec<Spec>, mut out: Changes) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    if compare_disk_with_dirs(index, specs, mut out)? { fail Pass {} }
+}
+
+/// Counts a file replaced by a directory as deleted. Returns true if status must
+/// also look for untracked children under an indexed name.
+pub fn compare_disk_with_dirs(index: Index, specs: Vec<Spec>, mut out: Changes) -> bool needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let states: Vec<u8> = disk_states(index, specs)?
+    let replaced: bool = false
     for i in 0..states.len() {
         let e: IndexEntry = index.entries[i]
         let old: Version = Version { mode: e.mode.to_u32(), id: e.id, on_disk: false }
         if states[i] == SAME { continue }
-        if states[i] == GONE {
+        if states[i] == GONE || states[i] == DIRECTORY {
+            if states[i] == DIRECTORY { replaced = true }
             out.add(index.name(i), old, NOTHING)
         } else {
             let mode: u32 = if states[i] == RUNS { 0x81ED } else { 0x81A4 }
             out.add(index.name(i), old, Version { mode, id: NOTHING.id, on_disk: true })
         }
     }
+    replaced
 }
 
 pub const SAME: u8 = 0
@@ -153,6 +162,7 @@ pub const PLAIN: u8 = 3
 priv const DOUBT: u8 = 4
 /// The content is the same, but the index remembers other times. Git then updates the index.
 priv const TOUCHED: u8 = 5
+priv const DIRECTORY: u8 = 6
 
 /// Looks at every entry's file. An entry whose file has other facts than the index remembers is
 /// compared by content.
@@ -202,6 +212,9 @@ priv fn disk_state(index: Index, specs: Vec<Spec>, i: u64, mut folder: std.bytes
         let to: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096)
         let got: i64 = StatSys.target(c_path(path), mut to.slice_mut(0, 4096))
         return if got >= 0 && got < 4096 && hash_blob(to.view_range(0, got.to_u64())) == e.id { SAME } else { DOUBT }
+    }
+    if e.mode & 0xF000 == 0x8000 && std.sys.stat_mode(st) & 0xF000 == 0x4000 {
+        return if named("$path/.git") { DOUBT } else { DIRECTORY }
     }
     // Other links, and files that turned into something else.
     if e.mode & 0xF000 != 0x8000 || std.sys.stat_mode(st) & 0xF000 != 0x8000 { return DOUBT }
