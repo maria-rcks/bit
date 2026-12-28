@@ -40,10 +40,14 @@ t git 'mv a aa; $R init -q a' status --porcelain -uall -- a
 for args in '-suall' '-sbuall -z' '-uno -suall' '-sbuall -uno' '-b -suall' \
             '-su' '-sbu' '-uno -sbu -z' '-su -uno' '-b -su' \
             '-bsu' '-bsuall -z' '-uno -bsu' '-bsuall -uno' \
-            '-uall -sunormal' '-uno -sbunormal' '-bsunormal -z' '-sunormal -uall'; do
+            '-uall -sunormal' '-uno -sbunormal' '-bsunormal -z' '-sunormal -uall' \
+            '--no-untracked-files --short' '-s -uall --no-untracked-files' '-s --no-untracked-files -uall' \
+            '--porcelain -z -uno --no-untracked-files'; do
   t ours 'mkdir -p d/new/sub; touch "d/new/sub/a file" d/new/sub/skip.log; echo "*.log" > d/.gitignore' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  status $args -- d"; bad=$((bad+1)); }
 done
+t git '$R config status.showUntrackedFiles all' status -s --no-untracked-files -- d
+t git '' status -s --no-untracked-files=no -- d
 t ours 'touch -- -su -sbu -szu -zsu' status -s -- -su -sbu -szu -zsu
 $R -C r status -s -- -su -sbu -szu -zsu | cmp - out || { echo "BAD  status -s -- -su -sbu -szu -zsu"; bad=$((bad+1)); }
 t git '' status -su
