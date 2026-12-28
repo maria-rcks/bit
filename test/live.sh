@@ -43,16 +43,18 @@ $R -C r status -sbuall -- d | cmp - out || { echo "BAD  nested status -sbuall --
 t git '' status -suallz -- d
 # Tracked-only status reports the staged and unstaged edits and both deletions.
 for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z' \
+            '-suno' '-uall -suno -z' '-suno -uall -- b' \
             '-szuno' '-uall -zsuno' '-szuno -uall -- b' '-sbuno' '-uall -bsuno -z' '-sbuno -uall -- b'; do
   t ours '$R add a; echo again >> a; mv b bb; mkdir -p b/sub; touch b/sub/new; rm d/e' status $args
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
-for args in '-bsuno' '-z -sbuno'; do
+for args in '-bsuno' '-z -sbuno' '--porcelain -suno' '-suno --porcelain'; do
   t ours '$R update-ref --no-deref HEAD "$($R rev-parse HEAD)"; touch d/unknown' -C d status $args
   $R -C r/d status $args | cmp - out || { echo "BAD  -C d status $args"; bad=$((bad+1)); }
 done
 t git '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno -z
 $R -C r status -sbuno -z | cmp - out || { echo "BAD  unborn status -sbuno -z"; bad=$((bad+1)); }
+t git '' status -sunox
 t git '' status -bsunox
 t git '' status -szunox
 t git 'mv a aa; ln -s b a' status --porcelain -uno
