@@ -17,7 +17,9 @@ $R -C r/d status -zsuno | cmp - out || { echo "BAD  -C d status -zsuno"; bad=$((
 # With -z, names start at the root even when short follows porcelain in a subdirectory.
 for args in '--porcelain -sz' '--porcelain -zs' '--porcelain -s -z' '-sz --porcelain' \
             '-szuall' '--porcelain -zsuall' '-uno -szuall' '-zsuall -uno' \
-            '-szu' '--porcelain -zsu' '-zsu --porcelain' '-uno -szu' '-zsu -uno'; do
+            '-szu' '--porcelain -zsu' '-zsu --porcelain' '-uno -szu' '-zsu -uno' \
+            '-uall -szunormal' '-uno -zsunormal' '-b -szunormal' '--porcelain -zsunormal' \
+            '-szunormal --porcelain' '-zsunormal -uall' '-szunormal -uno'; do
   t ours 'echo local >> d/e; mkdir d/new; touch "d/new/a file" outside' -C d status $args -- ..
   $R -C r/d status $args -- .. | cmp - out || { echo "BAD  -C d status $args -- .."; bad=$((bad+1)); }
 done
@@ -40,12 +42,13 @@ t ours 'touch -- -su -sbu -szu -zsu' status -s -- -su -sbu -szu -zsu
 $R -C r status -s -- -su -sbu -szu -zsu | cmp - out || { echo "BAD  status -s -- -su -sbu -szu -zsu"; bad=$((bad+1)); }
 t git '' status -su
 t git '' status -sbu
-for args in '-sbuall' '-bsu' '-bsuall -z' '-sbunormal'; do
+for args in '-sbuall' '-bsu' '-bsuall -z' '-sbunormal' '-b -zsunormal'; do
   t git '$R init -q d/nested' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  nested status $args -- d"; bad=$((bad+1)); }
 done
 t git '' status -suallz -- d
 t git '' status -bsunormalx -- d
+t git '' status -szunormalx -- d
 # Tracked-only status reports the staged and unstaged edits and both deletions.
 for args in '--porcelain -uno' '--porcelain=v1 -z --untracked-files=no' '-sb -uno' '--short -uno -z' \
             '-suno' '-uall -suno -z' '-suno -uall -- b' \
