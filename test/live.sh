@@ -8,7 +8,7 @@ fresh() { rm -rf r w2 c2; $R init -q -b main r; cd r; mkdir d; for f in a b d/e;
 t() { local want=$1 made=$2; shift 2; fresh; eval "$made"; : > ../handed; "$B" "$@" > ../out 2>&1; local s=$? got=ours; grep -qx -- "${3:-$1}\|$1\|-C\|-c" ../handed && got=git; cd ..; [ $got = $want ] || { bad=$((bad+1)); echo "BAD  $* : $got, wanted $want"; }; [ $s -lt 2 ] || [ $want = git ] || { bad=$((bad+1)); echo "BAD  $* : exit $s: $(head -c 200 out)"; }; }
 for f in 'init' 'init new' 'commit -qam x' 'commit -m x --allow-empty' 'commit' 'restore a' 'restore --staged a' 'restore --staged .' 'restore a b' 'tag v1' 'tag -a v1 -m x' 'tag -d v0' 'branch n' 'branch -f side main' 'branch -d side' 'branch -D old' 'stash' 'stash push -u' 'update-ref refs/heads/x HEAD' 'update-ref -d refs/heads/old' 'add -A' 'write-tree' 'read-tree HEAD'; do t ours '$R add a' $f; done
 # The same rename appears as a deletion, an addition or a pair depending on the paths.
-for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcelain=v1 -z -- b d' '-sz -uall -- d/e'; do
+for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcelain=v1 -z -- b d' '-sz -uall -- d/e' '-szu -- b d'; do
   t ours 'mv b "d/new name"; $R add -A -- b d; $R rm -q --cached d/e' status $args
   $R -C r status $args | cmp - out || { echo "BAD  status $args"; bad=$((bad+1)); }
 done
@@ -16,7 +16,8 @@ t ours 'mv b "d/new name"; $R add -A -- b d' -C d status -zsuno
 $R -C r/d status -zsuno | cmp - out || { echo "BAD  -C d status -zsuno"; bad=$((bad+1)); }
 # With -z, names start at the root even when short follows porcelain in a subdirectory.
 for args in '--porcelain -sz' '--porcelain -zs' '--porcelain -s -z' '-sz --porcelain' \
-            '-szuall' '--porcelain -zsuall' '-uno -szuall' '-zsuall -uno'; do
+            '-szuall' '--porcelain -zsuall' '-uno -szuall' '-zsuall -uno' \
+            '-szu' '--porcelain -zsu' '-zsu --porcelain' '-uno -szu' '-zsu -uno'; do
   t ours 'echo local >> d/e; mkdir d/new; touch "d/new/a file" outside' -C d status $args -- ..
   $R -C r/d status $args -- .. | cmp - out || { echo "BAD  -C d status $args -- .."; bad=$((bad+1)); }
 done
@@ -33,8 +34,8 @@ for args in '-suall' '-sbuall -z' '-uno -suall' '-sbuall -uno' '-b -suall' \
   t ours 'mkdir -p d/new/sub; touch "d/new/sub/a file" d/new/sub/skip.log; echo "*.log" > d/.gitignore' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  status $args -- d"; bad=$((bad+1)); }
 done
-t ours 'touch -- -su -sbu' status -s -- -su -sbu
-$R -C r status -s -- -su -sbu | cmp - out || { echo "BAD  status -s -- -su -sbu"; bad=$((bad+1)); }
+t ours 'touch -- -su -sbu -szu -zsu' status -s -- -su -sbu -szu -zsu
+$R -C r status -s -- -su -sbu -szu -zsu | cmp - out || { echo "BAD  status -s -- -su -sbu -szu -zsu"; bad=$((bad+1)); }
 t git '' status -su
 t git '' status -sbu
 t git '$R init -q d/nested' status -sbuall -- d
