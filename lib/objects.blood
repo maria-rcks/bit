@@ -208,15 +208,29 @@ pub fn be32(d: [u8], at: u64) -> u64 fails { Pass } {
     std.bytes.load_u32_be(d, at).to_u64()
 }
 
-/// A changed directory is often a delta against its other version. In the last
-/// opened pack, decode the later entry first and keep the earlier one if visited.
+/// A changed directory is often a delta against its other version. Decode the
+/// pair together only when both entries belong to the same pack.
 fn Store.tree_pair(mut store: Store, old: Option<Oid>, new: Option<Oid>) -> (Vec<u8>, Vec<u8>) needs { std.os.Libc } fails { Pass } {
-    let p: u64 = store.last
-    // History walks already keep delta bases. A multi-pack-index has its own lookup order.
-    if !store.kept.on && store.multi.len() == 0 && p < store.packs.len()
-        && old is .Some(a) && new is .Some(b)
-        && find_in(store.packs[p], a)? is .Some(x) && find_in(store.packs[p], b)? is .Some(y) {
-        return unpack_pair(store.packs[p], x, y, .Tree, std.u64.MAX, b"", mut store.kept.scratch)?
+    // History walks already keep delta bases.
+    if !store.kept.on && old is .Some(a) && new is .Some(b) {
+        let p: u64 = store.last
+        if store.multi.len() == 0 {
+            if p < store.packs.len() && find_in(store.packs[p], a)? is .Some(x) && find_in(store.packs[p], b)? is .Some(y) {
+                return unpack_pair(store.packs[p], x, y, .Tree, std.u64.MAX, b"", mut store.kept.scratch)?
+            }
+        } else if find_multi(store, a)? is .Some(x) && find_multi(store, b)? is .Some(y) && ready(mut store, x.pack, false)? {
+            // The index chooses which copy of each tree to read. Validate and
+            // mark each selected pack as used, just as read_object does.
+            if x.pack == y.pack {
+                return unpack_pair(store.packs[x.pack], x.offset, y.offset, .Tree, std.u64.MAX, b"", mut store.kept.scratch)?
+            }
+            if ready(mut store, y.pack, false)? {
+                let left: Object = store.take(x)?
+                let right: Object = store.take(y)?
+                if !(left.kind is .Tree) || !(right.kind is .Tree) { fail Pass {} }
+                return (left.data, right.data)
+            }
+        }
     }
     let left: Vec<u8> = if old is .Some(id) { store.tree(id)? } else { [] }
     let right: Vec<u8> = if new is .Some(id) { store.tree(id)? } else { [] }

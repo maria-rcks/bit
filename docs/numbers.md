@@ -200,6 +200,41 @@ In 18-trial controls for the same names command, medians went from 13.92 to 13.5
 
 Median sampled peak RSS across seven separate runs went from 3,536 to 3,000 KiB for names, 4,212 to 3,608 KiB for diffstat and 7,436 to 7,612 KiB for packed grep. The static read-only binary grew by 1,344 bytes to 2,213,872 bytes.
 
+## Reading tree pairs with a multi-pack-index
+
+On the same fully packed history above, `git multi-pack-index write` left a single pack with 11,479 indexed objects. For `diff --name-only HEAD~200 HEAD` the baseline `357690b` lost 70 of 72 trials to Git 2.47.3. Median wall times were 8.34 and 8.00 ms versus Git's 7.30 and 6.95 ms. A byte-identical copy of the baseline took 8.34 and 7.87 ms. Without the multi-pack-index the same baseline took 5.69 ms versus 6.69 ms for Git.
+
+The multi-pack-index disabled paired tree decoding. Checking the pack numbers and offsets for both trees against `git verify-pack -v` showed 150 pairs in the same pack, with 148 repeated entries out of 514 visited. Now bit looks up both trees in the multi-pack-index, validates each selected pack and marks it used. It decodes a pair together only when both entries are in the same pack. For different packs it reads the two objects independently without copying them into the history cache. Missing entries and unavailable packs still use the ordinary lookup path.
+
+For the split control we packed all 10,478 objects reachable from `HEAD~200` separately from the 1,001 remaining objects. For the duplicate control we combined the first of those packs with the full pack and selected the older history's pack with `git multi-pack-index write --preferred-pack`. In both cases all 150 pairs crossed packs, with no shared entries to decode. We verified the indexes with `git multi-pack-index verify`.
+
+These are median wall / child CPU milliseconds using the static read-only builds and single-core setup above. The default range is `HEAD~200 HEAD`. The reverse rows swap the revisions. Grep used `grep -n useEffectEvent HEAD`. Each block ran two warm-ups followed by shuffled rotations and their reversals. All timed commands matched Git's exit status and both output streams with `BLOOD_GIT_ORIGINAL=test/exit97`.
+
+| Indexed command | Trials | Git | `357690b` | Indexed tree pairs |
+|---|---:|---:|---:|---:|
+| Names | 50 | 6.751 / 6.194 | 7.595 / 7.062 | 5.628 / 5.154 |
+| Names, repeat | 50 | 6.691 / 6.119 | 7.380 / 6.810 | 5.443 / 4.951 |
+| Names, reverse | 30 | 8.729 / 8.019 | 8.591 / 7.848 | 6.129 / 5.522 |
+| Names, reverse, repeat | 30 | 8.027 / 7.406 | 7.444 / 6.913 | 5.491 / 4.998 |
+| Names, split packs | 24 | 7.774 / 7.150 | 7.726 / 7.120 | 6.656 / 6.101 |
+| Names, split packs, repeat | 24 | 7.764 / 7.195 | 7.406 / 6.821 | 6.637 / 6.059 |
+| Names, duplicate objects | 24 | 7.856 / 7.264 | 7.902 / 7.267 | 6.728 / 6.175 |
+| Names, duplicate objects, repeat | 24 | 7.682 / 7.089 | 7.195 / 6.681 | 6.400 / 5.869 |
+| Diffstat | 24 | 13.995 / 13.074 | 16.167 / 15.081 | 13.288 / 12.379 |
+| Diffstat, repeat | 24 | 12.969 / 12.107 | 14.181 / 13.376 | 12.296 / 11.513 |
+| Diffstat, split packs | 12 | 12.764 / 11.913 | 15.735 / 14.731 | 14.089 / 13.126 |
+| Diffstat, duplicate objects | 12 | 14.325 / 13.471 | 21.093 / 19.942 | 20.477 / 19.402 |
+| Diffstat, 20 commits | 24 | 4.890 / 4.464 | 4.402 / 3.950 | 4.125 / 3.695 |
+| Diffstat, 20 commits, repeat | 24 | 4.815 / 4.351 | 4.076 / 3.663 | 3.924 / 3.499 |
+| Grep | 24 | 185.433 / 179.940 | 49.756 / 48.273 | 50.143 / 48.785 |
+| Grep, repeat | 24 | 184.541 / 179.067 | 50.227 / 48.698 | 50.176 / 48.696 |
+
+For forward names in one indexed pack, the new build beat the baseline in all 100 pairs and Git in 98. Independently timed copies of the binaries went from 7.51 to 5.72 ms and 7.37 to 5.51 ms, winning 99 of 100. Both the original and copy comparisons won all 60 reverse pairs against the baseline. Diffstat still lost to Git in 10 of 12 split-pack trials and all 12 duplicate-pack trials.
+
+Without a multi-pack-index, forward names went from 5.91 to 5.87 ms and 5.59 to 5.47 ms in one pack. Loose medians were 14.42 to 14.34 ms and 13.73 to 14.11 ms. Neither control showed a consistent paired speedup. The single-pack 200-commit diffstat median rose from 13.86 to 14.24 ms in 12 trials. The indexed plain patch, `--stat -p` and abbreviated `--raw` comparisons still handed off to Git on this history, as in the baseline. Their times are excluded.
+
+Median sampled peak RSS over seven runs fell from 3,572 to 2,860 KiB for indexed names, 4,464 to 3,532 KiB for split-pack names, 4,304 to 3,520 KiB for indexed diffstat and 7,508 to 7,476 KiB for indexed grep. The static binary grew by 576 bytes to 2,214,448 bytes.
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.
