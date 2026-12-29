@@ -53,7 +53,7 @@ pub linear struct Store {
 /// Objects unpacked lately, by where they are in their pack: the next one is often built on one of
 /// them. They lie one after the other in `young`. When that is full it becomes `old`, and what was `old`
 /// is overwritten, so nothing is given back to the system on the way.
-pub struct Kept { pub on: bool, limit: u64, young: Shelf, old: Shelf, work: Vec<u8>, deltas: Vec<u8>, scratch: std.compress.deflate.InflateScratch }
+pub struct Kept { pub on: bool, limit: u64, young: Shelf, old: Shelf, work: Vec<u8>, deltas: Vec<u8>, pub scratch: std.compress.deflate.InflateScratch }
 
 priv struct Shelf { bytes: Vec<u8>, at: Map<Place, Spot> }
 
@@ -146,10 +146,11 @@ priv fn inflate_entry(d: [u8], e: PackEntry, mut scratch: std.compress.deflate.I
     // The inflater sets memory aside for all the input it is given, so it gets no more than this
     // object can need. Only a very wasteful packer writes more; then it gets the rest.
     let near: u64 = e.body + e.size + e.size / 1000 + 256
-    let short: Result<(), Pass> = if near < d.len { try inflate(d[e.body..near], e.size, mut scratch, mut part) } else { .Err(Pass {}) }
+    let options: std.compress.deflate.Options = std.compress.deflate.Options { max_out: e.size, size_hint: e.size }
+    let short: Result<(), Pass> = if near < d.len { try inflate(d[e.body..near], options, mut scratch, mut part) } else { .Err(Pass {}) }
     if short is .Err(_) {
         part.truncate(from)
-        inflate(d[e.body..], e.size, mut scratch, mut part)?
+        inflate(d[e.body..], options, mut scratch, mut part)?
     }
     if part.len() - from != e.size { fail Pass {} }
 }
@@ -493,7 +494,7 @@ pub fn read_object(mut store: Store, id: Oid) -> Object needs { std.os.Libc } fa
     if store.last < store.packs.len() && place_in(mut store, store.last, id)? is .Some(found) {
         return store.take(found)?
     }
-    if read_loose(store.dir, id)? is .Some(object) { return object }
+    if read_loose(store.dir, id, mut store.kept.scratch)? is .Some(object) { return object }
     let .Some(found) = place(mut store, id)? else { fail Pass {} }
     store.take(found)?
 }
@@ -503,7 +504,7 @@ pub fn kinds_of(mut store: Store, ids: Vec<Oid>) -> Vec<Type> needs { std.os.Lib
     let out: Vec<Type> = Vec.with_capacity(ids.len())
     let places: Vec<Place> = place_all(mut store, ids)?
     for i in 0..ids.len() {
-        out.push(if places[i].pack == LOOSE { loose_object(store.dir, ids[i])?.kind } else { packed_kind(store.packs[places[i].pack], places[i].offset)? })
+        out.push(if places[i].pack == LOOSE { loose_object(store.dir, ids[i], mut store.kept.scratch)?.kind } else { packed_kind(store.packs[places[i].pack], places[i].offset)? })
     }
     out
 }
@@ -676,16 +677,19 @@ pub fn runs(n: u64, least: u64) -> Vec<(u64, u64)> {
     out
 }
 
-pub fn loose_object(dir: str, id: Oid) -> Object needs { std.os.Libc } fails { Pass } {
-    let .Some(object) = read_loose(dir, id)? else { fail Pass {} }
+pub fn loose_object(dir: str, id: Oid, mut scratch: std.compress.deflate.InflateScratch) -> Object needs { std.os.Libc } fails { Pass } {
+    let .Some(object) = read_loose(dir, id, mut scratch)? else { fail Pass {} }
     object
 }
 
-priv fn read_loose(dir: str, id: Oid) -> Option<Object> needs { std.os.Libc } fails { Pass } {
+priv fn read_loose(dir: str, id: Oid, mut scratch: std.compress.deflate.InflateScratch) -> Option<Object> needs { std.os.Libc } fails { Pass } {
     let hex: str = id.hex()
     let .Some(raw) = read_small("$dir/${hex[0..2]}/${hex[2..]}", MOST)? else { return .None }
     let data: Vec<u8> = []
-    inflate(raw, MOST, mut std.compress.deflate.InflateScratch.new(), mut data)?
+    // The size is inside the compressed header. Start from the input length and let the
+    // buffer grow up to MOST instead of reserving for the worst case on every object.
+    let options: std.compress.deflate.Options = std.compress.deflate.Options { max_out: MOST, size_hint: raw.len() * 4 + 4096 }
+    inflate(raw, options, mut scratch, mut data)?
     let end: u64 = std.bytes.find_byte(data, 0, data.len(), 0)
     if end >= data.len() { fail Pass {} }
     let head: str = text(data.view_of()[0..end])?
@@ -696,10 +700,10 @@ priv fn read_loose(dir: str, id: Oid) -> Option<Object> needs { std.os.Libc } fa
     .Some(Object { kind, data: std.slice.to_vec(data.view_of()[end + 1..]) })
 }
 
-/// Appends one zlib stream of at most `most` bytes to `out`.
-priv fn inflate(raw: [u8], most: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) fails { Pass } {
+/// Appends one zlib stream of at most `options.max_out` bytes to `out`.
+priv fn inflate(raw: [u8], options: std.compress.deflate.Options, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) fails { Pass } {
     try {
-        let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, std.compress.deflate.Options { max_out: most, size_hint: most }, mut scratch, mut out)?
+        let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, options, mut scratch, mut out)?
     } catch { _ => fail Pass {} }
 }
 

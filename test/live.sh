@@ -109,6 +109,9 @@ t ours 'rmdir .git/objects/pack' diff --stat HEAD~1 HEAD
 $R -C r diff --stat HEAD~1 HEAD | cmp - out || { echo "BAD  loose diff --stat"; bad=$((bad+1)); }
 t git 'rmdir .git/objects/pack; oid=$($R rev-parse HEAD:b); mv ".git/objects/${oid:0:2}/${oid:2}" ../hidden' diff --stat HEAD~1 HEAD
 t git 'rmdir .git/objects/pack; ln -s missing .git/objects/pack' diff --stat HEAD~1 HEAD
+# Alternate small blobs with a loose blob that expands well past the initial buffer.
+t ours 'printf "repeat\n%.0s" {1..8192} > b; echo end >> d/e; $R commit -qam large; rmdir .git/objects/pack' diff --stat HEAD~1 HEAD
+$R -C r diff --stat HEAD~1 HEAD | cmp - out || { echo "BAD  large loose diff --stat"; bad=$((bad+1)); }
 # A packed delta and its base must still print in the requested order.
 for revs in 'HEAD~1 HEAD' 'HEAD HEAD~1'; do
   t ours 'seq 1 200 > a; $R commit -qam base; echo end >> a; $R commit -qam edit; $R repack -adq' diff --stat -p $revs

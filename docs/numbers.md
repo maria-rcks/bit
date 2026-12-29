@@ -90,6 +90,39 @@ On the larger history, `grep -n useEffectEvent HEAD` took 55.85 ms before and 56
 
 Both builds used the static **read-only** mode of `build.sh` with Blood 0.0.22, clang and lld 19.1.7, full LTO and musl. Dependencies were resolved offline. The host ran Linux 6.18.60 on an AMD EPYC 7B13, with CPU affinity 10, nice 15, one linker thread, the shared benchmark lock and repositories on tmpfs. Commands ran with `LANG=C.UTF-8`, `GIT_CONFIG_NOSYSTEM=1`, an isolated home and `GIT_OPTIONAL_LOCKS=0`. Timings include process startup and captured output. On the larger history the median sampled peak RSS was 3,796 KiB for both builds over seven separate runs. The binary grew by 1,344 bytes.
 
+## Reading loose objects
+
+On the same 256-commit history, `diff --stat HEAD~20 HEAD` printed 633 bytes. For the loose run, all 11,479 objects were individual files and there was no `objects/pack` directory. With the fallback trap enabled, `b8759f4` lost all 60 initial paired trials to Git. The two sets of 30 had medians of 8.68 and 8.61 ms against Git's 6.08 and 6.04 ms.
+
+A separate inotify trace of bit counted 98 object opens (24 commits, 34 trees and 40 blobs). Only three opens repeated an object. The files held 60,272 compressed bytes and decoded to 134,032 bytes including headers. Using the output limit as the initial allocation hint gave about 64 MB of initial buffer requests in total, estimated from Blood 0.0.22's input-length cap. The new hint of four times the compressed length plus 4 KiB gives about 0.64 MB in total. The 256 MiB output limit and checksum checks remain in place.
+
+We measured two changes separately. First each worker reused its inflation tables and used the smaller hint. Then the file reader requested 512 bytes after a short read, since the next read usually returns EOF. No object cache was added. We rotated through all 24 orders of four executables twice on one core, after two warm-ups each. The timings include process startup and output capture. Every call matched Git's exit code, stdout and stderr with `BLOOD_GIT_ORIGINAL=test/exit97`.
+
+| Loose history | Wall ms, p10 / median / p90 | Median CPU ms | Minor faults | Sampled peak RSS, KiB |
+|---|---:|---:|---:|---:|
+| Git 2.47.3 | 6.14 / 6.45 / 7.01 | 5.80 | 313 | 4,824 |
+| bit `b8759f4` | 8.44 / 8.93 / 10.01 | 8.19 | 1,141 | 3,072 |
+| Reuse tables and size the first allocation | 6.25 / 6.67 / 7.32 | 5.99 | 568 | 3,092 |
+| Both changes | 5.15 / 5.41 / 6.32 | 4.77 | 316 | 3,080 |
+
+CPU time and minor faults came from child resource usage. RSS is the median of seven separate samples of the process high-water mark. The static read-only binary shrank by 128 bytes to 2,204,592 bytes. The machine, compiler and environment matched the packed-base run above.
+
+Two further runs rotated through all six orders of Git and the two bit builds. The new build beat `b8759f4` in all 96 loose diffstat pairs and Git in 91. These are median wall times in milliseconds. The mixed history had 26 loose objects and 11,453 packed objects.
+
+| History and command | Trials | Git | bit `b8759f4` | Both changes |
+|---|---:|---:|---:|---:|
+| Loose diffstat | 48 | 6.48 | 9.15 | 5.53 |
+| Loose diffstat, repeat | 48 | 6.85 | 9.42 | 5.72 |
+| Mixed diffstat | 48 | 5.65 | 5.76 | 5.03 |
+| Packed diffstat | 48 | 5.43 | 4.88 | 4.92 |
+| Packed diffstat, repeat | 24 | 5.47 | 4.76 | 4.85 |
+| Packed diffstat without deltas | 48 | 4.23 | 3.90 | 3.87 |
+| Packed `grep -n useEffectEvent HEAD` | 24 | 200.41 | 56.58 | 56.74 |
+| Packed `status --short` | 24 | 38.61 | 38.30 | 37.81 |
+| Packed `status --porcelain -- src/mod000` | 24 | 8.13 | 5.44 | 5.21 |
+
+Packed diffstat medians rose by 1–2%. The new build was faster in 20 of 48 pairs and 14 of 24 on repeat. Median CPU time increased from 4.28 to 4.38 ms and from 4.19 to 4.25 ms. Packed grep and short status changed direction on repeat, and filtered status split both runs evenly. The mixed short status p90 rose from 42.26 to 46.98 ms over 18 trials despite a lower median (39.05 to 38.45 ms).
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.
