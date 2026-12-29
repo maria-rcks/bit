@@ -104,6 +104,11 @@ t git '$R config core.checkStat minimal' status -s -uno
 # The same packed blob can appear under both revisions. Keep each match and its revision prefix.
 t ours '$R repack -adq' grep -n . HEAD HEAD~1
 $R -C r grep -n . HEAD HEAD~1 | cmp - out || { echo "BAD  grep -n . HEAD HEAD~1"; bad=$((bad+1)); }
+# A loose store needs no pack directory, but both blobs must be present.
+t ours 'rmdir .git/objects/pack' diff --stat HEAD~1 HEAD
+$R -C r diff --stat HEAD~1 HEAD | cmp - out || { echo "BAD  loose diff --stat"; bad=$((bad+1)); }
+t git 'rmdir .git/objects/pack; oid=$($R rev-parse HEAD:b); mv ".git/objects/${oid:0:2}/${oid:2}" ../hidden' diff --stat HEAD~1 HEAD
+t git 'rmdir .git/objects/pack; ln -s missing .git/objects/pack' diff --stat HEAD~1 HEAD
 # A packed delta and its base must still print in the requested order.
 for revs in 'HEAD~1 HEAD' 'HEAD HEAD~1'; do
   t ours 'seq 1 200 > a; $R commit -qam base; echo end >> a; $R commit -qam edit; $R repack -adq' diff --stat -p $revs
