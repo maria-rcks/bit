@@ -235,6 +235,43 @@ Without a multi-pack-index, forward names went from 5.91 to 5.87 ms and 5.59 to 
 
 Median sampled peak RSS over seven runs fell from 3,572 to 2,860 KiB for indexed names, 4,464 to 3,532 KiB for split-pack names, 4,304 to 3,520 KiB for indexed diffstat and 7,508 to 7,476 KiB for indexed grep. The static binary grew by 576 bytes to 2,214,448 bytes.
 
+## Sharing blob bases when the versions are in different packs
+
+On the split and duplicate layouts above, all 200 blob pairs crossed packs. On `1836ee1`, two 24-trial runs of `diff --stat HEAD~200 HEAD` took 19.45 and 19.77 ms with duplicates versus Git 2.47.3's 14.31 and 14.20 ms. Split packs took 13.02 and 13.89 ms versus 11.42 and 11.78 ms. The baseline lost all 48 duplicate trials and 47 of 48 split trials. The corresponding `--name-only` runs took 6.38 and 6.46 ms versus Git's 7.66 and 7.54 ms.
+
+The tree walk visited 300 distinct entries in each layout. For blobs we followed the multi-pack-index's pack and offset for each side through `git verify-pack -v`. The old versions took 1,316 visits to 238 distinct entries. The new versions took 684 visits to 200 entries for split packs and 3,797 visits to 734 entries for duplicates. The shorter chains mattered too. In the split layout all the new blobs had five entries or fewer in their chains.
+
+For changes across packs, bit now looks for shared bases on each side independently. Short chains of three to ten entries can share a base one or two steps below the requested blob. A base must be requested twice at the same pack and offset. The existing minimum of 64 changes, 1 MiB limit and pack choices stay the same. Counting one decode per shared base gives 872 expected blob visits instead of 2,000 for split packs and 2,449 instead of 5,113 with duplicates.
+
+These are median wall / child CPU milliseconds on the same core with the same static read-only build settings. Each block used two warm-ups and shuffled rotations with their reversals. Every timed command matched Git's exit status, stdout and stderr with `BLOOD_GIT_ORIGINAL=test/exit97`. The forward range is `HEAD~200 HEAD` unless indicated. The reverse rows swap the endpoints.
+
+| Diffstat | Trials | Git | `1836ee1` | Independent bases |
+|---|---:|---:|---:|---:|
+| Duplicate | 40 | 15.557 / 14.589 | 21.320 / 20.287 | 16.357 / 15.245 |
+| Duplicate, repeat | 40 | 14.645 / 13.676 | 19.858 / 18.681 | 14.883 / 13.918 |
+| Duplicate, reverse | 20 | 14.277 / 13.518 | 20.070 / 19.005 | 15.863 / 14.814 |
+| Duplicate, reverse, repeat | 20 | 15.323 / 14.375 | 20.472 / 19.202 | 15.204 / 14.321 |
+| Split | 40 | 12.322 / 11.468 | 13.958 / 13.134 | 11.183 / 10.330 |
+| Split, repeat | 40 | 12.264 / 11.284 | 13.953 / 12.930 | 10.954 / 10.091 |
+| Split, reverse | 20 | 12.822 / 11.969 | 14.351 / 13.421 | 10.935 / 10.147 |
+| Split, reverse, repeat | 20 | 12.211 / 11.306 | 13.875 / 12.752 | 10.697 / 9.860 |
+| One indexed pack | 24 | 14.479 / 13.486 | 13.545 / 12.610 | 12.918 / 12.037 |
+| One indexed pack, repeat | 24 | 13.818 / 12.903 | 14.050 / 13.043 | 13.088 / 12.144 |
+| One pack without MIDX | 40 | 14.149 / 13.229 | 13.896 / 12.944 | 13.587 / 12.622 |
+| One pack without MIDX, repeat | 40 | 13.289 / 12.197 | 13.037 / 12.043 | 12.437 / 11.424 |
+| Duplicate, 20 commits | 18 | 4.885 / 4.444 | 4.493 / 4.062 | 4.284 / 3.892 |
+| Duplicate, 20 commits, repeat | 18 | 5.544 / 5.051 | 5.041 / 4.386 | 4.848 / 4.379 |
+| Split, 20 commits | 18 | 4.472 / 3.920 | 4.362 / 3.755 | 4.402 / 3.830 |
+| Split, 20 commits, repeat | 18 | 4.103 / 3.664 | 3.941 / 3.528 | 3.906 / 3.449 |
+
+In the forward duplicate trials the new build beat the baseline in 79 of 80 pairs and Git in 25. For split packs it beat the baseline in 78 of 80 and Git in 75. A byte-identical copy of the new build won 78 of 80 against the older copy with duplicates and 76 of 80 with split packs. For reverse comparisons the new build beat Git in 15 of 40 pairs with duplicates and 39 of 40 with split packs.
+
+The earlier single-pack slowdown without a multi-pack-index changed direction on repeat. The medians for `357690b` versus `1836ee1` were 14.01 versus 13.90 ms and 12.85 versus 13.04 ms. In the duplicate layout, `diff --numstat -z HEAD~200 HEAD` went from 21.02 to 16.11 ms versus Git's 15.02 ms. With `--stat -p --full-index`, bit went from 31.01 to 22.30 ms versus Git's 19.37 ms. The default abbreviated patch still handed off to Git on these indexed histories and was excluded.
+
+The 30-trial control reruns put `--name-only` at 5.61 ms versus 5.55 before for one indexed pack and 6.29 versus 6.40 ms with duplicates. The 20-commit indexed diffstat took 3.82 versus 3.89 ms, and 4.51 versus 4.40 ms with duplicates. With the old objects indexed and the new ones loose, the 200-commit diffstat went from 24.43 to 25.38 ms in 18 trials and from 23.30 to 23.18 ms on repeat. Split-pack `grep -n useEffectEvent HEAD` rose from 50.32 to 52.06 ms over 12 trials and from 49.41 to 49.57 ms over 24. Median paired wall time increased by 1.02% and 0.40% respectively.
+
+Median sampled peak RSS over seven runs went from 5,844 to 5,976 KiB with duplicates and 4,588 to 4,600 KiB with split packs. Git used 9,508 and 7,428 KiB respectively. The binary shrank by 320 bytes to 2,214,128 bytes.
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.

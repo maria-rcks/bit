@@ -224,25 +224,35 @@ priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Lib
     if c.list.len() >= 64 && store.packs.len() > 0 {
         let seen: Map<Place, u64> = Map.new()
         let room: u64 = 1048576
-        links = Vec.filled(c.list.len(), 0u64)
+        links = Vec.filled(places.len(), 0u64)
         for i in 0..c.list.len() {
             let e: Changed = c.list[i]
             if e.old.mode == 0 || e.new.mode == 0 || e.old.on_disk || e.new.on_disk { continue }
             let a: Place = places[old[i]]
             let b: Place = places[new[i]]
-            if a.pack == LOOSE || a.pack != b.pack { continue }
-            let .Some(offset) = common_step(store.packs[a.pack], std.num.max(a.offset, b.offset), std.num.min(a.offset, b.offset))? else { continue }
-            let key: Place = Place { pack: a.pack, offset }
-            let .Some(first) = seen.lookup(key) else { seen.insert(key, i); continue }
-            if links[first] == 0 {
-                let blob: Object = unpack_with(store.packs[a.pack], offset, mut store.kept.scratch)?
-                if !(blob.kind is .Blob) { fail Pass {} }
-                if blob.data.len() > room { break }
-                room -= blob.data.len()
-                links[first] = bases.len()
-                bases.push((offset, blob.data))
+            if a.pack == LOOSE || b.pack == LOOSE { continue }
+            // A paired walk uses the old slot. Across packs each side has its
+            // own walk and can share a base only with reads from that pack.
+            let paired: bool = a.pack == b.pack
+            let end: u64 = if paired { new[i] } else { new[i] + 1 }
+            for k in old[i]..end {
+                let at: Place = places[k]
+                let start: u64 = if paired { std.num.max(a.offset, b.offset) } else { at.offset }
+                let other: Option<u64> = if paired { .Some(std.num.min(a.offset, b.offset)) } else { .None }
+                let .Some(offset) = common_step(store.packs[at.pack], start, other)? else { continue }
+                let key: Place = Place { pack: at.pack, offset }
+                let .Some(first) = seen.lookup(key) else { seen.insert(key, k); continue }
+                if links[first] == 0 {
+                    let blob: Object = unpack_with(store.packs[at.pack], offset, mut store.kept.scratch)?
+                    if !(blob.kind is .Blob) { fail Pass {} }
+                    if blob.data.len() > room { room = 0; break }
+                    room -= blob.data.len()
+                    links[first] = bases.len()
+                    bases.push((offset, blob.data))
+                }
+                links[k] = links[first]
             }
-            links[i] = links[first]
+            if room == 0 { break }
         }
     }
     Source { places, old, new, links, bases }
@@ -265,22 +275,27 @@ priv fn load_pair(packs: Vec<Pack>, dir: str, source: Source, c: Changes, i: u64
             let old: Place = source.places[source.old[i]]
             let new: Place = source.places[source.new[i]]
             if old.pack != LOOSE && old.pack == new.pack {
-                let slot: u64 = if source.links.len() == 0 { 0 } else { source.links[i] }
+                let slot: u64 = if source.links.len() == 0 { 0 } else { source.links[source.old[i]] }
                 let (a, b) = unpack_pair(packs[old.pack], old.offset, new.offset, .Blob, source.bases[slot].0, source.bases[slot].1.view_of(), mut scratch)?
                 return Pair { old: move a, new: move b, bad: false }
             }
         }
-        Pair { old: load(packs, dir, source.places, source.old[i], e.old, c.old_name(i), mut scratch)?, new: load(packs, dir, source.places, source.new[i], e.new, c.name(i), mut scratch)?, bad: false }
+        Pair { old: load(packs, dir, source, source.old[i], e.old, c.old_name(i), mut scratch)?, new: load(packs, dir, source, source.new[i], e.new, c.name(i), mut scratch)?, bad: false }
     } catch { Pass {} => Pair { old: [], new: [], bad: true } }
 }
 
-priv fn load(packs: Vec<Pack>, dir: str, places: Vec<Place>, k: u64, v: Version, name: [u8], mut scratch: std.compress.deflate.InflateScratch) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
+priv fn load(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut scratch: std.compress.deflate.InflateScratch) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
     if v.mode == 0 { return [] }
     if v.on_disk {
         let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
         return std.bytes.Bytes.into_vec(move data)
     }
-    let object: Object = if places[k].pack == LOOSE { loose_object(dir, v.id, mut scratch)? } else { unpack_with(packs[places[k].pack], places[k].offset, mut scratch)? }
+    let at: Place = source.places[k]
+    let object: Object = if at.pack == LOOSE { loose_object(dir, v.id, mut scratch)? } else {
+        let slot: u64 = if source.links.len() == 0 { 0 } else { source.links[k] }
+        let (blob, _) = unpack_beside(packs[at.pack], at.offset, .None, source.bases[slot].0, source.bases[slot].1.view_of(), mut scratch)?
+        blob
+    }
     if !(object.kind is .Blob) { fail Pass {} }
     object.data
 }
