@@ -158,6 +158,48 @@ The packed 200-commit comparison beat the old build in 92 of 96 pairs and Git in
 
 Packed `grep -n useEffectEvent HEAD` slowed by about 1.4% in both control runs (51.74 to 52.44 ms over 12 trials and 55.14 to 55.90 ms over 30). Median CPU rose from 50.41 to 50.94 ms and from 53.65 to 54.24 ms. Git took 189.51 and 196.32 ms. In the 30-trial repeat, mixed `status --short` went from 33.80 to 32.61 ms, mixed `status --porcelain -- src/mod000` from 4.09 to 4.03 ms, loose short status from 34.69 to 34.21 ms and the 20-commit no-delta diffstat from 3.31 to 3.17 ms. The initial increases for the last three controls did not repeat.
 
+## Reusing a packed tree in a diff
+
+First we rechecked the packed grep result above. Both rebuilt binaries matched their earlier SHA-256 checksums. For each revision we timed the original and a byte-identical copy alongside Git 2.47.3, using the same fully packed history, command and single-core setup. All five printed the same 10,206 bytes. Each row gives median wall time in milliseconds over 40 interleaved trials.
+
+| `grep -n useEffectEvent HEAD` | Git | `7b21d54` | Copy | `fcc2b63` | Copy |
+|---|---:|---:|---:|---:|---:|
+| First run | 192.050 | 53.892 | 53.706 | 54.871 | 54.121 |
+| Repeat | 189.673 | 53.876 | 54.234 | 54.703 | 53.683 |
+
+Comparing the original paths alone suggests a slowdown. Comparing the copies reversed the result on repeat. Within each trial we averaged the four new-to-old time ratios across paths. The median change was +0.81% and then −0.24% for wall time, +0.89% and then −0.35% for CPU. The median paired difference between identical copies of `fcc2b63` reached 2.39%. We could not separate the earlier regression from this variation.
+
+All 10,000 blobs fit the grep workers' existing unpacking path. Among blobs and their intermediate bases, the largest reconstructed object was 1,534 bytes, below the 256 KiB limit. The longest chain by inflated size contained 10,286 bytes of inflated entries. Only the commit and 202 trees went through the general decoder, each stored whole. We left grep unchanged.
+
+For `diff --name-only HEAD~200 HEAD`, `fcc2b63` took 8.69 ms versus Git's 7.08 ms over 24 trials. Giving the full commit ID in place of `HEAD~200` still took 7.32 versus 6.41 ms. Tracing the 150 directory pairs through `git verify-pack -v` showed that 148 pairs had one tree built on the other. Decoding them separately visited 514 packed entries, including 148 repeats accounting for 188,273 compressed bytes. The 201 commits had no deltas.
+
+When both trees are in the last open pack, bit now uses the same paired decoder as for blobs. It keeps the earlier entry if reached while decoding the later one, checks the object type and returns both in the requested order. This also avoids copying each tree into the history cache. History walks that already retain bases and stores with a multi-pack-index keep their existing read path.
+
+The table gives median wall / child CPU milliseconds for the same ranges and commands as above. The names rows measure `diff --name-only`, which printed 4,200 bytes over 200 commits. Short and filtered status used `status --short` and `status --porcelain -- src/mod000`. Every timed call matched Git's exit code and both output streams with the fallback trap enabled. Each block used two warm-ups and shuffled rotations with their reversals.
+
+| Packed command | Trials | Git | `7b21d54` | `fcc2b63` | Paired trees |
+|---|---:|---:|---:|---:|---:|
+| Names, 200 | 48 | 6.639 / 6.093 | 8.039 / 7.429 | 7.441 / 6.866 | 5.594 / 5.082 |
+| Names, 200, repeat | 48 | 7.089 / 6.304 | 8.359 / 7.598 | 7.909 / 7.199 | 5.802 / 5.235 |
+| Names, 200, reverse | 24 | 7.864 / 7.293 | 7.889 / 7.380 | 7.322 / 6.839 | 5.489 / 5.034 |
+| Names, 20 | 32 | 3.023 / 2.679 | 2.600 / 2.256 | 2.525 / 2.174 | 2.197 / 1.887 |
+| Diffstat, 200 | 32 | 13.362 / 12.546 | 18.884 / 17.824 | 15.229 / 14.296 | 13.135 / 12.277 |
+| Diffstat, 200, repeat | 32 | 12.730 / 11.895 | 18.696 / 17.624 | 14.948 / 14.021 | 12.638 / 11.856 |
+| Diffstat, 20 | 32 | 5.113 / 4.646 | 4.698 / 4.220 | 4.355 / 3.896 | 4.154 / 3.728 |
+| Diffstat, 20, repeat | 32 | 4.666 / 4.263 | 4.197 / 3.823 | 4.113 / 3.709 | 3.850 / 3.483 |
+| Packed grep | 32 | 191.098 / 185.029 | 55.531 / 54.047 | 53.729 / 52.234 | 54.304 / 52.589 |
+| Packed grep, repeat | 32 | 188.909 / 182.667 | 54.284 / 52.726 | 55.009 / 53.523 | 52.911 / 51.294 |
+| Short status | 16 | 36.504 / 35.173 | 35.616 / 34.477 | 35.170 / 34.133 | 35.513 / 34.206 |
+| Short status, repeat | 16 | 38.317 / 36.539 | 37.181 / 35.992 | 36.517 / 35.306 | 36.362 / 35.057 |
+| Filtered status | 24 | 7.385 / 6.618 | 4.432 / 3.839 | 4.422 / 3.805 | 4.239 / 3.848 |
+| Filtered status, repeat | 24 | 7.765 / 6.644 | 4.579 / 4.067 | 4.394 / 3.846 | 4.515 / 4.005 |
+
+The forward 200-commit names command beat `fcc2b63` in all 96 pairs and Git in 90. Diffstat beat `fcc2b63` in 58 of 64 and Git in 40. Its repeat p90 was 15.89 ms versus Git's 13.76 ms. Grep and both status controls changed direction between blocks.
+
+In 18-trial controls for the same names command, medians went from 13.92 to 13.56 ms loose, 7.34 to 6.57 ms without deltas and 7.47 to 7.41 ms with a multi-pack-index. Git took 15.97, 7.85 and 6.68 ms respectively. With a multi-pack-index bit still lost 16 of 18 pairs to Git.
+
+Median sampled peak RSS across seven separate runs went from 3,536 to 3,000 KiB for names, 4,212 to 3,608 KiB for diffstat and 7,436 to 7,612 KiB for packed grep. The static read-only binary grew by 1,344 bytes to 2,213,872 bytes.
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.

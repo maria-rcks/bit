@@ -208,6 +208,21 @@ pub fn be32(d: [u8], at: u64) -> u64 fails { Pass } {
     std.bytes.load_u32_be(d, at).to_u64()
 }
 
+/// A changed directory is often a delta against its other version. In the last
+/// opened pack, decode the later entry first and keep the earlier one if visited.
+fn Store.tree_pair(mut store: Store, old: Option<Oid>, new: Option<Oid>) -> (Vec<u8>, Vec<u8>) needs { std.os.Libc } fails { Pass } {
+    let p: u64 = store.last
+    // History walks already keep delta bases. A multi-pack-index has its own lookup order.
+    if !store.kept.on && store.multi.len() == 0 && p < store.packs.len()
+        && old is .Some(a) && new is .Some(b)
+        && find_in(store.packs[p], a)? is .Some(x) && find_in(store.packs[p], b)? is .Some(y) {
+        return unpack_pair(store.packs[p], x, y, .Tree, std.u64.MAX, b"", mut store.kept.scratch)?
+    }
+    let left: Vec<u8> = if old is .Some(id) { store.tree(id)? } else { [] }
+    let right: Vec<u8> = if new is .Some(id) { store.tree(id)? } else { [] }
+    (move left, move right)
+}
+
 /// Reads a tree, remembering it for next time.
 pub fn Store.tree(mut store: Store, id: Oid) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
     if store.trees.lookup(id) is .Some(known) { return known }
@@ -782,8 +797,23 @@ fn common_step(pack: Pack, first: u64, second: u64) -> Option<u64> fails { Pass 
     .None
 }
 
+/// Offset deltas point backwards. Walk from the later entry, then restore the requested order.
+fn unpack_pair(pack: Pack, old: u64, new: u64, kind: Type, shared: u64, data: [u8], mut scratch: std.compress.deflate.InflateScratch) -> (Vec<u8>, Vec<u8>) fails { Pass } {
+    let first: u64 = std.num.max(old, new)
+    let second: u64 = std.num.min(old, new)
+    let (one, base) = unpack_beside(pack, first, .Some(second), shared, data, mut scratch)?
+    if one.kind != kind { fail Pass {} }
+    let two: Vec<u8> = move base ?? {
+        let other: Object = unpack_with(pack, second, mut scratch)?
+        if other.kind != kind { fail Pass {} }
+        other.data
+    }
+    if first == old { return (one.data, move two) }
+    (move two, one.data)
+}
+
 /// When another wanted object is in the delta chain, keep it as it is patched into its successor.
-fn unpack_beside(pack: Pack, offset: u64, other: Option<u64>, shared: u64, data: [u8], mut scratch: std.compress.deflate.InflateScratch) -> (Object, Option<Vec<u8>>) fails { Pass } {
+priv fn unpack_beside(pack: Pack, offset: u64, other: Option<u64>, shared: u64, data: [u8], mut scratch: std.compress.deflate.InflateScratch) -> (Object, Option<Vec<u8>>) fails { Pass } {
     let keep: u64 = 0
     let d: [u8] = pack.pack.view_of()
     let deltas: Vec<Vec<u8>> = []

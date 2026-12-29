@@ -117,6 +117,12 @@ for revs in 'HEAD~1 HEAD' 'HEAD HEAD~1'; do
   t ours 'seq 1 200 > a; $R commit -qam base; echo end >> a; $R commit -qam edit; $R repack -adq' diff --stat -p $revs
   $R -C r diff --stat -p $revs | cmp - out || { echo "BAD  diff --stat -p $revs"; bad=$((bad+1)); }
 done
+# Most entries in d stay the same so Git can store one tree as a delta against the other.
+for revs in 'HEAD~1 HEAD' 'HEAD HEAD~1'; do
+  t ours 'for i in {1..64}; do echo "$i" > "d/f$i"; done; $R add d; $R commit -qm base
+    $R rm -q d/f7; echo new > d/added; echo edit >> d/f8; $R add d; $R commit -qm edit; $R repack -adqf --threads=1' diff --name-status -z $revs
+  $R -C r diff --name-status -z $revs | cmp - out || { echo "BAD  packed trees $revs"; bad=$((bad+1)); }
+done
 # Keep path order across unchanged runs, insertions, deletions and many packed pairs.
 t ours 'for i in {1..96}; do printf "%s\n" {1..160} "$i" > "d/f$i"; done; $R add d; $R commit -qm base
   for i in {1..96}; do echo edit >> "d/f$i"; done
