@@ -123,6 +123,41 @@ Two further runs rotated through all six orders of Git and the two bit builds. T
 
 Packed diffstat medians rose by 1–2%. The new build was faster in 20 of 48 pairs and 14 of 24 on repeat. Median CPU time increased from 4.28 to 4.38 ms and from 4.19 to 4.25 ms. Packed grep and short status changed direction on repeat, and filtered status split both runs evenly. The mixed short status p90 rose from 42.26 to 46.98 ms over 18 trials despite a lower median (39.05 to 38.45 ms).
 
+## Sharing packed bases across a 200-commit diff
+
+`git diff --stat HEAD~200 HEAD` compared `69f582a994e90c3fd9e6a32c537937593d22acef` with `af3e1a8675214bc1cd3932034036cf7a2148ecd4`. It changed 200 files and printed 5,856 bytes. The 20-commit comparison above uses a different range.
+
+To reproduce the synthetic history, number the 10,000 files from zero. File `i` lives at `src/modDDD/fileFF.ts`, with `DDD` the zero-padded quotient of `i / 50` and `FF` the zero-padded remainder. Its first line is `export const id = I, revision = V;` with decimal file and revision numbers. Include `useEffectEvent(onChange);` on the next line if `i` is divisible by 53. Append `export function scaleJ(x: number) { return (x + J) * K; }` for `J` from 0 through 23, with `K` the directory number plus one. End each line with LF.
+
+Use Git 2.47.3, branch `main` and identity `a <a@b>`. Revision 0 creates every file at mode 100644 in numeric order. Each subsequent revision `v` replaces file `37 * v % 10000`. Import revisions 0 through 250 with `git fast-import`, dates `1700000000 + v` seconds since the epoch in UTC and four-byte messages `c000` through `c250` without a trailing newline. Reset the synthetic worktree to HEAD and run `git repack -adqf --threads=1`. Make the last five commits with `git commit -qm cNNN path` and both dates fixed at 1700001000 UTC. Write revision 256 to files 0, 1 and 2, stage only file 0 and leave `scratch` containing `new` and LF untracked. This is the mixed case. Repack again with the same flags for the packed case or add `--window=0` for the no-delta control. The loose case unpacked the first pack into an empty object directory, added the loose objects and had no pack directory.
+
+On `7b21d54`, two 24-pair runs took 19.69 and 20.71 ms versus Git's 13.53 and 14.83 ms. Without deltas the same runs took 13.78 and 12.58 ms versus 12.92 and 12.47 ms. With packs, `--name-only` took 7.92 ms versus 6.28 ms. Tracing the blob pairs through `git verify-pack -v` showed 3,997 entries to decode and 922 distinct entries. Adjacent file pairs within each eight-file batch shared none.
+
+For comparisons of at least 64 files, bit now checks for an intermediate base in the delta chain that contains both blobs of each packed pair. It decodes a base ahead of time only when multiple pairs select it, sharing at most 1 MiB of blob data across workers. On this history 150 pairs selected 36 shared bases, cutting the expected number of blob decodes from 3,997 to 2,045. The tree comparison also validates each byte-identical pair of entries once. On the packed history, base sharing alone took 15.18 and 15.62 ms over two 36-trial runs, down from 18.58 and 19.07 ms. In two 32-trial comparisons of all four executables, the medians were as follows.
+
+| Packed diffstat, ms | Git | `7b21d54` | Shared bases | Both changes |
+|---|---:|---:|---:|---:|
+| First run | 12.92 | 18.79 | 15.49 | 14.75 |
+| Repeat | 12.64 | 18.34 | 14.91 | 14.72 |
+
+For packed `--name-only`, the four medians were 6.78, 8.35, 8.26 and 7.84 ms respectively. The final runs used the same single-core setup and offline static read-only build as above. After two warm-ups, trials used shuffled rotations and their reversals. Every timed command matched Git 2.47.3 in exit status, stdout and stderr with `BLOOD_GIT_ORIGINAL=test/exit97`. Times below include process startup and output capture. Each cell gives median wall time / median child CPU time in milliseconds.
+
+| Comparison | Trials | Git | `7b21d54` | Both changes |
+|---|---:|---:|---:|---:|
+| Packed, 200 commits | 48 | 13.31 / 12.37 | 18.75 / 17.82 | 15.20 / 14.32 |
+| Packed, 200 commits, repeat | 48 | 13.59 / 12.63 | 19.29 / 18.19 | 15.31 / 14.43 |
+| Mixed, 200 commits | 24 | 13.20 / 12.44 | 18.41 / 17.53 | 15.00 / 14.13 |
+| Loose, 200 commits | 24 | 34.99 / 33.64 | 23.02 / 21.77 | 22.11 / 20.99 |
+| No deltas, 200 commits | 24 | 13.11 / 12.27 | 13.69 / 12.87 | 13.11 / 12.25 |
+| Packed, 20 commits | 24 | 4.83 / 4.40 | 4.42 / 4.01 | 4.32 / 3.92 |
+| Mixed, 20 commits | 24 | 5.03 / 4.63 | 4.48 / 4.11 | 4.55 / 4.16 |
+| Loose, 20 commits | 24 | 6.49 / 5.86 | 5.15 / 4.68 | 5.07 / 4.59 |
+| No deltas, 20 commits | 24 | 4.65 / 4.19 | 4.14 / 3.64 | 4.26 / 3.71 |
+
+The packed 200-commit comparison beat the old build in 92 of 96 pairs and Git in seven. Median sampled peak RSS over nine separate runs rose from 5,016 to 5,072 KiB, versus 8,604 KiB for Git. The binary grew from 2,204,592 to 2,212,528 bytes. These histories share unusually long delta chains. The 20-commit runs do not establish a speedup.
+
+Packed `grep -n useEffectEvent HEAD` slowed by about 1.4% in both control runs (51.74 to 52.44 ms over 12 trials and 55.14 to 55.90 ms over 30). Median CPU rose from 50.41 to 50.94 ms and from 53.65 to 54.24 ms. Git took 189.51 and 196.32 ms. In the 30-trial repeat, mixed `status --short` went from 33.80 to 32.61 ms, mixed `status --porcelain -- src/mod000` from 4.09 to 4.03 ms, loose short status from 34.69 to 34.21 ms and the 20-commit no-delta diffstat from 3.31 to 3.17 ms. The initial increases for the last three controls did not repeat.
+
 ## Historical multi-rival measurements (`5ab98c4` and earlier)
 
 Preserved from earlier runs (`test/page.py` from [results](results)) for cross-tool context, everyday write commands, and `gc`.

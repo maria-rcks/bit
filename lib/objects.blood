@@ -756,27 +756,54 @@ pub fn Kept.unpack(mut kept: Kept, pack: Pack, at: Place) -> Object fails { Pass
 
 /// Decodes the object at `offset` with tables used before. Making them takes longer than a small object does.
 pub fn unpack_with(pack: Pack, offset: u64, mut scratch: std.compress.deflate.InflateScratch) -> Object fails { Pass } {
-    let (object, _) = unpack_beside(pack, offset, .None, mut scratch)?
+    let (object, _) = unpack_beside(pack, offset, .None, std.u64.MAX, b"", mut scratch)?
     object
 }
 
+/// A possible shared base below both sides of a change. Count from the root so chains of
+/// different lengths pick the same ancestor. Leave the last few deltas to each file.
+fn common_step(pack: Pack, first: u64, second: u64) -> Option<u64> fails { Pass } {
+    let d: [u8] = pack.pack.view_of()
+    let chain: [u64; 64] = [0; 64]
+    let at: u64 = first
+    for i in 0..64u64 {
+        chain[i] = at
+        let e: PackEntry = read_entry(pack, d, at)?
+        if e.form == 7 { return .None }
+        let .Some(next) = e.base else {
+            if i < 10 { return .None }
+            // At least eight entries shared, with at least three above them.
+            let step: u64 = chain[3 + (i - 10) % 8]
+            return if step < second { .Some(step) } else { .None }
+        }
+        if at > second && next < second { return .None }
+        at = next
+    }
+    .None
+}
+
 /// When another wanted object is in the delta chain, keep it as it is patched into its successor.
-fn unpack_beside(pack: Pack, offset: u64, other: Option<u64>, mut scratch: std.compress.deflate.InflateScratch) -> (Object, Option<Vec<u8>>) fails { Pass } {
+fn unpack_beside(pack: Pack, offset: u64, other: Option<u64>, shared: u64, data: [u8], mut scratch: std.compress.deflate.InflateScratch) -> (Object, Option<Vec<u8>>) fails { Pass } {
     let keep: u64 = 0
     let d: [u8] = pack.pack.view_of()
     let deltas: Vec<Vec<u8>> = []
     let start: u64 = offset
     while deltas.len() < DEEPEST {
-        let e: PackEntry = read_entry(pack, d, start)?
         let part: Vec<u8> = []
-        inflate_entry(d, e, mut scratch, mut part)?
-        if e.base is .Some(next) {
-            deltas.push(move part)
-            if other == .Some(next) { keep = deltas.len() }
-            start = next
-            continue
+        let kind: Type = .Blob
+        if shared != std.u64.MAX && start == shared {
+            part = std.slice.to_vec(data)
+        } else {
+            let e: PackEntry = read_entry(pack, d, start)?
+            inflate_entry(d, e, mut scratch, mut part)?
+            if e.base is .Some(next) {
+                deltas.push(move part)
+                if other == .Some(next) { keep = deltas.len() }
+                start = next
+                continue
+            }
+            kind = plain_type(e.form)?
         }
-        let kind: Type = plain_type(e.form)?
         let base: Option<Vec<u8>> = .None
         while deltas.len() > 0 {
             let delta: Vec<u8> = try { deltas.pop()? } catch { NotFound {} => fail Pass {} }

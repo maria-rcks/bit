@@ -38,7 +38,7 @@ priv struct Pair { old: Vec<u8>, new: Vec<u8>, bad: bool }
 /// What one change adds to the output: its text for a patch, or its counts.
 priv struct Piece { text: std.bytes.Bytes, added: u64, removed: u64, binary: bool, bad: bool }
 
-priv struct Source { places: Vec<Place>, old: Vec<u64>, new: Vec<u64> }
+priv struct Source { places: Vec<Place>, old: Vec<u64>, new: Vec<u64>, links: Vec<u64>, bases: Vec<(u64, Vec<u8>)> }
 
 /// Prints `c` to `out`. Reads and compares the files on a few threads.
 pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std.bytes.Bytes) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
@@ -216,7 +216,36 @@ priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Lib
         new.push(ids.len())
         if e.new.mode != 0 && !e.new.on_disk { ids.push(e.new.id) }
     }
-    Source { places: place_all(mut store, ids)?, old, new }
+    let places: Vec<Place> = place_all(mut store, ids)?
+    // In large comparisons different workers can need the same long chain. Decode
+    // only bases requested twice, before splitting the work. Slot zero means no base.
+    let links: Vec<u64> = []
+    let bases: Vec<(u64, Vec<u8>)> = [(std.u64.MAX, [])]
+    if c.list.len() >= 64 && store.packs.len() > 0 {
+        let seen: Map<Place, u64> = Map.new()
+        let room: u64 = 1048576
+        links = Vec.filled(c.list.len(), 0u64)
+        for i in 0..c.list.len() {
+            let e: Changed = c.list[i]
+            if e.old.mode == 0 || e.new.mode == 0 || e.old.on_disk || e.new.on_disk { continue }
+            let a: Place = places[old[i]]
+            let b: Place = places[new[i]]
+            if a.pack == LOOSE || a.pack != b.pack { continue }
+            let .Some(offset) = common_step(store.packs[a.pack], std.num.max(a.offset, b.offset), std.num.min(a.offset, b.offset))? else { continue }
+            let key: Place = Place { pack: a.pack, offset }
+            let .Some(first) = seen.lookup(key) else { seen.insert(key, i); continue }
+            if links[first] == 0 {
+                let blob: Object = unpack_with(store.packs[a.pack], offset, mut store.kept.scratch)?
+                if !(blob.kind is .Blob) { fail Pass {} }
+                if blob.data.len() > room { break }
+                room -= blob.data.len()
+                links[first] = bases.len()
+                bases.push((offset, blob.data))
+            }
+            links[i] = links[first]
+        }
+    }
+    Source { places, old, new, links, bases }
 }
 
 priv fn make_pieces(packs: Vec<Pack>, dir: str, source: Source, c: Changes, part: (u64, u64), style: PatchStyle) -> Vec<Piece> needs { std.os.Libc } {
@@ -239,7 +268,8 @@ priv fn load_pair(packs: Vec<Pack>, dir: str, source: Source, c: Changes, i: u64
                 // An offset delta points backwards. Start at the later entry to get both in one walk.
                 let first: u64 = std.num.max(old.offset, new.offset)
                 let second: u64 = std.num.min(old.offset, new.offset)
-                let (one, base) = unpack_beside(packs[old.pack], first, .Some(second), mut scratch)?
+                let slot: u64 = if source.links.len() == 0 { 0 } else { source.links[i] }
+                let (one, base) = unpack_beside(packs[old.pack], first, .Some(second), source.bases[slot].0, source.bases[slot].1.view_of(), mut scratch)?
                 if !(one.kind is .Blob) { return Pair { old: [], new: [], bad: true } }
                 let two: Vec<u8> = move base ?? {
                     let object: Object = unpack_with(packs[old.pack], second, mut scratch)?
