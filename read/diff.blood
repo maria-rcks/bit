@@ -3,6 +3,8 @@ namespace read
 
 pub struct DiffQuery {
     shape: Shape
+    /// `-S` and `-G`.
+    seek: Seek
     cached: bool
     /// `--merge-base`: from where the first commit and the second, or `HEAD`, parted.
     parted: bool
@@ -24,9 +26,11 @@ pub struct DiffQuery {
 }
 
 pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { std.sys.Env } fails { lib.Pass } {
-    let q: DiffQuery = DiffQuery { shape: Shape.new(true), cached: false, parted: false, outside: false, words: [], split: false, paths: [], late: [] }
+    let q: DiffQuery = DiffQuery { shape: Shape.new(true), seek: Seek.new(), cached: false, parted: false, outside: false, words: [], split: false, paths: [], late: [] }
+    let both: bool = false
     for k in from..args.len() {
         let a: str = lib.text(args[k])?
+        if both { both = false; continue }
         if q.split {
             q.paths.push(a)
             continue
@@ -48,8 +52,14 @@ pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { st
         else if a.eq("--theirs") || a.eq("-3") { q.side = 3 }
         else if a.eq("-0") { q.side = 4 }
         else if a.eq("-c") || a.eq("--cc") { q.wide = a.eq("-c"); q.joined = true }
+        else if a.starts_with("-S") || a.starts_with("-G") {
+            let next: Option<str> = if k + 1 < args.len() { .Some(lib.text(args[k + 1])?) } else { .None }
+            let _ = q.seek.take(a, next, mut both)?
+        }
         else if !q.shape.take(a)? { fail lib.Pass {} }
     }
+    q.seek.prepare()?
+    if q.seek.looks() && (q.outside || q.joined || q.shape.check || q.shape.within.is_some() || q.shape.back || q.shape.style.blank != .Counts) { fail lib.Pass {} }
     q.shape.finish(true)?
     q
 }
@@ -237,7 +247,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     for r in revs { if r.mode != 0 { files += 1 } }
     if files > 0 {
         // Two files of commits, or one and a file on disk.
-        if q.cached || files != revs.len() || revs.len() + typed.len() != 2 { fail lib.Pass {} }
+        if q.seek.looks() || q.cached || files != revs.len() || revs.len() + typed.len() != 2 { fail lib.Pass {} }
         for r in revs { if r.mode & 0xF000 != 0x8000 { fail lib.Pass {} } }
         let a: lib.Version = lib.Version { mode: revs[0].mode, id: revs[0].id, on_disk: false }
         if revs.len() == 2 {
@@ -328,6 +338,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     if q.shape.back { c.turn() }
     if q.shape.within is .Some(folder) { c.enter(near(repo, folder)) }
     q.shape.settle(mut store, mut c)?
+    if q.seek.looks() { if !known.is_empty() { fail lib.Pass {} }; q.seek.keep(mut store, mut c)? }
     if !known.is_empty() { c.clash(known); c.only(q.shape.filter) }
     if q.shape.within.is_none() { c.ask(mut attributes)? }
     attributes.check(c.looked)?

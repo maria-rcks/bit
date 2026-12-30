@@ -32,8 +32,8 @@ One program. It answers a command itself or hands the whole call to the git that
 | Command | Answered | Handed over |
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `-W`, `--patience`, `--histogram`, `--dirstat`, `-S`, `-G`, binary patches |
-| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark` | `-G`, `-L`, `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`, binary patches |
+| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark` | `-L`, `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
@@ -51,7 +51,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `shortlog` | `-s`, `-n`, `-e`, `-c`, `-w`, `--group` by a person or a format, `--format`, everything that picks commits, and a log to read | `--group=trailer:` |
 | `check-attr` | | all |
 
-Options for changes: `-p`, `-U`, `--stat` with all its numbers, `--compact-summary`, `--shortstat`, `--numstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-s`, `-z`, `--full-index`, `--abbrev`, prefixes, `-M`, `--no-renames`, `--diff-filter`, `-w`, `-b`, `--ignore-space-at-eol`, `--minimal`, `--color`.
+Options for changes: `-p`, `-U`, `-W`, `--inter-hunk-context`, `--text`, `--stat` with all its numbers, `--compact-summary`, `--shortstat`, `--numstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-s`, `-z`, `--full-index`, `--abbrev`, prefixes, `-M` with or without a threshold, `--no-renames`, `--diff-filter`, `-w`, `-b`, `--ignore-space-at-eol`, `--minimal`, `--color`.
 
 A file whose times changed but not its content is noted in the index on the side, under git's own lock, as git does. Nobody waits for that lock.
 

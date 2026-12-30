@@ -178,19 +178,19 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         if both { k += 1 }
     }
     q.shape.finish(kind == .Show || q.joined)?
-    if q.follow && (q.drawn || q.past || q.no_walk || q.merges.is_some() || q.merge_diffs != 'd' || q.first_parent || q.shape.filter.len() > 0 || !q.shape.renames || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() + q.seek.needle.len() > 0 || q.seek.until.is_some()) { fail lib.Pass {} }
+    if q.follow && (q.drawn || q.past || q.no_walk || q.merges.is_some() || q.merge_diffs != 'd' || q.first_parent || q.shape.filter.len() > 0 || !q.shape.renames || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some()) { fail lib.Pass {} }
     if q.drawn {
         if q.order == 0 { q.order = 't' }
         if q.reverse || q.no_walk || q.past || (q.layout == .Custom && (!q.ends && q.shape.any() || q.format.is_empty() || std.bytes.find(q.format, 0, q.format.len(), "%x00") < q.format.len())) { fail lib.Pass {} }
         // What is left out in between would have to be drawn as edges, and the lanes take room from a list of files.
-        if q.merges.is_some() || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() + q.seek.needle.len() > 0 || q.seek.until.is_some() || q.shape.filter.len() > 0 || q.shape.stat || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
+        if q.merges.is_some() || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some() || q.shape.filter.len() > 0 || q.shape.stat || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
     }
     if q.shape.back || q.shape.within.is_some() || q.shape.check || q.shape.quiet { fail lib.Pass {} }
     // Merges then show what they changed for their first parent.
     if q.first_parent && q.merge_diffs == 'd' { q.merge_diffs = '1' }
-    if q.first_parent && (q.shape.filter.len() > 0 || q.seek.needle.len() > 0) { fail lib.Pass {} }
+    if q.first_parent && (q.shape.filter.len() > 0 || q.seek.looks()) { fail lib.Pass {} }
     // `-m` alone doesn't ask for a patch.
-    if q.merge_diffs == 'm' && (q.shape.filter.len() > 0 || q.seek.needle.len() > 0) { fail lib.Pass {} }
+    if q.merge_diffs == 'm' && (q.shape.filter.len() > 0 || q.seek.looks()) { fail lib.Pass {} }
     if kind == .Show && q.seek.any() { fail lib.Pass {} }
     // Without a list of files, git shows nothing at all for these.
     if q.shape.filter.len() > 0 && q.shape.filter.byte(0) >= 'a' { fail lib.Pass {} }
@@ -271,7 +271,7 @@ pub fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_0
 priv fn settle_names(q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, walk: lib.Walk, first: lib.Commit, broad: bool) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if store.multi.len() == 0 { return }
     let texts: bool = q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0
-    let trees: bool = q.shape.filter.len() > 0 || q.seek.needle.len() > 0 || walk.specs.len() > 0
+    let trees: bool = q.shape.filter.len() > 0 || q.seek.looks() || walk.specs.len() > 0
     // Git compares the trees before it prints the header, and `show -s` compares them too.
     let compares: bool = trees || q.shape.any() || q.kind == .Show
     let place: Place = if q.short_ids { .First } else if q.layout == .Custom { name_place(q.format) } else { .Nowhere }
@@ -421,8 +421,8 @@ pub fn check_rev(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut 
 priv fn pick(q: LogQuery, repo: lib.Repo, ready: Ready, mut store: lib.Store, mut history: lib.History, mut walk: lib.Walk, mut attributes: lib.Attributes) -> Vec<u64> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let picked: Vec<u64> = []
     let skipped: u64 = 0
-    let judges: bool = ready.reads_text() || q.seek.needle.len() > 0 || q.shape.filter.len() > 0
-    let by_changes: bool = q.seek.needle.len() > 0 || q.shape.filter.len() > 0
+    let judges: bool = ready.reads_text() || q.seek.looks() || q.shape.filter.len() > 0
+    let by_changes: bool = q.seek.looks() || q.shape.filter.len() > 0
     let counts: Map<lib.Oid, u64> = Map.new()
     let size: u64 = 128
     let end: bool = false
@@ -462,7 +462,7 @@ priv fn pick(q: LogQuery, repo: lib.Repo, ready: Ready, mut store: lib.Store, mu
             } else { .None }
             cases.push(Case { id: history.commits[i].id, tree: history.commits[i].tree, before, changes: parents.len() < 2 })
         }
-        let said: Vec<u8> = judge(repo.common, mut store, cases, ready, q.seek.needle, q.shape.filter, walk.specs, mut counts)
+        let said: Vec<u8> = judge(repo.common, mut store, cases, ready, q.seek.needle, q.seek.pattern.is_some(), q.shape.filter, walk.specs, mut counts)
         for k in 0..batch.len() {
             if (if q.reverse { taken } else { picked.len() }) >= q.most {
                 end = true
@@ -650,9 +650,10 @@ priv fn changes_of(q: LogQuery, before: Option<lib.Oid>, tree: lib.Oid, mut stor
     lib.compare_trees(mut store, before, .Some(tree), b"", walk.specs, mut changes)?
     if changes.list.len() == 0 { return changes }
     // Before the filter and the search: files they drop have been looked at too.
-    if q.shape.filter.len() > 0 || q.seek.needle.len() > 0 { attributes.check(changes.touched()?)? }
+    if q.shape.filter.len() > 0 || q.seek.looks() { attributes.check(changes.touched()?)? }
     if q.shape.renames { lib.find_renames(mut store, mut changes, false, Map.new(), q.shape.alike)? }
     if q.seek.needle.len() > 0 { keep_seeking(mut store, mut changes, q.seek.needle, mut counts)? }
+    if q.seek.hunter is .Some(f) { keep_hunting(mut store, mut changes, f)? }
     changes.only(q.shape.filter)
     changes
 }
@@ -662,6 +663,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let walk: lib.Walk = lib.Walk.new()
     walk.first_parent = q.first_parent
     let time: u64 = now()
+    q.seek.prepare()?
     let ready: Ready = q.seek.ready(time, (q.seek.since.is_some() || q.seek.until.is_some()) && is_utc()?)?
     walk.oldest = ready.since
     let ranged: bool = for w in q.words { if (w.contains("..") && lib.colon_of(w) == w.len()) || w.starts_with("^") || w.eq("--not") { break true } } else { false }
@@ -752,7 +754,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         // Without a commit, or with paths only, rev-list prints how it is used.
         if q.kind == .RevList && !store.begun { fail lib.Pass {} }
         if (q.kind == .RevList && q.words.len() == 0) || (q.first_parent && (ranged || walk.oldest > 0) && walk.specs.len() > 0) { fail lib.Pass {} }
-        if q.seek.needle.len() > 0 { ask_everywhere(repo, mut attributes)? }
+        if q.seek.looks() { ask_everywhere(repo, mut attributes)? }
         // What is too new is out before the order is made, unless git can make it as it goes, with a commit graph.
         let late: bool = !ranged && !both && ready.since == 0 && ready.until != std.u64.MAX && history.uses_graph()? && (store.graph.count() > 0 || store.graph.chained)
         if q.order != 0 { let all: Vec<u64> = [i for i in walk.whole(mut store, mut history)? if late || history.commits[i].date <= ready.until]; walk.reorder(sorted(q.order, all, mut store, mut history)?) }
@@ -817,7 +819,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         marks: if named { .Some(lib.read_marks(repo, packed, mut store, q.decorate == 'f')?) } else { .None },
     }
     if picked.len() > 0 && !q.past { settle_names(q, repo, packed, mut store, mut history, walk, history.commits[picked[0]].clone(), named || wide)? }
-    if q.shape.any() || q.seek.needle.len() > 0 { lib.check_raw_attributes(repo)? }
+    if q.shape.any() || q.seek.looks() { lib.check_raw_attributes(repo)? }
     let blank: bool = q.layout == .Custom && q.format.len() == 0
     let stop: u8 = if q.shape.style.nul { 0 } else { '\n' }
     let counts: Map<lib.Oid, u64> = Map.new()
