@@ -1,0 +1,198 @@
+/// `git clean`, by git-clean(1): deletes files nobody has told git about.
+///
+/// What goes is settled before the first file does. Tracked files, ignored ones and other repositories keep the
+/// folders they are in. Where the rules are more than plain names, the call is the original's.
+namespace bit.write.clean
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Stop { text: str, status: u8 }
+
+struct Ask {
+    force: u64 = 0
+    dry: bool = false
+    quiet: bool = false
+    folders: bool = false
+    /// `x`: ignored files too. `X`: only those.
+    dull: u8 = 0
+    skip: Vec<str> = []
+    words: Vec<std.bytes.Bytes> = []
+}
+
+/// What is known while looking.
+struct Search { q: Ask, repo: lib.Repo, index: bit.index.Index, specs: Vec<lib.Spec>, skip: Vec<lib.Spec>, items: Vec<Vec<u8>> }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_shared()?
+        lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        .Done { status: answer(q, repo)? }
+    } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if split || !a.starts_with("-") || a == "-" { q.words.push(args[k - 1].clone()); continue }
+        if a == "--" { split = true; continue }
+        if a.starts_with("--exclude=") { q.skip.push(a[10..].clone()); continue }
+        if a == "--exclude" { if k >= args.len() { fail lib.Pass {} }; q.skip.push(lib.text(args[k])?.clone()); k += 1; continue }
+        let i: u64 = 1
+        if a.starts_with("--") { match a { "--force" => { q.force += 1 }, "--dry-run" => { q.dry = true }, "--quiet" => { q.quiet = true }, _ => fail lib.Pass {} }; continue }
+        while i < a.len() {
+            let c: u8 = a.byte(i)
+            i += 1
+            match c {
+                'f' => { q.force += 1 }, 'n' => { q.dry = true }, 'q' => { q.quiet = true }, 'd' => { q.folders = true },
+                'x' | 'X' => { if q.dull != 0 && q.dull != c { fail Stop { text: "fatal: options '-x' and '-X' cannot be used together", status: 128 } }; q.dull = c },
+                'e' => { if i < a.len() { q.skip.push(a[i..].clone()) } else { if k >= args.len() { fail lib.Pass {} }; q.skip.push(lib.text(args[k])?.clone()); k += 1 }; i = a.len() },
+                _ => fail lib.Pass {},
+            }
+        }
+    }
+    q
+}
+
+fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let must: bool = repo.config.flag("clean", .None, "requireforce", true)?
+    if must && q.force == 0 && !q.dry { fail Stop { text: "fatal: clean.requireForce is true and -f not given: refusing to clean", status: 128 } }
+    // Patterns can bring back what others leave out, which takes more than a list of names.
+    if q.dull == 'X' && !q.skip.is_empty() { fail lib.Pass {} }
+    let specs: Vec<lib.Spec> = []
+    for w in q.words { let s: lib.Spec = repo.spec(w)?; if s.exclude { fail lib.Pass {} }; specs.push(s) }
+    if specs.is_empty() && !repo.prefix.is_empty() { specs.push(lib.spec_of(repo.root, repo.prefix)?) }
+    let skip: Vec<lib.Spec> = []
+    for e in q.skip { if e.is_empty() || e.starts_with("!") || e.starts_with("#") || e.contains("/") || e.contains("\\") || e.ends_with(" ") { fail lib.Pass {} }; skip.push(lib.Spec { text: std.bytes.of_str(e), fixed: 0, folder: false, exclude: false }) }
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    for e in ix.entries { if e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let s: Search = Search { q: q.clone(), repo: repo.clone(), index: ix, specs, skip, items: [] }
+    // Where nothing around us is tracked, git first says that it won't delete the folder we are in.
+    if !repo.prefix.is_empty() && !s.knows(repo.prefix) { fail lib.Pass {} }
+    s.look("", !q.words.is_empty())?
+    s.items.sort_by { a, b => std.bytes.cmp(a, b) }
+    let here: str = repo.prefix.clone()
+    let bad: bool = false
+    for name in s.items {
+        // The folder we were started in can't go.
+        if name[name.len() - 1] == '/' && here.starts_with(lib.text(name)?) { fail lib.Pass {} }
+    }
+    for name in s.items {
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        lib.put_name("", lib.relative(name, here), repo.config.flag("core", .None, "quotepath", true)?, mut line)
+        if q.dry { let out: std.bytes.Bytes = std.bytes.Bytes.new(); out.push_str("Would remove "); out.push_bytes(line); out.push_byte('\n'); let _ = bit.sys.say(out); continue }
+        let trouble: Option<str> = if name[name.len() - 1] == '/' { clear(lib.text(name)?[0..name.len() - 1].clone(), 0) } else {
+            let r: Result<(), std.os.Errno> = try std.os.unlink_bytes(name)
+            if r is .Err(e) { if e.code == std.os.ENOENT { .None } else { .Some(std.sys.io_of(e.code, "").kind.message()) } } else { .None }
+        }
+        if trouble is .Some(why) { std.sys.Stdio.eprintln("warning: failed to remove ${lib.text(line)?}: $why"); bad = true; continue }
+        if !q.quiet { let out: std.bytes.Bytes = std.bytes.Bytes.new(); out.push_str("Removing "); out.push_bytes(line); out.push_byte('\n'); let _ = bit.sys.say(out) }
+    }
+    if bad { 1 } else { 0 }
+}
+
+/// Deletes a folder with all in it. Links are deleted, never followed. Answers what went wrong.
+fn clear(dir: str, depth: u64) -> Option<str> needs { std.os.Libc } {
+    if depth > 500 { return .Some("File name too long") }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(dir, mut st) != 0 { return .None }
+    if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 {
+        let r: Result<(), std.os.Errno> = try std.os.unlink_bytes(dir)
+        return if r is .Err(e) { .Some(std.sys.io_of(e.code, "").kind.message()) } else { .None }
+    }
+    let listing: Result<std.os.DirListing, std.os.Errno> = try std.os.list_dir_lossless(dir)
+    let .Ok(l) = move listing else { return .Some("Permission denied") }
+    let trouble: Option<str> = .None
+    for e in l.entries { if clear("$dir/${e.name}", depth + 1) is .Some(t) { trouble = .Some(t.clone()) } }
+    if trouble.is_some() { return trouble }
+    if l.invalid.len() > 0 { return .Some("a name that isn't UTF-8") }
+    let r: Result<(), std.os.Errno> = try std.os.rmdir_bytes(dir)
+    if r is .Err(e) { .Some(std.sys.io_of(e.code, "").kind.message()) } else { .None }
+}
+
+/// Whether the index has something in a folder, whose name ends in a slash.
+fn Search.knows(s: Search, folder: str) -> bool {
+    let (from, to): (u64, u64) = (0, s.index.entries.len())
+    let d: [u8] = folder
+    while from < to {
+        let mid: u64 = (from + to) / 2
+        if std.bytes.cmp(s.index.path(s.index.entries[mid]), d) is .Less { from = mid + 1 } else { to = mid }
+    }
+    from < s.index.entries.len() && lib.starts(s.index.path(s.index.entries[from]), d)
+}
+
+fn Search.skipped(s: Search, name: str) -> bool { for one in s.skip { if one.covers(std.bytes.of_str(name)) { return true } }; false }
+
+/// A folder with a repository of its own in it.
+fn is_repository(path: str) -> bool needs { lib.StatSys } { lib.named("$path/.git") }
+
+/// What a folder that nothing tracks is made of: whether something in it stays, and whether another repository is in there.
+fn Search.mixed(s: Search, folder: str, depth: u64) -> bool needs { Sys } fails { lib.Pass } {
+    if depth > 200 { fail lib.Pass {} }
+    let l: std.os.DirListing = std.os.list_dir_lossless(folder) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if l.invalid.len() > 0 { fail lib.Pass {} }
+    for e in l.entries {
+        let path: str = "$folder/${e.name}"
+        if e.kind is .Dir {
+            // git has more to say about one further down.
+            if is_repository(path) { if s.q.force < 2 { fail lib.Pass {} }; continue }
+            if s.skipped(e.name) || (s.q.dull == 0 && lib.ignored(s.repo, std.bytes.of_str(path), true)?) || s.mixed(path, depth + 1)? { return true }
+        } else if s.skipped(e.name) || (s.q.dull == 0 && lib.ignored(s.repo, std.bytes.of_str(path), false)?) { return true }
+    }
+    false
+}
+
+/// Collects what goes from one folder. `named`: paths were typed, and what they cover goes with its folders.
+fn Search.look(mut s: Search, folder: str, named: bool) needs { Sys } fails { lib.Pass } {
+    let l: std.os.DirListing = std.os.list_dir_lossless(if folder.is_empty() { "." } else { folder }) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if l.invalid.len() > 0 { fail lib.Pass {} }
+    for e in l.entries {
+        if folder.is_empty() && e.name == ".git" { continue }
+        let path: str = if folder.is_empty() { e.name.clone() } else { "$folder/${e.name}" }
+        let name: Vec<u8> = std.bytes.of_str(path)
+        let covered: bool = lib.covers(s.specs, name)
+        if !(e.kind is .Dir) {
+            if !covered || s.index.at(name).is_some() || s.has_stages(name) || s.skipped(e.name) { continue }
+            let dull: bool = if s.q.dull == 'x' { false } else { lib.ignored(s.repo, name, false)? }
+            if dull == (s.q.dull == 'X') { s.items.push(name) }
+            continue
+        }
+        // A name typed with a slash at the end means the folder too.
+        if !covered && lib.covers(s.specs, std.bytes.of_str("$path/")) { covered = true }
+        if !covered && !lib.enters(s.specs, name) { continue }
+        // A folder where the index has a file.
+        if s.has_stages(name) { fail lib.Pass {} }
+        if s.knows("$path/") { s.look(path, named)?; continue }
+        if s.skipped(e.name) { continue }
+        let dull: bool = if s.q.dull == 'x' { false } else { lib.ignored(s.repo, name, true)? }
+        if is_repository(path) { if s.q.force < 2 { continue }; if !s.q.folders { continue } }
+        let whole: bool = covered && (s.q.folders || named)
+        if s.q.dull == 'X' {
+            if dull { if whole { name.push('/'); s.items.push(name) } } else { s.look(path, named)? }
+            continue
+        }
+        if dull { continue }
+        if !covered { s.look(path, named)?; continue }
+        if !whole { continue }
+        if !is_repository(path) && s.mixed(path, 0)? { s.look(path, named)? } else { name.push('/'); s.items.push(name) }
+    }
+}
+
+/// Whether the file is in the index with a conflict.
+fn Search.has_stages(s: Search, name: [u8]) -> bool {
+    let (from, to): (u64, u64) = (0, s.index.entries.len())
+    while from < to {
+        let mid: u64 = (from + to) / 2
+        if std.bytes.cmp(s.index.path(s.index.entries[mid]), name) is .Less { from = mid + 1 } else { to = mid }
+    }
+    from < s.index.entries.len() && std.bytes.eq(s.index.path(s.index.entries[from]), name)
+}

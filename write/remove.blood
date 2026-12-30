@@ -1,0 +1,306 @@
+/// `git rm` and `git mv`, by git-rm(1) and git-mv(1).
+///
+/// Both hold the lock of the index all along and look at everything before the first file is touched. A file that
+/// `rm` deletes is in the index or in `HEAD` just as it was, unless `-f` was given.
+namespace bit.write.remove
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+struct Ask {
+    force: bool = false
+    dry: bool = false
+    quiet: bool = false
+    deep: bool = false
+    /// Only the index forgets the files.
+    cached: bool = false
+    lenient: bool = false
+    /// `-k` of `mv`.
+    skips: bool = false
+    loud: bool = false
+    words: Vec<std.bytes.Bytes> = []
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let moves: bool = std.bytes.eq(args[0], b"mv")
+        let q: Ask = parse(args, moves)?
+        let repo: lib.Repo = bit.env.open_shared()?
+        bit.env.plain_index(repo)?
+        bit.settings.files(repo.config)?
+        // Paths are seen from the top from here on.
+        lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        .Done { status: if moves { move_files(q, repo)? } else { remove(q, repo)? } }
+    } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>, moves: bool) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    for k in 1..args.len() {
+        let a: str = lib.text(args[k])?
+        if split || !a.starts_with("-") || a == "-" { q.words.push(args[k].clone()); continue }
+        if a == "--" { split = true; continue }
+        let letters: Vec<str> = if a.starts_with("--") { [a.clone()] } else { [a[i..i + 1].clone() for i in 1..a.len()] }
+        for l in letters {
+            match l {
+                "f" | "--force" => { q.force = true },
+                "n" | "--dry-run" => { q.dry = true },
+                "q" | "--quiet" if !moves => { q.quiet = true },
+                "r" if !moves => { q.deep = true },
+                "--cached" if !moves => { q.cached = true },
+                "--ignore-unmatch" if !moves => { q.lenient = true },
+                "k" if moves => { q.skips = true },
+                "v" | "--verbose" if moves => { q.loud = true },
+                _ => fail lib.Pass {},
+            }
+        }
+    }
+    q
+}
+
+/// The index, with its lock held.
+fn open(repo: lib.Repo, path: str) -> bit.index.Index needs { Sys } fails { lib.Pass } {
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    ix
+}
+
+fn save(repo: lib.Repo, keeper: bit.lock.Keeper, move l: bit.lock.Lock, mut ix: bit.index.Index) needs { Sys } fails { Stop } {
+    let sync: bool = (bit.settings.sync_of(repo.config) catch { lib.Pass {} => bit.settings.Sync { loose: false, index: false, refs: false } }).index
+    let _ = ix.smudge_racy(repo.root, [])
+    let wrote: Result<(), bit.lock.Error> = try l.write(ix.to_bytes())
+    if wrote is .Err(_) { keeper.abandon(move l); fail fatal("Unable to write new index file") }
+    keeper.commit(move l, sync) catch { _ => fail fatal("Unable to write new index file") }
+}
+
+/// Files that can't go, under one heading.
+fn listed(names: Vec<str>, one: str, many: str, hint: str) -> str {
+    if names.is_empty() { return "" }
+    let out: str = "error: the following ${if names.len() == 1 { one } else { many }}:"
+    for n in names { out.push("\n    $n") }
+    "$out$hint\n"
+}
+
+fn remove(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.is_empty() { fail fatal("No pathspec was given. Which files should I remove?") }
+    let specs: Vec<lib.Spec> = []
+    for w in q.words { let s: lib.Spec = repo.spec(w)?; if s.exclude { fail lib.Pass {} }; specs.push(s) }
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
+    let said: str = ""
+    let gone: Vec<Vec<u8>> = []
+    let plan: Result<bit.index.Index, lib.Pass> = try {
+        let ix: bit.index.Index = open(repo, path)?
+        let hit: Vec<bool> = [lib.covers(specs, ix.path(e)) for e in ix.entries]
+        for k in 0..specs.len() {
+            let one: Vec<lib.Spec> = [specs[k].clone()]
+            let (any, whole): (bool, bool) = (false, false)
+            for e in ix.entries { if lib.covers(one, ix.path(e)) { any = true; if std.bytes.eq(ix.path(e), specs[k].text) || specs[k].fixed < specs[k].text.len() { whole = true } } }
+            let shown: str = std.text.from_utf8_lossy(q.words[k]).clone()
+            if !any { if q.lenient { continue }; said = "fatal: pathspec '$shown' did not match any files"; break }
+            if !whole && !q.deep { said = "fatal: not removing '${if shown.is_empty() { "." } else { shown }}' recursively without -r"; break }
+        }
+        for i in 0..ix.entries.len() { if hit[i] { let n: Vec<u8> = ix.path(ix.entries[i]).to_vec(); if gone.is_empty() || gone[gone.len() - 1] != n { gone.push(n) } } }
+        if said.is_empty() && !q.force && !gone.is_empty() { said = dirty(q, repo, ix, hit)? }
+        if said.is_empty() { if !ix.merge(hit, []) { fail lib.Pass {} } }
+        ix
+    }
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(ix) => {
+            if !said.is_empty() { keeper.abandon(move l); fail Stop { text: if said.ends_with("\n") { said[0..said.len() - 1].clone() } else { said }, status: if said.starts_with("fatal") { 128 } else { 1 } } }
+            if gone.is_empty() { keeper.abandon(move l); return 0 }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !q.quiet { for g in gone { out.push_str("rm '"); out.push_bytes(g); out.push_str("'\n") } }
+            if q.dry { keeper.abandon(move l); let _ = bit.sys.say(out); return 0 }
+            let bad: Vec<str> = if q.cached { [] } else { bit.files.remove(gone, std.bytes.of_str(repo.prefix)) }
+            let _ = bit.sys.say(out)
+            // As long as nothing is gone, nothing has happened.
+            if bad.len() == gone.len() { keeper.abandon(move l); fail Stop { text: bad[0].replace("warning: unable to unlink ", "fatal: git rm: ").clone(), status: 128 } }
+            for b in bad { std.sys.Stdio.eprintln(b) }
+            save(repo, keeper, move l, mut ix)?
+            0
+        },
+    }
+}
+
+/// Why some of these files shouldn't be deleted: their content is nowhere else. Nothing when all can go.
+fn dirty(q: Ask, repo: lib.Repo, ix: bit.index.Index, hit: Vec<bool>) -> str needs { Sys } fails { lib.Pass } {
+    let now: bit.index.Index = ix.clone()
+    for e in now.entries { if e.stage() != 0 { fail lib.Pass {} } }
+    let _ = now.refresh(repo)?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let read: Result<Option<lib.Oid>, lib.Pass> = try { if lib.replaces(packed)? { fail lib.Pass {} }; lib.read_ref(repo, packed, "HEAD")? }
+    lib.unmap(move packed)
+    let head: Option<lib.Oid> = read?
+    let was: bit.index.Index = bit.index.Index.new(.Sha1)
+    if head is .Some(id) {
+        let store: lib.Store = lib.open_store(repo.common)?
+        let r: Result<(), lib.Pass> = try { let c: lib.Commit = lib.read_commit(mut store, id)?; bit.trees.read_beside(mut was, mut store, c.tree, ix)? }
+        lib.close_store(move store)
+        r?
+    }
+    let (both, staged, local): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..now.entries.len() {
+        if !hit[i] { continue }
+        let e: bit.index.Entry = now.entries[i]
+        let name: [u8] = now.path(e)
+        // A file that isn't there loses nothing, and neither does one with a folder in its place.
+        if std.os.lstat_bytes_code(name, mut st) != 0 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { continue }
+        let mine: bool = !now.fresh[i]
+        let new: bool = match was.at(name) { .Some(k) => was.entries[k].mode != e.mode || was.entries[k].id != e.id, .None => true }
+        let shown: str = lib.text(name)?.clone()
+        if mine && new { both.push(shown) } else if !q.cached { if new { staged.push(shown) } else if mine { local.push(shown) } }
+    }
+    let hints: bool = repo.config.flag("advice", .None, "rmhints", true)?
+    let force: str = if hints { "\n(use -f to force removal)" } else { "" }
+    let keep: str = if hints { "\n(use --cached to keep the file, or -f to force removal)" } else { "" }
+    let a: str = listed(both, "file has staged content different from both the\nfile and the HEAD", "files have staged content different from both the\nfile and the HEAD", force)
+    let b: str = listed(staged, "file has changes staged in the index", "files have changes staged in the index", keep)
+    let c: str = listed(local, "file has local modifications", "files have local modifications", keep)
+    "$a$b$c"
+}
+
+/// One step of `mv`: what is renamed on disk, and the entries that go along.
+struct Step { from: str, to: str, entries: Vec<(u64, Vec<u8>)> }
+
+fn is_folder(path: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    std.os.lstat_code(if path.is_empty() { "." } else { path }, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32
+}
+
+/// A typed path from the top, without a slash at the end.
+fn place(repo: lib.Repo, typed: [u8]) -> str fails { lib.Pass } {
+    let s: str = lib.text(repo.path(typed)?)?.clone()
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.len() < 2 { fail lib.Pass {} }
+    let n: u64 = q.words.len() - 1
+    let to: str = place(repo, q.words[n])?
+    let slash: bool = q.words[n].byte(q.words[n].len() - 1) == '/'
+    let into: bool = is_folder(to)
+    if !into && n > 1 { fail fatal("destination '${lib.text(q.words[n])?}' is not a directory") }
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
+    let out: str = ""
+    let refused: str = ""
+    let steps: Vec<Step> = []
+    let fresh: Vec<bool> = []
+    let plan: Result<bit.index.Index, lib.Pass> = try {
+        let ix: bit.index.Index = open(repo, path)?
+        let taken: Set<str> = Set.new<str>()
+        let st: std.sys.CStat = std.sys.zero_stat()
+        for k in 0..n {
+            let from: str = place(repo, q.words[k])?
+            let cut: u64 = from.len()
+            while cut > 0 && from.byte(cut - 1) != '/' { cut -= 1 }
+            let goal: str = if into { if to.is_empty() { from[cut..].clone() } else { "$to/${from[cut..]}" } } else { to.clone() }
+            if from.is_empty() { fail lib.Pass {} }
+            if q.dry { out.push("Checking rename of '$from' to '$goal'\n") }
+            let step: Step = Step { from: from.clone(), to: goal.clone(), entries: [] }
+            let folder: bool = is_folder(from)
+            let why: str = if std.os.lstat_code(from, mut st) != 0 { "bad source" }
+                else if goal == from || goal.starts_with("$from/") { "can not move directory into itself" }
+                else if folder {
+                    if std.os.lstat_code(goal, mut st) == 0 { "destination already exists" } else {
+                        for i in 0..ix.entries.len() { let p: [u8] = ix.path(ix.entries[i]); if lib.starts(p, std.bytes.of_str("$from/")) { let new: Vec<u8> = std.bytes.of_str(goal); for b in p[from.len()..] { new.push(b) }; if ix.entries[i].stage() != 0 { fail lib.Pass {} }; step.entries.push((i, new)) } }
+                        if step.entries.is_empty() { "source directory is empty" } else { "" }
+                    }
+                }
+                else if ix.at(std.bytes.of_str(from)) is .Some(i) {
+                    if ix.entries[i].stage() != 0 { "conflicted" } else {
+                        step.entries.push((i, std.bytes.of_str(goal)))
+                        if std.os.lstat_code(goal, mut st) == 0 {
+                            if !q.force { "destination exists" } else if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { "Cannot overwrite" } else { if q.loud { std.sys.Stdio.eprintln("warning: overwriting '$goal'") }; "" }
+                        } else if taken.contains(goal) { "multiple sources for the same target" }
+                        else if slash && !into { "destination directory does not exist" } else { "" }
+                    }
+                } else { "not under version control" }
+            if !why.is_empty() {
+                if q.skips { continue }
+                refused = "$why, source=$from, destination=$goal"
+                break
+            }
+            let _ = taken.insert(goal.clone())
+            steps.push(step)
+        }
+        // Files as they were staged go along, and what is changed stays changed.
+        let now: bit.index.Index = ix.clone()
+        if refused.is_empty() && !steps.is_empty() { let _ = now.refresh(repo)? }
+        fresh = now.fresh.clone()
+        ix
+    }
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(ix) => {
+            if !refused.is_empty() { keeper.abandon(move l); if !out.is_empty() { let _ = bit.sys.say(out) }; fail fatal(refused) }
+            if q.loud || q.dry { for s in steps { out.push("Renaming ${s.from} to ${s.to}\n") } }
+            if q.dry || steps.is_empty() { keeper.abandon(move l); if !out.is_empty() { let _ = bit.sys.say(out) }; return 0 }
+            let done: Vec<u64> = []
+            for k in 0..steps.len() {
+                let r: Result<(), std.os.Errno> = try std.os.rename_bytes(steps[k].from, steps[k].to)
+                if r is .Err(e) {
+                    if q.skips { continue }
+                    // What moved already goes back, so files and index still agree.
+                    for i in 0..done.len() { let s: u64 = done[done.len() - 1 - i]; let _ = try std.os.rename_bytes(steps[s].to, steps[s].from) }
+                    keeper.abandon(move l)
+                    if !out.is_empty() { let _ = bit.sys.say(out) }
+                    fail fatal("renaming '${steps[k].from}' failed: ${std.sys.io_of(e.code, "").kind.message()}")
+                }
+                done.push(k)
+            }
+            let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+            let puts: Vec<bit.index.Put> = []
+            let st: std.sys.CStat = std.sys.zero_stat()
+            for k in done { for (i, name) in steps[k].entries {
+                gone[i] = true
+                // One that is replaced.
+                if ix.at(name) is .Some(old) { gone[old] = true }
+                if !fresh[i] || std.os.lstat_bytes_code(name, mut st) != 0 { st = std.sys.zero_stat() }
+                puts.push(bit.index.Put { path: name.clone(), mode: ix.entries[i].mode, id: ix.entries[i].id, st })
+            } }
+            let old: bit.index.Index = ix.clone()
+            puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+            if !ix.merge(gone, puts) {
+                for i in 0..done.len() { let s: u64 = done[done.len() - 1 - i]; let _ = try std.os.rename_bytes(steps[s].to, steps[s].from) }
+                keeper.abandon(move l)
+                fail fatal("renaming would make a file and a folder of the same name")
+            }
+            // What was changed keeps what is noted about it, so that it still counts as changed.
+            for k in done { for (i, name) in steps[k].entries {
+                if fresh[i] { continue }
+                if ix.at(name) is .Some(j) {
+                    let was: bit.index.Entry = old.entries[i]
+                    ix.entries[j].ctime_s = was.ctime_s
+                    ix.entries[j].ctime_ns = was.ctime_ns
+                    ix.entries[j].mtime_s = was.mtime_s
+                    ix.entries[j].mtime_ns = was.mtime_ns
+                    ix.entries[j].dev = was.dev
+                    ix.entries[j].ino = was.ino
+                    ix.entries[j].uid = was.uid
+                    ix.entries[j].gid = was.gid
+                    ix.entries[j].size = was.size
+                }
+            } }
+            if !out.is_empty() { let _ = bit.sys.say(out) }
+            save(repo, keeper, move l, mut ix)?
+            0
+        },
+    }
+}

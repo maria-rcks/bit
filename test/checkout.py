@@ -63,6 +63,8 @@ def command(r):
     return r.choice([['checkout', *q, *f, at], ['checkout', *q, *f, '--detach', at], ['checkout', *f, *q, at, '--'], ['checkout', *q, '-b', new], ['checkout', *q, '-b', new, at], ['checkout', *q, *f, '-B', new, at], ['checkout', '--', *p], ['checkout', *q, *p], ['checkout', *q, at, '--', *p], ['checkout', at, *p], ['checkout', '--no-track', '-b', new, at], ['checkout', '-f', *q], ['checkout', '--detach'],
         ['checkout', r.choice(['--ours', '--theirs']), *q, '--', *p], ['restore', r.choice(['--ours', '--theirs', '--ignore-unmerged']), '--', *p], ['checkout', '-f', '--', *p], ['checkout', '--orphan', new], ['switch', '--orphan', new], ['checkout', *q, '--track', '-b', new, r.choice(['main', 'one', 'origin/far'])],
         ['reset', *q, at], ['reset', *q, at, '--', *p], ['reset', at, *p], ['reset', *q, '--', *p], ['reset', '--keep', at], ['reset', '--keep'], ['reset', '--mixed', at],
+        ['rm', *q, *p], ['rm', '-r', *p], ['rm', '-rf', *p], ['rm', '--cached', '-r', *p], ['rm', '-n', '-r', *p], ['rm', '-f', '--ignore-unmatch', *p], ['mv', *f, r.choice(NAMES), r.choice(NAMES + ['fresh', 'fresh/x', 'e'])], ['mv', '-k', '-v', *p, r.choice(['d', 'e', 'e/f'])], ['mv', r.choice(['d', 'e', 'e/f']), 'fresh'],
+        ['clean', '-f' + r.choice(['', 'd', 'x', 'X', 'dx', 'dX', 'q', 'n', 'nd', 'fd'])], ['clean', '-fd', *p], ['clean', '-n', *p], ['clean', '-fd', '-e', r.choice(['b', '*.txt', 'ign'])],
         ['reset', *q, '--hard', at], ['reset', '--hard', *q], ['reset', *q, '--soft', at], ['reset', '-q', at], ['reset', '-q'], ['reset', '-q', '--mixed', at], ['reset', *q, *p],
         ['switch', *q, at], ['switch', *q, *f, '--detach', at], ['switch', *q, '-c', new], ['switch', '-c', new, at], ['switch', *q, '-C', new, at], ['switch', '--discard-changes', at], ['restore', *p], ['restore', *q, '--', *p], ['restore', '--worktree', '--', *p], ['restore', f'--source={at}', '--', *p], ['restore', '--source', at, '--staged', '--worktree', *p], ['restore', '--staged', *p], ['restore', '-SW', '-s', at, *p], ['restore', '--source', at, '--staged', '--', *p]])
 CALM = False
@@ -101,7 +103,10 @@ def case(seed):
         # Rules nobody has committed: paths that are named go by these, a switch goes by the commit's.
         rules = seed % 5 == 0 and r.random() < .5
         if rules: open(m + '/.gitattributes', 'wb').write(r.choice([b'* text eol=crlf\n', b'* ident\n', b'* -text\n', b'\xef\xbb\xbf[attr]mine text eol=crlf\n* mine\n', b'# none\n'])); r.random() < .3 and git('add', '.gitattributes', cwd=m)
-        fresh = r.random() < .6; a = command(r); e = r.choice([{}] * 9 + [{'GIT_REFLOG_ACTION': 'mine'}])
+        fresh = r.random() < .6; a = command(r)
+        # git's rm deletes files it sees through a link. Ours leaves them.
+        while a[0] == 'rm' and any(os.path.islink(f'{m}/{x}') for x in ('d', 'e', 'e/f')): a = command(r)
+        e = r.choice([{}] * 9 + [{'GIT_REFLOG_ACTION': 'mine'}])
         if rules and r.random() < .7:
             f = r.choice([p for p in NAMES if os.path.isfile(f'{m}/{p}') and not os.path.islink(f'{m}/{p}')] or ['a']); a = r.choice([['restore', f], ['checkout', '--', f], ['restore', '--source=HEAD', f], ['checkout', 'v1', '--', f]])
             if os.path.isfile(f'{m}/{f}'): open(f'{m}/{f}', 'ab').write(b'more\n')

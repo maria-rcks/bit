@@ -58,7 +58,9 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `commit` | what is staged, `-a`, or some paths (`-i`, `-o`); a message from `-m`, `-F`, `-C`, `-c`, `--fixup`, `--squash` or an editor, with `-s`, `--trailer`, `--cleanup` and `-v`; `--amend`, `--author`, `--date`, `--reset-author`, `--dry-run`; hooks; commits that end a merge, a pick or a revert. No signing, `-p` or templates |
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |
-| `reset` | `--hard`, `--soft`, and `-q` for the index alone |
+| `reset` | `--hard`, `--soft`, `--mixed`, `--merge`, `--keep`, `-q`, and paths from `HEAD` or another tree |
+| `rm`, `mv` | all their options but `--sparse` and `--pathspec-from-file` |
+| `clean` | `-f`, `-d`, `-x`, `-X`, `-n`, `-q`, `-e` with plain patterns, and paths. No `-i` |
 | `remote` | `add`, `rename`, `remove`, `set-url`, `set-head`, `set-branches`, `prune`, `update` |
 | `init` | an ordinary or a bare repository |
 | `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
@@ -101,6 +103,8 @@ Proxies, client certificates, `git://`, signed pushes and submodules that go alo
 
 ### Known differences
 
+- **`rm` of a file seen through a link:** where a tracked folder has become a link, git deletes the files in the folder the link leads to. bit only takes them out of the index.
+- **`mv` that fails halfway:** git leaves what it moved so far in the new place, with an index that doesn't know. bit moves it back.
 - **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.
 - **Warnings git prints and bit doesn't.** Files and exit status are the same:
   - when `.git/hooks`, `.git/info/exclude` or `.git/objects/pack` is there but closed to you;
