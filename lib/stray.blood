@@ -1,0 +1,38 @@
+/// Calls in a place where the command can't work: outside of any repository, or where there is no working tree.
+namespace bit.stray
+
+/// Commands that need files to work on.
+const FILES: [str; 19] = ["status", "add", "commit", "checkout", "switch", "restore", "stash", "merge", "rm", "mv", "clean", "rebase", "cherry-pick", "revert", "am", "pull", "submodule", "sparse-checkout", "grep"]
+/// Those, and commands that need only a repository. The ones left out do something without one too.
+const ANYWHERE: [str; 45] = ["log", "show", "rev-parse", "rev-list", "branch", "tag", "for-each-ref", "ls-files", "ls-tree", "cat-file", "merge-base", "blame", "remote", "fetch", "push", "reset", "worktree", "symbolic-ref", "show-ref", "reflog", "describe", "update-ref", "update-index", "read-tree", "write-tree", "commit-tree", "diff-tree", "diff-index", "diff-files", "name-rev", "gc", "fsck", "prune", "repack", "count-objects", "notes", "cherry", "format-patch", "merge-tree", "check-ignore", "check-attr", "bisect", "range-diff", "whatchanged", "pack-refs"]
+
+fn is_in(all: [str], word: str) -> bool { for one in all { if one == word { return true } }; false }
+
+/// What git says about such a call, or `None` for one that is fine as far as this goes.
+pub fn words(args: Vec<std.bytes.Bytes>) -> Option<str> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } {
+    // These name the repository.
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"] { if std.os.env_bytes(name).is_some() { return .None } }
+    let start: lib.Start = lib.read_start(args) catch { lib.Pass {} => return .None }
+    if start.at >= args.len() { return .None }
+    let command: str = args[start.at].to_str() ?? ""
+    let files: bool = is_in(FILES, command)
+    if !files && !is_in(ANYWHERE, command) { return .None }
+    let plain: u64 = 0
+    // Help comes first.
+    for k in start.at + 1..args.len() {
+        let a: str = args[k].to_str() ?? ""
+        if a == "-h" || a == "--help" || (command == "grep" && a == "--no-index") || (command == "rev-parse" && (a == "--parseopt" || a == "--sq-quote" || a == "--local-env-vars")) { return .None }
+        if command == "grep" && ((a != "" && !a.starts_with("-")) || a == "-e") { plain += 1; files = plain < 2 }
+        if (command == "reset" && (a == "--hard" || a == "--merge" || a == "--keep")) || (command == "rev-parse" && a == "--show-toplevel" && args.len() == k + 1 && k == start.at + 1) { files = true }
+    }
+    let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .None }
+    let said: Option<str> = try {
+        start.enter()?
+        match lib.edge_of_search()? {
+            .Some(top) => .Some(if top.is_empty() { "fatal: not a git repository (or any of the parent directories): .git" } else { "fatal: not a git repository (or any parent up to mount point $top)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)." }),
+            .None => if files && lib.open_any_with(start)?.root.is_empty() { .Some("fatal: this operation must be run in a work tree") } else { .None },
+        }
+    } catch { lib.Pass {} => .None }
+    lib.ReadSys.fchdir(back) catch { std.os.Errno { .. } => return .None }
+    said
+}

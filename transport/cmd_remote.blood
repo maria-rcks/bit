@@ -5,6 +5,8 @@ priv enum Ask { Names, Verbose, Url { name: std.bytes.Bytes, push: bool, all: bo
 
 priv fn plan(args: Vec<std.bytes.Bytes>, from: u64) -> Ask fails { lib.Pass } {
     let n: u64 = args.len() - from
+    // `show` alone is the list.
+    if n > 0 && std.bytes.eq(args[args.len() - 1], b"show") && n <= 2 { return if n == 1 { .Names } else if std.bytes.eq(args[from], b"-v") || std.bytes.eq(args[from], b"--verbose") { .Verbose } else { fail lib.Pass {} } }
     if n == 0 { return .Names }
     if n == 1 && (std.bytes.eq(args[from], b"-v") || std.bytes.eq(args[from], b"--verbose")) { return .Verbose }
     if n < 2 || !std.bytes.eq(args[from], b"get-url") { fail lib.Pass {} }
@@ -18,13 +20,23 @@ priv fn plan(args: Vec<std.bytes.Bytes>, from: u64) -> Ask fails { lib.Pass } {
     .Url { name, push, all }
 }
 
+/// Whether a call of `remote` does more than list names and addresses. `from` is where its own words begin.
+pub fn changes(args: Vec<std.bytes.Bytes>, from: u64) -> bool {
+    for k in from..args.len() {
+        if std.bytes.eq(args[k], b"-v") || std.bytes.eq(args[k], b"--verbose") { continue }
+        for one in ["add", "rename", "remove", "rm", "set-head", "set-branches", "set-url", "prune", "update"] { if std.bytes.eq(args[k], std.bytes.of_str(one)) { return true } }
+        return std.bytes.eq(args[k], b"show") && k + 1 < args.len()
+    }
+    false
+}
+
 /// Whether `args` call `remote`, also behind `-C` and `-c`.
 pub fn is_it(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
     let at: u64 = try { lib.read_start(args)?.at } catch { lib.Pass {} => return false }
-    at < args.len() && std.bytes.eq(args[at], b"remote")
+    at < args.len() && std.bytes.eq(args[at], b"remote") && !changes(args, at + 1)
 }
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+pub fn run(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let start: lib.Start = lib.read_start(args)?
     let ask: Ask = plan(args, start.at + 1)?
     lib.check_surroundings()?
@@ -42,12 +54,12 @@ priv fn line(mut out: std.bytes.Bytes, name: [u8], url: [u8], what: str) {
     out.push_str(what)
 }
 
-priv fn answer(ask: Ask, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
-    let repo = lib.open_repo_with(start)?
+priv fn answer(ask: Ask, start: lib.Start) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let repo = lib.open_any_with(start)?
     let all = transport.remotes.read(repo.config)?
     let out = std.bytes.Bytes.new()
     if ask is .Url { name, push, all: every } {
-        let at: u64 = for i in 0..all.len() { if std.bytes.eq(all[i].name, name) { break i } } else { fail lib.Pass {} }
+        let at: u64 = for i in 0..all.len() { if std.bytes.eq(all[i].name, name) { break i } } else { std.sys.Stdio.eprintln("error: No such remote '${std.text.from_utf8_lossy(name)}'"); return 2 }
         if !all[at].in_repo { fail lib.Pass {} }
         let urls: Vec<std.bytes.Bytes> = if push { all[at].push_to() } else { all[at].urls.clone() }
         for i in 0..urls.len() {

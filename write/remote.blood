@@ -1,0 +1,557 @@
+/// The commands of `git remote` that change something or ask another repository, by git-remote(1).
+/// Names and addresses alone are listed in `transport/cmd_remote.blood`.
+namespace bit.write.remote
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, transport.sys.PollSys }
+
+/// Why it ends, with `error: ` or `fatal: ` in front.
+struct Stop { text: str, status: u8 }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        bit.config.Error.Name { text, code } => { std.sys.Stdio.eprintln("error: $text"); .Done { status: code } },
+        bit.config.Error.Several => { std.sys.Stdio.eprintln("error: cannot overwrite multiple values with a single value"); .Done { status: 128 } },
+        bit.config.Error.Missing => { std.sys.Stdio.eprintln("fatal: could not update the settings"); .Done { status: 128 } },
+        bit.config.Error.Failed { text } => { std.sys.Stdio.eprintln("error: $text"); .Done { status: 128 } },
+        lib.Pass {} => .Original,
+    }
+}
+
+/// Everything these commands look at.
+struct Here { repo: lib.Repo, all: Vec<transport.remotes.Remote>, who: std.bytes.Bytes }
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let words: Vec<str> = []
+    for a in args.view_of()[1..] { words.push(lib.text(a)?) }
+    // `-v` stands before the command, and only the lists care.
+    let k: u64 = 0
+    while k < words.len() && (words[k] == "-v" || words[k] == "--verbose") { k += 1 }
+    if k == words.len() { fail lib.Pass {} }
+    let command: str = words[k].clone()
+    words = [words[i].clone() for i in k + 1..words.len()]
+    transport.front.check_environment()?
+    let repo: lib.Repo = bit.env.open_bare()?
+    let h: Here = Here { all: transport.remotes.read(repo.config)?, who: bit.ident.logged(repo.config)?, repo }
+    match command {
+        "add" => add(h, words)?,
+        "remove" | "rm" => remove(h, words)?,
+        "rename" => rename(h, words)?,
+        "set-url" => set_url(h, words)?,
+        "set-head" => set_head(h, words)?,
+        "set-branches" => set_branches(h, words)?,
+        "prune" => prune(h, words)?,
+        "update" => update(h, words)?,
+        "show" => show(h, words)?,
+        _ => fail lib.Pass {},
+    }
+}
+
+fn Here.at(h: Here, name: str) -> Option<u64> { for i in 0..h.all.len() { if std.bytes.eq(h.all[i].name, std.bytes.of_str(name)) { return .Some(i) } }; .None }
+
+/// The remote, or the message that there is none.
+fn Here.known(h: Here, name: str, said: str = "No such remote") -> transport.remotes.Remote fails { Stop } {
+    let .Some(i) = h.at(name) else { fail Stop { text: "error: $said '$name'", status: 2 } }
+    h.all[i].clone()
+}
+
+/// The remote of this name, or one made up for an address.
+fn Here.or_address(h: Here, name: str) -> transport.remotes.Remote needs { lib.StatSys } fails { lib.Pass } {
+    if h.at(name) is .Some(at) { return h.all[at].clone() }
+    if !name.contains("/") && (lib.named("${h.repo.common}/remotes/$name") || lib.named("${h.repo.common}/branches/$name")) { fail lib.Pass {} }
+    transport.remotes.Remote { name: std.bytes.Bytes.new(), urls: [transport.remotes.address(h.repo.config, std.bytes.of_str(name))?], push_urls: [], filter: .None, in_repo: false, fetch: [], tag_opt: .None, prune: .None, prune_tags: false, promisor: false, odd: false }
+}
+
+fn Here.sync(h: Here) -> bool fails { lib.Pass } { bit.settings.sync_of(h.repo.config)?.refs }
+
+fn Here.edit(h: Here, work: Vec<bit.config.Work>) needs { Sys } fails { lib.Pass, bit.config.Error } {
+    if !work.is_empty() { bit.config.edit("${h.repo.common}/config", work, h.sync()?)? }
+}
+
+fn named(remote: str, key: str) -> bit.config.Name { bit.config.Name { section: "remote", sub: .Some(remote.clone()), key: key.clone() } }
+
+fn is_name(name: str) -> bool { !name.starts_with("-") && lib.plain_name("refs/remotes/$name/x") }
+
+fn change(h: Here, mut keeper: bit.lock.Keeper, c: bit.refs.Change) needs { Sys } fails { Stop } {
+    bit.refs.apply(h.repo, mut keeper, c, h.who) catch {
+        bit.refs.Broken { text } => fail Stop { text: "error: $text", status: 1 },
+        lib.Pass {} => fail Stop { text: bit.refs.trouble(h.repo, c), status: 1 },
+    }
+}
+
+fn point(h: Here, mut keeper: bit.lock.Keeper, name: str, to: str, message: str) needs { Sys } fails { Stop } {
+    bit.refs.point(h.repo, mut keeper, name, to, std.bytes.of_str(message), h.who) catch {
+        _ => fail Stop { text: "error: Could not set up $name", status: 1 },
+    }
+}
+
+fn add(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let (names, branches): (Vec<str>, Vec<str>) = ([], [])
+    let (brings, head, tags, mirror): (bool, str, str, str) = (false, "", "", "")
+    let k: u64 = 0
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        match w {
+            "-f" | "--fetch" => { brings = true },
+            "--tags" => { tags = "--tags" },
+            "--no-tags" => { tags = "--no-tags" },
+            "-t" | "--track" | "-m" | "--master" => {
+                if k >= words.len() { fail lib.Pass {} }
+                if w == "-m" || w == "--master" { head = words[k].clone() } else { branches.push(words[k].clone()) }
+                k += 1
+            },
+            "--mirror=fetch" | "--mirror=push" => { mirror = w[9..].clone() },
+            _ => { if w.starts_with("-") { fail lib.Pass {} }; names.push(w) },
+        }
+    }
+    if names.len() != 2 { fail lib.Pass {} }
+    if !mirror.is_empty() && !head.is_empty() { fail Stop { text: "fatal: specifying a master branch makes no sense with --mirror", status: 128 } }
+    if !mirror.is_empty() && mirror != "fetch" && !branches.is_empty() { fail Stop { text: "fatal: specifying branches to track makes sense only with fetch mirrors", status: 128 } }
+    let (name, url): (str, str) = (names[0].clone(), names[1].clone())
+    if h.at(name).is_some() { fail Stop { text: "error: remote $name already exists.", status: 3 } }
+    if !is_name(name) { fail Stop { text: "fatal: '$name' is not a valid remote name", status: 128 } }
+    // Old files of that name would count too.
+    if lib.named("${h.repo.common}/remotes/$name") || lib.named("${h.repo.common}/branches/$name") || url.is_empty() { fail lib.Pass {} }
+    let work: Vec<bit.config.Work> = [.One { name: named(name, "url"), how: .Set { value: url } }]
+    if mirror != "push" {
+        if branches.is_empty() { branches.push("*") }
+        for b in branches { work.push(.One { name: named(name, "fetch"), how: .Add { value: if mirror == "fetch" { "+refs/$b:refs/$b" } else { "+refs/heads/$b:refs/remotes/$name/$b" } } }) }
+    } else { work.push(.One { name: named(name, "mirror"), how: .Set { value: "true" } }) }
+    if !tags.is_empty() { work.push(.One { name: named(name, "tagOpt"), how: .Set { value: tags } }) }
+    h.edit(work)?
+    if brings {
+        let _ = bit.sys.say("Updating $name\n")
+        if fetch([name.clone()]) != 0 { fail Stop { text: "error: Could not fetch $name", status: 1 } }
+    }
+    if !head.is_empty() {
+        let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+        point(h, mut keeper, "refs/remotes/$name/HEAD", "refs/remotes/$name/$head", "remote add")?
+    }
+    0
+}
+
+/// A fetch as if it were called by itself.
+fn fetch(words: Vec<str>) -> u8 needs { Sys } {
+    let all: Vec<str> = ["fetch"]
+    for w in words { all.push(w.clone()) }
+    match bit.fetch.run(bit.sys.words(all)) { .Done { status } => status, .Original => bit.pull.original(all) }
+}
+
+/// What branches follow, in the config of the repository: by the number of the setting, with the branch's name.
+fn followers(h: Here, name: str, key: str) -> Vec<str> fails { lib.Pass } {
+    let out: Vec<str> = []
+    let c: lib.Config = h.repo.config
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq(lib.lower(c.section(s)), b"branch") || !std.bytes.eq(lib.lower(c.key(s)), std.bytes.of_str(key)) { continue }
+        if !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), std.bytes.of_str(name)) { continue }
+        let b: str = lib.text(c.sub(s))?
+        // Somewhere else than in this file it can't be changed here.
+        if !(s.level is .Local) { fail lib.Pass {} }
+        if !out.contains(b) { out.push(b) }
+    }
+    out
+}
+
+fn branch_line(branch: str, key: str, move how: bit.config.Change) -> bit.config.Work { .One { name: bit.config.Name { section: "branch", sub: .Some(branch.clone()), key: key.clone() }, how } }
+
+/// Whether the config file here has it. One from the user's own config can't be removed.
+fn local(h: Here, name: str) fails { lib.Pass } {
+    let c: lib.Config = h.repo.config
+    for s in c.settings { if s.has_sub && !(s.level is .Local) && std.bytes.eq(lib.lower(c.section(s)), b"remote") && std.bytes.eq(c.sub(s), std.bytes.of_str(name)) { fail lib.Pass {} } }
+}
+
+/// The refs in `refs/remotes/NAME/`, those that point at others last.
+struct Copy { name: str, id: lib.Oid, link: str }
+
+fn copies(h: Here, prefix: str) -> Vec<Copy> needs { std.os.Libc } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${h.repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Vec<Copy>, lib.Pass> = try {
+        let refs: lib.Refs = lib.list_refs(h.repo, packed, prefix)?
+        let out: Vec<Copy> = []
+        for i in 0..refs.list.len() { out.push(Copy { name: lib.text(refs.name(i))?.clone(), id: refs.list[i].id, link: refs.link(i) ?? "" }) }
+        out
+    }
+    lib.unmap(move packed)
+    r?
+}
+
+fn specs_of(r: transport.remotes.Remote) -> Vec<transport.refspec.Spec> fails { lib.Pass } {
+    let out: Vec<transport.refspec.Spec> = []
+    for f in r.fetch { out.push(transport.refspec.parse(lib.text(f)?)?) }
+    out
+}
+
+/// What the remote calls one of our copies.
+fn source_of(specs: Vec<transport.refspec.Spec>, name: str) -> Option<str> { for s in specs { if s.source(name) is .Some(f) { return .Some(f) } }; .None }
+
+fn remove(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    if words.len() != 1 { fail lib.Pass {} }
+    let name: str = words[0].clone()
+    let r: transport.remotes.Remote = h.known(name, "No such remote:")?
+    local(h, name)?
+    let specs: Vec<transport.refspec.Spec> = specs_of(r)?
+    let others: Vec<transport.refspec.Spec> = []
+    for o in h.all { if !std.bytes.eq(o.name, r.name) { for s in specs_of(o)? { others.push(s.clone()) } } }
+    let (gone, kept): (Vec<Copy>, Vec<str>) = ([], [])
+    for c in copies(h, "refs/")? {
+        if source_of(specs, c.name).is_none() || source_of(others, c.name).is_some() { continue }
+        if c.name.starts_with("refs/remotes/") { gone.push(c.clone()) } else if c.name.starts_with("refs/heads/") { kept.push(c.name[11..].clone()) }
+    }
+    let work: Vec<bit.config.Work> = []
+    for b in followers(h, name, "remote")? { work.push(branch_line(b, "remote", .UnsetAll)); if h.repo.config.find("branch", .Some(b.clone()), "merge").is_some() { work.push(branch_line(b, "merge", .UnsetAll)) } }
+    for b in followers(h, name, "pushremote")? { work.push(branch_line(b, "pushRemote", .UnsetAll)) }
+    if h.repo.config.text("remote", .None, "pushdefault")? is .Some(v) { if std.bytes.eq(v, std.bytes.of_str(name)) { work.push(.One { name: bit.config.Name { section: "remote", sub: .None, key: "pushDefault" }, how: .Unset }) } }
+    work.push(.Section { old: named(name, ""), new: .None })
+    h.edit(work)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let bad: bool = false
+    for last in [false, true] {
+        for c in gone { if c.link.is_empty() == last { change(h, mut keeper, bit.refs.Change { name: c.name.clone(), new: .None, itself: true, message: std.bytes.of_str("remote: remove") }) catch { Stop { text, .. } => { std.sys.Stdio.eprintln(text); bad = true } } } }
+    }
+    if !kept.is_empty() {
+        std.sys.Stdio.eprintln(if kept.len() == 1 { "Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:" } else { "Note: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:" })
+        for k in kept { std.sys.Stdio.eprintln("  git branch -d $k") }
+    }
+    if bad { 1 } else { 0 }
+}
+
+fn rename(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let names: Vec<str> = []
+    for w in words { if w == "--no-progress" || w == "--progress" { continue }; if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) }
+    if names.len() != 2 { fail lib.Pass {} }
+    let (old, new): (str, str) = (names[0].clone(), names[1].clone())
+    let r: transport.remotes.Remote = h.known(old, "No such remote:")?
+    local(h, old)?
+    if h.at(new).is_some() { fail Stop { text: "error: remote $new already exists.", status: 3 } }
+    if !is_name(new) { fail Stop { text: "fatal: '$new' is not a valid remote name", status: 128 } }
+    // One name inside the other: the refs would get into each other's way.
+    if new.starts_with("$old/") || old.starts_with("$new/") { fail lib.Pass {} }
+    if !copies(h, "refs/remotes/$new/")?.is_empty() { fail lib.Pass {} }
+    let work: Vec<bit.config.Work> = [.Section { old: named(old, ""), new: .Some(named(new, "")) }]
+    let warning: str = ""
+    let (mine, any): (str, bool) = (":refs/remotes/$old/", false)
+    for f in r.fetch { if lib.text(f)?.contains(mine) { any = true } }
+    if any {
+        work.push(.One { name: named(new, "fetch"), how: .UnsetAll })
+        for f in r.fetch {
+            let t: str = lib.text(f)?
+            let at: u64 = std.bytes.find(t, 0, t.len(), mine)
+            if at < t.len() { t = "${t[0..at]}:refs/remotes/$new/${t[at + mine.len()..]}" } else { warning = "$warning${not_updated(t)}" }
+            work.push(.One { name: named(new, "fetch"), how: .Add { value: t } })
+        }
+    } else { for f in r.fetch { warning = "$warning${not_updated(lib.text(f)?)}" } }
+    for b in followers(h, old, "remote")? { work.push(branch_line(b, "remote", .Set { value: new.clone() })) }
+    for b in followers(h, old, "pushremote")? { work.push(branch_line(b, "pushRemote", .Set { value: new.clone() })) }
+    if h.repo.config.text("remote", .None, "pushdefault")? is .Some(v) { if std.bytes.eq(v, std.bytes.of_str(old)) { work.push(.One { name: bit.config.Name { section: "remote", sub: .None, key: "pushDefault" }, how: .Set { value: new.clone() } }) } }
+    let all: Vec<Copy> = if any { copies(h, "refs/remotes/$old/")? } else { [] }
+    h.edit(work)?
+    if !warning.is_empty() { std.sys.Stdio.eprintln(warning[0..warning.len() - 1]) }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let cut: u64 = "refs/remotes/$old/".len()
+    // The new names come first, so an interruption leaves too many and never too few.
+    for c in all {
+        if !c.link.is_empty() { continue }
+        let to: str = "refs/remotes/$new/${c.name[cut..]}"
+        bit.refs.rename(h.repo, mut keeper, c.name, to, c.id, .None, h.who, "remote: renamed ${c.name} to $to", false, false) catch {
+            bit.refs.Broken { text } => fail Stop { text: "error: $text\nfatal: renaming '${c.name}' failed", status: 128 },
+            lib.Pass {} => fail Stop { text: "${bit.refs.trouble(h.repo, bit.refs.Change { name: to, new: .Some(c.id), old: .Some(bit.refs.ZERO) })}\nfatal: renaming '${c.name}' failed", status: 128 },
+        }
+    }
+    for c in all {
+        if c.link.is_empty() { continue }
+        let to: str = "refs/remotes/$new/${c.name[cut..]}"
+        let link: str = if c.link.starts_with("refs/remotes/$old/") { "refs/remotes/$new/${c.link[cut..]}" } else { c.link.clone() }
+        point(h, mut keeper, to, link, "remote: renamed ${c.name} to $to")?
+        change(h, mut keeper, bit.refs.Change { name: c.name.clone(), new: .None, itself: true })?
+    }
+    0
+}
+
+fn not_updated(spec: str) -> str { "warning: Not updating non-default fetch refspec\n\t$spec\n\tPlease update the configuration manually if necessary.\n" }
+
+fn set_url(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let (push, adds, deletes): (bool, bool, bool) = (false, false, false)
+    let names: Vec<str> = []
+    for w in words { match w { "--push" => { push = true }, "--add" => { adds = true }, "--delete" => { deletes = true }, _ => { if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) } } }
+    if adds && deletes { fail Stop { text: "fatal: --add --delete doesn't make sense", status: 128 } }
+    if names.len() < 2 || names.len() > (if adds || deletes { 2 } else { 3 }) { fail lib.Pass {} }
+    let _ = h.known(names[0])?
+    let key: bit.config.Name = named(names[0], if push { "pushurl" } else { "url" })
+    if !deletes && names.len() == 2 {
+        let full: str = "remote.${names[0]}.${key.key}"
+        h.edit([.One { name: key, how: if adds { .Add { value: names[1].clone() } } else { .Set { value: names[1].clone() } } }]) catch {
+            bit.config.Error.Several => fail Stop { text: "warning: $full has multiple values\nfatal: could not set '$full' to '${names[1]}'", status: 128 },
+            _ => ?,
+        }
+        return 0
+    }
+    // The old address is a pattern, looked for in what the file says.
+    let want: str = if deletes { names[1].clone() } else { names[2].clone() }
+    let c: lib.Config = h.repo.config
+    let p: read.Pattern = read.translate(std.bytes.of_str(want), .Extended, false, false)?
+    let m: regex.Matcher = try { regex.Matcher.compile(p.strict, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail lib.Pass {} }
+    let (hits, others): (Vec<str>, u64) = ([], 0)
+    for one in c.settings {
+        if !one.has_sub || !c.names(one, "remote", .Some(names[0].clone()), key.key) { continue }
+        if !(one.level is .Local) { fail lib.Pass {} }
+        let v: std.bytes.Bytes = c.value(one) ?? { fail lib.Pass {} }
+        if regex.is_match(m, lib.text(v)?) { hits.push(lib.text(v)?.clone()) } else { others += 1 }
+    }
+    if hits.is_empty() { fail Stop { text: if deletes { "fatal: could not unset 'remote.${names[0]}.${key.key}'" } else { "fatal: No such URL found: $want" }, status: 128 } }
+    if deletes {
+        if others == 0 && !push { fail Stop { text: "fatal: Will not delete all non-push URLs", status: 128 } }
+        let work: Vec<bit.config.Work> = []
+        for one in hits { work.push(.One { name: named(names[0], key.key), how: .UnsetValue { value: one.clone() } }) }
+        h.edit(work)?
+        return 0
+    }
+    if hits.len() + others != 1 { fail lib.Pass {} }
+    h.edit([.One { name: key, how: .Set { value: names[1].clone() } }])?
+    0
+}
+
+fn set_head(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let (names, auto, drops): (Vec<str>, bool, bool) = ([], false, false)
+    for w in words { match w { "-a" | "--auto" => { auto = true }, "-d" | "--delete" => { drops = true }, _ => { if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) } } }
+    if names.is_empty() || names.len() != (if auto || drops { 1 } else { 2 }) || (auto && drops) { fail lib.Pass {} }
+    let name: str = names[0].clone()
+    let full: str = "refs/remotes/$name/HEAD"
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    if drops {
+        if !lib.named("${h.repo.common}/$full") { return 0 }
+        change(h, mut keeper, bit.refs.Change { name: full, new: .None, itself: true })?
+        return 0
+    }
+    let to: str = if auto {
+        let refs: Vec<transport.fetch_pack.Ref> = asked(h, h.or_address(name)?)?
+        let heads: Vec<str> = heads_of(refs)
+        if heads.is_empty() { fail Stop { text: "error: Cannot determine remote HEAD", status: 1 } }
+        if heads.len() > 1 { let said: str = "error: Multiple remote HEAD branches. Please choose one explicitly with:"; for b in heads { said.push("\n  git remote set-head $name $b") }; fail Stop { text: said, status: 1 } }
+        heads[0].clone()
+    } else { names[1].clone() }
+    if !exists(h, "refs/remotes/$name/$to")? { fail Stop { text: "error: Not a valid ref: refs/remotes/$name/$to", status: 1 } }
+    point(h, mut keeper, full, "refs/remotes/$name/$to", "remote set-head")?
+    if auto { let _ = bit.sys.say("$name/HEAD set to $to\n") }
+    0
+}
+
+fn exists(h: Here, name: str) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    if !lib.plain_name(name) { return false }
+    let packed: std.ReadMap = lib.map_file("${h.repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(h.repo, packed, name)
+    lib.unmap(move packed)
+    r?.is_some()
+}
+
+fn set_branches(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let (names, adds): (Vec<str>, bool) = ([], false)
+    for w in words { if w == "--add" { adds = true; continue }; if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) }
+    if names.is_empty() { fail lib.Pass {} }
+    let name: str = names[0].clone()
+    let r: transport.remotes.Remote = h.known(name)?
+    let c: lib.Config = h.repo.config
+    if c.flag("remote", .Some(name.clone()), "mirror", false)? { fail lib.Pass {} }
+    let work: Vec<bit.config.Work> = []
+    if !adds && !r.fetch.is_empty() { work.push(.One { name: named(name, "fetch"), how: .UnsetAll }) }
+    for b in names.view_of()[1..] { work.push(.One { name: named(name, "fetch"), how: .Add { value: "+refs/heads/$b:refs/remotes/$name/$b" } }) }
+    h.edit(work)?
+    0
+}
+
+/// All refs of a remote as they are now.
+fn asked(h: Here, r: transport.remotes.Remote) -> Vec<transport.fetch_pack.Ref> needs { Sys } fails { lib.Pass, Stop } {
+    if r.odd { fail lib.Pass {} }
+    let out: Vec<transport.fetch_pack.Ref> = []
+    for one in bit.ls_remote.refs_at(h.repo.config, lib.text(r.urls[0])?, []) catch { bit.ls_remote.Unread { text } => fail Stop { text, status: 128 }, _ => ? } { if one.oid != "unborn" { out.push(one.clone()) } }
+    out
+}
+
+/// The branches that a remote's `HEAD` can stand for.
+fn heads_of(refs: Vec<transport.fetch_pack.Ref>) -> Vec<str> {
+    let .Some(at) = (for i in 0..refs.len() { if refs[i].name == "HEAD" { break Option<u64>.Some(i) } } else { Option<u64>.None }) else { return [] }
+    if refs[at].target.starts_with("refs/heads/") { return [refs[at].target[11..].clone()] }
+    let out: Vec<str> = []
+    for r in refs { if r.name.starts_with("refs/heads/") && r.oid == refs[at].oid { out.push(r.name[11..].clone()) } }
+    out
+}
+
+/// Our copies of what a remote no longer has.
+fn stale(h: Here, r: transport.remotes.Remote, refs: Vec<transport.fetch_pack.Ref>) -> Vec<str> needs { std.os.Libc } fails { lib.Pass } {
+    let there: Set<str> = Set.new<str>()
+    for one in refs { let _ = there.insert(one.name.clone()) }
+    let specs: Vec<transport.refspec.Spec> = specs_of(r)?
+    let out: Vec<str> = []
+    for c in copies(h, "refs/")? {
+        if !c.link.is_empty() { continue }
+        let (any, live): (bool, bool) = (false, false)
+        for s in specs { if s.source(c.name) is .Some(f) { any = true; if there.contains(f) { live = true } } }
+        if any && !live { out.push(c.name.clone()) }
+    }
+    out
+}
+
+/// A name as people write it.
+fn brief(name: str) -> str { for lead in ["refs/heads/", "refs/tags/", "refs/remotes/"] { if name.starts_with(lead) { return name[lead.len()..].clone() } }; name.clone() }
+
+fn prune(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let (names, only_say): (Vec<str>, bool) = ([], false)
+    for w in words { if w == "-n" || w == "--dry-run" { only_say = true; continue }; if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) }
+    if names.is_empty() { fail lib.Pass {} }
+    let status: u8 = 0
+    for name in names {
+        let r: transport.remotes.Remote = h.or_address(name)?
+        let old: Vec<str> = stale(h, r, asked(h, r)?)?
+        if old.is_empty() { continue }
+        let links: Vec<Copy> = []
+        for c in copies(h, "refs/")? { if !c.link.is_empty() { links.push(c.clone()) } }
+        let out: str = "Pruning $name\nURL: ${lib.text(r.urls[0])?}\n"
+        let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+        for one in old {
+            if !only_say { change(h, mut keeper, bit.refs.Change { name: one.clone(), new: .None, message: std.bytes.of_str("remote: prune") }) catch { Stop { text, .. } => { std.sys.Stdio.eprintln(text); status = 1 } } }
+            out.push(" * [${if only_say { "would prune" } else { "pruned" }}] ${brief(one)}\n")
+        }
+        for l in links { if old.contains(l.link) { out.push("   ${brief(l.name)} ${if only_say { "will become" } else { "has become" }} dangling!\n") } }
+        let _ = bit.sys.say(out)
+    }
+    status
+}
+
+fn update(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let q: bit.fetch.Ask = bit.fetch.parse(bit.sys.words(["fetch"]))?
+    let names: Vec<str> = []
+    for w in words { if w == "-p" || w == "--prune" { q.prune = .Some(true); continue }; if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) }
+    let c: lib.Config = h.repo.config
+    if names.is_empty() {
+        if c.find("remotes", .None, "default").is_none() { return fetch(if q.prune.is_some() { ["--prune", "--all"] } else { ["--all"] }) }
+        return bit.fetch.each(q, h.repo, bit.fetch.group(c, h.all, "default")?)?
+    }
+    let all: Vec<str> = []
+    for w in names {
+        let some: Vec<str> = bit.fetch.group(c, h.all, w)?
+        if some.is_empty() { fail Stop { text: "fatal: no such remote or remote group: $w", status: 1 } }
+        for n in some { all.push(n.clone()) }
+    }
+    bit.fetch.each(q, h.repo, all)?
+}
+
+/// Lines with a name in front, all names as wide as the widest.
+fn padded(name: str, wide: u64) -> str { let out: str = name.clone(); for _ in name.len()..std.num.max(wide, name.len()) { out.push(" ") }; out }
+
+fn widest(names: Vec<str>) -> u64 { let n: u64 = 0; for x in names { if x.len() > n { n = x.len() } }; n }
+
+fn show(h: Here, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.config.Error } {
+    let (names, asks): (Vec<str>, bool) = ([], true)
+    for w in words { if w == "-n" { asks = false; continue }; if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) }
+    if names.is_empty() { fail lib.Pass {} }
+    let out: str = ""
+    for name in names {
+        // An address will do too.
+        let r: transport.remotes.Remote = h.or_address(name)?
+        out.push(about(h, r, name, asks)?)
+    }
+    let _ = bit.sys.say(out)
+    0
+}
+
+fn about(h: Here, r: transport.remotes.Remote, name: str, asks: bool) -> str needs { Sys } fails { lib.Pass, Stop } {
+    let c: lib.Config = h.repo.config
+    let mirror: bool = c.flag("remote", .Some(name.clone()), "mirror", false)?
+    let sends: Vec<str> = []
+    for s in c.settings { if c.names(s, "remote", .Some(name.clone()), "push") { sends.push(lib.text(c.value(s) ?? { fail lib.Pass {} })?.clone()) } }
+    if asks && !sends.is_empty() && !mirror { fail lib.Pass {} }
+    let refs: Vec<transport.fetch_pack.Ref> = if asks { asked(h, r)? } else { [] }
+    let out: str = "* remote $name\n  Fetch URL: ${lib.text(r.urls[0])?}\n"
+    for u in r.push_to() { out.push("  Push  URL: ${lib.text(u)?}\n") }
+    if !asks { out.push("  HEAD branch: (not queried)\n") } else {
+        let heads: Vec<str> = heads_of(refs)
+        if heads.len() < 2 { out.push("  HEAD branch: ${if heads.is_empty() { "(unknown)" } else { heads[0] }}\n") } else {
+            out.push("  HEAD branch (remote HEAD is ambiguous, may be one of the following):\n")
+            for b in heads { out.push("    $b\n") }
+        }
+    }
+    let specs: Vec<transport.refspec.Spec> = specs_of(r)?
+    let ours: Vec<Copy> = copies(h, "refs/")?
+    // The branches that are fetched, and how our copies of them stand.
+    let rows: Vec<(str, str)> = []
+    if asks {
+        for one in refs {
+            if !one.name.starts_with("refs/heads/") { continue }
+            for s in specs {
+                let back: transport.refspec.Spec = transport.refspec.Spec { from: s.to.clone(), to: s.from.clone(), force: false, glob: s.glob, exact: false }
+                if s.to.is_empty() { continue }
+                let .Some(mine) = back.source(one.name) else { continue }
+                rows.push((one.name[11..].clone(), if (for o in ours { if o.name == mine { break true } } else { false }) { " tracked" } else { " new (next fetch will store in remotes/$name)" }))
+                break
+            }
+        }
+        for n in stale(h, r, refs)? { rows.push((n.clone(), " stale (use 'git remote prune' to remove)")) }
+    } else { for o in ours { if o.link.is_empty() { if source_of(specs, o.name) is .Some(f) { rows.push((brief(f), "")) } } } }
+    rows.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) }
+    if !rows.is_empty() {
+        out.push("  Remote branch${if rows.len() == 1 { "" } else { "es" }}:${if asks { "" } else { " (status not queried)" }}\n")
+        let wide: u64 = if asks { widest([x.0.clone() for x in rows]) } else { 0 }
+        for (n, how) in rows { out.push("    ${padded(n, wide)}$how\n") }
+    }
+    out.push(pulls(h, name)?)
+    if mirror { out.push("  Local refs will be mirrored by 'git push'\n") } else if asks { out.push(pushes(h, refs, ours)?) } else if !sends.is_empty() {
+        let rows: Vec<(str, str, bool)> = []
+        for t in sends { let s: transport.refspec.Spec = transport.refspec.parse(t)?; if s.to.is_empty() { s.to = s.from.clone() }; rows.push((s.from.clone(), s.to.clone(), s.force)) }
+        rows.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) }
+        let (left, right): (u64, u64) = (widest([x.0.clone() for x in rows]), widest([x.1.clone() for x in rows]))
+        out.push("  Local ref${if rows.len() == 1 { "" } else { "s" }} configured for 'git push' (status not queried):\n")
+        for (a, b, force) in rows { out.push("    ${padded(a, left)} ${if force { "forces" } else { "pushes" }} to ${padded(b, right).trim_end()}\n") }
+    } else { out.push("  Local ref configured for 'git push' (status not queried):\n    (matching) pushes to (matching)\n") }
+    out
+}
+
+/// Which branches take from it.
+fn pulls(h: Here, name: str) -> str fails { lib.Pass } {
+    let c: lib.Config = h.repo.config
+    let rows: Vec<(str, str, Vec<str>)> = []
+    for b in followers(h, name, "remote")? {
+        let from: Vec<str> = []
+        for s in c.settings { if c.names(s, "branch", .Some(b.clone()), "merge") { from.push(brief(lib.text(c.value(s) ?? { fail lib.Pass {} })?)) } }
+        if from.is_empty() { continue }
+        let how: str = if c.text("branch", .Some(b.clone()), "rebase")? is .Some(v) {
+            match lib.text(v)?.clone() { "interactive" | "i" => "rebases interactively", "merges" | "m" => "rebases interactively (with merges)", _ => if c.flag("branch", .Some(b.clone()), "rebase", false)? { "rebases" } else { "" } }
+        } else { "" }
+        rows.push((b.clone(), how, from))
+    }
+    if rows.is_empty() { return "" }
+    rows.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) }
+    let any: str = if (for x in rows { if !x.1.is_empty() { break true } } else { false }) { " " } else { "" }
+    let wide: u64 = widest([x.0.clone() for x in rows])
+    let out: str = "  Local branch${if rows.len() == 1 { "" } else { "es" }} configured for 'git pull':\n"
+    for (b, how, from) in rows {
+        if !how.is_empty() && from.len() > 1 { fail lib.Pass {} }
+        out.push("    ${padded(b, wide)} ${if how.is_empty() { "${any}merges with" } else { "$how onto" }} remote ${from[0]}\n")
+        for k in 1..from.len() { out.push("    ${padded("", wide)}$any    and with remote ${from[k]}\n") }
+    }
+    out
+}
+
+/// What a push of the branches that both sides have would do.
+fn pushes(h: Here, refs: Vec<transport.fetch_pack.Ref>, ours: Vec<Copy>) -> str needs { Sys } fails { lib.Pass } {
+    let rows: Vec<(str, str)> = []
+    let store: lib.Store = lib.open_store(h.repo.common)?
+    let r: Result<(), lib.Pass> = try {
+        let past: lib.History = lib.open_history(h.repo)
+        for o in ours {
+            if !o.name.starts_with("refs/heads/") { continue }
+            for t in refs {
+                if t.name != o.name { continue }
+                let .Some(there) = lib.Oid.from_hex(t.oid) else { fail lib.Pass {} }
+                let known: bool = lib.known_all(mut store, [there])?[0].is_some() || lib.named("${h.repo.common}/objects/${t.oid[0..2]}/${t.oid[2..]}")
+                rows.push((o.name[11..].clone(), if there == o.id { "up to date" } else if known && lib.leads_to(mut store, mut past, o.id, there)? { "fast-forwardable" } else { "local out of date" }))
+            }
+        }
+    }
+    lib.close_store(move store)
+    r?
+    if rows.is_empty() { return "" }
+    let wide: u64 = widest([x.0.clone() for x in rows])
+    let out: str = "  Local ref${if rows.len() == 1 { "" } else { "s" }} configured for 'git push':\n"
+    for (n, how) in rows { out.push("    ${padded(n, wide)} pushes to ${padded(n, wide)} ($how)\n") }
+    out
+}

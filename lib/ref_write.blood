@@ -304,17 +304,27 @@ pub fn movable(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, li
 /// Points `HEAD` at a branch, and records the move in `HEAD`'s reflog. Raises `Pass` with nothing
 /// changed, or `Broken`.
 pub fn point_head(repo: lib.Repo, mut keeper: bit.lock.Keeper, branch: str, message: [u8], who: [u8], logs: bool = true) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
-    let to: str = "refs/heads/$branch"
+    point(repo, mut keeper, "HEAD", "refs/heads/$branch", message, who, logs)?
+}
+
+/// Makes `name` stand for another ref, as [[point_head]] does with `HEAD`.
+pub fn point(repo: lib.Repo, mut keeper: bit.lock.Keeper, name: str, to: str, message: [u8], who: [u8], logs: bool = true) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
     if !lib.plain_name(to) { fail lib.Pass {} }
     check(repo)?
     let sync: bool = bit.settings.sync_of(repo.config)?.refs
-    let log: Option<str> = log_of(repo, "HEAD", false)?
-    let l: bit.lock.Lock = keeper.take("${repo.git_dir}/HEAD", 0o666u32) catch { _ => fail lib.Pass {} }
+    let log: Option<str> = log_of(repo, name, false)?
+    let path: str = "${folder(repo, name)}/$name"
+    if name != "HEAD" {
+        if !name.starts_with("refs/") || !lib.plain_name(name) { fail lib.Pass {} }
+        if lib.look(path).kind is .Dir && !clear(path) { fail lib.Pass {} }
+        make_parents(path)?
+    }
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
     let ids: Result<(lib.Oid, Option<lib.Oid>), lib.Pass> = try {
         let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
         let r: Result<(lib.Oid, Option<lib.Oid>), lib.Pass> = try {
-            let was: Option<str> = target(repo, "HEAD")?
-            let before: Option<lib.Oid> = lib.read_ref(repo, packed, if was is .Some(b) { b } else { "HEAD" })?
+            let was: Option<str> = target(repo, name)?
+            let before: Option<lib.Oid> = lib.read_ref(repo, packed, if was is .Some(b) { b } else { name })?
             (before ?? ZERO, lib.read_ref(repo, packed, to)?)
         }
         lib.unmap(move packed)
@@ -332,7 +342,7 @@ pub fn point_head(repo: lib.Repo, mut keeper: bit.lock.Keeper, branch: str, mess
                 if logged is .Err(b) { bad = .Some(b.text.clone()) }
             } }
             if bad is .Some(text) { keeper.abandon(move l); fail Broken { text: text.clone() } }
-            keeper.commit(move l, false) catch { _ => fail Broken { text: "unable to update HEAD" } }
+            keeper.commit(move l, false) catch { _ => fail Broken { text: "unable to update $name" } }
         },
     }
 }

@@ -36,17 +36,19 @@ One program. It answers a command itself or hands the whole call to the git that
 | `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `--grep`, `--author`, `--since`, `--decorate` | `--graph`, `--follow`, `-g`, `-G`, `-L`, `--topo-order`, `--left-right` but for counting |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
-| `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point` | `--octopus`, `:/TEXT`, `^{/TEXT}`, bare repositories |
+| `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
 | `branch`, `tag`, `for-each-ref` | lists with `--format`, `--sort`, `--contains`, `--merged`, `--points-at`, `-v`, `-n` | `%(trailers)`, `%(raw)`, `%(describe)`, columns |
 | `config` | every command and option, also the older ones: all scopes, `--type`, `--show-origin`, changes under git's own lock | `edit`, `--get-urlmatch`, sections like `[a.b]` |
 | `ls-files`, `ls-tree`, `cat-file`, `symbolic-ref HEAD` | common forms | `ls-files -m`, `cat-file --batch` |
 | `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |
-| `remote` | `remote`, `-v`, `get-url` | changes |
+| `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `describe`, `reflog`, `shortlog`, `show-ref`, `diff-tree`, `diff-index`, `diff-files`, `ls-remote` | | all |
 
 Options for changes: `-p`, `-U`, `--stat` with all its numbers, `--compact-summary`, `--shortstat`, `--numstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-s`, `-z`, `--full-index`, `--abbrev`, prefixes, `-M`, `--no-renames`, `--diff-filter`, `-w`, `-b`, `--ignore-space-at-eol`, `--minimal`, `--color`.
 
 A file whose times changed but not its content is noted in the index on the side, under git's own lock, as git does. Nobody waits for that lock.
+
+The commands that need no files work in a bare repository and inside of a `.git` too.
 
 ### Writing
 
@@ -57,6 +59,7 @@ A file whose times changed but not its content is noted in the index on the side
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |
 | `reset` | `--hard`, `--soft`, and `-q` for the index alone |
+| `remote` | `add`, `rename`, `remove`, `set-url`, `set-head`, `set-branches`, `prune`, `update` |
 | `init` | an ordinary or a bare repository |
 | `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
 | `tag` | making or deleting one name: `NAME [START]`, `-f`, `-d`, `-a -m` |

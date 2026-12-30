@@ -19,6 +19,12 @@ pub struct Ask {
     modules: bool = true
     progress: bool = true
     every: bool = false
+    /// `--multiple`: every word is a remote or a group of them.
+    several: bool = false
+    /// `--no-all`, against `fetch.all`.
+    one: bool = false
+    /// What `FETCH_HEAD` says already stays.
+    append: bool = false
     filter: str = ""
     /// What the reflogs say the command was.
     pub action: str = "fetch"
@@ -33,7 +39,91 @@ enum Stop { Pass, Failed { text: str, status: u8 } }
 bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
-    try { .Done { status: answer(parse(args)?)? } } catch { lib.Pass {} => .Original }
+    try {
+        let q: Ask = parse(args)?
+        if spread(q)? is .Some(status) { return .Done { status } }
+        .Done { status: answer(q)? }
+    } catch { lib.Pass {} => .Original }
+}
+
+/// The remotes of a group, or the one of that name.
+pub fn group(c: lib.Config, all: Vec<transport.remotes.Remote>, word: str) -> Vec<str> fails { lib.Pass } {
+    let out: Vec<str> = []
+    for s in c.settings {
+        if s.has_sub || !c.names(s, "remotes", .None, word) { continue }
+        for name in lib.text(c.value(s) ?? { fail lib.Pass {} })?.split_whitespace() { out.push(name.clone()) }
+    }
+    if out.is_empty() { for r in all { if std.bytes.eq(r.name, std.bytes.of_str(word)) { out.push(word.clone()) } } }
+    out
+}
+
+/// Every remote that a fetch from all of them goes to. `key` is the setting that takes one out.
+pub fn everyone(c: lib.Config, all: Vec<transport.remotes.Remote>, keys: Vec<str>) -> Vec<str> fails { lib.Pass } {
+    let out: Vec<str> = []
+    for r in all {
+        let name: str = lib.text(r.name)?
+        let skip: bool = false
+        for key in keys { if c.flag("remote", .Some(name.clone()), key, false)? { skip = true } }
+        if !skip { out.push(name) }
+    }
+    out
+}
+
+/// A fetch from several remotes, one after the other, or `None` when it is about one.
+fn spread(q: Ask) -> Option<u8> needs { Sys } fails { lib.Pass } {
+    if !q.every && !q.several && q.words.len() > 1 { return .None }
+    if !lib.in_repository()? { return .None }
+    let repo: lib.Repo = bit.env.open_bare()?
+    let all: Vec<transport.remotes.Remote> = transport.remotes.read(repo.config)?
+    let names: Vec<str> = []
+    if q.every || (q.words.is_empty() && !q.one && !q.several && repo.config.flag("fetch", .None, "all", false)?) {
+        if !q.words.is_empty() { std.sys.Stdio.eprintln("fatal: fetch --all does not take a repository argument"); return .Some(128) }
+        names = everyone(repo.config, all, ["skipdefaultupdate", "skipfetchall"])?
+    } else if q.several {
+        for w in q.words {
+            let some: Vec<str> = group(repo.config, all, w)?
+            if some.is_empty() { std.sys.Stdio.eprintln("fatal: no such remote or remote group: $w"); return .Some(128) }
+            for n in some { if !names.contains(n) { names.push(n.clone()) } }
+        }
+    } else {
+        if q.words.is_empty() || repo.config.find("remotes", .None, q.words[0]).is_none() { return .None }
+        names = group(repo.config, all, q.words[0])?
+    }
+    if names.is_empty() { return .Some(0) }
+    // One of all there are is fetched as if it had been named.
+    if names.len() == 1 && q.words.is_empty() {
+        let mine: Ask = q.clone()
+        mine.every = false
+        mine.one = true
+        mine.words = names
+        return .Some(answer(mine)?)
+    }
+    .Some(each(q, repo, names)?)
+}
+
+/// Fetches from each of these.
+pub fn each(q: Ask, repo: lib.Repo, names: Vec<str>) -> u8 needs { Sys } fails { lib.Pass } {
+    if q.depth > 0 || q.all || !q.filter.is_empty() { fail lib.Pass {} }
+    settings(repo.config)?
+    bit.refs.movable(repo)?
+    if !q.append && q.note { bit.sys.write_file("${repo.git_dir}/FETCH_HEAD", []) catch { std.os.Errno { .. } => () } }
+    let words: Vec<str> = ["fetch", "--append", "--no-auto-gc", "--no-write-commit-graph"]
+    if q.prune is .Some(p) { words.push(if p { "--prune" } else { "--no-prune" }) }
+    if q.force { words.push("--force") }
+    if !q.modules { words.push("--no-recurse-submodules") }
+    if q.tags is .Some(t) { words.push(if t { "--tags" } else { "--no-tags" }) }
+    if q.quiet { words.push("-q") }
+    if !q.note { words.push("--no-write-fetch-head") }
+    let bad: bool = false
+    for name in names {
+        if !q.quiet { let _ = bit.sys.say("Fetching $name\n") }
+        let mine: Vec<str> = words.clone()
+        mine.push(name.clone())
+        let status: u8 = answer(parse(bit.sys.words(mine))?) catch { lib.Pass {} => bit.pull.original(mine) }
+        if status != 0 { std.sys.Stdio.eprintln("error: could not fetch $name"); bad = true }
+    }
+    if q.clean { bit.write.commit.maintain(repo, q.quiet) }
+    if bad { 1 } else { 0 }
 }
 
 pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
@@ -71,6 +161,10 @@ pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "--no-recurse-submodules" | "--recurse-submodules=no" => { q.modules = false },
             "--no-progress" => { q.progress = false },
             "--all" => { q.every = true },
+            "--no-all" => { q.every = false; q.one = true },
+            "--multiple" => { q.several = true },
+            "-a" | "--append" => { q.append = true },
+            "--no-write-commit-graph" => {},
             "--show-forced-updates" => {},
             _ => { if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }; q.words.push(a) },
         }
@@ -84,7 +178,7 @@ fn settings(c: lib.Config) fails { lib.Pass } {
         let section: str = lower(c.section(s))
         let key: str = lower(c.key(s))
         let odd: bool = match section {
-            "transfer" | "remotes" | "bundle" | "pack" | "index" | "feature" | "trace2" | "gitproxy" => true,
+            "transfer" | "bundle" | "pack" | "index" | "feature" | "trace2" | "gitproxy" => true,
             "protocol" => s.has_sub || key != "version" || !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"2"),
             "extensions" => key != "partialclone" && key != "worktreeconfig" && key != "noop",
             "core" => match key { "sharedrepository" | "bigfilethreshold" | "compression" | "loosecompression" | "gitproxy" | "alternaterefscommand" | "alternaterefsprefixes" | "fsyncmethod" | "fsyncobjectfiles" => true, _ => false },
@@ -106,13 +200,13 @@ fn settings(c: lib.Config) fails { lib.Pass } {
 fn lower(d: [u8]) -> str { std.text.from_utf8_lossy(lib.lower(d).view_of()).clone() }
 
 /// The remote that is meant, and what to bring from it.
-fn source(q: Ask, repo: lib.Repo) -> Source needs { std.os.Libc } fails { lib.Pass } {
+fn source(q: Ask, repo: lib.Repo) -> Source needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     let c: lib.Config = repo.config
     let all: Vec<transport.remotes.Remote> = transport.remotes.read(c)?
     let branch: Option<str> = lib.current_branch(repo)?
     let follows: str = ""
     if branch is .Some(b) { if c.text("branch", .Some(b.clone()), "remote")? is .Some(r) { follows = lib.text(r)? } }
-    if (q.every || (q.words.is_empty() && c.flag("fetch", .None, "all", false)?)) && (all.len() != 1 || !q.words.is_empty()) { fail lib.Pass {} }
+    if (q.every || (q.words.is_empty() && !q.one && c.flag("fetch", .None, "all", false)?)) && (all.len() != 1 || !q.words.is_empty()) { fail lib.Pass {} }
     let word: str = if !q.words.is_empty() { q.words[0].clone() } else if q.every { std.text.from_utf8_lossy(all[0].name).clone() } else if !follows.is_empty() { follows.clone() } else if all.len() == 1 { std.text.from_utf8_lossy(all[0].name).clone() } else { "origin" }
     let at: u64 = for i in 0..all.len() { if std.bytes.eq(all[i].name, std.bytes.of_str(word)) { break i } } else { all.len() }
     let asked: Vec<transport.refspec.Spec> = []
@@ -128,7 +222,7 @@ fn source(q: Ask, repo: lib.Repo) -> Source needs { std.os.Libc } fails { lib.Pa
     let out: Source = Source { name: "", url: "", plan: transport.refspec.Plan { asked, usual: [], merges: [], all_tags: false }, tags: q.tags, prune: false, filter: "", lazy: false }
     if at == all.len() {
         // An old file can stand for a remote too.
-        if !word.contains("://") { fail lib.Pass {} }
+        if !word.contains("://") && !word.contains("/") && (lib.named("${repo.common}/remotes/$word") || lib.named("${repo.common}/branches/$word")) { fail lib.Pass {} }
         out.url = lib.text(transport.remotes.address(c, std.bytes.of_str(word))?)?
         out.prune = c.flag("fetch", .None, "prune", false)?
     } else {
@@ -146,6 +240,7 @@ fn source(q: Ask, repo: lib.Repo) -> Source needs { std.os.Libc } fails { lib.Pa
             out.lazy = true
             out.filter = if q.filter.is_empty() { lib.text(f)? } else { q.filter.clone() }
         }
+        if branch is .Some(b) && follows != word { out.plan.elsewhere = c.find("branch", .Some(b.clone()), "merge").is_some() }
         if branch is .Some(b) && follows == word {
             for s in c.settings { if c.names(s, "branch", .Some(b.clone()), "merge") { let .Some(v) = c.value(s) else { fail lib.Pass {} }; let m: str = lib.text(v)?; if !lib.plain_name(m) { fail lib.Pass {} }; out.plan.merges.push(m) } }
         }
@@ -215,7 +310,7 @@ struct Job {
 pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     if std.os.target() is .MacOs { fail lib.Pass {} }
     transport.front.check_environment()?
-    let repo: lib.Repo = bit.env.open_shared()?
+    let repo: lib.Repo = bit.env.open_bare()?
     settings(repo.config)?
     // The same conditions as for every change of a ref: asked now, while the original can still do it.
     bit.refs.movable(repo)?
@@ -231,9 +326,9 @@ pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { mine.action = lib.text(v)? }
     let program: str = transport.reach.helper(at, repo.config)?
     // The connection is made while we look at what is here.
-    let s: transport.server.Server = transport.reach.open(program, at, repo.config) catch { transport.server.Gone { .. } => fail lib.Pass {}, _ => ? }
+    let s: transport.server.Server = transport.reach.open(program, at, repo.config) catch { transport.server.Gone { why } => { std.sys.Stdio.eprintln("fatal: $why"); return 128 }, _ => ? }
     transport.sys.hold_signals()
-    let j: Job = Job { q: mine, path: at.path.clone(), shown: trimmed(from.url), from, repo, ends, longer: [], who, ours: Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }, wide: 10, said: false, head: "", keeper: bit.lock.Keeper.new() }
+    let j: Job = Job { q: mine, path: at.path.clone(), shown: transport.address.shown(trimmed(from.url)), from, repo, ends, longer: [], who, ours: Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }, wide: 10, said: false, head: "", keeper: bit.lock.Keeper.new() }
     let done: Result<u8, Stop> = try whole(mut j, program, at, mut s)
     s.close()
     transport.sys.release_signals()
@@ -255,7 +350,10 @@ fn whole(mut j: Job, program: str, first: transport.reach.Place, mut s: transpor
     let status: u8 = 128
     let done: Result<u8, Stop> = try { .Ok(fetch(mut j, program, first, mut s, mut store, mut changed)?) } catch {
         lib.Pass {} => { if changed { trouble = "fatal: the repository changed while we were fetching" }; .Err(Stop.Pass) },
-        transport.server.Gone { why } => { trouble = "fatal: unable to access '${j.from.url}/': $why"; .Err(Stop.Pass) },
+        transport.server.Gone { why } => {
+            if j.q.note && !j.q.append { try { j.note()? } catch { std.sys.IoError { .. } => {} } }
+            .Err(Stop.Failed { text: "fatal: ${transport.reach.words(first, j.from.url, why)}", status: 128 })
+        },
         transport.fetch_pack.Odd { why } => { trouble = "fatal: protocol error: $why"; .Err(Stop.Pass) },
         transport.fetch_pack.Refused { why } => { trouble = "fatal: remote error: $why"; .Err(Stop.Pass) },
         transport.land.Lost { text } => { trouble = "error: $text"; status = 1; .Err(Stop.Pass) },
@@ -279,6 +377,7 @@ fn fetch(mut j: Job, program: str, first: transport.reach.Place, mut s: transpor
     needs { Sys } fails { lib.Pass, transport.server.Gone, transport.fetch_pack.Odd, transport.fetch_pack.Refused, transport.land.Lost, transport.refspec.NoRef, std.sys.IoError }
 {
     j.ours = ours(j.repo)?
+    if j.q.append && j.q.note { if lib.read_small("${j.repo.git_dir}/FETCH_HEAD", 1 << 28)? is .Some(d) { j.head = lib.text(d)?.clone() } }
     let at: transport.reach.Place = first.clone()
     let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at, j.repo.config)?
     if at.path != first.path || at.origin != first.origin { fail lib.Pass {} }

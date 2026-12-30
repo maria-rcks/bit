@@ -7,18 +7,29 @@ bundle Sys = { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.Rea
 /// about it.
 pub fn find(repo: lib.Repo, name: str) -> Option<str> needs { Sys } fails { lib.Pass } {
     let dir: str = "${repo.common}/hooks"
+    let shown: str = if repo.common == "${repo.root}/.git" { ".git/hooks" } else { dir.clone() }
     if repo.config.text("core", .None, "hookspath")? is .Some(raw) {
         dir = lib.text(raw)?.clone()
         if dir.starts_with("~/") { let .Some(home) = std.sys.Env.var("HOME") else { fail lib.Pass {} }; dir = "$home/${dir[2..]}" }
         else if dir.is_empty() || dir.starts_with("~") || dir.starts_with("%") { fail lib.Pass {} }
+        shown = dir.clone()
         // They run at the top of the working tree, so a relative folder starts there.
         if !dir.starts_with("/") { dir = "${if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }}/$dir" }
     }
     let path: str = "$dir/$name"
     if !lib.named(path) { return .None }
     if lib.StatSys.access(lib.c_path(path), 1) == 0 { return .Some(path) }
-    if repo.config.flag("advice", .None, "ignoredhook", true)? { std.sys.Stdio.eprintln("hint: The '$path' hook was ignored because it's not set as executable.\nhint: You can disable this warning with `git config set advice.ignoredHook false`.") }
+    if repo.config.flag("advice", .None, "ignoredhook", true)? { std.sys.Stdio.eprintln("hint: The '$shown/$name' hook was ignored because it's not set as executable.\nhint: You can disable this warning with `git config set advice.ignoredHook false`.") }
     .None
+}
+
+/// [[run]] with more in its environment.
+pub fn run_with(repo: lib.Repo, name: str, args: Vec<str>, input: [u8], loud: bool, more: Vec<(str, std.bytes.Bytes)>) -> u64 needs { Sys, bit.sys.ProcSys } fails { lib.Pass } {
+    let old: Vec<Option<std.bytes.Bytes>> = [std.os.env_bytes(m.0) for m in more]
+    for (key, value) in more { let _ = lib.ReadSys.setenv(lib.c_path(key), lib.c_path(value), 1) }
+    let r: Result<u64, lib.Pass> = try run(repo, name, args, input, loud)?
+    for k in 0..more.len() { if old[k] is .Some(v) { let _ = lib.ReadSys.setenv(lib.c_path(more[k].0), lib.c_path(v), 1) } else { let _ = bit.sys.ProcSys.unsetenv(lib.c_path(more[k].0)) } }
+    r?
 }
 
 /// Runs the hook of this name, with `input` on its standard input. Answers its exit status, or 0 when there is none. `loud`: what it

@@ -108,6 +108,28 @@ def t_push():
     w = r.choice([[], [], ['origin'], ['origin', 'HEAD'], ['origin', 'HEAD'], ['origin', 'HEAD:fresh'], ['origin', '+HEAD~1:side'], ['origin', 'side', 'v1'], ['origin', 'side', 'v7', 'main'], ['origin', ':side'], ['-d', 'origin', 'side'], ['-d', 'origin', 'v1', 'nope'], ['--all'], ['--tags'], ['--mirror'], ['--all', 'origin', '--prune'], ['origin', 'refs/heads/*:refs/heads/w/*'], ['origin', ':'], ['origin', 'HEAD~1:refs/x/y'], ['origin', 'nope'], ['origin', 'v1:refs/tags/z'], [address('hub'), 'HEAD:refs/heads/new'], ['origin', 'HEAD^{tree}:refs/tags/tree'], ['origin', 'HEAD:refs/heads/side/way'], ['../nope'], ['nope'], ['origin', 'tag', 'v1'], ['origin', 'HEAD:nice'], ['origin', 'HEAD', 'side:side'], ['-d', 'origin', 'HEAD']])
     c = r.choice([[], [], [], [], ['-c', 'push.default=current'], ['-c', 'push.default=matching'], ['-c', 'push.default=upstream'], ['-c', 'push.autoSetupRemote=true'], ['-c', 'push.followTags=true'], ['-c', 'remote.pushDefault=origin']])
     return prepare, [('w', [*c, 'push', *o, *w], {})] + ([('w', ['status', '-sb'], {})] if r.random() < .3 else []), ['w', 'hub']
+def t_remote():
+    """The settings, refs and reflogs that `git remote` changes, and fetches from several remotes."""
+    a = address('hub'); b = address('hub2')
+    def prepare(t):
+        make(t + '/w', r.choice([2, 4, 8])); w = t + '/w'; git('clone', '-q', '--bare', w, t + '/hub', cwd=t); git('clone', '-q', '--bare', w, t + '/hub2', cwd=t)
+        for h in ('/hub', '/hub2'): run('r', '--git-dir', t + h, 'remote', 'remove', 'origin', cwd=t)
+        run('r', '--git-dir', t + '/hub2', 'update-ref', 'refs/heads/only2', 'HEAD', cwd=t); git('remote', 'add', 'origin', a, cwd=w); git('remote', 'add', 'up', b, cwd=w)
+        if r.random() < .8: run('r', 'fetch', '-q', '--all', cwd=w)
+        if r.random() < .5: run('r', 'remote', 'set-head', 'origin', '-a', cwd=w)
+        if r.random() < .3: run('r', 'pack-refs', '--all', cwd=w)
+        if r.random() < .3: git('symbolic-ref', 'refs/remotes/up/HEAD', 'refs/remotes/up/' + r.choice(['main', 'gone']), cwd=w)
+        head = open(w + '/.git/HEAD').read().strip()
+        if 'refs/heads/' in head: git('config', f'branch.{head[16:]}.remote', r.choice(['origin', 'up']), cwd=w); git('config', f'branch.{head[16:]}.merge', 'refs/heads/main', cwd=w)
+        if r.random() < .5: run('r', '--git-dir', t + '/hub', 'update-ref', '-d', r.choice(['refs/heads/side', 'refs/heads/f/x', 'refs/heads/new']), cwd=t)
+        if r.random() < .3: git('config', *r.choice([('remote.up.skipFetchAll', 'true'), ('remote.pushDefault', 'up'), ('fetch.prune', 'true'), ('remotes.all', 'up origin'), ('remote.origin.tagOpt', '--no-tags'), ('fetch.all', 'true')]), cwd=w)
+    n = lambda: r.choice(['origin', 'origin', 'up', 'up', 'third', 'nope']); calls = []
+    for _ in range(r.randrange(1, 5)): calls.append(('w', r.choice([
+        ['remote', 'add', *some(2, [['-f'], ['-t', 'main'], ['-t', 'side'], ['-m', 'main'], ['--no-tags'], ['--tags'], ['--mirror=fetch'], ['--mirror=push']]), n(), r.choice([a, b])], ['remote', r.choice(['remove', 'rm']), n()], ['remote', 'rename', n(), n()],
+        ['remote', 'set-url', *some(1, [['--push'], ['--add'], ['--delete']]), n(), r.choice([a, b, 'x'])], ['remote', 'set-url', n(), 'y', r.choice(['hub', 'zz'])], ['remote', 'set-head', n(), r.choice(['-a', '-d', 'main', 'side', 'nope'])],
+        ['remote', 'set-branches', *some(1, [['--add']]), n(), r.choice(['main', '*', 'side'])], ['remote', 'show', *some(1, [['-n']]), n()], ['remote', 'prune', *some(1, [['-n']]), n()], ['remote', 'update', *some(1, [['-p']]), *r.choice([[], [], ['up'], ['origin', 'up'], ['all']])],
+        ['remote', '-v'], ['remote', 'get-url', n()], ['fetch', '--all', *some(1, [['--prune'], ['-q'], ['--tags'], ['--force']])], ['fetch', '--multiple', 'origin', n()], ['fetch', 'all'], ['fetch']]), {}))
+    return prepare, calls, ['w']
 def lies():
     """A client that sends a damaged pack, or one without all it should have: nothing may move that isn't whole."""
     t = f'{d}/k'; shutil.rmtree(t, ignore_errors=True); os.mkdir(t); make(t + '/w', 3); w = t + '/w'

@@ -65,13 +65,19 @@ pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { 
 }
 
 pub fn blame(move q: BlameQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let repo: lib.Repo = lib.open_work(start)?
+    let repo: lib.Repo = lib.open_anywhere(start)?
     repo.config.plain()?
     repo.config.plain_disk()?
     for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "blame") { fail lib.Pass {} } }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
+    // Without files, what `HEAD` has counts.
+    if repo.no_files() && q.words.len() + (if q.path.is_some() { 1 } else { 0 }) < 2 {
+        if !repo.config.flag("core", .None, "bare", false)? { return lib.complain("fatal: this operation must be run in a work tree\n") }
+        if q.path.is_none() { q.path = .Some(q.words[0].clone()) }
+        q.words = ["HEAD"]
+    }
     let store: lib.Store = lib.open_store(repo.common)?
     let done: Option<u8> = try { .Some(print_blame(q, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
@@ -137,15 +143,15 @@ priv fn print_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let attributes: lib.Attributes = lib.Attributes.new(repo, false, false)
     attributes.check(found.paths)?
     attributes.check(found.asked)?
-    put_blame(q, repo, mut store, mut history, found, now, ends)?
+    put_blame(q, repo, packed, mut store, mut history, found, now, ends)?
 }
 
 /// What is shown of one commit.
 priv struct Shown { name: str, wide: u64, time: std.bytes.Bytes, root: bool }
 
-priv fn put_blame(q: BlameQuery, repo: lib.Repo, mut store: lib.Store, mut history: lib.History, found: lib.Blame, file: [u8], ends: Vec<u64>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame, file: [u8], ends: Vec<u64>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let time: u64 = now()
-    let look: lib.Look = lib.Look { people: lib.read_mailmap(repo.root)?, dates: q.dates, pattern: q.pattern.clone(), now: time, marks: .None }
+    let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: q.dates, pattern: q.pattern.clone(), now: time, marks: .None }
     let shown: Map<u64, Shown> = Map.new()
     let digits: u64 = 0
     let named: bool = q.named

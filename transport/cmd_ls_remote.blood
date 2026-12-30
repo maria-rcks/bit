@@ -56,7 +56,7 @@ struct Row { name: str, oid: str, link: str }
 fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     transport.front.check_environment()?
     // It works outside of a repository too, with an address.
-    let inside: Option<lib.Repo> = if lib.in_repository()? { .Some(bit.env.open_shared()?) } else { .None }
+    let inside: Option<lib.Repo> = if lib.in_repository()? { .Some(bit.env.open_bare()?) } else { .None }
     let c: lib.Config = if inside is .Some(r) { r.config.clone() } else { lib.user_config("/")? }
     if c.find("versionsort", .None, "suffix").is_some() || c.find("versionsort", .None, "prereleasesuffix").is_some() { fail lib.Pass {} }
     for one in q.sort { let n: str = if one.starts_with("-") { one[1..].clone() } else { one.clone() }; if n != "refname" && n != "version:refname" && n != "v:refname" && n != "objectname" { fail lib.Pass {} } }
@@ -76,16 +76,10 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
         url = lib.text(transport.remotes.address(c, std.bytes.of_str(word))?)?.clone()
     }
     if q.only_url { return if transport.lines.send("$url\n") { 0 } else { 141 } }
-    let at: transport.reach.Place = transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))?
-    let program: str = transport.reach.helper(at, c)?
-    let s: transport.server.Server = transport.reach.open(program, at, c) catch { transport.server.Gone { why } => { std.sys.Stdio.eprintln("fatal: $why"); return 128 }, _ => ? }
-    let r: Result<Vec<transport.fetch_pack.Ref>, str> = try { .Ok(ask(q, c, program, mut at, mut s)?) } catch {
-        transport.server.Gone { why } => .Err(why),
-        transport.fetch_pack.Odd { why } => .Err(why),
-        lib.Pass {} => { s.close(); fail lib.Pass {} },
-    }
-    s.close()
-    let refs: Vec<transport.fetch_pack.Ref> = match r { .Ok(v) => v, .Err(why) => { std.sys.Stdio.eprintln("fatal: ${transport.reach.words(at, url, why)}"); return 128 } }
+    let starts: Vec<str> = []
+    if q.heads { starts.push("refs/heads/") }
+    if q.tags { starts.push("refs/tags/") }
+    let refs: Vec<transport.fetch_pack.Ref> = refs_at(c, url, starts) catch { Unread { text } => { std.sys.Stdio.eprintln(text); return 128 }, _ => ? }
     if q.words.is_empty() && !q.quiet { std.sys.Stdio.eprintln("From $url") }
     let rows: Vec<Row> = []
     for one in refs {
@@ -111,12 +105,26 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     if rows.is_empty() && q.strict { 2 } else { 0 }
 }
 
-fn ask(q: Ask, c: lib.Config, program: str, mut at: transport.reach.Place, mut s: transport.server.Server) -> Vec<transport.fetch_pack.Ref> needs { Sys } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
+/// Why the refs of a remote can't be told.
+pub struct Unread { pub text: str }
+
+/// The refs at an address whose names begin with one of `starts`; all of them for none.
+pub fn refs_at(c: lib.Config, url: str, starts: Vec<str>) -> Vec<transport.fetch_pack.Ref> needs { Sys } fails { lib.Pass, Unread } {
+    let at: transport.reach.Place = transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))?
+    let program: str = transport.reach.helper(at, c)?
+    let s: transport.server.Server = transport.reach.open(program, at, c) catch { transport.server.Gone { why } => fail Unread { text: "fatal: $why" }, _ => ? }
+    let r: Result<Vec<transport.fetch_pack.Ref>, str> = try { .Ok(ask(starts, c, program, mut at, mut s)?) } catch {
+        transport.server.Gone { why } => .Err(why),
+        transport.fetch_pack.Odd { why } => .Err(why),
+        lib.Pass {} => { s.close(); fail lib.Pass {} },
+    }
+    s.close()
+    match r { .Ok(v) => v, .Err(why) => fail Unread { text: "fatal: ${transport.reach.words(at, url, why)}" } }
+}
+
+fn ask(starts: Vec<str>, c: lib.Config, program: str, mut at: transport.reach.Place, mut s: transport.server.Server) -> Vec<transport.fetch_pack.Ref> needs { Sys } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
     let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at, c)?
     if o.old is .Some(a) { return a.refs.clone() }
-    let starts: Vec<str> = []
-    if q.heads { starts.push("refs/heads/") }
-    if q.tags { starts.push("refs/tags/") }
     transport.fetch_pack.list(mut s, at.path, o, starts)?
 }
 

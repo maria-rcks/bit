@@ -1,0 +1,114 @@
+/// Dates as people write them for a commit: `2024-01-02 03:04:05 +0100`, `Tue, 2 Jan 2024 03:04:05 -0500` and their kin.
+namespace bit.dates
+
+const MONTHS: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const DAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+fn number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10 { return .None }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return .None } }
+    let n: u64 = std.num.parse_u64(s) catch { _ => return .None }
+    .Some(n)
+}
+
+fn index_in(all: [str], word: str) -> Option<u64> {
+    if word.len() < 3 { return .None }
+    for k in 0..all.len { if all[k].starts_with(word) { return .Some(k) } }
+    .None
+}
+
+/// Days from 1970 to a day. Month and day count from 1.
+fn days_to(year: u64, month: u64, day: u64) -> i64 {
+    let y: i64 = year.to_i64() - (if month <= 2 { 1 } else { 0 })
+    let era: i64 = y / 400
+    let yoe: i64 = y - era * 400
+    let doy: i64 = (153 * ((if month > 2 { month - 3 } else { month + 9 }).to_i64()) + 2) / 5 + day.to_i64() - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+fn zone_of(typed: str) -> Option<i64> {
+    let s: str = typed.clone()
+    if s == "z" || s == "utc" || s == "gmt" { return .Some(0) }
+    if s.len() < 3 || (s.byte(0) != '+' && s.byte(0) != '-') { return .None }
+    let d: str = s[1..].clone().replace(":", "").clone()
+    let n: u64 = number(d)?
+    let (h, m): (u64, u64) = if d.len() == 2 { (n, 0) } else if d.len() == 4 { (n / 100, n % 100) } else { return .None }
+    if h > 14 || m > 59 { return .None }
+    .Some((h * 60 + m).to_i64() * (if s.byte(0) == '-' { -1 } else { 1 }))
+}
+
+/// `HH:MM[:SS[.FRACTION]]` as seconds of a day.
+fn clock_of(s: str) -> Option<u64> {
+    let w: Vec<str> = s.split(":")
+    if w.len() < 2 || w.len() > 3 { return .None }
+    let (h, m): (u64, u64) = (number(w[0])?, number(w[1])?)
+    let sec: u64 = if w.len() == 3 { number(w[2].split(".")[0])? } else { 0 }
+    if h > 23 || m > 59 || sec > 60 { return .None }
+    .Some(h * 3600 + m * 60 + sec)
+}
+
+/// The day in `2024-01-02`, `2024/01/02` or `2024.01.02`.
+fn day_of(s: str) -> Option<i64> {
+    let w: Vec<str> = s.replace("/", "-").replace(".", "-").split("-")
+    if w.len() != 3 || w[0].len() != 4 { return .None }
+    day(number(w[0])?, number(w[1])?, number(w[2])?)
+}
+
+fn day(year: u64, month: u64, d: u64) -> Option<i64> {
+    if year < 1970 || year > 2099 || month < 1 || month > 12 || d < 1 || d > 31 { return .None }
+    .Some(days_to(year, month, d))
+}
+
+/// What time zone holds here at a moment, in minutes.
+fn here(seconds: i64) -> Option<i64> needs { std.sys.Clock } {
+    let r: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    if r is .Ok(n) { .Some(n / 60) } else { .None }
+}
+
+/// Seconds since 1970 and the zone in minutes. `None` for what isn't read here.
+pub fn read(typed: str) -> Option<(i64, i64)> needs { std.sys.Clock } {
+    let text: str = std.text.from_utf8_lossy(lib.lower(typed.trim())).clone()
+    // `2024-01-02T03:04:05Z`: a letter in the middle, and a zone right behind.
+    let b: [u8] = std.bytes.of_str(text)
+    if b.len > 11 && b[10] == 't' && b[4] >= '-' && b[4] <= '/' { text = "${text[0..10]} ${text[11..]}" }
+    let words: Vec<str> = []
+    for one in text.replace(",", " ").split(" ") { if !one.is_empty() { words.push(one.clone()) } }
+    let (date, time, zone): (Option<i64>, Option<u64>, Option<i64>) = (.None, .None, .None)
+    let (year, month, dom): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    for w in words {
+        if w.contains(":") && !w.starts_with("+") && !w.starts_with("-") {
+            if time.is_some() { return .None }
+            // The zone may stick to it.
+            let cut: u64 = w.len()
+            for k in 0..w.len() { if w.byte(k) == '+' || w.byte(k) == '-' || w.byte(k) == 'z' { cut = k; break } }
+            time = .Some(clock_of(w[0..cut])?)
+            if cut < w.len() { if zone.is_some() { return .None }; zone = .Some(zone_of(w[cut..])?) }
+        } else if day_of(w) is .Some(d) { if date.is_some() { return .None }; date = .Some(d) }
+        else if zone_of(w) is .Some(z) { if zone.is_some() { return .None }; zone = .Some(z) }
+        else if number(w) is .Some(n) {
+            if w.len() == 4 { if year.is_some() { return .None }; year = .Some(n) } else if w.len() <= 2 { if dom.is_some() { return .None }; dom = .Some(n) } else { return .None }
+        }
+        else if index_in(DAYS, w).is_some() {}
+        else if index_in(MONTHS, w) is .Some(m) { if month.is_some() { return .None }; month = .Some(m + 1) }
+        else { return .None }
+    }
+    if date.is_none() { date = day(year?, month?, dom?) } else if year.is_some() || month.is_some() || dom.is_some() { return .None }
+    let start: i64 = date? * 86400
+    // Without a time it is the present one.
+    let wall: i64 = start + (if time is .Some(t) { t.to_i64() } else {
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+        (now + here(now)? * 60) % 86400
+    })
+    let z: i64 = if zone is .Some(m) { m } else { let guess: i64 = here(wall)?; here(wall - guess * 60)? }
+    let at: i64 = wall - z * 60
+    if at < 0 { return .None }
+    .Some((at, z))
+}
+
+/// `SECONDS +HHMM`, as commits have it.
+pub fn stamp(at: i64, zone: i64) -> str {
+    let m: u64 = (if zone < 0 { -zone } else { zone }).to_u64()
+    let n: str = "${m / 60 * 100 + m % 60}"
+    while n.len() < 4 { n = "0$n" }
+    "$at ${if zone < 0 { "-" } else { "+" }}$n"
+}

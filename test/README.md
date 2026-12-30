@@ -21,7 +21,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `live.sh BIN` | which calls bit answers itself, and which go to git |
 | `clone.py`, `fetch.py`, `pull.py` BIN | the network commands over HTTP, from git's own http-backend on this machine (`https_server.py`) |
 | `config.py` BIN SECONDS SEED | changes of config files and questions about them |
-| `remote.py` BIN SECONDS SEED | `clone`, `ls-remote` and `push` with folders, through `ssh` (a stand-in runs the command here) and over HTTP with a login; both repositories, output and hooks. `lies` sends damaged packs to `receive-pack` |
+| `remote.py` BIN SECONDS SEED | `clone`, `ls-remote`, `push`, `remote` and fetches from several remotes, with folders, through `ssh` (a stand-in runs the command here) and over HTTP with a login; both repositories, output and hooks. `lies` sends damaged packs to `receive-pack` |
 | `clone_lies.py`, `fetch_lies.py` BIN SECONDS | servers that send damaged or incomplete packs, and fetches killed at random |
 | `populate.py` | filling an empty working tree, as `clone` does; `all.sh` leaves it out |
 | `init.py`, `worktree.py`, `names.py` | new repositories and worktrees, the length of short names; `init.py` also works on a machine without git |
