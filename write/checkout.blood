@@ -10,7 +10,7 @@ pub enum Command { Checkout, Switch, Restore, Reset }
 
 /// What `reset` changes besides the branch: nothing, the index, or the files too.
 @derive(Copy)
-enum Reach { Soft, Mixed, Hard, Merge }
+enum Reach { Soft, Mixed, Hard, Merge, Keep }
 
 /// git's words have been said, and nothing was changed.
 pub struct Quit { pub status: u8 }
@@ -40,6 +40,8 @@ struct Ask {
     /// `checkout -b NAME` as such, or `switch` without a start: files and index aren't looked at.
     stay: bool = false
     reach: Reach = .Mixed
+    /// No `--mixed` was typed.
+    plain: bool = true
     /// Nothing is in the working tree yet: the last step of a clone.
     fresh: bool = false
     /// It is a merge that asks.
@@ -74,7 +76,6 @@ pub fn run(command: Command, args: Vec<std.bytes.Bytes>) -> bit.Outcome
         let repo: lib.Repo = if command is .Reset && q.reach is .Soft { bit.env.open_bare()? } else { bit.env.open_shared()? }
         // Paths are seen from the top from here on.
         if repo.prefix.len() > 0 {
-            if command is .Reset && q.words.len() > 0 && q.words[0].len() != 40 { fail lib.Pass {} }
             lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
         }
         check(repo)?
@@ -595,7 +596,7 @@ priv fn short(repo: lib.Repo, id: lib.Oid) -> str needs { std.os.Libc } fails { 
     let full: str = id.hex()
     let r: Result<u64, lib.Pass> = try {
         let store: lib.Store = lib.open_store(repo.common)?
-        let n: Result<u64, lib.Pass> = try { let usual: u64 = store.usual_length()?; store.unique_length(id, usual)? }
+        let n: Result<u64, lib.Pass> = try { let usual: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?; store.unique_length(id, usual)? }
         lib.close_store(move store)
         n?
     }
@@ -653,15 +654,22 @@ priv fn under_way(q: Ask, repo: lib.Repo) -> str needs { std.sys.Stdio, lib.Stat
     if q.quiet { "" } else if pick { "warning: cancelling a cherry picking in progress" } else if back { "warning: cancelling a revert in progress" } else { "" }
 }
 
-/// Raises `Pass` while something is under way that takes more than [[forget_all]] to end.
-priv fn alone(repo: lib.Repo) needs { lib.StatSys } fails { lib.Pass } {
-    for file in ["MERGE_RR", "MERGE_AUTOSTASH", "REBASE_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] { if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} } }
+/// Ends a merge, a pick or a revert: what git keeps about one goes.
+pub fn forget_all(repo: lib.Repo) needs { std.os.Libc, lib.StatSys } {
+    bit.refs.forget_merge(repo)
+    // Of several picks or reverts, git forgets the list with the last one.
+    if (lib.named("${repo.git_dir}/CHERRY_PICK_HEAD") || lib.named("${repo.git_dir}/REVERT_HEAD")) && lib.named("${repo.git_dir}/sequencer") { last_pick(repo) }
+    for file in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "logs/CHERRY_PICK_HEAD", "logs/REVERT_HEAD", "SQUASH_MSG", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] { std.os.unlink_bytes_quiet("${repo.git_dir}/$file") }
 }
 
-/// Ends a merge, a pick or a revert: what git keeps about one goes.
-pub fn forget_all(repo: lib.Repo) needs { std.os.Libc } {
-    bit.refs.forget_merge(repo)
-    for file in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "logs/CHERRY_PICK_HEAD", "logs/REVERT_HEAD", "SQUASH_MSG", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] { std.os.unlink_bytes_quiet("${repo.git_dir}/$file") }
+/// Of several picks or reverts, git forgets the list once the last one is committed.
+priv fn last_pick(repo: lib.Repo) needs { std.os.Libc } {
+    let dir: str = "${repo.git_dir}/sequencer"
+    let read: Option<std.bytes.Bytes> = lib.read_small("$dir/todo", 67108864) catch { lib.Pass {} => return }
+    let .Some(d) = read else { return }
+    if std.bytes.count_byte(d, '\n') > 1 { return }
+    for file in ["todo", "opts", "head", "abort-safety"] { std.os.unlink_bytes_quiet("$dir/$file") }
+    let _ = try std.os.rmdir(dir)
 }
 
 /// Takes entries in conflict out of the index and answers their paths. Whoever asks replaces their files.
@@ -738,7 +746,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
     let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
     // Which branch the new one follows, found out before anything changes.
     let start: str = if q.guessed { if word is .Some(w) { w.clone() } else { "" } } else if to.name == "HEAD" { branch.clone() ?? "HEAD" } else { to.name.clone() }
-    let up: Option<bit.follow.Upstream> = if q.create.is_some() && !q.stay && !q.orphan && word.is_some() { bit.follow.meant(repo, packed, start)? } else { .None }
+    let up: Option<bit.follow.Upstream> = if q.create.is_some() && !q.orphan && !unborn { bit.follow.meant(repo, packed, start)? } else { .None }
     let how: u8 = if q.create is .Some(name) && (up.is_some() || !q.track.is_empty()) { bit.follow.manner(repo, q.track, up, name)? } else { 'n' }
     if q.track == "direct" && up.is_none() { std.sys.Stdio.eprintln("fatal: cannot set up tracking information; starting point '$start' is not a branch"); fail Quit { status: 128 } }
     let left: str = ""
@@ -945,38 +953,76 @@ priv fn move_refs(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, old: Old,
     }
 }
 
-/// `reset [--hard | --soft | -q] [COMMIT]`. With paths, or a list of changes to print, it's the original's.
+/// `reset [--hard | --soft | --mixed | --merge] [-q] [COMMIT]`, or `reset [-q] [TREE] [--] PATHS`.
 priv fn parse_reset(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
     let q: Ask = Ask { command: .Reset, force: true }
+    let split: bool = false
     for k in 1..args.len() {
         let word: str = lib.text(args[k])?
+        if split || !word.starts_with("-") || word == "-" { if word.is_empty() { fail lib.Pass {} }; q.words.push(args[k].clone()); continue }
         // Of two ways git takes the last, and says what goes with it.
         if q.merging && (word == "--hard" || word == "--soft" || word == "--mixed") { fail lib.Pass {} }
-        if word == "--hard" { q.reach = .Hard } else if word == "--merge" { q.reach = .Merge; q.force = false; q.quiet = true; q.merging = true; q.hands_over = true } else if word == "--soft" { q.reach = .Soft } else if word == "--mixed" { q.reach = .Mixed }
-        else if word == "-q" || word == "--quiet" { q.quiet = true }
-        else if word.starts_with("-") || word.len() == 0 { fail lib.Pass {} } else { q.words.push(args[k].clone()) }
+        match word {
+            "--" => { q.before = .Some(q.words.len()); split = true },
+            "--hard" => { q.reach = .Hard; q.plain = false },
+            "--merge" => { q.reach = .Merge; q.force = false; q.quiet = true; q.merging = true; q.hands_over = true; q.plain = false },
+            "--soft" => { q.reach = .Soft; q.plain = false },
+            "--keep" => { q.reach = .Keep; q.force = false; q.quiet = true; q.plain = false },
+            "--mixed" => { q.reach = .Mixed; q.plain = false },
+            "-q" | "--quiet" => { q.quiet = true },
+            "--no-quiet" => { q.quiet = false },
+            "--refresh" => {},
+            "--no-refresh" => { q.quiet = true },
+            _ => fail lib.Pass {},
+        }
     }
-    if q.words.len() > 1 || (q.reach is .Mixed && !q.quiet) { fail lib.Pass {} }
     q
+}
+
+/// Which words of a reset name what to go to, and which are paths. Answers the first and the number of words it takes.
+priv fn sort_reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> (str, u64) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, lib.StatSys } fails { lib.Pass, Quit } {
+    let n: u64 = q.words.len()
+    if n == 0 || q.before == .Some(0) { return ("HEAD", 0) }
+    let word: str = lib.text(q.words[0])?.clone()
+    if q.before == .Some(1) { return (word, 1) }
+    if q.before.is_some() { fail lib.Pass {} }
+    let there: bool = lib.named("${repo.prefix}$word")
+    let h: lib.History = lib.open_history(repo)
+    let known: bool = provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, if word == "-" { fail lib.Pass {} } else { word })?; true } catch { lib.NoName { said } => { if !said.is_empty() && word.contains("@{") { std.sys.Stdio.eprintln("fatal: $said"); fail Quit { status: 128 } }; false }, _ => ? } }
+    if known && there { std.sys.Stdio.eprintln("fatal: ambiguous argument '$word': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"); fail Quit { status: 128 } }
+    if known { return (word, 1) }
+    // Only the first of them has to be there. A pattern needn't.
+    if !there && !lib.has_wildcards(q.words[0]) && !word.starts_with(":") { std.sys.Stdio.eprintln("fatal: ambiguous argument '$word': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"); fail Quit { status: 128 } }
+    ("HEAD", 0)
 }
 
 /// Moves the branch to a commit, and index and files with it as far as asked.
 priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
-    // These two end a merge or pick under way.
-    let ends: bool = q.reach is .Hard || q.reach is .Merge
-    if ends { alone(repo)? } else { calm(repo)? }
-    let word: str = if q.words.len() == 1 { lib.text(q.words[0])? } else { "HEAD" }
+    if lib.named("${repo.git_dir}/MERGE_AUTOSTASH") || (lib.read_small("${repo.git_dir}/MERGE_RR", 65536)? ?? std.bytes.Bytes.new()).len() > 0 { fail lib.Pass {} }
+    if repo.config.find("reset", .None, "quiet").is_some() { fail lib.Pass {} }
+    let (word, taken): (str, u64) = sort_reset(q, repo, packed, mut store)?
     if word == "@" { word = "HEAD" }
-    // A word that is a file as well is for git to refuse.
-    if word == "-" || word.contains("...") || word.contains("@{") || lib.named(word) { fail lib.Pass {} }
+    let typed: Vec<std.bytes.Bytes> = [q.words[k].clone() for k in taken..q.words.len()]
+    if !typed.is_empty() {
+        let way: str = match q.reach { .Hard => "hard", .Soft => "soft",   .Merge => "merge", .Keep => "keep", .Mixed => "" }
+        if !way.is_empty() { std.sys.Stdio.eprintln("fatal: Cannot do $way reset with paths."); fail Quit { status: 128 } }
+        if !q.plain { std.sys.Stdio.eprintln("warning: --mixed with paths is deprecated; use 'git reset -- <paths>' instead.") }
+    }
     let branch: Option<str> = lib.current_branch(repo)?
-    let .Some(was) = lib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })? else { fail lib.Pass {} }
-    let id: lib.Oid = lib.peel_to_commit(mut store, bit.names.one(repo, mut store, word)?)?
-    let to: Target = Target { name: word.clone(), id, tree: lib.read_commit(mut store, id)?.tree, branch: .None }
+    let head: Option<lib.Oid> = lib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })?
+    if !typed.is_empty() {
+        let tree: lib.Oid = if head.is_none() && word == "HEAD" { no_tree() } else { tree_for(repo, packed, mut store, word)? }
+        return unstage(q, repo, mut store, tree, typed)?
+    }
+    if word == "-" || word.contains("...") { fail lib.Pass {} }
+    let unborn: bool = head.is_none() && word == "HEAD"
+    let was: lib.Oid = head ?? lib.NO_ID
+    let id: lib.Oid = if unborn { lib.NO_ID } else { commit_of(repo, packed, mut store, word)? }
+    let to: Target = Target { name: word.clone(), id, tree: if unborn { no_tree() } else { lib.read_commit(mut store, id)?.tree }, branch: .None }
     let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
-    let line: str = if q.reach is .Hard && !q.quiet { describe(repo, mut store, "HEAD is now at", id)? } else { "" }
+    let line: str = if q.reach is .Hard && !q.quiet && !unborn { describe(repo, mut store, "HEAD is now at", id)? } else { "" }
     // Here, unlike after a switch, nothing follows the name of a commit without a message.
     if line.ends_with(" ") { line = line[0..line.len() - 1].clone() }
     let note: (Vec<u8>, Vec<u8>) = reset_notes(word)
@@ -984,28 +1030,40 @@ priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store)
     if bit.refs.blocked(repo, branch, .None).is_some() { fail lib.Pass {} }
     if lib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let list: std.bytes.Bytes = std.bytes.Bytes.new()
     match q.reach {
         .Soft => {
             let path: str = bit.env.index_of(repo)?
-            match bit.index.conflicts_in(path) {
-                .Some(any) => { if any { fail lib.Pass {} } },
+            let torn: bool = match bit.index.conflicts_in(path) {
+                .Some(any) => any,
                 .None => {
                     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
-                    for e in ix.entries { if e.stage() != 0 { fail lib.Pass {} } }
+                    for e in ix.entries { if e.stage() != 0 { break true } } else { false }
                 },
             }
+            if torn || lib.named("${repo.git_dir}/MERGE_HEAD") { std.sys.Stdio.eprintln("fatal: Cannot do a soft reset in the middle of a merge."); fail Quit { status: 128 } }
         },
-        .Mixed => { if mix(repo, mut keeper, mut store, to)? != 0 { return 128 } },
+        .Mixed => { if mix(q, repo, mut keeper, mut store, to, mut list)? != 0 { return 128 } },
         _ => {
-            let old: Old = Old { branch: branch.clone(), id: .Some(was), tree: .None }
+            let old: Old = Old { branch: branch.clone(), id: head, tree: .None }
+            if q.reach is .Keep {
+                if lib.named("${repo.git_dir}/MERGE_HEAD") { std.sys.Stdio.eprintln("fatal: Cannot do a keep reset in the middle of a merge."); fail Quit { status: 128 } }
+                if unborn { fail lib.Pass {} }
+                old.tree = .Some(lib.read_commit(mut store, was)?.tree)
+            }
             if move_files(q, repo, mut keeper, mut store, old, to)? != 0 {
                 std.sys.Stdio.eprintln("fatal: Could not reset index file to revision '$word'.")
                 return 128
             }
         },
     }
+    if unborn {
+        forget_all(repo)
+        if list.len() > 0 { let _ = bit.sys.say(list) }
+        return 0
+    }
     let broken: Option<str> = try {
-        bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: note.0.clone() }, who)?
+        if head.is_some() { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: note.0.clone() }, who)? }
         bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(was), message: note.1.clone() }, who)?
         .None
     } catch {
@@ -1017,9 +1075,101 @@ priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store)
         },
     }
     if broken is .Some(text) { std.sys.Stdio.eprintln("error: $text"); return 1 }
-    if ends { forget_all(repo) } else { bit.refs.forget_merge(repo) }
+    forget_all(repo)
     if line.len() > 0 { if !bit.sys.say("$line\n") { return 128 } }
+    if list.len() > 0 { if !bit.sys.say(list) { return 128 } }
     0
+}
+
+/// The tree to take paths from.
+priv fn tree_for(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> lib.Oid needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { lib.Pass, Quit } {
+    let h: lib.History = lib.open_history(repo)
+    let n: lib.Named = provide { std.tasks.Tasks.Deterministic } { lib.name_rev(repo, packed, mut store, mut h, word)? } catch {
+        lib.NoName { .. } => { std.sys.Stdio.eprintln("fatal: Failed to resolve '$word' as a valid tree."); fail Quit { status: 128 } },
+        _ => ?,
+    }
+    lib.peel_to_tree(mut store, n.id)?
+}
+
+/// The commit to reset to.
+priv fn commit_of(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> lib.Oid needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { lib.Pass, Quit } {
+    let h: lib.History = lib.open_history(repo)
+    let n: lib.Named = provide { std.tasks.Tasks.Deterministic } { lib.name_rev(repo, packed, mut store, mut h, word)? } catch {
+        lib.NoName { .. } => { std.sys.Stdio.eprintln("fatal: Failed to resolve '$word' as a valid revision."); fail Quit { status: 128 } },
+        _ => ?,
+    }
+    let id: lib.Oid = lib.peel(mut store, n.id)?
+    let kind: lib.Type = lib.read_object(mut store, id)?.kind
+    if kind is .Commit { return id }
+    std.sys.Stdio.eprintln("error: object ${id.hex()} is a ${if kind is .Tree { "tree" } else { "blob" }}, not a commit\nfatal: Could not parse object '$word'.")
+    fail Quit { status: 128 }
+}
+
+/// What a mixed reset leaves changed on disk, as git lists it.
+priv fn unstaged(ix: bit.index.Index, mut out: std.bytes.Bytes) needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    let last: Vec<u8> = []
+    for i in 0..ix.entries.len() {
+        if ix.fresh[i] { continue }
+        let e: bit.index.Entry = ix.entries[i]
+        let name: [u8] = ix.path(e)
+        // Behind a link it isn't there, and behind a file something else is.
+        let code: i32 = std.os.lstat_bytes_code(name, mut st)
+        let gone: bool = code == std.os.ENOENT || bit.write.add.through_link(name, mut known)
+        let letter: u8 = if e.stage() != 0 { 'U' } else if (e.ext & bit.index.INTENT_TO_ADD) != 0 { 'A' } else if gone { 'D' } else if code == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (e.mode & 0o170000u32) { 'T' } else { 'M' }
+        if letter == 'U' { if std.bytes.eq(last, name) { continue }; last = name.to_vec() }
+        if out.len() == 0 { out.push_str("Unstaged changes after reset:\n") }
+        out.push_byte(letter)
+        out.push_byte('\t')
+        out.push_bytes(name)
+        out.push_byte('\n')
+    }
+}
+
+/// `reset -- PATHS`: these files in the index become what the tree has.
+priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typed: Vec<std.bytes.Bytes>) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let specs: Vec<lib.Spec> = []
+    for t in typed { let s: lib.Spec = repo.spec(t)?; if s.exclude { fail lib.Pass {} }; specs.push(s) }
+    let sync: bool = bit.settings.sync_of(repo.config)?.index
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let plan: Result<bit.index.Index, lib.Pass> = try {
+        let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+        bit.settings.facts(repo.config, mut ix)?
+        for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+        for e in ix.entries { if (e.flags & 0x8000) != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        let from: bit.index.Index = bit.index.Index.new(.Sha1)
+        let whole: bool = for s in specs { if s.text.len() == 0 || s.fixed < s.text.len() { break true } } else { false }
+        if tree != no_tree() { if whole { bit.trees.read_beside(mut from, mut store, tree, ix)? } else { bit.trees.read_covered(mut from, mut store, tree, specs)? } }
+        let puts: Vec<bit.index.Put> = []
+        for e in from.entries {
+            let name: [u8] = from.path(e)
+            if !lib.covers(specs, name) { continue }
+            if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+            if ix.at(name) is .Some(i) { if ix.entries[i].stage() == 0 && ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
+            puts.push(bit.index.Put { path: name.to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() })
+        }
+        let gone: Vec<bool> = [lib.covers(specs, ix.path(e)) && (e.stage() != 0 || from.at(ix.path(e)).is_none()) for e in ix.entries]
+        if puts.len() > 0 || gone.contains(true) { if !ix.merge(gone, puts) { fail lib.Pass {} } }
+        let _ = ix.refresh(repo)?
+        judge_racy(repo, ix)?
+        ix
+    }
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(ix) => {
+            let list: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !q.quiet { unstaged(ix, mut list) }
+            let status: u8 = save(repo, keeper, move l, mut ix, [], sync, false, [])
+            if status != 0 { return status }
+            if list.len() > 0 { if !bit.sys.say(list) { return 128 } }
+            0
+        },
+    }
 }
 
 /// Moves `HEAD` when it didn't work the first time: another program had a lock, or has moved it. Answers git's
@@ -1121,7 +1271,7 @@ priv fn reset_notes(word: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Env } {
 }
 
 /// Makes the index equal a commit and leaves the files alone.
-priv fn mix(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, to: Target) -> u8
+priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, to: Target, mut list: std.bytes.Bytes) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let sync: bool = bit.settings.sync_of(repo.config)?.index
@@ -1130,9 +1280,11 @@ priv fn mix(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, t
     let plan: Result<bit.index.Index, lib.Pass> = try {
         let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
         bit.settings.facts(repo.config, mut ix)?
-        if ix.extras.len() > 0 { fail lib.Pass {} }
-        for e in ix.entries { if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
-        let (gone, puts): (Vec<bool>, Vec<bit.index.Put>) = bit.trees.changes(ix, mut store, to.tree)?
+        for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+        ix.extras = []
+        let _ = drop_torn(mut ix)?
+        for e in ix.entries { if e.flags != 0 || (e.ext & ~bit.index.INTENT_TO_ADD) != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        let (gone, puts): (Vec<bool>, Vec<bit.index.Put>) = if to.tree == no_tree() { (Vec.filled(ix.entries.len(), true), []) } else { bit.trees.changes(ix, mut store, to.tree)? }
         for p in puts { if (p.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
         if puts.len() > 0 || gone.contains(true) { if !ix.merge(gone, puts) { fail lib.Pass {} } }
         let _ = ix.refresh(repo)?
@@ -1141,7 +1293,7 @@ priv fn mix(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, t
     }
     match move plan {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
-        .Ok(ix) => save(repo, keeper, move l, mut ix, [], sync, false, []),
+        .Ok(ix) => { if !q.quiet { unstaged(ix, mut list) }; save(repo, keeper, move l, mut ix, [], sync, false, []) },
     }
 }
 
@@ -1162,7 +1314,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
-    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over, q.spotless)? } }
+    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over, q.spotless, q.reach is .Keep)? } }
     match move plan {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
         .Ok(p) => {
@@ -1290,15 +1442,19 @@ pub fn other_advice(config: lib.Config) -> bool {
 pub const REFUSED: u8 = 3
 
 /// git's words for files in the way, or nothing when there are none.
-priv fn refuse(repo: lib.Repo, merging: bool, changed: Vec<Vec<u8>>, strange: Vec<Vec<u8>>, lost: Vec<Vec<u8>>, full: Vec<Vec<u8>>) -> str fails { lib.Pass } {
+priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec<Vec<u8>>, strange: Vec<Vec<u8>>, lost: Vec<Vec<u8>>, full: Vec<Vec<u8>>) -> str fails { lib.Pass } {
     if changed.len() + strange.len() + lost.len() + full.len() == 0 { return "" }
     if other_advice(repo.config) { fail lib.Pass {} }
     let what: str = if merging { "merge" } else { "checkout" }
     let after: str = if merging { "before you merge" } else { "before you switch branches" }
     let out: str = ""
-    if changed.len() > 0 {
-        out = "error: Your local changes to the following files would be overwritten by $what:\n"
-        for name in changed { out = "$out\t${lib.text(name)?}\n" }
+    // First what is staged, then what isn't.
+    for first in [true, false] {
+        let names: Vec<str> = []
+        for name in changed { if staged.contains(name) == first { let t: str = lib.text(name)?.clone(); if !names.contains(t) { names.push(t) } } }
+        if names.is_empty() { continue }
+        out = "${out}error: Your local changes to the following files would be overwritten by $what:\n"
+        for name in names { out = "$out\t$name\n" }
         out = "${out}Please commit your changes or stash them $after.\n"
     }
     if full.len() > 0 {
@@ -1317,7 +1473,7 @@ priv fn refuse(repo: lib.Repo, merging: bool, changed: Vec<Vec<u8>>, strange: Ve
 
 /// A switch that keeps local changes: only files that differ between the two commits move, and each
 /// of them has to be as the old commit left it.
-priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool) -> Restore
+priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool) -> Restore
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
@@ -1335,12 +1491,16 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     for e in ix.entries { let p: [u8] = ix.path(e); if p.len >= 10 && std.bytes.eq(p[p.len - 10..], b".gitignore") && !bit.files.readable(p) { fail lib.Pass {} } }
     // It also leaves the times of files it doesn't touch as they are noted, right or wrong.
     let noted: Option<bit.index.Index> = if old.tree is .None { .Some(ix.clone()) } else { .None }
+    let stale: Option<bit.index.Index> = if keeps { .Some(ix.clone()) } else { .None }
     let _ = ix.refresh(repo)?
     if spotless { for good in ix.fresh { if !good { fail lib.Pass {} } } }
     let from: lib.Oid = old.tree ?? bit.trees.short(bit.trees.plan(ix).root)?
     let next: bit.index.Index = bit.index.Index.new(.Sha1)
     next.expect(ix.entries.len() + 64)
     read_whole(mut next, mut store, to.tree, ix)?
+    // `keeps`: files move as in a switch, and the index forgets what was staged.
+    let pure: Option<bit.index.Index> = if keeps { .Some(next.clone()) } else { .None }
+    let overwritten: Set<Vec<u8>> = Set.new()
     let changed: Vec<Vec<u8>> = []
     let lost: Vec<Vec<u8>> = []
     let staged: Vec<(Vec<u8>, u8)> = []
@@ -1354,7 +1514,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         for name in differing(was, ix) {
             let (h, i, m): (Option<u64>, Option<u64>, Option<u64>) = (was.at(name), ix.at(name), next.at(name))
             if alike(ix, i, next, m) { if i.is_none() && left_over(repo, name)? { lost.push(name.clone()) }; continue }
-            if !alike(was, h, next, m) { changed.push(name.clone()); continue }
+            if !alike(was, h, next, m) { changed.push(name.clone()); let _ = overwritten.insert(name.clone()); continue }
             staged.push((name.clone(), if m.is_none() { 'A' } else if i.is_none() { 'D' } else if kind_at(was, h) != kind_at(ix, i) { 'T' } else { 'M' }))
             if i is .Some(k) { puts.push(bit.index.Put { path: name.clone(), mode: ix.entries[k].mode, id: ix.entries[k].id, st: std.sys.zero_stat() }) } else if m is .Some(k) { gone[k] = true }
         }
@@ -1425,7 +1585,23 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     bit.files.open_to([w.path.clone() for w in writes])?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
     changed.sort_by { a, b => std.bytes.cmp(a, b) }
-    let refusal: str = refuse(repo, merging, changed, strange, lost, full)?
+    if pure is .Some(only) {
+        if changed.len() + strange.len() + lost.len() + full.len() > 0 {
+            // git stops at the first file here, and says less about it.
+            for name in strange { changed.push(name.clone()) }
+            if lost.len() + full.len() > 0 || changed.is_empty() { fail lib.Pass {} }
+            changed.sort_by { a, b => std.bytes.cmp(a, b) }
+            let first: str = lib.text(changed[0])?.clone()
+            let refusal: str = if strange.contains(changed[0]) { "error: Untracked working tree file '$first' would be overwritten by merge." } else if overwritten.contains(changed[0]) { "error: Entry '$first' would be overwritten by merge. Cannot merge." } else { "error: Entry '$first' not uptodate. Cannot merge." }
+            return Restore { ix: move next, writes: [], places: [], gone: [], fresh: [], refusal }
+        }
+        let kept: bit.index.Index = only.clone()
+        if !kept.inherit(ix) { fail lib.Pass {} }
+        // It doesn't note times either.
+        if stale is .Some(before) { kept.take_facts(before) }
+        next = kept
+    }
+    let refusal: str = refuse(repo, merging, overwritten, changed, strange, lost, full)?
     Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: [], refusal, staged }
 }
 
