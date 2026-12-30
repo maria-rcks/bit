@@ -97,10 +97,14 @@ def case(seed):
         # Often a file git knows, by its exact name: random paths seldom hit one.
         known = [f for f in git('ls-files', '-z', cwd=m)[1].decode(errors='surrogateescape').split('\0') if f]
         if known and r.random() < .2: a = r.choice([[], ['--'], ['-A', '--'], ['-u']]) + [r.choice(known) for _ in range(r.choice([1, 1, 2]))]
+        # Options beside those, patterns, and other folders to start from.
+        if a and r.random() < .35: a = r.sample(['-f', '-n', '-v', '-N', '--chmod=+x', '--chmod=-x', '--ignore-removal', '-nv', '-fv', '--ignore-errors'], r.choice([1, 1, 2])) + a
+        if a and r.random() < .15: a = a + r.choice([[':!' + path(r)], ['*' + path(r, 1)], [path(r, 1) + '/*'], ['nope'], [':/'], [':/' + path(r)], ['b/../' + path(r)]])
+        sub = r.choice([os.path.relpath(q, m) for q, _, _ in os.walk(m) if '/.git' not in q]) if r.random() < .25 else '.'
         # An ignore file only the index has still counts when it was left out of the working tree.
         if seed % 9 == 0 and step == 1: [git('add', '-f', '.gitignore', cwd=x) and git('update-index', '--skip-worktree', '.gitignore', cwd=x)[0] == 0 and os.path.lexists(x + '/.gitignore') and os.unlink(x + '/.gitignore') for x in (g, o)]
-        x, y = git('add', *a, cwd=g, env=e), git('add', *a, cwd=o, exe=O, env=e); t0 = tree_ext(g), tree_ext(o); s, t = shape(g), shape(o)
-        if x != y or s != t or t0[0] != t0[1]: out.append(f'DIFF seed {seed} step {step} add {a}: {x} {y} ' + ' | '.join(str([q for q in p if q not in v][:3] if isinstance(p, list) else (p if p != v else '')) + ' / ' + str([q for q in v if q not in p][:3] if isinstance(v, list) else (v if p != v else '')) for p, v in zip(s, t) if p != v) + (' cached tree' if t0[0] != t0[1] else ''))
+        x, y = [(c, p, q.replace(z.encode(), b'TOP')) for z, (c, p, q) in ((g, git('add', *a, cwd=f'{g}/{sub}', env=e)), (o, git('add', *a, cwd=f'{o}/{sub}', exe=O, env=e)))]; t0 = tree_ext(g), tree_ext(o); s, t = shape(g), shape(o)
+        if x != y or s != t or t0[0] != t0[1]: out.append(f'DIFF seed {seed} step {step} in {sub} add {a}: {x} {y} ' + ' | '.join(str([q for q in p if q not in v][:3] if isinstance(p, list) else (p if p != v else '')) + ' / ' + str([q for q in v if q not in p][:3] if isinstance(v, list) else (v if p != v else '')) for p, v in zip(s, t) if p != v) + (' cached tree' if t0[0] != t0[1] else ''))
         [os.path.exists(x + '/.git/hooked') and os.unlink(x + '/.git/hooked') for x in (g, o)]
         if y == x and os.environ.get('WHY'):
             files = [os.path.join(p, f) for p, _, fs in os.walk(m) if '/.git' not in p for f in fs]; cr = any(b'\r' in open(f, 'rb').read() for f in files if not os.path.islink(f)); at = any(f.endswith('.gitattributes') for f in files)

@@ -63,7 +63,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 
 | Command | Answered |
 |---|---|
-| `add` | `-A`, `-u`, `.` and plain paths, from the top folder |
+| `add` | every form but `-p`, `-e`, `--renormalize`, `--refresh` and submodules, from any folder |
 | `commit` | what is staged, `-a`, or some paths (`-i`, `-o`); a message from `-m`, `-F`, `-C`, `-c`, `--fixup`, `--squash` or an editor, with `-s`, `--trailer`, `--cleanup` and `-v`; `--amend`, `--author`, `--date`, `--reset-author`, `--dry-run`; hooks; commits that end a merge, a pick or a revert. No signing, `-p` or templates |
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |

@@ -1,101 +1,291 @@
-/// `git add`: `-A`, `-u`, and paths, from the top folder. Objects are written on all cores; the index
+/// `git add`: everything but `-p`, `-i`, `-e`, `--renormalize` and submodules. Objects are written on all cores; the index
 /// changes once, at the end. Until then any doubt drops the lock and runs the original, which finds
 /// at most some extra objects.
 namespace bit.write.add
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
-{
-    try { answer(args)?; .Done { status: 0 } } catch { lib.Pass {} => .Original }
+bundle Sys = { std.sys.Stdio, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
 }
 
-struct Ask { all: bool, tracked: bool, paths: Vec<[u8]> }
+/// Nothing changes, and these are git's words.
+priv struct Stop { text: str, status: u8 }
+
+priv fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+struct Ask {
+    all: bool = false, tracked: bool = false, force: bool = false, dry: bool = false, wordy: bool = false
+    /// `-N`: only that a file is meant to be added.
+    intent: bool = false
+    /// `--no-all`: files that are gone stay in the index.
+    stays: bool = false
+    lenient: bool = false
+    /// `--ignore-errors`.
+    calm: bool = false
+    /// `--chmod`: `+` or `-`.
+    mode: u8 = 0
+    typed: Vec<str> = []
+    specs: Vec<lib.Spec> = []
+}
 
 /// Content waiting to be stored.
 pub struct Item { pub path: Vec<u8>, pub st: std.sys.CStat }
 
-priv fn answer(args: Vec<std.bytes.Bytes>)
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
-{
-    let all: bool = false
-    let tracked: bool = false
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
     let split: bool = false
-    let typed: Vec<std.bytes.Bytes> = []
     for k in 1..args.len() {
-        let a: [u8] = args[k]
-        if split || a.len == 0 || a[0] != '-' { typed.push(args[k].clone()); continue }
-        if std.bytes.eq(a, b"--") { split = true } else if std.bytes.eq(a, b"-A") || std.bytes.eq(a, b"--all") { all = true } else if std.bytes.eq(a, b"-u") || std.bytes.eq(a, b"--update") { tracked = true } else { fail lib.Pass {} }
+        let a: str = lib.text(args[k])?
+        if split || !a.starts_with("-") || a == "-" { q.typed.push(a); continue }
+        match a {
+            "--" => { split = true }, "--all" | "--no-ignore-removal" => { q.all = true; q.stays = false }, "--no-all" | "--ignore-removal" => { q.all = false; q.stays = true },
+            "--update" => { q.tracked = true }, "--force" => { q.force = true }, "--dry-run" => { q.dry = true }, "--verbose" => { q.wordy = true }, "--intent-to-add" => { q.intent = true },
+            // What can't be read is left to git, and there is nothing sparse here.
+            "--ignore-errors" => { q.calm = true }, "--sparse" => {}, "--ignore-missing" => { q.lenient = true },
+            _ => {
+                if a.starts_with("--chmod=") {
+                    if a != "--chmod=+x" && a != "--chmod=-x" { fail fatal("--chmod param '${a[8..]}' must be either -x or +x") }
+                    q.mode = a.byte(8)
+                    continue
+                }
+                if a.starts_with("--") { fail lib.Pass {} }
+                for b in std.bytes.of_str(a)[1..] { match b { 'A' => { q.all = true; q.stays = false }, 'u' => { q.tracked = true }, 'f' => { q.force = true }, 'n' => { q.dry = true }, 'v' => { q.wordy = true }, 'N' => { q.intent = true }, _ => fail lib.Pass {} } }
+            },
+        }
     }
-    if all && tracked || (typed.len() == 0 && !all && !tracked) { fail lib.Pass {} }
+    if q.all && q.tracked { fail fatal("options '-A' and '-u' cannot be used together") }
+    if q.lenient && !q.dry { fail fatal("the option '--ignore-missing' requires '--dry-run'") }
+    q
+}
+
+/// How to get rid of a hint, for one that nobody has asked for by name. `None` when it isn't wanted at all.
+priv fn hint(repo: lib.Repo, key: str, text: str) -> str fails { lib.Pass } {
+    if !repo.config.flag("advice", .None, key, true)? { return "" }
+    let last: str = if repo.config.find("advice", .None, key).is_none() { "\nhint: Disable this message with \"git config advice.$key false\"" } else { "" }
+    "\nhint: $text$last"
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = parse(args)?
     let repo: lib.Repo = bit.env.open_shared()?
-    if repo.prefix.len() > 0 { fail lib.Pass {} }
+    if std.sys.Env.var("GIT_ADVICE").is_some() { fail lib.Pass {} }
+    if q.typed.is_empty() && !q.all && !q.tracked {
+        std.sys.Stdio.eprintln("Nothing specified, nothing added.${hint(repo, "addEmptyPathspec", "Maybe you wanted to say 'git add .'?")?}")
+        return 0
+    }
+    // Without any other path git speaks of one that nobody typed.
+    if q.tracked && q.typed.len() > 0 && for t in q.typed { if !t.starts_with(":!") && !t.starts_with(":^") && !t.starts_with(":(") { break false } } else { true } { fail lib.Pass {} }
+    if q.mode != 0 && (q.dry || q.wordy || q.typed.is_empty()) { fail lib.Pass {} }
     bit.env.plain_index(repo)?
     bit.settings.objects(repo.config)?
     bit.settings.files(repo.config)?
     let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
     for key in ["ignoreerrors", "ignore-errors"] { if repo.config.find("add", .None, key).is_some() { fail lib.Pass {} } }
-    let specs: Vec<lib.Spec> = []
-    for t in typed {
-        let s: lib.Spec = lib.spec_of(repo.root, t)?
-        // Patterns and exclusions decide for themselves what they matched.
-        if s.exclude || s.fixed < s.text.len() || (s.text.len() > 0 && bit.trees.risky_path(s.text)) { fail lib.Pass {} }
-        specs.push(s)
+    for t in q.typed {
+        if t.is_empty() { fail fatal("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+        if outside(repo, t)? { fail fatal("$t: '$t' is outside repository at '${repo.root}'") }
     }
+    for t in q.typed {
+        let s: lib.Spec = repo.spec(t)?
+        if s.text.len() > 0 && bit.trees.risky_path(s.text) { fail lib.Pass {} }
+        q.specs.push(s)
+    }
+    // Paths are seen from the top from here on.
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let behind: std.bytes.Bytes = std.bytes.Bytes.new()
+    for k in 0..q.specs.len() { if !q.specs[k].exclude && through_link(q.specs[k].text, mut behind) { fail fatal("pathspec '${q.typed[k]}' is beyond a symbolic link") } }
     let path: str = bit.env.index_of(repo)?
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
-    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
-    let made: Result<Option<std.bytes.Bytes>, lib.Pass> = try work(repo, path, specs, tracked, sync.loose)
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
+    let made: Result<Made, lib.Pass> = try work(repo, path, q, sync.loose)
     match move made {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
-        .Ok(none_or) => {
+        .Ok(m) => {
+            let Made { index, said, refused, wrong } = move m
+            if wrong is .Some(text) { keeper.abandon(move l); fail Stop { text: text.clone(), status: 128 } }
             // Nothing changed: git leaves the file alone too.
-            let .Some(bytes) = move none_or else { keeper.abandon(move l); return }
-            let wrote: Result<(), bit.lock.Error> = try l.write(bytes)
-            if wrote is .Err(_) { keeper.abandon(move l); fail lib.Pass {} }
-            keeper.commit(move l, sync.index) catch { _ => fail lib.Pass {} }
+            if index is .Some(bytes) && !q.dry {
+                let wrote: Result<(), bit.lock.Error> = try l.write(bytes)
+                if wrote is .Err(_) { keeper.abandon(move l); fail lib.Pass {} }
+                keeper.commit(move l, sync.index) catch { _ => fail lib.Pass {} }
+            } else { keeper.abandon(move l) }
+            if !said.is_empty() { let _ = bit.sys.say(said) }
+            if refused.is_empty() { return 0 }
+            let list: str = ""
+            for r in refused { list.push("${lib.text(r)?}\n") }
+            std.sys.Stdio.eprintln("The following paths are ignored by one of your .gitignore files:\n${list[0..list.len() - 1]}${hint(repo, "addIgnoredFile", "Use -f if you really want to add them.")?}")
+            1
         },
     }
 }
 
-/// The new index, or `None` when nothing changes.
-priv fn work(repo: lib.Repo, path: str, specs: Vec<lib.Spec>, tracked: bool, sync: bool) -> Option<std.bytes.Bytes>
-    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
-{
+/// A path without wildcards that isn't left out.
+priv fn is_plain(s: lib.Spec) -> bool { !s.exclude && s.fixed >= s.text.len() }
+
+/// Whether a typed path leads out of the working tree.
+priv fn outside(repo: lib.Repo, t: str) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if t.starts_with(":") || !(t.starts_with("/") || t.contains("..")) { return false }
+    if t.starts_with("/") && !lib.is_real(repo.root) { fail lib.Pass {} }
+    let full: str = std.path.normalize(if t.starts_with("/") { t.clone() } else { "${repo.root}/${repo.prefix}$t" })
+    if full == repo.root || full.starts_with("${repo.root}/") {
+        // On the way out and back in.
+        if !t.starts_with("/") { let depth: i64 = std.bytes.count_byte(repo.prefix, '/').to_i64(); for part in t.split("/") { if part == ".." { depth -= 1; if depth < 0 { return true } } else if part != "." && !part.is_empty() { depth += 1 } } }
+        return false
+    }
+    // A link can lead there under another name.
+    if t.starts_with("/") && !lib.is_real(full) { fail lib.Pass {} }
+    true
+}
+
+/// What came of it: the new index when it changes, what to say about each file, the ignored paths that were named, and
+/// what git says when a path names nothing.
+struct Made { index: Option<std.bytes.Bytes>, said: str, refused: Vec<Vec<u8>>, wrong: Option<str> }
+
+priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let specs: Vec<lib.Spec> = q.specs.clone()
     let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     // The untracked cache and the file system monitor keep records of their own.
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     // Adding a file in conflict settles it.
     let torn: Vec<Vec<u8>> = ix.settle(specs)?
+    if torn.len() > 0 && (q.dry || q.wordy || q.intent || q.mode != 0 || q.stays) { fail lib.Pass {} }
     let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
     let items: Vec<Item> = []
     scan_tracked(mut ix, specs, mut gone, mut items)?
+    if q.stays { gone = Vec.filled(ix.entries.len(), false) }
+    let old: u64 = items.len()
     put_settled(repo, torn, mut items)?
+    let refused: Vec<Vec<u8>> = []
+    let lost: Option<str> = .None
     let index: lib.Index = lib.open_index(path)?
     let found: Result<Vec<Vec<u8>>, lib.Pass> = try {
         lib.check_missing_attributes(index)?
-        if tracked { [] } else { find_new(repo, index, specs)? }
+        let top: str = lib.text(lib.shared_folder(specs))?.clone()
+        if !top.is_empty() && !q.tracked { lost = lib.lost_folder(repo, index, top, !q.force, false)? }
+        if q.tracked { [] } else if q.force { every_new(repo, index, specs)? } else { find_new(repo, index, specs, mut refused)? }
     }
     lib.close_index(move index)
+    let fresh: Vec<Vec<u8>> = []
     for name in found? {
         if torn.contains(name) { continue }
         // A slash at the end is another repository.
         if name[name.len() - 1] == '/' { fail lib.Pass {} }
+        fresh.push(name.clone())
+        if q.intent { continue }
         let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }
         items.push(Item { path: name.clone(), st })
     }
-    check_asked(ix, specs, items, torn, tracked)?
+    if q.mode != 0 && fresh.len() + ix.entries.len() == 0 { fail lib.Pass {} }
+    if unnamed(repo, q, ix, items, fresh, torn, mut refused)? is .Some(text) { return Made { index: .None, said: "", refused: [], wrong: .Some("${if lost is .Some(l) { l } else { "" }}$text") } }
+    refused.sort_by { a, b => std.bytes.cmp(a, b) }
     let any_gone: bool = false
     for g in gone { any_gone = any_gone || g }
-    if items.len() == 0 && !any_gone && torn.len() == 0 { return .None }
+    let said: str = ""
+    if q.dry { bit.outgoing.entering(repo, [i.path.clone() for i in items])? }
+    if q.dry || q.wordy {
+        // The tracked ones in their order, then the new ones.
+        let n: u64 = 0
+        for k in 0..ix.entries.len() {
+            let name: [u8] = ix.path(ix.entries[k])
+            if gone[k] { said.push("remove '${lib.text(name)?}'\n") }
+            if n < old && std.bytes.eq(items[n].path, name) { if q.intent || !is_same(repo, ix.entries[k], items[n])? { said.push("add '${lib.text(name)?}'\n") }; n += 1 }
+        }
+        for name in fresh { said.push("add '${lib.text(name)?}'\n") }
+    }
+    let nothing: bool = items.len() == 0 && !any_gone && torn.len() == 0 && (!q.intent || fresh.len() == 0)
+    if q.dry || (nothing && q.mode == 0) { return Made { index: .None, said, refused, wrong: .None } }
     // The last word before anything is stored: git's own files must never get in.
     for i in items { if bit.trees.risky_path(i.path) { fail lib.Pass {} }; let _ = lib.text(i.path)? }
-    let puts: Vec<bit.index.Put> = store(repo, ix, items, sync)?
+    for name in fresh { if bit.trees.risky_path(name) { fail lib.Pass {} } }
+    // With `-N` only what is new or gone counts. Files that changed are as they were, and git only forgets the trees they are in.
+    if q.intent {
+        for k in 0..old { ix.forget(items[k].path) }
+        items = []
+        if fresh.len() + old > 0 { keep_empty(repo, sync)? }
+    }
+    let puts: Vec<bit.index.Put> = if items.len() > 0 { store(repo, ix, items, sync)? } else { [] }
+    if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: mode_of(st), id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
     puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     // Before the merge, so only files that weren't just read are looked at again.
     unconverted(repo, ix.smudge_racy(repo.root, puts))?
-    if !ix.merge(gone, puts) { fail lib.Pass {} }
-    .Some(ix.to_bytes())
+    if !nothing && !ix.merge(gone, puts) { fail lib.Pass {} }
+    if q.intent { for name in fresh { let .Some(at) = ix.at(name) else { fail lib.Pass {} }; ix.entries[at].ext = ix.entries[at].ext | bit.index.INTENT_TO_ADD } }
+    let turned: bool = false
+    if q.mode != 0 {
+        let to: u32 = if q.mode == '+' { 0o100755u32 } else { 0o100644u32 }
+        for k in 0..ix.entries.len() {
+            let name: Vec<u8> = ix.path(ix.entries[k]).to_vec()
+            if !lib.covers(specs, name) { continue }
+            if ix.entries[k].mode & 0o170000u32 != 0o100000u32 { fail lib.Pass {} }
+            // Git notes it as a change even when it isn't one.
+            ix.entries[k].mode = to
+            ix.forget(name)
+            turned = true
+        }
+    }
+    if nothing && !turned { return Made { index: .None, said, refused, wrong: .None } }
+    Made { index: .Some(ix.to_bytes()), said, refused, wrong: .None }
+}
+
+/// Stores the object of an empty file, which stands for one that is still to come.
+priv fn keep_empty(repo: lib.Repo, sync: bool) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let id: git.Oid = git.Oid.hash_object(.Sha1, .Blob, b"")
+    let short: lib.Oid = bit.trees.short(id)?
+    let store: lib.Store = lib.open_store(repo.common)?
+    let known: Result<bool, lib.Pass> = try lib.is_here(mut store, short)
+    lib.close_store(move store)
+    if known? { return }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync
+    let press: bit.objects.Press = bit.objects.Press.new()
+    try { w.put_raw(id, b"blob 0\x00", mut press)? } catch { _ => fail lib.Pass {} }
+}
+
+/// Whether a file whose facts changed still has the content and mode the index knows.
+priv fn is_same(repo: lib.Repo, e: bit.index.Entry, i: Item) -> bool needs { lib.ReadSys, std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    if mode_of(i.st) != e.mode || (e.ext & bit.index.INTENT_TO_ADD) != 0 { return false }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let link: Option<std.bytes.Bytes> = if e.mode == 0o120000u32 { .Some(bit.sys.read_link(i.path) catch { std.os.Errno { .. } => fail lib.Pass {} }) } else { .None }
+    if link is .Some(to) { return git.Oid.hash_object(.Sha1, .Blob, to) == e.id }
+    if !load(i.path, i.st, .None, mut raw) { fail lib.Pass {} }
+    if std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() && converts(repo, i.path)? { fail lib.Pass {} }
+    git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
+}
+
+/// Untracked files the paths cover, ignored or not.
+priv fn every_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    lib.check_left_out(index)?
+    let all: Vec<Vec<u8>> = lib.plan_hunt_by(repo, index, true, b"", false, [], false)?.go(index.rows, index.bytes())?
+    [n.clone() for n in all if lib.covers(specs, n)]
+}
+
+/// Every path has to have named something, or git complains.
+priv fn unnamed(repo: lib.Repo, q: Ask, ix: bit.index.Index, items: Vec<Item>, fresh: Vec<Vec<u8>>, torn: Vec<Vec<u8>>, mut refused: Vec<Vec<u8>>) -> Option<str> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let unknown: str = ""
+    for k in 0..q.specs.len() {
+        let s: lib.Spec = q.specs[k]
+        if s.exclude || (s.text.len() == 0 && !q.tracked) { continue }
+        let one: Vec<lib.Spec> = [s.clone()]
+        let hit: bool = for i in items { if lib.covers(one, i.path) { break true } } else { false }
+        if !hit { for e in ix.entries { if lib.covers(one, ix.path(e)) { hit = true; break } } }
+        if !hit { for name in fresh { if lib.covers(one, name) { hit = true; break } } }
+        if !hit { for name in torn { if lib.covers(one, name) { hit = true; break } } }
+        if hit { continue }
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let place: Vec<u8> = s.text.clone()
+        if s.folder { place.push('/') }
+        let there: bool = place.is_empty() || std.os.lstat_bytes_code(place, mut st) == 0
+        if there { if q.tracked && !q.calm { unknown.push("error: pathspec '${q.typed[k]}' did not match any file(s) known to git\n") }; continue }
+        if q.lenient { if is_plain(s) && lib.ignored(repo, s.text, false)? { refused.push(s.text.clone()) }; continue }
+        return .Some("fatal: pathspec '${q.typed[k]}' did not match any files")
+    }
+    if unknown.is_empty() { .None } else { .Some(unknown[0..unknown.len() - 1].clone()) }
 }
 
 /// Lists the files of settled conflicts as they are now. One that is gone is settled by being gone.
@@ -191,55 +381,55 @@ pub fn through_link(name: [u8], mut known: std.bytes.Bytes) -> bool needs { std.
     false
 }
 
-/// Untracked files the paths cover. Only the named folders are read.
-pub fn find_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+/// Untracked files the paths cover, and in `refused` the ignored ones that were named. Only the named folders are read.
+priv fn find_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut refused: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let whole: bool = specs.len() == 0
-    for s in specs { if s.text.len() == 0 { whole = true } }
-    if whole { return lib.untracked(repo, index, true)? }
+    for s in specs { if is_plain(s) && s.text.len() == 0 { whole = true } }
+    let mixed: bool = for s in specs { if !is_plain(s) { break true } } else { false }
+    if whole && !mixed { return lib.untracked(repo, index, true)? }
     lib.check_left_out(index)?
     let seen: Set<Vec<u8>> = Set.new()
     let out: Vec<Vec<u8>> = []
     for s in specs {
+        if !is_plain(s) || s.text.len() == 0 { continue }
         let st: std.sys.CStat = std.sys.zero_stat()
-        let cut: u64 = s.text.len()
-        while cut > 0 && s.text[cut - 1] != '/' { cut -= 1 }
-        if cut > 1 {
-            // git warns when the folder is gone. When it is ignored it adds a tracked file, complains
-            // all the same, and ends with 1.
-            let above: [u8] = s.text.view_of()[0..cut - 1]
-            if std.os.lstat_bytes_code(above, mut st) != 0 || lib.ignored(repo, above, true)? { fail lib.Pass {} }
+        // The highest ignored folder on the way there is what git names.
+        let above: bool = false
+        for k in 1..s.text.len() {
+            if s.text[k] != '/' { continue }
+            if std.os.lstat_bytes_code(s.text.view_of()[0..k], mut st) != 0 { break }
+            if lib.ignored(repo, s.text.view_of()[0..k], true)? {
+                // It adds a tracked file, and complains all the same.
+                if index.search(s.text).1 { fail lib.Pass {} }
+                refused.push(std.slice.to_vec(s.text.view_of()[0..k]))
+                above = true
+                break
+            }
         }
-        if std.os.lstat_bytes_code(s.text, mut st) != 0 { continue }
-        let known: std.bytes.Bytes = std.bytes.Bytes.new()
-        if through_link(s.text, mut known) { fail lib.Pass {} }
+        if above || std.os.lstat_bytes_code(s.text, mut st) != 0 { continue }
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
         if kind == 0o040000u32 {
-            // Naming an ignored folder is an error, even when it has tracked files.
-            if lib.ignored(repo, s.text, true)? { fail lib.Pass {} }
             let folder: Vec<u8> = s.text.clone()
             folder.push('/')
+            // Naming an ignored folder is an error, even when it has tracked files.
+            if lib.ignored(repo, s.text, true)? { if lib.has_tracked(index.rows, index.bytes(), folder) { fail lib.Pass {} }; refused.push(s.text.clone()); continue }
+            if mixed { continue }
             for name in lib.untracked_in(repo, index, true, folder)? { if seen.insert(name.clone()) { out.push(name.clone()) } }
         } else if kind == 0o100000u32 || kind == 0o120000u32 {
             if s.folder { fail lib.Pass {} }
             if index.search(s.text).1 { continue }
-            if lib.ignored(repo, s.text, false)? { fail lib.Pass {} }
+            if lib.ignored(repo, s.text, false)? { refused.push(s.text.clone()); continue }
+            if mixed { continue }
             if seen.insert(s.text.clone()) { out.push(s.text.clone()) }
         } else { fail lib.Pass {} }
     }
+    let once: Vec<Vec<u8>> = []
+    for r in refused { if !once.contains(r) { once.push(r.clone()) } }
+    refused = once
+    if mixed { return [n.clone() for n in lib.untracked(repo, index, true)? if lib.covers(specs, n)] }
+    // Several folders come in one order.
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
     out
-}
-
-/// Every path has to have named something, or git complains.
-priv fn check_asked(ix: bit.index.Index, specs: Vec<lib.Spec>, items: Vec<Item>, torn: Vec<Vec<u8>>, tracked: bool) fails { lib.Pass } {
-    for s in specs {
-        if s.text.len() == 0 && !tracked { continue }
-        let one: Vec<lib.Spec> = [s.clone()]
-        let hit: bool = false
-        for i in items { if lib.covers(one, i.path) { hit = true; break } }
-        if !hit { for e in ix.entries { if lib.covers(one, ix.path(e)) { hit = true; break } } }
-        if !hit { for name in torn { if lib.covers(one, name) { hit = true; break } } }
-        if !hit { fail lib.Pass {} }
-    }
 }
 
 /// What a worker found out about one file.
