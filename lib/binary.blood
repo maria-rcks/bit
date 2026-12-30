@@ -1,0 +1,84 @@
+/// Binary files in patches: compressed, in lines of base 85, once for each direction.
+namespace lib
+
+priv const SIGNS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+
+/// What turns `old` into `new`, and then the way back.
+pub fn put_binary(old: [u8], new: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("GIT binary patch\n")
+    for side in [new, old] {
+        out.push_str("literal ${side.len}\n")
+        put_lines(std.compress.deflate.deflate_zlib_level(side, 6), mut out)
+        out.push_byte('\n')
+    }
+}
+
+/// Up to 52 bytes a line, after a letter that says how many.
+priv fn put_lines(d: [u8], mut out: std.bytes.Bytes) {
+    let signs: [u8] = std.bytes.of_str(SIGNS)
+    let at: u64 = 0
+    while at < d.len {
+        let n: u64 = std.num.min(52, d.len - at)
+        out.push_byte(if n <= 26 { 'A' + (n - 1).to_u8() } else { 'a' + (n - 27).to_u8() })
+        let k: u64 = 0
+        while k < n {
+            let word: u64 = 0
+            for i in 0..4u64 { word = word << 8 | (if k + i < n { d[at + k + i].to_u64() } else { 0 }) }
+            let part: u64 = 85 * 85 * 85 * 85
+            for _ in 0..5 { out.push_byte(signs[word / part % 85]); part = part / 85 }
+            k += 4
+        }
+        out.push_byte('\n')
+        at += n
+    }
+}
+
+/// One direction of a binary patch: a whole file or, with `delta`, what changes in the other one.
+pub struct Packed { pub delta: bool, pub size: u64, pub data: Vec<u8> }
+
+/// Reads the direction that starts at `at`, and the empty line after it. `None` when there is none.
+pub fn read_packed(d: [u8], mut at: u64) -> Option<Packed> fails { Pass } {
+    let first: [u8] = d[at..std.bytes.find_byte(d, at, d.len, '\n')]
+    let delta: bool = starts(first, b"delta ")
+    if !delta && !starts(first, b"literal ") { return .None }
+    let digits: [u8] = first[(if delta { 6u64 } else { 8u64 })..]
+    if digits.len == 0 || digits.len > 9 { fail Pass {} }
+    let size: u64 = 0
+    for b in digits { if b < '0' || b > '9' { fail Pass {} }; size = size * 10 + (b - '0').to_u64() }
+    let values: Vec<u8> = Vec.filled(256, 255u8)
+    let signs: [u8] = std.bytes.of_str(SIGNS)
+    for i in 0..signs.len { values[signs[i].to_u64()] = i.to_u8() }
+    at += first.len + 1
+    let raw: Vec<u8> = []
+    while true {
+        if at >= d.len { fail Pass {} }
+        let l: [u8] = d[at..std.bytes.find_byte(d, at, d.len, '\n')]
+        at += l.len + 1
+        if l.len == 0 { break }
+        let n: u64 = if l[0] >= 'A' && l[0] <= 'Z' { (l[0] - 'A').to_u64() + 1 } else if l[0] >= 'a' && l[0] <= 'z' { (l[0] - 'a').to_u64() + 27 } else { fail Pass {} }
+        if l.len != 1 + (n + 3) / 4 * 5 { fail Pass {} }
+        for k in 0..(n + 3) / 4 {
+            let word: u64 = 0
+            for i in 0..5u64 {
+                let v: u8 = values[l[1 + k * 5 + i].to_u64()]
+                if v == 255 { fail Pass {} }
+                word = word * 85 + v.to_u64()
+            }
+            if word > 0xffff_ffff { fail Pass {} }
+            for i in 0..4u64 { if k * 4 + i < n { raw.push((word >> (24 - i * 8) & 255).to_u8()) } }
+        }
+    }
+    let data: Vec<u8> = []
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    inflate(raw, std.compress.deflate.Options { max_out: size, size_hint: size }, mut scratch, mut data)?
+    if data.len() != size { fail Pass {} }
+    .Some(Packed { delta, size, data })
+}
+
+/// The file that comes out when `base` is what the patch was made from.
+pub fn Packed.onto(p: Packed, base: [u8]) -> Vec<u8> fails { Pass } {
+    if !p.delta { return p.data.clone() }
+    let out: Vec<u8> = []
+    if patch_into(base, p.data, 1u64 << 30, mut out)? > 1u64 << 30 { fail Pass {} }
+    out
+}

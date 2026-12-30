@@ -32,7 +32,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | Command | Answered | Handed over |
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`, binary patches |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
 | `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark` | `-L`, `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
@@ -74,7 +74,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `init` | an ordinary or a bare repository |
 | `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
 | `tag` | making, moving and deleting tags, with `-a`, `-m`, `-F`, `-e`, `--trailer`, `--cleanup` or an editor. No signing, `-v` or `--create-reflog` |
-| `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
+| `apply` | patches of `git diff` and `diff -u`, binary ones too, several at once and from any folder: to the files, `--index`, `--cached`, `-3`, `-R`, `--reject`, `-N`, `--check`, `--stat`, `--numstat`, `--summary`, `-p`, `--directory`, `--include`, `--exclude`, `--whitespace`, `--recount`, `--unidiff-zero`. Copies, links, submodules, files that attributes convert and `-C` go to git. When one of several patches doesn't fit and the index takes part, nothing changes; git leaves the files of the earlier ones changed. `-N` only enters new files, where git also drops all others from the index |
 | `merge` | one side, with `--ff-only`, `--no-ff`, `--no-commit`, `--squash`, `-m`, `-F`, `-e`, `--log`, `--signoff`, `--cleanup`, `--autostash`, `-X ours` or `theirs`, `-s ours`, unrelated histories, hooks, the settings for all of these; conflicts, `--continue`, `--abort` and `--quit`. No merges of three and more, `-s resolve` or `subtree`, or `rerere` |
 | `cherry-pick`, `revert` | commits and ranges, `-n`, `-x`, `-s`, `-e`, `-m`, `-X`, `--ff`, `--allow-empty`, `--empty`, and `--continue`, `--skip`, `--abort`, `--quit`. No signing or `--cleanup` |
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
@@ -104,7 +104,7 @@ Proxies, client certificates, `git://`, signed pushes and submodules that go alo
 
 ### Clean-up
 
-`gc` and `maintenance run`, also `--auto`, in partial clones and with many worktrees. `commit-graph write`, `update-server-info` and `rerere gc` still start the original.
+`gc` and `maintenance run`, also `--auto`, in partial clones and with many worktrees. The commit graph, the lists for plain web servers and what `rerere` remembers are brought up to date without another git. A commit graph with filters of changed paths, or in several files, stays as it is. After the year 2106 its dates follow the documented format, where git cuts them off.
 
 - **Every root is read in full before anything goes:** refs, `HEAD`, index, reflogs and the notes of an unfinished merge or rebase, in every worktree. When one is empty, damaged or can't be read, bit stops with exit 128 and has changed nothing. git goes on in many of these cases, and then deletes work that hung on that file.
 - **A locked ref** stops git's `gc` before it packs. bit packs, drops nothing, names each lock and its age, and exits 128.

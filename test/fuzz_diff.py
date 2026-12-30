@@ -1,10 +1,12 @@
 """fuzz_diff.py BIT SECONDS JOBS [SEED]: random `git diff` commands over repositories of edited files, git against ours.
 `exit97` stands in for the original, so only our own answers are compared."""
-import fuzz_log, collections, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+import fuzz_log, collections, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time
 BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
 OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path.dirname(os.path.abspath(__file__)), "exit97")}
 CODE = ["", "}", "{", "    }", "\t}", "  return x;", "function f%d() {", "if (a) {", "  if (b%d) {", "    call(%d);", "\tcall();", "// note", "end", "  x = %d", "int main%d(void)", "$x = 1", "_y", " ", "\t", "import a%d", "é%d", "  }, []);", "else {", "case %d:", "é" * 45, "a" * 79 + "é é", "日本" * 20 + " x", "x\udcff bad", "\f", "a b\r"]
+# Everybody compresses in their own way; apply.py checks that these say the same.
+def plain(d): return re.sub(rb'\n(?:literal|delta) \d+\n(?:[A-Za-z]\S+\n)+(?=\n)', b'\nDATA\n', d)
 def line(r, wide):
     s = r.choice(CODE); return s % r.randrange(wide) if "%d" in s else s
 def fresh(r):
@@ -96,7 +98,7 @@ def worker(seed):
                 a = command(r); w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["diffs"] += g.stdout.count(b"diff --git"); c["hunks"] += g.stdout.count(b"\n@@ "); c["renames"] += g.stdout.count(b"\nrename to ")
-                if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
+                if (g.returncode, plain(g.stdout), g.stderr) != (j.returncode, plain(j.stdout), j.stderr):
                     c["WRONG"] += 1
                     if len(bad) < 4:
                         x, y = g.stdout.split(b"\n"), j.stdout.split(b"\n"); i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))

@@ -12,7 +12,7 @@ def shape(g):
     out['index'] = run(R, 'ls-files', '-s', '-v', cwd=g)[1]; out['status'] = run(R, 'status', '--porcelain', cwd=g)[1]; out['fsck'] = run(R, 'fsck', cwd=g)[0]; out['locks'] = [f for f in os.listdir(g + '/.git') if 'lock' in f]
     return out
 NAMES = ['a', 'b c', 'd/e', 'd/f', 'd/g/h', 'é', 'run', 'x.bat', 'new', 'd/new', 'z/y/x']
-def text(r, n): return [r.choice([b'one', b'two', b'three', b'', b'}', b'    x', b'\ty', b'line %d' % r.randint(0, 40)]) + b'\n' for _ in range(n)]
+def text(r, n): return [b'\0\1' * r.randint(1, 90) + b'\n'] + [b'z%d\0' % k for k in range(n * 3)] if r.random() < .06 else [r.choice([b'one', b'two', b'three', b'', b'}', b'    x', b'\ty', b'line %d' % r.randint(0, 40)]) + b'\n' for _ in range(n)]
 def edit(r, g, k):
     for _ in range(k):
         p = f'{g}/{r.choice(NAMES)}'; x = r.random()
@@ -42,23 +42,28 @@ def case(seed):
     if r.random() < .3: open(m + '/.gitattributes', 'w').write(r.choice(['* text=auto eol=lf\n*.bat text eol=crlf\n', '* text=auto\n', 'a filter=no\n', 'a -text\n']))
     edit(r, m, 9); git('add', '-A'); git('commit', '-qm', 'one')
     if r.random() < .1: git('config', *r.choice([('apply.whitespace', 'fix'), ('core.whitespace', 'tab-in-indent'), ('core.fileMode', 'false'), ('core.autocrlf', 'input')]))
-    edit(r, m, r.randint(1, 5)); git('add', '-A'); patch = run(R, 'diff', '--cached', *r.choice([[], [], ['-M'], ['-U1'], ['-U0'], ['--no-prefix'], ['--binary'], ['-R'], ['--no-renames'], ['-U9']]), cwd=m)[1]; git('commit', '-qm', 'two', '--allow-empty')
+    edit(r, m, r.randint(1, 5)); git('add', '-A'); patch = run(r.choice([R, O]), 'diff', '--cached', *r.choice([[], [], ['-M'], ['-U1'], ['-U0'], ['--no-prefix'], ['--binary'], ['-R'], ['--no-renames'], ['-U9'], ['--binary', '-M'], ['--full-index']]), cwd=m)[1]; git('commit', '-qm', 'two', '--allow-empty')
     for step in range(6):
         back = r.random() < .5; git('checkout', '-qf', 'main' if back else 'main~1'); git('clean', '-fdq'); p = damage(r, patch) if r.random() < .3 else patch
         if r.random() < .35: edit(r, m, 1); r.random() < .5 and git('add', '-A')
-        a = [o for o, k in (('--check', .15), ('-R', .85 if back else .1), ('--whitespace=nowarn', .15)) if r.random() < k] + r.choice([[], [], ['--index'], ['--cached']]) + (['-v'] if r.random() < .04 else ['--stat'] if r.random() < .03 else [])
+        a = [o for o, k in (('--check', .15), ('-R', .85 if back else .1), ('--whitespace=' + r.choice(['nowarn', 'warn', 'fix', 'error', 'error-all']), .25)) if r.random() < k] + r.choice([[], [], ['--index'], ['--cached']]) + r.choice([[]] * 12 + [['-v'], ['-q'], ['--stat'], ['--numstat', '-z'], ['--summary', '--numstat', '--apply'], ['--include=d/*'], ['--exclude=*e*'], ['--directory=d'], ['--directory=up/', '-p1'], ['-p0'], ['-p2'], ['--unidiff-zero']])
+        if '--check' not in a and '--index' not in a and '--cached' not in a and r.random() < .1: a.append(r.choice(['--reject', '-3']))
+        sub = r.choice(['', '', '', '', 'd'])
+        if sub and not os.path.isdir(m + '/' + sub): sub = ''
         piped = r.random() < .4
-        if not piped: open(w + '/p', 'wb').write(p); a.append('../p')
+        if not piped: open(w + '/p', 'wb').write(p); a += ['../p' if not sub else '../../p'] * r.choice([1] * 12 + [2])
         elif r.random() < .5: a.append('-')
         git('update-index', '-q', '--refresh'); got = []
         for exe, k in ((R, 'r'), (O, 'o')):
             t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True)
-            if '--index' in a: run(R, 'update-index', '-q', '--refresh', cwd=t); os.utime(t + '/.git/index', (2e9, 2e9))
-            open(w + '/hand', 'w').close(); got.append((run(exe, 'apply', *a, cwd=t, inp=p if piped else b'', hand=w + '/hand'), shape(t)))
+            if '--index' in a or '-3' in a: run(R, 'update-index', '-q', '--refresh', cwd=t); os.utime(t + '/.git/index', (2e9, 2e9))
+            open(w + '/hand', 'w').close(); got.append((run(exe, 'apply', *a, cwd=t + '/' + sub, inp=p if piped else b'', hand=w + '/hand'), shape(t)))
         n[0] += 1; n[1] += got[0][0][0] == 0; theirs = got[0][0][0] == 0 and os.path.getsize(w + '/hand') > 0; n[2] += theirs; theirs and n[3].append((seed, step, a, p[:1500]))
-        if got[0] != got[1]: x, y = got[0][1], got[1][1]; bad.append(f'DIFF seed {seed} step {step} apply {a}: said {got[0][0]} / {got[1][0]} | ' + str([(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3])[:700])
+        # With the index bit changes nothing when one of several patches doesn't fit; git leaves the files of the earlier ones changed and the index as it was.
+        torn = sum(x.endswith('../p') for x in a) > 1 and got[0][0][0] and {'--index', '--cached', '-3'} & {*a}
+        if got[0][0][0] != got[1][0][0] if torn else got[0] != got[1]: x, y = got[0][1], got[1][1]; bad.append(f'DIFF seed {seed} step {step} apply {a}: said {got[0][0]} / {got[1][0]} | ' + str([(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3])[:700])
     shutil.rmtree(w); return n, bad
-with cf.ProcessPoolExecutor(16) as pool: got = list(pool.map(case, range(int(sys.argv[1]) if sys.argv[1:] else 400)))
+with cf.ProcessPoolExecutor(16) as pool: got = list(pool.map(case, range(int(os.environ.get("FROM", 0)), int(sys.argv[1]) if sys.argv[1:] else 400)))
 bad = [b for _, x in got for b in x]; t = [sum(n[k] for n, _ in got) for k in range(3)]
 if os.environ.get('WHY'): print(*[x for n, _ in got for x in n[3]][:int(os.environ['WHY'])], sep='\n')
 print('\n'.join(bad[:int(os.environ.get('SHOW', 7))])); print(f'same: {t[0]} patches applied, {len(bad)} differences; of {t[1]} that git takes, {t[2]} went to the original'); subprocess.run(['rm', '-r', d])
