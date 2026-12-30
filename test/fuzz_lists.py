@@ -36,6 +36,8 @@ def command(r, ids, refs, files):
     rev = lambda: r.choice(refs + ["HEAD", "HEAD~1", r.choice(ids), r.choice(ids)[:8], "HEAD^{tree}", "nope"])
     p = lambda: r.choice(files + ["src", "src/", "docs/", "src/lib", "*.txt", "nope", "src/lib/", ".", "src/*", "..", "../", "./", "../a.txt", "lib", "b.txt", "./b.txt", ":/src", ":!b.txt", ":!src"])
     if r.random() < float(os.environ.get("TABLES", .3)): return table(r, rev)
+    # A tree without a commit gets the time of day, which may turn between two calls.
+    if r.random() < float(os.environ.get("ARCHIVES", .08)): return ["archive", *r.choice([[]] * 4 + [["-v"], ["--prefix=p/"], ["--prefix=" + "long/" * r.randrange(18, 45)], ["--prefix=x"], ["--format=tar"]]), r.choice([rev().replace("^{tree}", ""), "HEAD", "HEAD"]), *r.choice([[], [], [], ["--", p()], [p()], [p(), p()]])]
     if r.random() < .45: return plumbing(r, rev, p)
     k = r.randrange(9)
     if k == 0: return ["ls-files", *r.choice([[], [], ["-z"], ["-s"], ["--stage", "-z"], ["-c"], ["-o", "--exclude-standard"], ["--others", "--exclude-standard", "-z"], ["-m"]]), *r.choice([[], [], ["--", p()], [p()], [p(), p()]])]
@@ -52,6 +54,7 @@ def worker(seed):
         d = tempfile.mkdtemp(prefix="ffuzz."); e = {**ENV, "HOME": d + "/.home"}; n = {**OURS, "HOME": d + "/.home"}
         try:
             ids, refs = fuzz_log.make(r, d); os.makedirs(d + "/.home", exist_ok=True); open(fuzz_log.git_dir(d) + "/info/exclude", "a").write("/.home\n")
+            if r.random() < .3: open(d + "/.gitattributes", "w").write("".join(r.choice(["*.txt", "src", "/src/lib", "docs/", "*", "b.txt", "src/**"]) + r.choice([" export-ignore\n", " export-ignore\n", " -export-ignore\n", " text eol=crlf\n", " -text\n", " !export-ignore\n"]) for _ in range(r.randrange(1, 4)))); subprocess.run(["git", "add", "-f", ".gitattributes"], cwd=d, env=e, capture_output=True); subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "rules"], cwd=d, env=e, capture_output=True)
             open(fuzz_log.git_dir(d) + "/config", "a").write("".join(r.sample(CONFIG, r.randrange(5))))
             fuzz_log.includes(r, d, d + "/.home"); inc = os.path.exists(d + "/.home/.gitconfig")
             if r.random() < .3: subprocess.run(["git", "checkout", "-q", "--detach"], cwd=d, env=e)

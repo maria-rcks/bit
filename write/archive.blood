@@ -1,0 +1,349 @@
+/// `git archive`: a tree as a tar file, byte for byte as git writes it, or as `.tar.gz` in bit's own way of compressing.
+namespace bit.write.archive
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Ask { prefix: str = "", format: str = "", output: str = "", wordy: bool = false, level: u8 = 6, words: Vec<str> = [] }
+
+struct Stop { text: str, status: u8 }
+
+/// Where the archive goes. `held` waits until there is enough of it.
+struct Out { fd: i32, squeeze: bool, level: u8, held: std.bytes.Bytes, sent: u64 = 0, broken: bool = false }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(args)? } } catch {
+        lib.Pass {} => .Original,
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+    }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let k: u64 = 1
+    let plain: bool = false
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if plain || !a.starts_with("-") || a == "-" { q.words.push(a); continue }
+        let value: Option<str> = .None
+        for (short, long) in [("-o", "--output"), ("", "--prefix"), ("", "--format")] {
+            if a == long || (!short.is_empty() && a == short) { if k >= args.len() { fail lib.Pass {} }; value = .Some(lib.text(args[k])?.clone()); k += 1; a = long.clone(); break }
+            if a.starts_with("$long=") { value = .Some(a[long.len() + 1..].clone()); a = long.clone(); break }
+            if !short.is_empty() && a.starts_with(short) { value = .Some(a[2..].clone()); a = long.clone(); break }
+        }
+        match a {
+            "--" => { plain = true }, "-v" | "--verbose" => { q.wordy = true },
+            "--output" => { q.output = value ?? "" }, "--prefix" => { q.prefix = value ?? "" }, "--format" => { q.format = value ?? "" },
+            _ => { if a.len() == 2 && a.byte(1) >= '0' && a.byte(1) <= '9' { q.level = a.byte(1) - '0' } else { fail lib.Pass {} } },
+        }
+    }
+    if q.words.is_empty() { fail lib.Pass {} }
+    // The name of the file says what it is.
+    if q.format.is_empty() { for end in ["tar.gz", "tgz", "zip"] { if q.output.ends_with(".$end") { q.format = end.clone() } } }
+    if q.format.is_empty() { q.format = "tar" }
+    if q.format != "tar" && q.format != "tar.gz" && q.format != "tgz" { fail lib.Pass {} }
+    q
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = parse(args)?
+    let repo: lib.Repo = bit.env.open_bare()?
+    bit.settings.objects(repo.config)?
+    bit.settings.files(repo.config)?
+    if bit.settings.partial(repo.config)? { fail lib.Pass {} }
+    let umask: u32 = 0o002u32
+    for s in repo.config.settings {
+        let section: [u8] = repo.config.section(s)
+        if section.len == 3 && std.bytes.eq_ignore_ascii_case(section, 0, 3, "tar") { if !repo.config.names(s, "tar", .None, "umask") { fail lib.Pass {} } }
+    }
+    if repo.config.text("tar", .None, "umask")? is .Some(v) {
+        umask = 0
+        for b in v.view_of() { if b < '0' || b > '7' || v.len() > 4 { fail lib.Pass {} }; umask = umask * 8 + (b - '0').to_u32() }
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<Result<u8, Stop>, lib.Pass> = try { .Ok(.Ok(write(repo, mut store, q, umask)?)) } catch { Stop { text, status } => .Ok(.Err(Stop { text, status })), lib.Pass {} => .Err(lib.Pass {}) }
+    lib.close_store(move store)
+    match r? { .Ok(status) => status, .Err(s) => fail Stop { text: s.text.clone(), status: s.status } }
+}
+
+priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let word: str = q.words[0].clone()
+    if !word.starts_with("@") && bit.names.doubtful(repo, word)? { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let h: lib.History = lib.open_history(repo)
+    let found: Result<Option<lib.Oid>, lib.Pass> = try { .Ok(.Some(lib.name_rev(repo, packed, mut store, mut h, word)?.id)) } catch { lib.NoName { .. } => .Ok(.None), lib.Pass {} => .Err(lib.Pass {}) }
+    lib.unmap(move packed)
+    let .Some(id) = found? else { fail Stop { text: "fatal: not a valid object name: $word", status: 128 } }
+    let top: lib.Oid = lib.peel(mut store, id)?
+    let commit: str = ""
+    let tree: lib.Oid = top
+    let when: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    match lib.read_object(mut store, top)?.kind {
+        .Commit => { let c: lib.Commit = lib.read_commit(mut store, top)?; commit = top.hex().clone(); tree = c.tree; when = c.date },
+        .Tree => {},
+        _ => fail Stop { text: "fatal: not a tree object: ${top.hex()}", status: 128 },
+    }
+    let whole: bit.index.Index = bit.index.Index.new(.Sha1)
+    bit.trees.read(mut whole, mut store, tree)?
+    let ix: bit.index.Index = bit.index.Index.new(.Sha1)
+    // From a folder only that folder is taken, with names that begin there.
+    let nothing: bool = false
+    if repo.prefix.len() > 0 {
+        let inner: str = repo.prefix[0..repo.prefix.len() - 1].clone()
+        let parts: Vec<str> = [p.clone() for p in inner.split("/")]
+        for part in parts {
+            let next: Option<lib.Oid> = .None
+            let o: lib.Object = lib.read_object(mut store, tree)?
+            if lib.try_path(mut store, o, std.bytes.of_str(part))? is .Some(e) { if e.mode == 0o040000u32 { next = .Some(e.id) } }
+            if next is .Some(t) { tree = t } else { nothing = true; break }
+        }
+    }
+    if !nothing { bit.trees.read(mut ix, mut store, tree)? }
+    let specs: Vec<lib.Spec> = []
+    let inside: [u8] = std.bytes.of_str(repo.prefix)
+    for w in q.words[1..] {
+        if w.is_empty() { fail Stop { text: "fatal: empty string is not a valid pathspec. please use . instead if you meant to match all paths", status: 128 } }
+        if bit.write.add.outside(repo, w)? { fail Stop { text: "fatal: $w: '$w' is outside repository at '${repo.root}'", status: 128 } }
+        specs.push(repo.spec(w)?)
+    }
+    for k in 0..specs.len() {
+        let w: str = q.words[k + 1].clone()
+        let one: Vec<lib.Spec> = [specs[k].clone()]
+        let some: bool = false
+        for e in whole.entries {
+            if !lib.covers(one, whole.path(e)) || (specs[k].exclude && !lib.starts(whole.path(e), inside)) { continue }
+            some = true
+            if !lib.starts(whole.path(e), inside) { fail Stop { text: "fatal: pathspec '$w' matches files outside the current directory", status: 128 } }
+        }
+        if !some { fail Stop { text: "fatal: pathspec '$w' did not match any files", status: 128 } }
+    }
+    let left: Left = left_out(repo, mut store, ix)?
+    let list: Vec<bit.index.Entry> = []
+    let paths: Vec<Vec<u8>> = []
+    for e in ix.entries {
+        let name: [u8] = ix.path(e)
+        if !specs.is_empty() { let full: Vec<u8> = inside.to_vec(); full.push_bytes(name); if !lib.covers(specs, full) { continue } }
+        if left.has(name) { continue }
+        list.push(e)
+        paths.push(name.to_vec())
+    }
+    // Attributes come from the tree alone.
+    let folders: Set<Vec<u8>> = Set.new()
+    for p in paths { let _ = folders.insert(b".gitattributes".to_vec()); for k in 0..p.len() { if p[k] == '/' { let f: Vec<u8> = p.view_of()[0..k + 1].to_vec(); f.push_str(".gitattributes"); let _ = folders.insert(f) } } }
+    let crlf: Vec<bool> = bit.outgoing.check(repo, ix, mut store, paths, [f.clone() for f in folders.items()])?
+    let out: Out = Out { fd: 1, squeeze: q.format != "tar", level: q.level, held: std.bytes.Bytes.new() }
+    if !q.output.is_empty() {
+        out.fd = std.os.Libc.open(q.output, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666) catch { std.os.Errno { code } => fail Stop { text: "fatal: could not create archive file '${q.output}': ${std.sys.io_of(code, "").kind.message()}", status: 128 } }
+    }
+    if !commit.is_empty() {
+        let note: std.bytes.Bytes = std.bytes.Bytes.new()
+        record("comment", std.bytes.of_str(commit), mut note)
+        header(b"pax_global_header", b"", b"", 0o666, note.len(), when, 'g', mut out)
+        blocks(note, mut out)
+    }
+    let base: Vec<u8> = std.slice.to_vec(std.bytes.of_str(q.prefix))
+    if base.len() > 0 && base[base.len() - 1] == '/' {
+        let end: u64 = base.len()
+        while end > 1 && base[end - 2] == '/' { end -= 1 }
+        entry(base.view_of()[0..end], 0o040000u32, tree.hex(), b"", when, umask, mut out)
+        if q.wordy { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(base.view_of()[0..end])) }
+    }
+    let known: Vec<u8> = []
+    for n in 0..list.len() {
+        let e: bit.index.Entry = list[n]
+        let name: [u8] = paths[n]
+        // Folders on the way that haven't come yet.
+        for k in 0..name.len {
+            if name[k] != '/' || (known.len() > k && std.bytes.eq(known.view_of()[0..k + 1], name[0..k + 1])) { continue }
+            let full: Vec<u8> = base.clone()
+            full.push_bytes(name[0..k + 1])
+            if q.wordy { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(full)) }
+            let folder: lib.Oid = if full.len() > 100 { folder_id(mut store, tree, name[0..k])? } else { tree }
+            entry(full, 0o040000u32, folder.hex(), b"", when, umask, mut out)
+        }
+        known = name.to_vec()
+        let full: Vec<u8> = base.clone()
+        full.push_bytes(name)
+        let id: lib.Oid = bit.trees.short(e.id)?
+        if (e.mode & 0o170000u32) == 0o160000u32 {
+            full.push('/')
+            if q.wordy { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(full)) }
+            entry(full, 0o040000u32, id.hex(), b"", when, umask, mut out)
+            continue
+        }
+        if q.wordy { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(full)) }
+        let o: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, id)
+        let .Ok(blob) = o else { fail Stop { text: "error: cannot read '${id.hex()}'", status: 128 } }
+        let data: Vec<u8> = blob.data.view_of().to_vec()
+        if crlf[n] && (e.mode & 0o170000u32) == 0o100000u32 { let turned: Vec<u8> = []; bit.files.with_crlf(data, mut turned); data = turned }
+        entry(full, e.mode, id.hex(), data, when, umask, mut out)
+        out.flush(false)
+        if out.broken { return 141 }
+    }
+    // Two empty records end it, and the last block is a full one.
+    let tail: u64 = 10240 - out.sent % 10240
+    zeros(if tail < 1024 { tail + 10240 } else { tail }, mut out)
+    out.flush(true)
+    if out.broken { return if q.output.is_empty() { 141 } else { fail Stop { text: "fatal: could not write the archive", status: 128 } } }
+    if out.fd != 1 && (try std.os.close(std.os.from_raw(out.fd))).is_err() { fail Stop { text: "fatal: could not write the archive", status: 128 } }
+    0
+}
+
+priv fn folder_id(mut store: lib.Store, tree: lib.Oid, path: [u8]) -> lib.Oid needs { std.os.Libc } fails { lib.Pass, Stop } {
+    let o: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, tree)
+    let .Ok(root) = o else { fail Stop { text: "fatal: not a tree object: ${tree.hex()}", status: 128 } }
+    let e: Result<Option<lib.Entry>, lib.Pass> = try lib.try_path(mut store, root, path)
+    if e is .Ok(got) { if got is .Some(at) { return at.id } }
+    fail Stop { text: "fatal: not a tree object: ${tree.hex()}", status: 128 }
+}
+
+// Attributes
+
+/// What `export-ignore` says, the weakest first.
+priv struct Left { rules: Vec<(Vec<u8>, lib.Rules, bool)> }
+
+/// Whether a file, or a folder it is in, is left out.
+priv fn Left.has(l: Left, name: [u8]) -> bool {
+    if l.rules.is_empty() { return false }
+    for k in 0..name.len { if name[k] == '/' && l.says(name[0..k], true) { return true } }
+    l.says(name, false)
+}
+
+priv fn Left.says(l: Left, name: [u8], folder: bool) -> bool {
+    let out: bool = false
+    for (base, r, yes) in l.rules { if lib.starts(name, base) && r.judge(name, folder, false) is .Some(true) { out = yes } }
+    out
+}
+
+/// Reads the attributes files of the tree. Raises `Pass` where text would be put into files.
+priv fn left_out(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index) -> Left needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let l: Left = Left { rules: [] }
+    let shared: Vec<str> = bit.outgoing.shared_files(repo)?
+    for f in shared[0..shared.len() - 1] { if lib.read_small(f, 1048576)? is .Some(d) { hear(d, b"", mut l)? } }
+    // Those of a folder come after those of the folders it is in, and never count elsewhere.
+    for e in ix.entries {
+        let name: [u8] = ix.path(e)
+        if !bit.outgoing.speaks(name) || (name.len > 14 && name[name.len - 15] != '/') { continue }
+        if (e.mode & 0o170000u32) != 0o100000u32 { fail lib.Pass {} }
+        hear(lib.read_object(mut store, bit.trees.short(e.id)?)?.data, name[0..name.len - 14], mut l)?
+    }
+    l.rules.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    if lib.read_small(shared[shared.len() - 1], 1048576)? is .Some(d) { hear(d, b"", mut l)? }
+    l
+}
+
+priv fn hear(d: [u8], base: [u8], mut l: Left) fails { lib.Pass } {
+    if std.bytes.find(d, 0, d.len, "export-") >= d.len { return }
+    lib.check_lines(d)?
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let line: [u8] = d[at..end]
+        at = end + 1
+        let words: Vec<str> = [w.clone() for w in lib.text(line)?.replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()]
+        if words.is_empty() || words[0].starts_with("#") { continue }
+        if words[0].starts_with("\"") || words[0].starts_with("[") || words[0].starts_with("!") { fail lib.Pass {} }
+        for w in words[1..] {
+            if w.contains("export-subst") { fail lib.Pass {} }
+            let yes: bool = if w == "export-ignore" { true } else if w == "-export-ignore" || w == "!export-ignore" { false } else if w.contains("export-ignore") { fail lib.Pass {} } else { continue }
+            l.rules.push((base.to_vec(), lib.parse_rules(words[0], base), yes))
+        }
+    }
+}
+
+// The format
+
+/// One line of an extended header: its own length, a key and a value.
+priv fn record(key: str, value: [u8], mut out: std.bytes.Bytes) {
+    let rest: u64 = 1 + key.len() + 1 + value.len + 1
+    let n: u64 = rest + 1
+    while rest + "$n".len() != n { n = rest + "$n".len() }
+    out.push_str("$n $key=")
+    out.push_bytes(value)
+    out.push_byte('\n')
+}
+
+priv fn put_octal(v: u64, width: u64, mut out: std.bytes.Bytes) {
+    let k: u64 = width
+    while k > 0 { k -= 1; out.push_byte('0' + (v >> (k * 3) & 7).to_u8()) }
+    out.push_byte(0)
+}
+
+/// Puts text into a field and fills the rest with zeros.
+priv fn put_field(d: [u8], width: u64, mut out: std.bytes.Bytes) { out.push_bytes(d); for _ in d.len..width { out.push_byte(0) } }
+
+priv fn header(name: [u8], before: [u8], link: [u8], mode: u32, size: u64, when: u64, kind: u8, mut out: Out) {
+    let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    put_field(name, 100, mut h)
+    put_octal((mode & 0o7777u32).to_u64(), 7, mut h)
+    put_octal(0, 7, mut h)
+    put_octal(0, 7, mut h)
+    put_octal(size, 11, mut h)
+    put_octal(when, 11, mut h)
+    h.push_str("        ")
+    h.push_byte(kind)
+    put_field(link, 100, mut h)
+    h.push_str("ustar")
+    h.push_byte(0)
+    h.push_str("00")
+    put_field(b"root", 32, mut h)
+    put_field(b"root", 32, mut h)
+    put_octal(0, 7, mut h)
+    put_octal(0, 7, mut h)
+    put_field(before, 155, mut h)
+    for _ in 0..12 { h.push_byte(0) }
+    let sum: u64 = 0
+    for b in h.view_of() { sum += b.to_u64() }
+    let d: Vec<u8> = h.view_of().to_vec()
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_octal(sum, 7, mut s)
+    for i in 0..8u64 { d[148 + i] = s.byte(i) }
+    out.put(d)
+}
+
+priv fn entry(path: [u8], mode: u32, id: str, data: [u8], when: u64, umask: u32, mut out: Out) {
+    let kind: u32 = mode & 0o170000u32
+    let bits: u32 = if kind == 0o040000u32 { 0o777u32 & ~umask } else if kind == 0o120000u32 { 0o777u32 } else { (mode & 0o777u32 | (if mode & 0o100u32 != 0 { 0o777u32 } else { 0o666u32 })) & ~umask }
+    let more: std.bytes.Bytes = std.bytes.Bytes.new()
+    let name: Vec<u8> = path.to_vec()
+    let before: Vec<u8> = []
+    if path.len > 100 {
+        // The last slash that leaves both parts short enough.
+        let i: u64 = path.len
+        if path[i - 1] == '/' { i -= 1 }
+        i = std.num.min(i, 155)
+        i -= 1
+        while i > 0 && path[i] != '/' { i -= 1 }
+        if i > 0 && path.len - i - 1 <= 100 { before = path[0..i].to_vec(); name = path[i + 1..].to_vec() }
+        else { name = std.slice.to_vec(std.bytes.of_str("$id.data")); record("path", path, mut more) }
+    }
+    let link: Vec<u8> = []
+    if kind == 0o120000u32 {
+        if data.len > 100 { link = std.slice.to_vec(std.bytes.of_str("see $id.paxheader")); record("linkpath", data, mut more) } else { link = data.to_vec() }
+    }
+    if more.len() > 0 {
+        header(std.bytes.of_str("$id.paxheader"), b"", b"", 0o666, more.len(), when, 'x', mut out)
+        blocks(more, mut out)
+    }
+    let file: bool = kind == 0o100000u32
+    header(name, before, link, bits, if file { data.len } else { 0 }, when, if kind == 0o040000u32 { '5' } else if file { '0' } else { '2' }, mut out)
+    if file { blocks(data, mut out) }
+}
+
+/// Content, filled up to whole records.
+priv fn blocks(d: [u8], mut out: Out) { out.put(d); zeros((512 - d.len % 512) % 512, mut out) }
+
+priv fn zeros(n: u64, mut out: Out) { let none: Vec<u8> = Vec.filled(n, 0u8); out.put(none) }
+
+priv fn Out.put(mut o: Out, d: [u8]) { o.held.push_bytes(d); o.sent += d.len }
+
+priv fn Out.flush(mut o: Out, last: bool) needs { std.os.Libc } {
+    if o.held.len() == 0 || (!last && o.held.len() < 4194304) { return }
+    let d: Vec<u8> = if o.squeeze { std.compress.gzip.compress_level(o.held, o.level) } else { o.held.view_of().to_vec() }
+    o.held.clear()
+    let at: u64 = 0
+    while at < d.len() && !o.broken {
+        let n: i64 = std.os.Libc.write(o.fd, d.view_of()[at..]) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; o.broken = true; 0 } }
+        at += n.to_u64()
+    }
+}
