@@ -1,0 +1,86 @@
+/// The lines at the end of a commit message, such as `Signed-off-by: NAME <ADDRESS>`, by git-interpret-trailers(1).
+namespace bit.trailers
+
+/// Where the last paragraph starts, if it consists of such lines and isn't the only one.
+fn footer(d: [u8]) -> Option<u64> {
+    let end: u64 = d.len
+    while end > 0 && (d[end - 1] == '\n' || d[end - 1] == ' ') { end -= 1 }
+    if end == 0 { return .None }
+    // Back to the empty line in front.
+    let at: u64 = end
+    let first: u64 = 0
+    while at > 0 {
+        let from: u64 = at
+        while from > 0 && d[from - 1] != '\n' { from -= 1 }
+        let blank: bool = for b in d[from..at] { if !lib.is_space(b) { break false } } else { true }
+        if blank { first = at + 1; break }
+        if from == 0 { return .None }
+        at = from - 1
+    }
+    let k: u64 = first
+    let any: bool = false
+    while k < end {
+        let to: u64 = std.bytes.find_byte(d, k, end, '\n')
+        let l: [u8] = d[k..to]
+        k = to + 1
+        if l.len > 0 && (l[0] == ' ' || l[0] == '\t') && any { continue }
+        if !is_one(l) && !lib.starts(l, b"(cherry picked from commit ") { return .None }
+        any = true
+    }
+    if any { .Some(first) } else { .None }
+}
+
+/// `Key: value`.
+fn is_one(l: [u8]) -> bool {
+    let colon: u64 = std.bytes.find_byte(l, 0, l.len, ':')
+    if colon == 0 || colon == l.len { return false }
+    let space: bool = false
+    for b in l[0..colon] {
+        if b == ' ' || b == '\t' { space = true; continue }
+        if space || !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+fn last_line(d: [u8]) -> [u8] {
+    let end: u64 = d.len
+    if end > 0 && d[end - 1] == '\n' { end -= 1 }
+    let from: u64 = end
+    while from > 0 && d[from - 1] != '\n' { from -= 1 }
+    d[from..end]
+}
+
+/// Adds a line to the last paragraph, or makes one for it.
+fn add(mut text: std.bytes.Bytes, line: [u8], apart: bool) {
+    if text.len() > 0 && text.byte(text.len() - 1) != '\n' { text.push_byte('\n') }
+    if apart { text.push_byte('\n') }
+    text.push_bytes(line)
+    text.push_byte('\n')
+}
+
+/// `-s`: signs off, unless the last line does so already.
+pub fn sign(mut text: std.bytes.Bytes, who: [u8]) {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    line.push_str("Signed-off-by: ")
+    line.push_bytes(who)
+    let there: bool = footer(text).is_some()
+    if there && std.bytes.eq(last_line(text), line) { return }
+    if text.len() == 0 { text.push_byte('\n') }
+    add(mut text, line, !there)
+}
+
+/// `--trailer KEY=VALUE` or `KEY: VALUE`. One that repeats the line before it is left out.
+pub fn put(mut text: std.bytes.Bytes, typed: str) -> bool {
+    let d: [u8] = typed
+    let cut: u64 = 0
+    while cut < d.len && d[cut] != '=' && d[cut] != ':' { cut += 1 }
+    let key: str = typed[0..cut].trim().clone()
+    if key.is_empty() { return false }
+    let value: str = if cut < d.len { typed[cut + 1..].trim().clone() } else { "" }
+    let line: str = "$key: $value"
+    let there: bool = footer(text).is_some()
+    if there && std.bytes.eq(last_line(text), std.bytes.of_str(line)) { return true }
+    let open: bool = text.len() > 0 && for b in last_line(text) { if !lib.is_space(b) { break false } } else { true }
+    add(mut text, std.bytes.of_str(line), !there && !open)
+    true
+}

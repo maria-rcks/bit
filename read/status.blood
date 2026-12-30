@@ -182,6 +182,9 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     } else {
         head = .Some(lib.resolve(repo, packed, mut store, "HEAD")?)
     }
+    // For `commit --amend`: the commit before the last one is what the index is compared with.
+    let against: Option<str> = std.sys.Env.var("BLOOD_GIT_AGAINST")
+    let base: Option<lib.Oid> = if against is .Some(a) { lib.Oid.from_hex(a) } else { head }
     let merging: bool = long && lib.named("${repo.git_dir}/MERGE_HEAD")
     let busy: lib.Underway = if long { lib.underway(repo, mut store, false, false, head, merging)? } else { lib.Underway { head: "", onto: "", text: "", picking: false } }
     if long && branch.is_none() && !busy.head.is_empty() {
@@ -196,7 +199,9 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
             out.push_str("${place[cut..]}\n")
         }
     }
+    else if long && against.is_some() && base.is_none() { out.push_str("On branch "); paint.put("status.branch", branch ?? "", mut out); out.push_byte('\n') }
     else if head is .Some(id) && (long || (q.branch ?? false)) { put_branch(q, paint, repo, packed, mut store, branch, id, mut out)? }
+    if long && against.is_some() && base.is_none() { out.push_str("\nNo commits yet\n\n") }
     let stashed: u64 = if (q.stash ?? false) && (long || q.form == '2') { (lib.read_reflog(repo, "refs/stash")? ?? []).len() } else { 0 }
     if q.form == '2' && stashed > 0 { out.push_str("# stash $stashed"); out.push_byte(stop) }
 
@@ -209,7 +214,7 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     let named_files: bool = specs.len() > 0 && !patterns && !nowhere && for spec in specs { if spec.folder || !index.search(spec.text).1 || lib.look(lib.text(spec.text)?).kind is .Dir { break false } } else { true }
     let hunt: Option<lib.Hunt> = if q.untracked == '-' || named_files || nowhere { .None } else { .Some(lib.plan_hunt_for(repo, index, q.untracked == 'a', specs)?) }
     let states: Vec<u8> = []
-    look_all(repo, mut store, head, index, index.rows, index.bytes(), hunt, specs, q.renames ?? true, mut staged, mut states, mut unknown)?
+    look_all(repo, mut store, base, index, index.rows, index.bytes(), hunt, specs, q.renames ?? true, mut staged, mut states, mut unknown)?
     if disk.add_disk(index, lib.settle_states(repo, index, move states, mut disk)?) {
         // With -uno the deletion is all there is to say about a file that a folder replaced. With paths and -uall the
         // search lists what is in the folder.
@@ -245,7 +250,7 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
         let dirty: bool = for row in rows { if row.disk != ' ' { break true } } else { false }
         // What is under way says something else once it is settled.
         if !busy.text.is_empty() { busy = lib.underway(repo, mut store, clashes, dirty, head, merging)? }
-        put_long(q, paint, rows, unknown, dull, from, head.is_none(), merging, busy, mut out)
+        put_long(q, paint, rows, unknown, dull, from, base.is_none(), merging, busy, mut out)
         if !repo.config.flag("advice", .None, "statushints", true)? { drop_hints(mut out) }
         if stashed > 0 { out.push_str(if stashed == 1 { "Your stash currently has 1 entry\n" } else { "Your stash currently has $stashed entries\n" }) }
         if q.verbose && staged.list.len() > 0 {

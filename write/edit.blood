@@ -4,33 +4,58 @@ namespace bit.write.edit
 priv const PLEASE: str = "Please supply the message using either -m or -F option."
 priv const HELP: str = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored"
 
-/// What `status` answers in the folder the user is in. `index` is the one to look at instead of the usual.
-pub fn status(repo: lib.Repo, index: Option<str>, colored: bool) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { lib.Pass } {
+/// What `status` answers in the folder the user is in. `index` is the one to look at instead of the usual, `against` the commit to
+/// compare it with (`none`: nothing), and `look` has more options for it.
+pub fn status(repo: lib.Repo, index: Option<str>, against: str, look: Vec<str>, colored: bool) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { lib.Pass } {
+    let words: Vec<str> = []
+    // These two settings are for `status` alone.
+    if repo.config.flag("status", .None, "short", false)? { words.push("-c"); words.push("status.short=false") }
+    let painted: bool = false
+    for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "color") { painted = true } }
+    if colored || painted { words.push("-c"); words.push(if colored { "color.status=always" } else { "color.status=false" }) }
+    words.push("status")
+    for one in look { words.push(one.clone()) }
+    let d: std.bytes.Bytes = ask(repo, index, against, words)?
+    if !look.is_empty() { return d }
+    // Our own lock on an index that lies in the working tree isn't a file of the user's. With `-a` it is the
+    // index to look at, and git lists it.
+    let lock: str = if index.is_some() { "" } else { "${bit.env.index_of(repo)?}.lock" }
+    let here: str = "${repo.root}/${repo.prefix}"
+    initial(d, if lock.starts_with(here) { lock[here.len()..] } else { lock })
+}
+
+/// What is going to be committed, line by line, for `-v`.
+pub fn changes(repo: lib.Repo, index: Option<str>, against: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { lib.Pass } {
+    if against == "none" { fail lib.Pass {} }
+    let words: Vec<str> = ["-c", "color.diff=false", "-c", "color.ui=false", "diff", "--cached"]
+    if !against.is_empty() { words.push(against.clone()) }
+    ask(repo, index, "", words)?
+}
+
+/// Starts ourselves in the folder the user is in.
+priv fn ask(repo: lib.Repo, index: Option<str>, against: str, words: Vec<str>) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { lib.Pass } {
     try {
         let argv: Vec<std.bytes.Bytes> = [word(std.sys.Process.self_path()?)]
-        // These two settings are for `status` alone.
-        if repo.config.flag("status", .None, "short", false)? { argv.push(word("-c")); argv.push(word("status.short=false")) }
-        let painted: bool = false
-        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "color") { painted = true } }
-        if colored || painted { argv.push(word("-c")); argv.push(word(if colored { "color.status=always" } else { "color.status=false" })) }
-        argv.push(word("status"))
+        for one in words { argv.push(word(one)) }
         let c: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
         c.cwd = "${repo.root}/${repo.prefix}"
-        if index is .Some(path) {
+        if index is .Some(_) || !against.is_empty() {
             let e: std.sys.EnvMap = std.sys.Env.snapshot()
-            e = e.set("GIT_INDEX_FILE", path)?
-            e = e.set("BLOOD_GIT_INDEX", path)?
+            // Another git wouldn't understand this, so it mustn't be asked.
+            if !against.is_empty() { e = e.set("BLOOD_GIT_AGAINST", against)?; e = e.set("BLOOD_GIT_ORIGINAL", "/bin/false")? }
+            if index is .Some(path) {
+                e = e.set("GIT_INDEX_FILE", path)?
+                e = e.set("BLOOD_GIT_INDEX", path)?
+            }
             c.env = .Some(e.set("GIT_OPTIONAL_LOCKS", "0")?)
         }
         let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([c], 1)?
         if all[0].status is .Code(code) { if code != 0 { fail lib.Pass {} } } else { fail lib.Pass {} }
         // Folders it couldn't read, for example.
         if all[0].stderr.len() > 0 { let _ = try std.sys.Stdio.write_err_bytes(all[0].stderr) }
-        // Our own lock on an index that lies in the working tree isn't a file of the user's. With `-a` it is the
-        // index to look at, and git lists it.
-        let lock: str = if index.is_some() { "" } else { "${bit.env.index_of(repo)?}.lock" }
-        let here: str = "${repo.root}/${repo.prefix}"
-        initial(all[0].stdout, if lock.starts_with(here) { lock[here.len()..] } else { lock })
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_bytes(all[0].stdout)
+        out
     } catch {
         lib.Pass {} => fail lib.Pass {},
         _ => fail lib.Pass {},
@@ -57,10 +82,11 @@ priv fn initial(d: [u8], lock: str) -> std.bytes.Bytes {
 
 /// The file as the editor gets it: room for the message, then what the commit is about as comments.
 /// `status` is what [[status]] answered.
-pub fn template(status: [u8], author: [u8], committer: [u8], empty_message: bool) -> std.bytes.Bytes {
+pub fn template(status: [u8], author: [u8], committer: [u8], date: str, empty_message: bool, kept: bool) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(status.len + 256)
     out.push_str(HELP)
-    out.push_str(if empty_message { ".\n" } else { ", and an empty message aborts the commit.\n" })
+    if kept { out.truncate(out.len() - "ignored".len()); out.push_str("kept; you may remove them yourself if you want to${if empty_message { "" } else { ".\n# An empty message aborts the commit" }}.\n") }
+    else { out.push_str(if empty_message { ".\n" } else { ", and an empty message aborts the commit.\n" }) }
     if !std.bytes.eq(author, committer) {
         let open: u64 = std.bytes.find_byte(author, 0, author.len, '<')
         out.push_str("#\n# Author:    ")
@@ -68,6 +94,7 @@ pub fn template(status: [u8], author: [u8], committer: [u8], empty_message: bool
         out.push_bytes(author[open..])
         out.push_byte('\n')
     }
+    if !date.is_empty() { out.push_str("${if std.bytes.eq(author, committer) { "#\n" } else { "" }}# Date:      $date\n") }
     out.push_str("#\n")
     let at: u64 = 0
     let upstream: bool = false
@@ -89,6 +116,26 @@ pub fn template(status: [u8], author: [u8], committer: [u8], empty_message: bool
 /// What git puts below the message of a merge.
 pub const MERGE_HELP: str = "\n# Please enter a commit message to explain why this merge is necessary,\n# especially if it merges an updated upstream into a topic branch.\n#\n# Lines starting with '#' will be ignored, and an empty message aborts\n# the commit.\n"
 
+const CUT: str = "# ------------------------ >8 ------------------------"
+
+/// The line below which nothing counts, and what stands there.
+pub fn below(d: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = word("$CUT\n# Do not modify or remove the line above.\n# Everything below it will be ignored.\n")
+    out.push_bytes(d)
+    out
+}
+
+/// The part above that line.
+pub fn above(d: [u8]) -> [u8] {
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if std.bytes.eq(d[at..end], std.bytes.of_str(CUT)) { return d[0..at] }
+        at = end + 1
+    }
+    d
+}
+
 /// Without the comments.
 pub fn uncommented(d: [u8]) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
@@ -103,7 +150,7 @@ pub fn uncommented(d: [u8]) -> std.bytes.Bytes {
 
 /// Settings under which git would write another text or judge it in another way.
 pub fn check(config: lib.Config) fails { lib.Pass } {
-    for key in ["template", "status"] { if config.find("commit", .None, key).is_some() { fail lib.Pass {} } }
+    for key in ["status"] { if config.find("commit", .None, key).is_some() { fail lib.Pass {} } }
     for key in ["commentchar", "commentstring"] { if config.find("core", .None, key).is_some() { fail lib.Pass {} } }
     for key in ["displaycommentprefix", "showuntrackedfiles", "submodulesummary"] { if config.find("status", .None, key).is_some() { fail lib.Pass {} } }
 }

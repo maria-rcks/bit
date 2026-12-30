@@ -35,7 +35,7 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 - proxies, `git://` and signed pushes
 - `rebase`, `cherry-pick`, `revert`, `bisect`
 - `describe`, `reflog`, `shortlog`, `log --graph`
-- hooks, editors, signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable
+- signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable
 - rare options of the commands above
 
 [docs/design.md](design.md) has the full list. It also says where bit is more careful than git: its `gc` stops when a ref, a reflog or an index is damaged, where git often goes on and deletes the work that hung on it.

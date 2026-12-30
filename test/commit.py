@@ -46,7 +46,10 @@ def options(r):
     if x < .2: a = ['--amend'] + r.choice([['--no-edit'], ['--no-edit'], m])
     else: a = list(m)
     a += [o for o, p in (('-q', .4), ('-a', .3), ('--allow-empty', .3), ('--no-verify', .2), ('--allow-empty-message', .1)) if r.random() < p]
-    if '-a' not in a and r.random() < .25: a += ['--'] * (r.random() < .6) + [r.choice(NAMES + ['s', 's/t', './a', 'moved', 'nothing', '*.txt']) for _ in range(r.randint(1, 2))]
+    a += [y for o, p in ((['-s'], .08), (['--author=N M <n@m>'], .04), (['--date=2024-01-02 03:04:05 +0100'], .04), (['--date', 'Tue, 2 Jan 2024 03:04:05 -0500'], .02), (['--trailer', 'K: v'], .05), (['--trailer=Signed-off-by=x <y>'], .02), (['--cleanup=' + r.choice(['strip', 'verbatim', 'whitespace'])], .05), (['--dry-run'], .02), (['-v'], .03)) if r.random() < p for y in o]
+    if a[0] == '-m' and r.random() < .1: a = r.choice([['-C', 'HEAD'], ['--reuse-message=HEAD~1'], ['--fixup', 'HEAD'], ['--fixup=HEAD~1', '-m', 'more'], ['--squash', 'HEAD', '-m', 'sq'], ['-C', 'HEAD', '--reset-author'], ['-C', 'nope']]) + a[2:]
+    if '-a' not in a and r.random() < .05: a += ['-i', r.choice(NAMES)]
+    if '-a' not in a and '-i' not in a and r.random() < .25: a += ['--'] * (r.random() < .6) + [r.choice(NAMES + ['s', 's/t', './a', 'moved', 'nothing', '*.txt']) for _ in range(r.randint(1, 2))]
     elif r.random() < .1 and len(a) > 1 and a[0] == '-m': a = ['-qm', a[1]]
     return a
 # EDIT=1 leaves the message to an editor. This one shows what it was given.
@@ -57,7 +60,7 @@ EDITORS = [{'GIT_EDITOR': SHOWS}] * 6 + [{'GIT_EDITOR': e} for e in ('cat', 'tru
 def typing(r, m):
     if r.random() < .2: git('config', *r.choice([('core.editor', 'cat'), ('core.commentChar', ';'), ('commit.template', 'MSG'), ('commit.status', 'false'), ('status.short', 'true'), ('status.showUntrackedFiles', 'no'), ('color.ui', 'always'), ('advice.statusHints', 'false'), ('advice.waitingForEditor', 'false'), ('status.relativePaths', 'false')]), cwd=m)
     if r.random() < .3: git('config', 'branch.main.remote', '.', cwd=m); git('config', 'branch.main.merge', 'refs/heads/side', cwd=m); r.random() < .5 and git('branch', '-f', 'side', r.choice(['HEAD', 'HEAD~']), cwd=m); r.random() < .4 and git('update-ref', 'refs/heads/side', git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD~', '-m', 'far', cwd=m)[1].decode().strip() or 'HEAD', cwd=m)
-    return [o for o, p in (('-q', .3), ('-a', .4), ('--allow-empty', .3), ('--no-verify', .1), ('--allow-empty-message', .2), ('--amend', .05), ('--no-edit', .03)) if r.random() < p]
+    return r.choice([[]] * 12 + [['-c', 'HEAD'], ['-m', 'given', '-e'], ['--squash', 'HEAD'], ['-s'], ['-v']]) + [o for o, p in (('-q', .3), ('-a', .4), ('--allow-empty', .3), ('--no-verify', .1), ('--allow-empty-message', .2), ('--amend', .05), ('--no-edit', .03)) if r.random() < p]
 CALM = False
 def calm():
     """Facts about files count in whole seconds. In a repeat, both copies are made early in the same one."""
