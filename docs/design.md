@@ -67,7 +67,17 @@ Submodules, filters, line ends that need converting, rebases, `cherry-pick`, `re
 
 ### Servers
 
-`clone`, `fetch` and `pull` over HTTP and HTTPS, with refspecs, tags, `--prune`, `--depth`, `--unshallow` and `--filter=blob:none`. A pack is checked in full before a ref moves, and a server that sends too little or something else is refused. No logins yet, and no `push`, `ssh://`, `git://` or folders as remotes: those go to the original. `backfill` fetches the missing files of a history at once.
+`clone`, `fetch`, `pull`, `push`, `ls-remote` and `backfill`, with three kinds of address:
+
+- **HTTP and HTTPS**, through `git-bit-https`. A login comes from the address, from the credential helpers of the settings or from `GIT_ASKPASS`, and goes to that program over a pipe, never as an argument.
+- **`ssh`** in both forms, through the `ssh` of this machine, or what `GIT_SSH_COMMAND`, `core.sshCommand` and `GIT_SSH` name.
+- **Folders** on this machine and `file://`. `clone` links the objects of a folder instead of copying them. For the rest bit starts itself as the other side.
+
+A pack is checked in full before a ref moves, and a server that sends too little or something else is refused. After a push our copy of a ref moves only once the other side has said that its own did.
+
+bit is also the other side, for a git elsewhere that comes through `ssh`: `upload-pack` and `receive-pack`, also when it is started by the names `git-upload-pack` and `git-receive-pack`. `receive-pack` looks at the hooks `update`, `post-receive` and `post-update`; a repository with a `pre-receive` hook is for the original.
+
+Proxies, client certificates, `git://`, signed pushes and submodules that go along with a push or a clone are for the original.
 
 ### Clean-up
 

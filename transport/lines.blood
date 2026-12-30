@@ -1,0 +1,86 @@
+/// The lines of git's protocol, gitprotocol-common(5), for a side that reads its input and writes its output.
+namespace transport.lines
+
+@derive(Copy, Eq)
+pub enum Kind { Data, Flush, Delim, Finish, Over }
+
+/// The other side said something that makes no sense, or hung up in the middle.
+pub struct Bad { pub why: str }
+
+/// Reads lines from standard input. The text of the last one is `buf[from..to]`.
+pub struct Input { buf: std.bytes.Bytes, at: u64, from: u64, to: u64 }
+
+pub fn Input.new() -> Input { Input { buf: std.bytes.Bytes.new(), at: 0, from: 0, to: 0 } }
+
+/// Reads some more; false at the end.
+fn Input.fill(mut i: Input) -> bool needs { std.os.Libc } fails { Bad } {
+    if i.at > 0 { i.buf.consume(i.at); i.at = 0 }
+    let room: std.bytes.Bytes = std.bytes.Bytes.zeroed(65_536)
+    let got: i64 = loop { try { break std.os.Libc.read(0i32, mut room.slice_mut(0, 65_536))? } catch { std.os.Errno { code } => if code != std.os.EINTR { fail Bad { why: "the input can't be read" } } } }
+    if got <= 0 { return false }
+    i.buf.push_bytes(room.view_range(0, got.to_u64()))
+    true
+}
+
+pub fn Input.next(mut i: Input) -> Kind needs { std.os.Libc } fails { Bad } {
+    while i.buf.len() - i.at < 4 { if !i.fill()? { if i.buf.len() == i.at { return .Over }; fail Bad { why: "a line cut short" } } }
+    let n: u64 = 0
+    for k in i.at..i.at + 4 {
+        let .Some(d) = std.enc.hex_nibble(i.buf.byte(k)) else { fail Bad { why: "a line without its length" } }
+        n = n * 16 + d.to_u64()
+    }
+    if n < 4 { i.at += 4; return if n == 0 { .Flush } else if n == 1 { .Delim } else if n == 2 { .Finish } else { fail Bad { why: "a line of an unknown kind" } } }
+    while i.buf.len() - i.at < n { if !i.fill()? { fail Bad { why: "a line cut short" } } }
+    i.from = i.at + 4
+    i.to = i.at + n
+    i.at = i.to
+    .Data
+}
+
+pub fn Input.bytes(i: Input) -> [u8] from { i } { i.buf.view_range(i.from, i.to) }
+
+pub fn Input.text(i: Input) -> str {
+    let to: u64 = i.to
+    if to > i.from && i.buf.byte(to - 1) == '\n' { to -= 1 }
+    std.text.from_utf8_lossy(i.buf.view_range(i.from, to)).clone()
+}
+
+/// What comes after the lines, as it is; nothing at the end.
+pub fn Input.rest(mut i: Input, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Bad } {
+    if i.buf.len() == i.at { if !i.fill()? { return false } }
+    into.push_bytes(i.buf.view_range(i.at, i.buf.len()))
+    i.at = i.buf.len()
+    true
+}
+
+/// Appends the length a line of `n` bytes has.
+pub fn put_size(n: u64, mut b: std.bytes.Bytes) {
+    let hex: str = "0123456789abcdef"
+    for shift in [12u64, 8, 4, 0] { b.push_byte(hex.byte((n + 4) >> shift & 15)) }
+}
+
+/// Appends a line of text.
+pub fn put(text: str, mut b: std.bytes.Bytes) { put_size(text.len() + 1, mut b); b.push_str(text); b.push_byte('\n') }
+
+/// Appends bytes for one of the bands of a side band, in lines that aren't too long.
+pub fn put_band(band: u8, d: [u8], mut b: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < d.len {
+        let n: u64 = std.num.min(d.len - at, 65_515)
+        put_size(n + 1, mut b)
+        b.push_byte(band)
+        b.push_bytes(d[at..at + n])
+        at += n
+    }
+}
+
+/// Writes to standard output. False when nobody reads any more.
+pub fn send(d: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < d.len {
+        let n: i64 = std.os.Libc.write(1i32, d[at..]) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false } }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}

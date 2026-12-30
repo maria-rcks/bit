@@ -1,0 +1,144 @@
+/// Which objects the other side lacks, and in what order they are sent: commits, tags, then trees and files with the newest first.
+///
+/// A commit's own objects are those its tree has and the trees of its parents don't. Every parent is sent too or is there already,
+/// so what a parent has needn't be looked at. An object that comes back to what it once was can be sent again; that costs bytes and
+/// nothing else.
+namespace transport.collect
+
+/// 1 commit, 2 tree, 3 blob, 4 tag, as packs number them.
+pub struct Item { pub id: lib.Oid, pub kind: u8, pub base: Option<lib.Oid> }
+
+/// `thin`: the other side has the bases too that aren't sent.
+pub struct Load { pub items: Vec<Item>, seen: Map<lib.Oid, u64>, later: Vec<(lib.Oid, lib.Oid)>, thin: bool, files: bool, trees: bool, most: u64 }
+
+/// `filter` is empty, `blob:none`, `tree:0` or `blob:limit=N`. `None` for one we don't know.
+pub fn Load.new(thin: bool, filter: str) -> Option<Load> {
+    let l: Load = Load { items: [], seen: Map.new(), later: [], thin, files: true, trees: true, most: std.u64.MAX }
+    if filter == "blob:none" { l.files = false }
+    else if filter == "tree:0" { l.files = false; l.trees = false }
+    else if filter.starts_with("blob:limit=") {
+        let d: str = filter[11..].clone()
+        let unit: u64 = 1
+        for (letter, n) in [("k", 1024u64), ("m", 1048576u64), ("g", 1073741824u64)] { if d.ends_with(letter) { unit = n; d = d[0..d.len() - 1].clone() } }
+        l.most = (std.num.parse_u64(d) catch { _ => return .None }) * unit
+        if l.most == 0 { l.files = false }
+    }
+    else if !filter.is_empty() { return .None }
+    .Some(l)
+}
+
+pub fn Load.add(mut l: Load, id: lib.Oid, kind: u8) -> bool {
+    if l.seen.contains(id) { return false }
+    l.seen.insert(id, l.items.len())
+    l.items.push(Item { id, kind, base: .None })
+    true
+}
+
+/// Notes that two objects are versions of one file or folder. The newer one is sent first, and the older one as what differs.
+priv fn Load.pair(mut l: Load, old: lib.Oid, new: lib.Oid, old_is_there: bool) {
+    let (from, to): (lib.Oid, lib.Oid) = if old_is_there { (old, new) } else { (new, old) }
+    if old_is_there {
+        // Only a side that takes bases it isn't sent can use one it has.
+        if !l.thin { return }
+        if l.seen.lookup(to) is .Some(k) { if l.items[k].base.is_none() { l.items[k].base = .Some(from) } }
+        return
+    }
+    l.later.push((to, from))
+}
+
+/// Adds the objects of one tree that none of `olds` has. `known` tells which of those the other side has already.
+fn Load.tree(mut l: Load, mut store: lib.Store, id: lib.Oid, olds: Vec<(lib.Oid, bool)>, depth: u64) needs { std.os.Libc } fails { lib.Pass } {
+    if depth > 4096 { fail lib.Pass {} }
+    for (o, _) in olds { if o == id { return } }
+    if !l.trees || !l.add(id, 2) { return }
+    if olds.len() > 0 { l.pair(olds[0].0, id, olds[0].1) }
+    let d: Vec<u8> = store.tree(id)?
+    let before: Vec<Vec<u8>> = []
+    for (o, _) in olds { before.push(store.tree(o)?) }
+    let at: Vec<u64> = [0u64 for _o in olds]
+    let i: u64 = 0
+    while lib.next_entry(d, mut i)? is .Some(e) {
+        let name: [u8] = d.view_of()[e.from..e.to]
+        let form: u32 = e.mode & 0xF000
+        // A submodule's commit is in another repository.
+        if form == 0xE000 { continue }
+        let same: bool = false
+        let was: Vec<(lib.Oid, bool)> = []
+        for k in 0..before.len() {
+            // Both are sorted, so each list is gone through once.
+            loop {
+                let next: u64 = at[k]
+                let .Some(o) = lib.next_entry(before[k], mut next)? else { break }
+                let there: [u8] = before[k].view_of()[o.from..o.to]
+                if std.bytes.eq(there, name) {
+                    if o.id == e.id { same = true } else if (o.mode & 0xF000 == 0x4000) == (form == 0x4000) && o.mode & 0xF000 != 0xE000 { was.push((o.id, olds[k].1)) }
+                    break
+                }
+                if !(lib.order(there, o.mode & 0xF000 == 0x4000, name, form == 0x4000) is .Less) { break }
+                at[k] = next
+            }
+        }
+        if same { continue }
+        if form == 0x4000 { l.tree(mut store, e.id, was, depth + 1)?; continue }
+        if !l.files { continue }
+        if l.most != std.u64.MAX && store.sizes_of_one(e.id)? >= l.most { continue }
+        if l.add(e.id, 3) && was.len() > 0 { l.pair(was[0].0, e.id, was[0].1) }
+    }
+}
+
+/// Adds commits, and all they have that their parents don't. `there` says which commits the other side has already.
+pub fn Load.commits(mut l: Load, mut store: lib.Store, mut h: lib.History, list: Vec<u64>, there: Set<lib.Oid>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let sent: Set<lib.Oid> = Set.new()
+    for i in list { let _ = sent.insert(h.commits[i].id); let _ = l.add(h.commits[i].id, 1) }
+    for i in list {
+        let olds: Vec<(lib.Oid, bool)> = []
+        let c: lib.Commit = h.whole(mut store, i)?
+        for p in c.parents {
+            let known: bool = there.contains(p)
+            if known || sent.contains(p) { olds.push((h.commits[h.load(mut store, p)?].tree, known && !sent.contains(p))) }
+        }
+        l.tree(mut store, c.tree, olds, 0)?
+    }
+    // Now that all are known, an older version can lean on a newer one that comes before it.
+    for (to, from) in std.mem.take(mut l.later) {
+        let .Some(a) = l.seen.lookup(to) else { continue }
+        let .Some(b) = l.seen.lookup(from) else { continue }
+        if b < a && l.items[a].base.is_none() { l.items[a].base = .Some(from) }
+    }
+}
+
+/// Adds `wants` and all they lead to, but not what `known` commits lead to.
+pub fn between(mut l: Load, mut store: lib.Store, mut h: lib.History, wants: Vec<lib.Oid>, known: Vec<lib.Oid>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let commits: Vec<lib.Oid> = []
+    let singles: Vec<lib.Oid> = []
+    let tags: Vec<lib.Oid> = []
+    for w in wants {
+        let at: lib.Oid = w
+        loop {
+            let o: lib.Object = lib.read_object(mut store, at)?
+            if o.kind is .Tag { tags.push(at); let .Some(next) = lib.Oid.from_hex(o.data.view_of()[7..47]) else { fail lib.Pass {} }; at = next; continue }
+            if o.kind is .Commit { commits.push(at) } else { singles.push(at) }
+            break
+        }
+    }
+    let list: Vec<u64> = []
+    let there: Set<lib.Oid> = Set.new()
+    let w: lib.Walk = lib.Walk.new()
+    for c in known { w.start(mut store, mut h, c, true)? }
+    for c in commits { w.start(mut store, mut h, c, false)? }
+    while w.step(mut store, mut h)? is .Some(i) { list.push(i) }
+    let sent: Set<lib.Oid> = Set.new()
+    for i in list { let _ = sent.insert(h.commits[i].id) }
+    for i in list { for p in h.commits[i].parents { if !sent.contains(p) { let _ = there.insert(p) } } }
+    l.commits(mut store, mut h, list, there)?
+    for t in tags { let _ = l.add(t, 4) }
+    for s in singles { l.single(mut store, s)? }
+}
+
+/// Adds an object that was asked for by itself, with all that is in it.
+pub fn Load.single(mut l: Load, mut store: lib.Store, id: lib.Oid) needs { std.os.Libc } fails { lib.Pass } {
+    let o: lib.Object = lib.read_object(mut store, id)?
+    if o.kind is .Blob { let _ = l.add(id, 3); return }
+    if (o.kind is .Tree) { l.tree(mut store, id, [], 0)?; return }
+    fail lib.Pass {}
+}

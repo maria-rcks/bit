@@ -1,5 +1,6 @@
-/// A connection to a server that speaks HTTP, through the small program beside this one,
-/// `git-bit-https`. This program has no network code of its own.
+/// A connection to the other side. With HTTP that is a server, through the small program beside this one,
+/// `git-bit-https`: this program has no network code of its own. Otherwise it is one program that speaks git's protocol
+/// on its input and output: `ssh`, or this program itself for a repository on this machine.
 namespace transport.server
 
 /// No answer, or one that broke off.
@@ -7,7 +8,8 @@ pub struct Gone { pub why: str }
 
 pub struct Reply { pub status: u64, pub kind: str, pub place: str }
 
-pub linear struct Server { priv child: std.sys.IoChild, priv rx: std.bytes.Bytes, priv at: u64, priv over: bool }
+/// `piped` is one program for the whole talk. What it says has no other end than the empty line of the protocol.
+pub linear struct Server { priv child: std.sys.IoChild, priv rx: std.bytes.Bytes, priv at: u64, priv over: bool, pub piped: bool }
 
 /// The program to start: `BLOOD_GIT_HTTPS` when it is a full path, else the one in our own folder.
 pub fn program() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -24,10 +26,42 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists
 /// before the first question.
 pub fn Server.open(program: str, origin: str) -> Server needs { std.sys.Process } fails { Gone } {
     let cmd = std.sys.Command { program: program.clone(), args: [origin.clone()], cwd: "", env: .None, stdout: .Capture, stderr: .Null, timeout_ns: 0 }
-    try { Server { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?, rx: std.bytes.Bytes.new(), at: 0, over: true } } catch {
+    try { Server { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?, rx: std.bytes.Bytes.new(), at: 0, over: true, piped: false } } catch {
         std.sys.IoError { kind, .. } => fail Gone { why: "$program: ${kind.message()}" },
     }
 }
+
+/// Starts a program that is the other side by itself.
+pub fn Server.start(program: str, args: Vec<str>) -> Server needs { std.sys.Process } fails { Gone } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", env: .None, stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    try { Server { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?, rx: std.bytes.Bytes.new(), at: 0, over: true, piped: true } } catch {
+        std.sys.IoError { kind, .. } => fail Gone { why: "cannot run $program: ${kind.message()}" },
+    }
+}
+
+/// Tells the program that nothing more comes, waits for its end and answers its status.
+pub fn Server.finish(move s: Server) -> u64 needs { std.sys.Process } {
+    let Server { child, .. } = move s
+    std.sys.IoChild.close_stdin(mut child)
+    let status = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => return 128 }
+    match status { .Code { code } => code.to_u64(), _ => 128 }
+}
+
+/// Says something without waiting for an answer.
+pub fn Server.tell(mut s: Server, body: [u8]) fails { Gone } {
+    s.child.write_all(body) catch { std.sys.IoError { kind: k, .. } => fail Gone { why: k.message().clone() } }
+}
+
+/// Tells the program that nothing more comes, and waits until it has nothing more to say.
+pub fn Server.hang_up(mut s: Server) needs { std.sys.Process } {
+    if !s.piped { return }
+    std.sys.IoChild.close_stdin(mut s.child)
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop { let more: bool = s.raw(mut rest) catch { Gone { .. } => false }; if !more { break }; rest.clear() }
+}
+
+/// Expects an answer to what it was told.
+pub fn Server.listen(mut s: Server) { s.over = false }
 
 pub fn Server.close(move s: Server) needs { std.sys.Process } {
     let Server { child, .. } = move s
@@ -40,7 +74,7 @@ priv fn Server.need(mut s: Server, n: u64) fails { Gone } {
     if s.at > 4_194_304 { s.rx.consume(s.at); s.at = 0 }
     while s.rx.len() - s.at < n {
         let got: u64 = s.child.read_stdout_some(mut s.rx) catch { std.sys.IoError { kind, .. } => fail Gone { why: kind.message().clone() } }
-        if got == 0 { fail Gone { why: "the connection's program ended" } }
+        if got == 0 { fail Gone { why: if s.piped { "the other side hung up" } else { "the connection's program ended" } } }
     }
 }
 
@@ -62,6 +96,12 @@ priv fn Server.line(mut s: Server) -> str fails { Gone } {
 /// Asks for `path`, with `body` when there is one of the type `kind`. What the last answer still had is
 /// expected to be read.
 pub fn Server.ask(mut s: Server, path: str, kind: str, body: [u8]) -> Reply fails { Gone } {
+    if s.piped {
+        // It greets by itself, and answers what it is told.
+        if !kind.is_empty() { s.tell(body)? }
+        s.over = false
+        return Reply { status: 200, kind: if kind.is_empty() { "application/x-${path[std.bytes.find(path, 0, path.len(), "service=") + 8..]}-advertisement" } else { "" }, place: "" }
+    }
     let q: std.bytes.Bytes = std.bytes.Bytes.new()
     if kind.is_empty() { q.push_str("GET $path\n") } else { q.push_str("POST $path $kind ${body.len()}\n"); q.push_bytes(body) }
     s.child.write_all(q) catch { std.sys.IoError { kind: k, .. } => fail Gone { why: k.message().clone() } }
@@ -77,6 +117,20 @@ pub fn Server.ask(mut s: Server, path: str, kind: str, body: [u8]) -> Reply fail
 pub fn Server.more(mut s: Server, mut into: std.bytes.Bytes) -> bool fails { Gone } {
     if s.over { return false }
     s.need(4)?
+    if s.piped {
+        // One line of the protocol, with its length. An empty one ends the answer.
+        let size: u64 = 0
+        for i in 0..4u64 {
+            let .Some(d) = std.enc.hex_nibble(s.rx.byte(s.at + i)) else { fail Gone { why: "an answer in another protocol" } }
+            size = size * 16 + d.to_u64()
+        }
+        if size == 0 { s.over = true }
+        let n: u64 = std.num.max(size, 4)
+        s.need(n)?
+        into.push_bytes(s.rx.view_range(s.at, s.at + n))
+        s.at += n
+        return true
+    }
     let n: u64 = std.bytes.load_u32_be(s.rx, s.at).to_u64()
     s.at += 4
     if n == 0 { s.over = true; return false }
@@ -91,4 +145,23 @@ pub fn Server.more(mut s: Server, mut into: std.bytes.Bytes) -> bool fails { Gon
 pub fn Server.skip(mut s: Server) fails { Gone } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     while s.more(mut b)? { b.clear() }
+}
+
+/// Appends what comes, whatever it is; false at the end of everything. For a side that says it all at once.
+pub fn Server.raw(mut s: Server, mut into: std.bytes.Bytes) -> bool fails { Gone } {
+    if s.at < s.rx.len() { into.push_bytes(s.rx.view_range(s.at, s.rx.len())); s.rx.clear(); s.at = 0; return true }
+    s.rx.clear()
+    s.at = 0
+    let got: u64 = s.child.read_stdout_some(mut s.rx) catch { std.sys.IoError { kind, .. } => fail Gone { why: kind.message().clone() } }
+    if got == 0 { return false }
+    into.push_bytes(s.rx)
+    s.rx.clear()
+    true
+}
+
+/// Gives the program that speaks HTTP a line to send with every request from now on, such as a login. It goes over the pipe, so
+/// nobody finds it among the arguments of a process.
+pub fn Server.with_header(mut s: Server, line: str) fails { Gone } {
+    if s.piped || line.contains("\n") || line.contains("\r") { return }
+    s.child.write_all("HEADER $line\n") catch { std.sys.IoError { kind: k, .. } => fail Gone { why: k.message().clone() } }
 }

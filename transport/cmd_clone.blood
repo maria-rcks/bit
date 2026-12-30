@@ -1,5 +1,5 @@
-/// `git clone` from a server that speaks HTTP. Everything that could send the call to the original is
-/// decided before the new folder is made.
+/// `git clone` from a server, through `ssh`, or from a folder of this machine, whose objects are linked rather than copied.
+/// Everything that could send the call to the original is decided before the new folder is made.
 namespace bit.clone
 
 struct Ask {
@@ -14,6 +14,19 @@ struct Ask {
     checkout: bool = true
     /// `--filter=blob:none`: files come when they are needed.
     lazy: bool = false
+    bare: bool = false
+    /// Every ref under its own name.
+    mirror: bool = false
+    /// What the remote is called.
+    remote: str = "origin"
+    /// `-c KEY=VALUE`.
+    sets: Vec<str> = []
+    /// `--no-local`: a folder is asked like a server.
+    link: bool = true
+    forced: bool = false
+    modules: bool = false
+    /// Options that mean nothing for a folder.
+    notes: Vec<str> = []
 }
 
 /// Why no clone came of it: the original should do it, or it went wrong after the folder was made.
@@ -36,8 +49,8 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
         k += 1
         // A value may stand behind `=` or in the next word.
         let value: Option<str> = .None
-        for name in ["--branch", "--depth"] { if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break } }
-        if value.is_none() && (a == "-b" || a == "--branch" || a == "--depth") {
+        for name in ["--branch", "--depth", "--origin", "--config"] { if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break } }
+        if value.is_none() && (a == "-b" || a == "--branch" || a == "--depth" || a == "-o" || a == "--origin" || a == "-c" || a == "--config") {
             if k >= words.len() { fail lib.Pass {} }
             value = .Some(words[k].clone())
             k += 1
@@ -51,26 +64,39 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "--no-tags" => { q.tags = false },
             "--filter=blob:none" => { q.lazy = true },
             "-n" | "--no-checkout" => { q.checkout = false },
+            "--bare" => { q.bare = true },
+            "--mirror" => { q.bare = true; q.mirror = true },
+            "-o" | "--origin" => { q.remote = value ?? ""; if !lib.plain_name(q.remote) || q.remote.contains("/") { fail lib.Pass {} } },
+            "-c" | "--config" => { q.sets.push(value ?? "") },
+            "-l" | "--local" => { q.link = true; q.forced = true },
+            "--no-local" => { q.link = false; q.forced = false },
+            "--recurse-submodules" | "--recursive" => { q.modules = true },
+            "-v" | "--verbose" | "--progress" | "--no-progress" | "--tags" | "--no-hardlinks" | "--no-recurse-submodules" | "--no-shallow-submodules" => {},
             _ => { if a.starts_with("-") || a.is_empty() || free.len() == 2 { fail lib.Pass {} }; free.push(a) },
         }
     }
     if free.is_empty() { fail lib.Pass {} }
     while free.len() == 2 && free[1].len() > 1 && free[1].ends_with("/") { free[1] = free[1][0..free[1].len() - 1].clone() }
     q.url = free[0].clone()
-    q.folder = if free.len() == 2 { free[1].clone() } else { own_name(q.url)? }
+    q.folder = if free.len() == 2 { free[1].clone() } else { own_name(q.url, q.bare)? }
     q
 }
 
-/// The folder git makes when none is given: the last part of the address, without `.git`.
-fn own_name(url: str) -> str fails { lib.Pass } {
+/// The folder git makes when none is given: the last part of the address, without `.git`, or with it for a bare one.
+fn own_name(url: str, bare: bool) -> str fails { lib.Pass } {
     let t: str = url.clone()
+    let from: u64 = std.bytes.find(t, 0, t.len(), "://")
+    if from < t.len() { t = t[from + 3..].clone() }
     while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
     if t.ends_with("/.git") { t = t[0..t.len() - 5].clone() }
-    let parts: Vec<str> = t.split("/")
-    let last: str = parts[parts.len() - 1].clone()
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    let at: u64 = t.len()
+    // Behind the last slash, or the colon of `host:path`.
+    while at > 0 && t.byte(at - 1) != '/' && t.byte(at - 1) != ':' { at -= 1 }
+    let last: str = t[at..].clone()
     if last.ends_with(".git") { last = last[0..last.len() - 4].clone() }
-    if parts.len() < 4 || last.is_empty() || last.starts_with(".") || last.starts_with("-") { fail lib.Pass {} }
-    last
+    if last.is_empty() || last == "." || last == ".." || last.starts_with("-") || (from < url.len() && at == 0) { fail lib.Pass {} }
+    if bare { "$last.git" } else { last }
 }
 
 /// Settings that can't change what a clone does. Any other goes to the original.
@@ -79,13 +105,14 @@ fn harmless(c: lib.Config) fails { lib.Pass } {
         let section: str = lower(c.section(s))
         let key: str = lower(c.key(s))
         let fine: bool = match section {
-            "user" | "author" | "committer" | "alias" | "color" | "credential" | "gpg" | "commit" | "push" | "pull" | "diff" | "difftool" | "merge" | "mergetool" | "rerere" | "filter" | "gc" | "maintenance" | "safe" | "advice" | "help" | "log" | "status" | "pager" | "interactive" | "rebase" | "column" | "gui" | "tag" | "blame" | "format" | "sendemail" | "github" | "hub" | "delta" => true,
+            "user" | "author" | "committer" | "alias" | "color" | "credential" | "gpg" | "commit" | "push" | "pull" | "diff" | "difftool" | "merge" | "mergetool" | "rerere" | "filter" | "gc" | "maintenance" | "safe" | "advice" | "help" | "log" | "status" | "pager" | "interactive" | "rebase" | "column" | "gui" | "tag" | "blame" | "format" | "sendemail" | "github" | "hub" | "delta" | "url" | "http" | "https" | "ssh" | "protocol" | "receive" | "uploadpack" | "lfs" | "transfer" => true,
             "init" => key == "defaultbranch",
             "branch" => !key.starts_with("autosetup"),
             "fetch" => key == "prune" || key == "prunetags" || key == "parallel" || key == "all",
-            "http" => key == "postbuffer" && !s.has_sub,
-            "core" => match key { "sharedrepository" | "bare" | "worktree" | "logallrefupdates" | "repositoryformatversion" | "symlinks" | "filemode" | "ignorecase" | "hookspath" | "alternaterefscommand" | "fsync" | "fsyncmethod" | "protecthfs" | "protectntfs" | "sparsecheckout" | "bigfilethreshold" => false, _ => true },
-            _ => false,
+            "core" => match key { "sharedrepository" | "bare" | "worktree" | "logallrefupdates" | "repositoryformatversion" | "symlinks" | "filemode" | "ignorecase" | "hookspath" | "alternaterefscommand" | "protecthfs" | "protectntfs" | "sparsecheckout" | "bigfilethreshold" => false, _ => true },
+            "clone" | "remote" | "extensions" | "index" | "feature" | "checkout" | "submodule" | "pack" | "remotes" | "bundle" | "trace2" | "gitproxy" | "fsck" => false,
+            // git doesn't know it either.
+            _ => true,
         }
         if !fine { fail lib.Pass {} }
     }
@@ -102,99 +129,251 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     if std.os.target() is .MacOs { fail lib.Pass {} }
     transport.front.check_environment()?
     if std.os.env_bytes("GIT_CEILING_DIRECTORIES").is_some() { fail lib.Pass {} }
-    transport.reach.direct()?
     let alone: bool = !bit.sys.has_original()
-    let to: transport.reach.Place = transport.reach.place(q.url)?
-    let .Some(program) = transport.server.program() else { fail lib.Pass {} }
     let here: str = lib.cwd()?
     let top: str = if q.folder.starts_with("/") { q.folder.clone() } else if here == "/" { "/${q.folder}" } else { "$here/${q.folder}" }
     while top.len() > 1 && top.ends_with("/") { top = top[0..top.len() - 1].clone() }
     if top.ends_with("/.") { top = top[0..top.len() - 2].clone() }
-    if top.contains("//") || top.contains("/../") || top.contains("/./") || top.ends_with("/..") { fail lib.Pass {} }
-    let there: bool = try { std.sys.Fs.exists(top)? } catch { std.sys.IoError { .. } => fail lib.Pass {} }
-    if there { let inside = std.sys.Fs.list(top) catch { std.sys.IoError { .. } => fail lib.Pass {} }; if inside.len() > 0 { fail lib.Pass {} } }
-    else if !(try { std.sys.Fs.exists(std.path.parent(top)?)? } catch { _ => false }) { fail lib.Pass {} }
-    let s: transport.server.Server = transport.server.Server.open(program, to.origin) catch { transport.server.Gone { .. } => fail lib.Pass {} }
-    let config: Result<(lib.Config, std.bytes.Bytes), lib.Pass> = try {
-        let c: lib.Config = lib.user_config("$top/.git")?
-        harmless(c)?
-        let who: std.bytes.Bytes = bit.ident.identity(c, "committer") catch { lib.Pass {} => if alone { bit.ident.compose(b"unknown", b"unknown@localhost", b"")? } else { fail lib.Pass {} } }
-        (c, who)
-    }
-    match move config {
-        .Err(_) => { s.close(); fail lib.Pass {} },
-        .Ok((_c, who)) => {
-            let done: Result<(), Stop> = try whole(q, to, program, top, there, who, mut s)
-            s.close()
-            // A signal that came meanwhile ends us here, with nothing left behind.
-            transport.sys.release_signals()
-            match done {
-                .Ok(_) => if q.checkout { fill(top, q.lazy, q.quiet) } else { 0 },
-                .Err(.Pass) => fail lib.Pass {},
-                .Err(.Failed { text }) => { std.sys.Stdio.eprintln("fatal: $text"); 128 },
+    if top.contains("//") || top.contains("/../") || top.contains("/./") || top.ends_with("/..") { top = std.path.normalize(top) }
+    let c: lib.Config = lib.user_config("$top/.git")?
+    for one in q.sets { let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '='); c.add_command(one[0..cut].clone(), if cut < one.len() { .Some(one[cut + 1..].clone()) } else { .None })? }
+    harmless(c)?
+    let mine: Ask = q.clone()
+    let url: str = lib.text(transport.remotes.address(c, std.bytes.of_str(q.url))?)?.clone()
+    // A folder is written down with its whole path.
+    let source: Option<str> = .None
+    if transport.address.read(url)? is .Folder { path } {
+        let full: str = if path.starts_with("/") { path.clone() } else { "$here/$path" }
+        let .Some(dir) = transport.address.repository(std.path.normalize(full)) else {
+            if (lib.look(full).kind is .Missing) { std.sys.Stdio.eprintln("fatal: repository '${q.url}' does not exist"); return 128 }
+            fail lib.Pass {}
+        }
+        if !url.starts_with("file://") {
+            mine.url = if q.url == url { full } else { q.url.clone() }
+            url = full
+            if q.link {
+                source = .Some(dir)
+                if q.depth > 0 { mine.notes.push("--depth"); mine.single = .Some(q.single ?? true); mine.depth = 0 }
+                if q.lazy { mine.notes.push("--filter"); mine.lazy = false }
             }
+        }
+    }
+    if q.forced && source.is_none() { mine.notes.push("--local") }
+    let to: transport.reach.Place = transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))?
+    let program: str = transport.reach.helper(to, c)?
+    let there: bool = try { std.sys.Fs.exists(top)? } catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    if there {
+        let inside = std.sys.Fs.list(top) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fatal: destination path '${q.folder}' already exists and is not an empty directory."); return 128 } }
+        if inside.len() > 0 { std.sys.Stdio.eprintln("fatal: destination path '${q.folder}' already exists and is not an empty directory."); return 128 }
+    }
+    let who: std.bytes.Bytes = bit.ident.logged(c)?
+    let sync: bool = bit.settings.sync_of(c)?.refs
+    let s: transport.server.Server = transport.reach.open(program, to, c) catch { transport.server.Gone { why } => { if alone { std.sys.Stdio.eprintln("fatal: $why"); return 128 }; fail lib.Pass {} }, _ => ? }
+    let done: Result<Made, Stop> = try whole(mine, c, to, program, source, top, there, who, sync, mut s)
+    s.close()
+    // A signal that came meanwhile ends us here, with nothing left behind.
+    transport.sys.release_signals()
+    match done {
+        .Err(.Pass) => fail lib.Pass {},
+        .Err(.Failed { text }) => { std.sys.Stdio.eprintln("fatal: $text"); 128 },
+        .Ok(m) => {
+            if source.is_some() && !q.quiet { std.sys.Stdio.eprintln("done.") }
+            if m.lost && q.checkout && !q.bare { std.sys.Stdio.eprintln("warning: remote HEAD refers to nonexistent ref, unable to checkout") }
+            let advice: bool = c.flag("advice", .None, "detachedhead", true) catch { lib.Pass {} => true }
+            if !m.away.is_empty() && !q.bare && q.checkout && advice { std.sys.Stdio.eprintln(bit.write.checkout.detached_words(m.away)) }
+            if !m.full || !q.checkout || q.bare { 0 } else { fill(top, q.lazy, q.quiet) }
         },
     }
 }
 
-fn whole(q: Ask, first: transport.reach.Place, program: str, top: str, there: bool, who: std.bytes.Bytes, mut s: transport.server.Server) needs { Sys } fails { Stop } {
+/// How a clone turned out: whether there is something to check out, and the commit where `HEAD` isn't on a branch.
+/// `lost`: there are refs, but none of them is what `HEAD` names.
+struct Made { full: bool, away: str, lost: bool }
+
+/// Nobody may be listening, which changes nothing.
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) catch { std.sys.IoError { .. } => {} } }
+
+fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, source: Option<str>, top: str, there: bool, who: std.bytes.Bytes, sync: bool, mut s: transport.server.Server) -> Made needs { Sys } fails { Stop } {
     let alone: bool = !bit.sys.has_original()
-    let at: transport.reach.Place = transport.reach.Place { origin: first.origin.clone(), path: first.path.clone() }
+    let at: transport.reach.Place = first.clone()
+    let hello: str = if q.quiet { "" } else if q.bare { "Cloning into bare repository '${q.folder}'...\n" } else { "Cloning into '${q.folder}'...\n" }
+    for n in q.notes { hello.push(if n == "--local" { "warning: --local is ignored\n" } else { "warning: $n is ignored in local clones; use file:// instead.\n" }) }
     let (offer, refs): (transport.fetch_pack.Offer, Vec<transport.fetch_pack.Ref>) = try {
-        let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at)?
-        let r: Vec<transport.fetch_pack.Ref> = transport.fetch_pack.list(mut s, at.path, o, ["HEAD", "refs/heads/", "refs/tags/"])?
+        let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at, c)?
+        let starts: Vec<str> = if q.mirror { ["HEAD", "refs/"] } else { ["HEAD", "refs/heads/", "refs/tags/"] }
+        let r: Vec<transport.fetch_pack.Ref> = transport.fetch_pack.list(mut s, at.path, o, starts)?
         (o, r)
     } catch {
         // Nothing is made yet, so the original can say it in its own words. Without one, ours have to do.
-        transport.server.Gone { why } => { if alone { fail Stop.Failed { text: "unable to access '${q.url}/': $why" } }; fail Stop.Pass },
-        transport.fetch_pack.Odd { why } => { if alone { fail Stop.Failed { text: "unable to access '${q.url}/': $why" } }; fail Stop.Pass },
+        transport.server.Gone { why } => { if !alone && first.start.is_empty() { fail Stop.Pass }; say(hello); fail Stop.Failed { text: transport.reach.words(first, q.url, why) } },
+        transport.fetch_pack.Odd { why } => { if !alone { fail Stop.Pass }; say(hello); fail Stop.Failed { text: transport.reach.words(first, q.url, why) } },
         lib.Pass {} => fail Stop.Pass,
     }
     if (q.depth > 0 && !offer.shallow) || (q.lazy && !offer.filter) { fail Stop.Pass }
     // Which branch, and which refs.
     let head: str = ""
+    let away: str = ""
+    let unborn: bool = false
     // A server that contradicts itself is for the original.
     let names: Set<str> = Set.new<str>()
-    for r in refs { if !names.insert(r.name.clone()) { fail Stop.Pass } }
+    for r in refs { if r.oid != "unborn" && !names.insert(r.name.clone()) { fail Stop.Pass } }
     for r in refs { for i in 5..r.name.len() { if r.name.byte(i) == '/' && names.contains(r.name[0..i].clone()) { fail Stop.Pass } } }
-    for r in refs { if r.name == "HEAD" { head = r.target.clone(); if r.oid == "unborn" || head.is_empty() { fail Stop.Pass } } else if !transport.roots.fit_name(r.name) || r.name.contains("\"") { fail Stop.Pass } }
-    let branch: str = if q.branch.is_empty() { head.clone() } else { "refs/heads/${q.branch}" }
-    let tip: str = ""
+    for r in refs {
+        if r.name != "HEAD" { if !transport.roots.fit_name(r.name) || r.name.contains("\"") { fail Stop.Pass }; continue }
+        head = r.target.clone()
+        if r.oid == "unborn" { unborn = true } else if head.is_empty() { away = r.oid.clone() }
+    }
+    if !head.is_empty() && !head.starts_with("refs/heads/") { fail Stop.Pass }
+    let loose: str = away.clone()
+    // A server whose `HEAD` isn't on a branch doesn't tell, and git takes one that is at the same commit: the usual first branch
+    // if it is one of them.
+    if !away.is_empty() {
+        let own: Option<std.bytes.Bytes> = c.text("init", .None, "defaultbranch") catch { lib.Pass {} => fail Stop.Pass }
+        let guess: Vec<str> = ["refs/heads/${if own is .Some(b) { std.text.from_utf8_lossy(b).clone() } else { "master" }}", "refs/heads/master"]
+        for r in refs { if r.name.starts_with("refs/heads/") && r.oid == away { guess.push(r.name.clone()) } }
+        for g in guess { let fits: bool = for r in refs { if r.name == g && r.oid == away { break true } } else { false }; if fits { head = g.clone(); away = ""; break } }
+    }
+    let branch: str = head.clone()
+    let pin: str = ""
+    if !q.branch.is_empty() {
+        away = ""
+        branch = "refs/heads/${q.branch}"
+        if !names.contains(branch) {
+            // A tag will do too, and then no branch is checked out.
+            let tag: Option<str> = for r in refs { if r.name == "refs/tags/${q.branch}" { break .Some(if r.peeled.is_empty() { r.oid.clone() } else { r.peeled.clone() }) } } else { .None }
+            let .Some(id) = tag else { if !there { let up: str = std.path.parent(top) catch { _ => "/" }; let _ = try std.sys.Fs.make_dir_all(up) }; say(hello); if (q.single ?? (q.depth > 0)) && !names.is_empty() && !q.mirror { std.sys.Stdio.eprintln("warning: Could not find remote branch ${q.branch} to clone.") }; fail Stop.Failed { text: "Remote branch ${q.branch} not found in upstream ${q.remote}" } }
+            away = id
+            branch = ""
+            pin = "refs/tags/${q.branch}"
+        }
+    }
+    let tip: str = away.clone()
     for r in refs { if r.name == branch { tip = r.oid.clone() } }
-    if tip.is_empty() || !branch.starts_with("refs/heads/") { fail Stop.Pass }
+    let empty: bool = tip.is_empty()
+    if branch.is_empty() && empty { let own: Option<std.bytes.Bytes> = c.text("init", .None, "defaultbranch") catch { lib.Pass {} => fail Stop.Pass }; branch = "refs/heads/${if own is .Some(b) { std.text.from_utf8_lossy(b).clone() } else { "master" }}" }
     let single: bool = q.single ?? (q.depth > 0)
+    // The one ref that a clone of one branch follows.
+    if pin.is_empty() { for r in refs { if r.name == branch { pin = branch.clone() } } }
+    // Among those it takes over, git looks for what `HEAD` is.
+    if single && !loose.is_empty() { for r in refs { if r.name == pin && r.oid == loose && pin.starts_with("refs/heads/") { head = pin.clone() } } }
     let wanted: Vec<str> = []
     let seen: Set<str> = Set.new<str>()
     for r in refs {
-        let mine: bool = if single { r.name == branch } else { r.name.starts_with("refs/heads/") || (q.tags && r.name.starts_with("refs/tags/")) }
+        let mine: bool = if single { r.name == pin } else { r.name.starts_with("refs/heads/") || q.mirror && r.name != "HEAD" || (q.tags && r.name.starts_with("refs/tags/")) }
         if mine && seen.insert(r.oid.clone()) { wanted.push(r.oid.clone()) }
     }
+    if !away.is_empty() && seen.insert(away.clone()) { wanted.push(away.clone()) }
     transport.sys.hold_signals()
-    let home: str = "$top/.git"
+    let home: str = if q.bare { top.clone() } else { "$top/.git" }
     let made: bool = false
+    let plan: Plan = Plan { linked: source.is_some(), pin: pin.clone(), home: home.clone(), branch: branch.clone(), head, away: away.clone(), empty, single, who: std.text.from_utf8_lossy(who.view_of()).clone(), sync }
     let r: Result<(), Stop> = try {
-        // Whoever makes the folder owns it. Another clone may have been faster, and what it has must stay.
-        if !there { std.os.mkdir_bytes(top, 0o777u32) catch { std.os.Errno { code } => fail Stop.Failed { text: "could not create work tree dir '${q.folder}': ${std.sys.io_of(code, "").kind.message()}" } } ; made = true }
-        bit.write.init.create(home, false, branch[11..]) catch { std.os.Errno { code } => { if code != std.os.EEXIST { made = true }; fail std.os.Errno { code } }, lib.Pass {} => fail lib.Pass {} }
+        if !there {
+            let up: str = std.path.parent(top) catch { _ => "/" }
+            std.sys.Fs.make_dir_all(up)?
+            // Whoever makes the folder owns it. Another clone may have been faster, and what it has must stay.
+            std.os.mkdir_bytes(top, 0o777u32) catch { std.os.Errno { code } => fail Stop.Failed { text: "could not create work tree dir '${q.folder}': ${std.sys.io_of(code, "").kind.message()}" } }
+            made = true
+        }
+        bit.write.init.create(home, q.bare, if branch.is_empty() { "main" } else { branch[11..].clone() }) catch { std.os.Errno { code } => { if code != std.os.EEXIST { made = true }; fail std.os.Errno { code } }, lib.Pass {} => fail lib.Pass {} }
         made = true
         // It came from a template, and only the original can start it.
-        if std.sys.Fs.exists("$home/hooks/post-checkout")? { fail Stop.Pass }
-        if !q.quiet { std.sys.Stdio.eprintln("Cloning into '${q.folder}'...") }
+        if std.sys.Fs.exists("$home/hooks/post-checkout")? && !alone { fail Stop.Pass }
+        say(hello)
         if at.path != first.path || at.origin != first.origin { std.sys.Stdio.eprintln("warning: redirecting to ${at.origin}${at.path}/") }
-        bring(q, at, home, branch, head, single, refs, wanted, who, mut s)?
+        if refs.is_empty() || (unborn && refs.len() == 1) || (single && empty) { std.sys.Stdio.eprintln("warning: You appear to have cloned an empty repository.") }
+        let inner: Map<str, str> = Map.new<str, str>()
+        let have: Option<transport.receive.Names> = .None
+        if source is .Some(dir) {
+            for r in refs { if !r.peeled.is_empty() { inner.insert(r.oid.clone(), r.peeled.clone()) } }
+            if !wanted.is_empty() { link_all(dir, home, wanted)? }
+        } else if !wanted.is_empty() { have = .Some(bring(q, at, plan, refs, wanted, mut inner, mut s)?) }
+        write_down(q, plan, refs, inner, have)?
         .Ok(())
     } catch {
         lib.Pass {} => .Err(Stop.Pass),
         std.os.Errno { code } => .Err(Stop.Failed { text: "cannot make a repository in '$home': ${std.sys.io_of(code, "").kind.message()}" }),
         std.sys.IoError { path, kind } => .Err(Stop.Failed { text: "cannot write to '${if path.is_empty() { home } else { path }}': ${kind.message()}" }),
+        bit.config.Error.Failed { text } => .Err(Stop.Failed { text }),
+        bit.config.Error.Name { text, .. } => .Err(Stop.Failed { text }),
+        bit.config.Error.Several => .Err(Stop.Failed { text: "cannot write the settings" }),
+        bit.config.Error.Missing => .Err(Stop.Failed { text: "cannot write the settings" }),
         Stop.Pass => .Err(Stop.Pass),
         Stop.Failed { text } => .Err(Stop.Failed { text }),
     }
     if r is .Err(e) {
         // As git does: what a clone that failed made goes away again.
-        if made { try { std.sys.Fs.remove_tree(if there { home } else { top })? } catch { std.sys.IoError { .. } => {} } }
+        if made { try { if there && q.bare { for one in std.sys.Fs.list(top)? { let p: str = "$top/${one.name}"; std.sys.Fs.remove_tree(p)? } } else { std.sys.Fs.remove_tree(if there { home } else { top })? } } catch { std.sys.IoError { .. } => {} } }
         fail e
     }
+    Made { full: !empty, away, lost: empty && !refs.is_empty() && !(unborn && refs.len() == 1) && !single }
+}
+
+/// What a clone is going to have.
+struct Plan {
+    home: str
+    /// The branch that is checked out, by its whole name, or nothing where `away` names a commit.
+    branch: str
+    /// What `HEAD` is on the other side.
+    head: str
+    away: str
+    empty: bool
+    single: bool
+    /// What such a one is made of.
+    pin: str
+    who: str
+    /// Every object of the other side is here.
+    linked: bool
+    /// Whether refs and settings have to reach the disk.
+    sync: bool
+}
+
+/// Takes over the objects of a repository on the same machine. Their files never change, so a second name for each is as good as a
+/// copy; across disks they are copied. A clean-up over there takes away its names and not ours.
+fn link_all(from: str, home: str, wanted: Vec<str>) needs { Sys } fails { Stop, std.sys.IoError, lib.Pass } {
+    let common: str = from.clone()
+    if lib.read_small("$from/commondir", 8192)? is .Some(d) { let t: str = lib.text(d)?.trim().clone(); common = if t.starts_with("/") { t } else { "$from/$t" } }
+    // Objects can live elsewhere, or be left out.
+    for odd in ["objects/info/alternates", "shallow", "info/grafts"] { if lib.named("$common/$odd") { fail lib.Pass {} } }
+    let folders: Vec<str> = []
+    for entry in std.sys.Fs.list("$common/objects")? {
+        let e: str = entry.name.clone()
+        if e == "info" { continue }
+        if e.len() == 2 { folders.push(e) }
+    }
+    // Objects move from their own files into packs and never back, so the packs come last. A pack that was replaced while we
+    // looked means that there is a new one to find.
+    folders.push("pack")
+    let again: u64 = 0
+    let at: u64 = 0
+    while at < folders.len() {
+        let f: str = folders[at].clone()
+        at += 1
+        if !lib.named("$common/objects/$f") { continue }
+        std.sys.Fs.make_dir_all("$home/objects/$f")?
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("$common/objects/$f")?]
+        // An index makes its pack count, so it comes after it. A pack that goes meanwhile takes its index along.
+        names.sort_by { a, b => std.Ord.cmp(a.ends_with(".idx") || a.ends_with("multi-pack-index"), b.ends_with(".idx") || b.ends_with("multi-pack-index")) }
+        for n in names {
+            if n.starts_with("tmp_") || n.ends_with(".lock") || n.ends_with(".keep") || n.starts_with("multi-pack-index") || n.ends_with(".mtimes") { continue }
+            let (a, b): (str, str) = ("$common/objects/$f/$n", "$home/objects/$f/$n")
+            let done: Result<(), std.os.Errno> = try std.os.link_bytes(a, b)
+            if done is .Err(e) {
+                // Someone cleaned up over there. What is missing shows below.
+                if e.code == std.os.ENOENT { if f == "pack" && again < 10 { again += 1; at = folders.len() - 1 }; continue }
+                if e.code == std.os.EEXIST { continue }
+                let data = std.sys.Fs.read(a)?
+                let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(b), .CreateNew, 0o444)?
+                defer std.sys.Fs.close(move fd)?
+                std.sys.Fs.write_all(fd, data)?
+            }
+        }
+    }
+    let store: lib.Store = lib.open_store(home)?
+    let ids: Vec<lib.Oid> = [lib.Oid.from_hex(w) ?? lib.NO_ID for w in wanted]
+    let whole: bool = transport.whole.all_here(mut store, ids) catch { lib.Pass {} => false }
+    lib.close_store(move store)
+    if !whole { fail Stop.Failed { text: "the repository changed while it was cloned" } }
 }
 
 /// The files. What ours can't write, submodules and filters, the original does; it needs no network for it.
@@ -226,11 +405,14 @@ fn fill(top: str, lazy: bool, quiet: bool) -> u8 needs { Sys } {
     128
 }
 
-fn put(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => return })?
+fn put(path: str, data: [u8], sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.parent(path) catch { _ => return }
+    std.sys.Fs.make_dir_all(dir)?
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
-    defer std.sys.Fs.close(move fd)?
-    std.sys.Fs.write_all(fd, data)?
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, data)?; if sync { std.sys.Fs.sync(fd, .Stable)? } }
+    std.sys.Fs.close(move fd)?
+    wrote?
+    if sync { let d: std.os.Fd = std.sys.Fs.open(dir, .Read)?; let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(d, .Stable); std.sys.Fs.close(move d)?; done? }
 }
 
 fn raw_of(hex: str) -> Vec<u8> {
@@ -239,10 +421,11 @@ fn raw_of(hex: str) -> Vec<u8> {
     out
 }
 
-/// Fetches the pack, checks that it holds all it should, and writes refs, settings and logs.
-fn bring(q: Ask, at: transport.reach.Place, home: str, branch: str, head: str, single: bool, refs: Vec<transport.fetch_pack.Ref>, wanted: Vec<str>, who: std.bytes.Bytes, mut s: transport.server.Server)
+/// Fetches the pack and checks that it holds all it should. `inner` gets what each tag comes down to.
+fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetch_pack.Ref>, wanted: Vec<str>, mut inner: Map<str, str>, mut s: transport.server.Server) -> transport.receive.Names
     needs { Sys } fails { Stop, std.sys.IoError }
 {
+    let (home, branch, head, single): (str, str, str, bool) = (plan.home.clone(), plan.branch.clone(), plan.head.clone(), plan.single)
     let dir: str = "$home/objects/pack"
     let temp: str = "$dir/tmp_pack_${bit.sys.pid()}"
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o444)?
@@ -270,7 +453,7 @@ fn bring(q: Ask, at: transport.reach.Place, home: str, branch: str, head: str, s
     let marks: str = ""
     if q.lazy {
         for r in refs { if r.name == "HEAD" { let mine: bool = head == branch || !single; if mine { marks.push("${r.oid} HEAD\n") } } }
-        for r in refs { if (single && r.name == branch) || (!single && (r.name.starts_with("refs/heads/") || (q.tags && r.name.starts_with("refs/tags/")))) { marks.push("${r.oid} ${r.name}\n") } }
+        for r in refs { if (single && r.name == plan.pin) || (!single && (r.name.starts_with("refs/heads/") || (q.tags && r.name.starts_with("refs/tags/")))) { marks.push("${r.oid} ${r.name}\n") } }
     }
     transport.land.place(temp, dir, sum, if q.lazy { .Some(marks) } else { .None })?
     if ends.len() > 0 {
@@ -279,44 +462,63 @@ fn bring(q: Ask, at: transport.reach.Place, home: str, branch: str, head: str, s
         ends.dedup()
         let text: str = ""
         for e in ends { text.push("$e\n") }
-        put("$home/shallow", text)?
+        put("$home/shallow", text, plan.sync)?
     }
     for w in refs { if w.name == branch { if r.names.find(raw_of(w.oid)) is .Some(k) { if r.kinds[k.to_u64()] != 1 { fail Stop.Failed { text: "cannot update ref '$branch': trying to write non-commit object ${w.oid} to branch '$branch'" } } } } }
     for w in wanted { if r.names.find(raw_of(w)).is_none() { fail Stop.Failed { text: "remote did not send all necessary objects" } } }
     // What each tag comes down to, through tags of tags.
-    let inner: Map<str, str> = Map.new<str, str>()
-    for t in r.tags { inner.insert(transport.odb.hex(r.names.oids.view_of()[t.entry.to_u64() * 20..(t.entry.to_u64() + 1) * 20]), transport.odb.hex(t.to)) }
+    for g in r.tags { inner.insert(transport.odb.hex(r.names.oids.view_of()[g.entry.to_u64() * 20..(g.entry.to_u64() + 1) * 20]), transport.odb.hex(g.to)) }
+    r.names
+}
 
+fn under(section: str, sub: str, key: str) -> bit.config.Name { bit.config.Name { section: section.clone(), sub: .Some(sub.clone()), key: key.clone() } }
+
+/// Writes refs, settings and logs. `have` has the objects that came, for a clone of one branch, whose tags are those that came along.
+fn write_down(q: Ask, plan: Plan, refs: Vec<transport.fetch_pack.Ref>, inner: Map<str, str>, have: Option<transport.receive.Names>) needs { Sys } fails { std.sys.IoError, bit.config.Error, lib.Pass } {
+    let (home, branch, head, single, sync): (str, str, str, bool, bool) = (plan.home.clone(), plan.branch.clone(), plan.head.clone(), plan.single, plan.sync)
     // git keeps the refs of a new clone packed, and only the current branch as a file.
     let rows: Vec<(str, str)> = []
     for r in refs {
-        if r.name.starts_with("refs/heads/") && (!single || r.name == branch) { rows.push(("refs/remotes/origin/${r.name[11..]}", r.oid.clone())) }
-        else if r.name.starts_with("refs/tags/") && q.tags && !single { rows.push((r.name.clone(), r.oid.clone())) }
+        if r.name == "HEAD" || (single && r.name != plan.pin) { continue }
+        if q.mirror { rows.push((r.name.clone(), r.oid.clone())); continue }
+        if r.name.starts_with("refs/heads/") { rows.push((if q.bare { r.name.clone() } else { "refs/remotes/${q.remote}/${r.name[11..]}" }, r.oid.clone())) }
+        else if r.name.starts_with("refs/tags/") && (q.tags || single) { rows.push((r.name.clone(), r.oid.clone())) }
     }
     rows.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) })
-    let packed: std.bytes.Bytes = std.bytes.Bytes.new()
-    packed.push_str("# pack-refs with: peeled fully-peeled sorted \n")
-    for (name, oid) in rows { packed.push_str("$oid $name\n"); if inner.contains(oid) { let p: str = oid.clone(); while inner.contains(p) { p = inner.get(p) ?? "" }; packed.push_str("^$p\n") } }
-    put("$home/packed-refs", packed)?
-    let have: transport.receive.Names = r.names
-    if single && q.tags { for r in refs { if r.name.starts_with("refs/tags/") && have.find(raw_of(r.oid)).is_some() { put("$home/${r.name}", "${r.oid}\n")? } } }
-    let tip: str = ""
-    for r in refs { if r.name == branch { tip = r.oid.clone() } }
-    put("$home/$branch", "$tip\n")?
-    let made: str = "0000000000000000000000000000000000000000"
-    let by: str = "${std.text.from_utf8_lossy(who.view_of())}\tclone: from ${q.url}\n"
-    put("$home/logs/HEAD", "$made $tip $by")?
-    put("$home/logs/$branch", "$made $tip $by")?
-    if head.starts_with("refs/heads/") && (!single || head == branch) {
-        put("$home/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/${head[11..]}\n")?
-        for r in refs { if r.name == head { put("$home/logs/refs/remotes/origin/HEAD", "$made ${r.oid} $by")? } }
+    if (for r in refs { if r.oid != "unborn" { break true } } else { false }) {
+        let packed: std.bytes.Bytes = std.bytes.Bytes.new()
+        packed.push_str("# pack-refs with: peeled fully-peeled sorted \n")
+        for (name, oid) in rows { packed.push_str("$oid $name\n"); if inner.contains(oid) { let p: str = oid.clone(); while inner.contains(p) { p = inner.get(p) ?? "" }; packed.push_str("^$p\n") } }
+        put("$home/packed-refs", packed, sync)?
     }
-    let short: str = branch[11..].clone()
-    let spec: str = if single { "+$branch:refs/remotes/origin/$short" } else { "+refs/heads/*:refs/remotes/origin/*" }
-    let text: str = std.text.from_utf8_lossy(std.sys.Fs.read("$home/config")?).clone()
-    text.push("[remote \"origin\"]\n\turl = ${q.url}\n")
-    if !q.tags { text.push("\ttagOpt = --no-tags\n") }
-    if q.lazy { text = text.replace("\trepositoryformatversion = 0\n", "\trepositoryformatversion = 1\n") }
-    text.push("\tfetch = $spec\n${if q.lazy { "\tpromisor = true\n\tpartialclonefilter = blob:none\n" } else { "" }}[branch \"${short.replace("\\", "\\\\")}\"]\n\tremote = origin\n\tmerge = $branch\n")
-    put("$home/config", text)?
+    // Tags follow what came. A repository that was linked has all there are.
+    if single && q.tags && (plan.linked || !plan.empty) { for r in refs { if r.name.starts_with("refs/tags/") && r.name != plan.pin && (if have is .Some(names) { names.find(raw_of(r.oid)).is_some() } else { true }) { put("$home/${r.name}", "${r.oid}\n", sync)? } } }
+    let tip: str = plan.away.clone()
+    for r in refs { if r.name == branch { tip = r.oid.clone() } }
+    let none: str = "0000000000000000000000000000000000000000"
+    let by: str = "${plan.who}\tclone: from ${transport.address.shown(q.url)}\n"
+    if !plan.away.is_empty() { put("$home/HEAD", "${plan.away}\n", sync)? }
+    if !plan.empty && !q.bare {
+        if plan.away.is_empty() { put("$home/$branch", "$tip\n", sync)?; put("$home/logs/$branch", "$none $tip $by", sync)? }
+        put("$home/logs/HEAD", "$none $tip $by", sync)?
+        if head.starts_with("refs/heads/") && (!single || head == branch) && (for r in refs { if r.name == head { break true } } else { false }) {
+            put("$home/refs/remotes/${q.remote}/HEAD", "ref: refs/remotes/${q.remote}/${head[11..]}\n", sync)?
+            for r in refs { if r.name == head { put("$home/logs/refs/remotes/${q.remote}/HEAD", "$none ${r.oid} $by", sync)? } }
+        }
+    }
+    let short: str = if branch.is_empty() { "" } else { branch[11..].clone() }
+    let work: Vec<bit.config.Work> = []
+    for one in q.sets { let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '='); work.push(.One { name: bit.config.name_of(one[0..cut].clone())?, how: .Add { value: if cut < one.len() { one[cut + 1..].clone() } else { "true" } } }) }
+    work.push(.One { name: under("remote", q.remote, "url"), how: .Set { value: q.url.clone() } })
+    if !q.tags { work.push(.One { name: under("remote", q.remote, "tagOpt"), how: .Set { value: "--no-tags" } }) }
+    if q.lazy { work.push(.One { name: bit.config.Name { section: "core", sub: .None, key: "repositoryformatversion" }, how: .Set { value: "1" } }) }
+    let spec: str = if q.mirror { "+refs/*:refs/*" } else if single { if plan.pin.starts_with("refs/tags/") { "+${plan.pin}:${plan.pin}" } else { "+${plan.pin}:refs/remotes/${q.remote}/${if plan.pin.is_empty() { "" } else { plan.pin[11..].clone() }}" } } else { "+refs/heads/*:refs/remotes/${q.remote}/*" }
+    if (!q.bare && !(single && plan.pin.is_empty())) || q.mirror { work.push(.One { name: under("remote", q.remote, "fetch"), how: .Set { value: spec } }) }
+    if q.mirror { work.push(.One { name: under("remote", q.remote, "mirror"), how: .Set { value: "true" } }) }
+    if q.lazy { work.push(.One { name: under("remote", q.remote, "promisor"), how: .Set { value: "true" } }); work.push(.One { name: under("remote", q.remote, "partialclonefilter"), how: .Set { value: "blob:none" } }) }
+    if !q.bare && !branch.is_empty() {
+        work.push(.One { name: under("branch", short, "remote"), how: .Set { value: q.remote.clone() } })
+        work.push(.One { name: under("branch", short, "merge"), how: .Set { value: branch } })
+    }
+    bit.config.edit("$home/config", work, sync)?
 }

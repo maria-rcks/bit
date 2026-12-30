@@ -1,0 +1,338 @@
+/// `git receive-pack FOLDER`: the side that is pushed to, by gitprotocol-pack(5). A client starts it, on this machine or through
+/// `ssh`. No ref moves before all that it leads to is here, checked and on disk.
+namespace bit.receive
+
+struct Command { old: lib.Oid, new: lib.Oid, name: str, bad: str = "", done: bool = false }
+
+/// What went wrong with the whole pack, in a few words for the client.
+struct Unfit { why: str }
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, transport.sys.PollSys }
+
+/// Settings that need more than this.
+const ODD: [str; 8] = ["hiderefs", "fsckobjects", "maxinputsize", "certnonceseed", "shallowupdate", "procreceiverefs", "advertiseatomic", "keepalive"]
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let folder: Option<str> = .None
+    for k in 1..args.len() {
+        let a: str = lib.text(args[k]) catch { lib.Pass {} => return .Original }
+        if a == "-q" || a == "--quiet" { continue }
+        if a.starts_with("-") || folder.is_some() { return .Original }
+        folder = .Some(a)
+    }
+    let .Some(path) = folder else { return .Original }
+    let .Some(dir) = transport.address.repository(path) else { std.sys.Stdio.eprintln("fatal: '$path' does not appear to be a git repository"); return .Done { status: 128 } }
+    try {
+        for w in (std.sys.Env.var("GIT_PROTOCOL") ?? "").split(":") { if w == "version=1" { fail lib.Pass {} } }
+        let repo: lib.Repo = lib.open_git_dir(dir)?
+        for s in repo.config.settings { for k in ODD { if repo.config.names(s, "receive", .None, k) || repo.config.names(s, "transfer", .None, k) { fail lib.Pass {} } } }
+        // Its programs look at objects that aren't in their place yet.
+        if bit.env.has_hook(repo, "pre-receive")? || bit.env.has_hook(repo, "proc-receive")? || bit.env.has_hook(repo, "reference-transaction")? || bit.env.has_hook(repo, "push-to-checkout")? { fail lib.Pass {} }
+        if std.bytes.eq(lib.lower(repo.config.text("receive", .None, "denycurrentbranch")? ?? std.bytes.Bytes.new()), b"updateinstead") { fail lib.Pass {} }
+        let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+        .Done { status: serve(repo, who) }
+    } catch { lib.Pass {} => .Original }
+}
+
+fn serve(repo: lib.Repo, who: std.bytes.Bytes) -> u8 needs { Sys } {
+    let why: str = try { return talk(repo, who)? } catch {
+        transport.lines.Bad { why } => why,
+        lib.Pass {} => "this repository has something bit can't serve",
+    }
+    std.sys.Stdio.eprintln("fatal: $why")
+    128
+}
+
+fn all_refs(repo: lib.Repo) -> Vec<(str, lib.Oid)> needs { Sys } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
+    lib.unmap(move packed)
+    let refs: lib.Refs = r?
+    let out: Vec<(str, lib.Oid)> = []
+    for i in 0..refs.list.len() { out.push((lib.text(refs.name(i))?.clone(), refs.list[i].id)) }
+    out
+}
+
+fn said_so(asked: Vec<str>, word: str) -> bool { for a in asked { if a == word { return true } }; false }
+
+fn talk(repo: lib.Repo, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, transport.lines.Bad } {
+    let here: Vec<(str, lib.Oid)> = all_refs(repo)?
+    let notes: bool = repo.config.flag("receive", .None, "advertisepushoptions", false)?
+    let can: str = "report-status delete-refs side-band-64k quiet atomic ofs-delta${if notes { " push-options" } else { "" }} object-format=sha1 agent=git/2.47.3"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first: bool = true
+    for (name, id) in here {
+        let line: str = "${id.hex()} $name${if first { "\0$can" } else { "" }}"
+        first = false
+        transport.lines.put(line, mut out)
+    }
+    if first { transport.lines.put("${lib.NO_ID.hex()} capabilities^{}\0$can", mut out) }
+    out.push_str("0000")
+    if !transport.lines.send(out) { return 128 }
+
+    let i: transport.lines.Input = transport.lines.Input.new()
+    let all: Vec<Command> = []
+    let asked: Vec<str> = []
+    let cut: bool = false
+    loop {
+        match i.next()? { .Data => {}, .Flush => break, .Over => fail transport.lines.Bad { why: "the remote end hung up unexpectedly" }, _ => fail transport.lines.Bad { why: "a request that makes no sense" } }
+        let raw: [u8] = i.bytes()
+        let zero: u64 = std.bytes.find_byte(raw, 0, raw.len, 0)
+        if all.is_empty() && zero < raw.len { for w in std.text.from_utf8_lossy(raw[zero + 1..]).trim().split(" ") { asked.push(w.clone()) } }
+        let line: str = std.text.from_utf8_lossy(raw[0..zero]).trim_end().clone()
+        if line.starts_with("shallow ") { cut = true; continue }
+        if line.len() < 83 { fail transport.lines.Bad { why: "protocol error: expected old/new/ref, got '$line'" } }
+        let .Some(old) = lib.Oid.from_hex(line[0..40]) else { fail transport.lines.Bad { why: "protocol error: expected old/new/ref, got '$line'" } }
+        let .Some(new) = lib.Oid.from_hex(line[41..81]) else { fail transport.lines.Bad { why: "protocol error: expected old/new/ref, got '$line'" } }
+        all.push(Command { old, new, name: line[82..].clone() })
+    }
+    if all.is_empty() { return 0 }
+    let (bands, report, quiet, atomic): (bool, bool, bool, bool) = (said_so(asked, "side-band-64k"), said_so(asked, "report-status"), said_so(asked, "quiet"), said_so(asked, "atomic"))
+    let said: Vec<str> = []
+    if said_so(asked, "push-options") { loop { match i.next()? { .Data => said.push(i.text()), .Flush => break, _ => fail transport.lines.Bad { why: "options without an end" } } } }
+
+    transport.sys.hold_signals()
+    let brings: bool = for c in all { if c.new != lib.NO_ID { break true } } else { false }
+    let unfit: str = ""
+    if brings { unfit = try { take(repo, mut i, all, here, cut)?; "" } catch { Unfit { why } => why, lib.Pass {} => "this repository has something bit can't serve", transport.lines.Bad { why } => why } }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    if unfit.is_empty() { change(repo, mut keeper, mut all, atomic, bands, who)? } else { for k in 0..all.len() { all[k].bad = "unpacker error" } }
+
+    if report {
+        let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+        transport.lines.put("unpack ${if unfit.is_empty() { "ok" } else { unfit }}", mut inner)
+        for c in all { transport.lines.put(if c.bad.is_empty() { "ok ${c.name}" } else { "ng ${c.name} ${c.bad}" }, mut inner) }
+        inner.push_str("0000")
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        if bands { transport.lines.put_band(1, inner, mut b) } else { b = move inner }
+        let _ = transport.lines.send(b)
+    }
+    transport.sys.release_signals()
+    let moved: str = ""
+    let names: Vec<str> = []
+    for c in all { if c.bad.is_empty() { moved.push("${c.old.hex()} ${c.new.hex()} ${c.name}\n"); names.push(c.name.clone()) } }
+    if !names.is_empty() {
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_PUSH_OPTION_COUNT"), lib.c_path("${said.len()}"), 1)
+        for k in 0..said.len() { let _ = lib.ReadSys.setenv(lib.c_path("GIT_PUSH_OPTION_$k"), lib.c_path(said[k]), 1) }
+        let _ = hook(repo, "post-receive", [], moved, bands)
+        let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_PUSH_OPTION_COUNT"))
+        let _ = hook(repo, "post-update", names, "", bands)
+        if repo.config.flag("receive", .None, "autogc", true)? && (try lib.ReadSys.chdir(lib.c_path(repo.git_dir))) is .Ok(_) { bit.write.commit.maintain(repo, true) }
+        if repo.config.flag("receive", .None, "updateserverinfo", false)? { tell("error: bit can't update the info of a server\n", bands) }
+    }
+    if bands { let _ = transport.lines.send("0000") }
+    let _ = quiet
+    0
+}
+
+/// Words for the person who pushes.
+fn tell(words: str, bands: bool) needs { Sys } {
+    if words.is_empty() { return }
+    if !bands { std.sys.Stdio.write_err_bytes(words) catch { std.sys.IoError { .. } => {} }; return }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    transport.lines.put_band(2, std.bytes.of_str(words), mut b)
+    let _ = transport.lines.send(b)
+}
+
+/// Runs a hook of this repository and passes on what it says. Answers its status.
+fn hook(repo: lib.Repo, name: str, args: Vec<str>, input: str, bands: bool) -> u64 needs { Sys } {
+    let found: Option<str> = bit.hooks.find(repo, name) catch { lib.Pass {} => { tell("error: cannot run the hook '$name'\n", bands); return 1 } }
+    let .Some(path) = found else { return 0 }
+    let words: Vec<str> = ["-c", "exec \"$$0\" \"$$@\" 2>&1", path.clone()]
+    for a in args { words.push(a.clone()) }
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_DIR"), lib.c_path("."), 1)
+    let cmd = std.sys.Command { program: "/bin/sh", args: words, cwd: repo.git_dir.clone(), env: .None, stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    transport.sys.hold_pipe(true)
+    let status: u64 = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        let _ = try child.write_all(std.bytes.of_str(input))
+        std.sys.IoChild.close_stdin(mut child)
+        let more: bool = true
+        while more {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n: u64 = child.read_stdout_some(mut b) catch { std.sys.IoError { .. } => 0 }
+            more = n > 0
+            tell(std.text.from_utf8_lossy(b.view_of()).clone(), bands)
+        }
+        match std.sys.IoChild.close_exit(move child)? { .Code { code } => code.to_u64(), _ => 128 }
+    } catch { std.sys.IoError { kind, .. } => { tell("error: cannot run $path: ${kind.message()}\n", bands); 128 } }
+    transport.sys.hold_pipe(false)
+    let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_DIR"))
+    status
+}
+
+/// Reads the pack, and stores it once nothing is missing.
+fn take(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: Vec<(str, lib.Oid)>, cut: bool) needs { Sys } fails { Unfit, lib.Pass, transport.lines.Bad } {
+    let dir: str = "${repo.common}/objects/pack"
+    let temp: str = "$dir/tmp_pack_${bit.sys.pid()}"
+    let ends: transport.receive.Names = transport.receive.Names.new()
+    if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { ends.put(l) } }
+    let fd: std.os.Fd = try { std.sys.Fs.make_dir_all(dir)?; std.os.open_bytes(temp, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o444u32)? } catch {
+        std.os.Errno { code } => fail Unfit { why: "unable to create temporary object directory: ${std.sys.io_of(code, "").kind.message()}" },
+        std.sys.IoError { kind, .. } => fail Unfit { why: "unable to create temporary object directory: ${kind.message()}" },
+    }
+    let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => {} }; fail lib.Pass {} } }
+    let kept: bool = false
+    let r: Result<(), Unfit> = try { keep(repo, mut i, all, here, cut, fd, temp, dir, move ends, mut store, mut kept)?; .Ok(()) } catch {
+        Unfit { why } => .Err(Unfit { why }),
+        lib.Pass {} => .Err(Unfit { why: "missing necessary objects" }),
+        transport.lines.Bad { why } => .Err(Unfit { why }),
+        transport.receive.Bad { at, why } => .Err(Unfit { why: "index-pack failed: $why (at byte $at of the pack)" }),
+        transport.land.Lost { text } => .Err(Unfit { why: "index-pack failed: ${text.replace("\n", " ")}" }),
+        std.sys.IoError { kind, .. } => .Err(Unfit { why: "cannot write the pack: ${kind.message()}" }),
+    }
+    lib.close_store(move store)
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => {} }
+    if !kept { for end in ["", ".idx", ".rev"] { try { if std.sys.Fs.exists("$temp$end")? { std.sys.Fs.remove("$temp$end")? } } catch { std.sys.IoError { .. } => {} } } }
+    r?
+}
+
+fn keep(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: Vec<(str, lib.Oid)>, cut: bool, fd: std.os.Fd, temp: str, dir: str, move ends: transport.receive.Names, mut store: lib.Store, mut kept: bool)
+    needs { Sys } fails { Unfit, lib.Pass, transport.lines.Bad, transport.receive.Bad, transport.land.Lost, std.sys.IoError }
+{
+    let r: transport.receive.Receiver = transport.receive.Receiver.new(transport.receive.Rules { ends: move ends, lazy: false })
+    r.thin = true
+    let held: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The other side waits for our answer and doesn't close the pipe, so the pack has to tell where it ends.
+    let all_here: bool = false
+    while !all_here && i.rest(mut held)? {
+        r.feed(held)?
+        std.sys.Fs.write_all(fd, held)?
+        held.clear()
+        all_here = if r.len() == r.count || !transport.sys.readable(0, 50) { r.over()? } else { false }
+    }
+    r.finish()?
+    std.sys.Fs.sync(fd, .Stable)?
+    transport.land.complete(fd, temp, false, mut r, mut store)?
+    // What the pack leads to and doesn't have must be ours already, and whole.
+    let lost: Unfit = Unfit { why: if cut { "shallow update not allowed" } else { "missing necessary objects" } }
+    let out: Vec<lib.Oid> = []
+    let raw: Vec<u8> = r.missing()
+    for k in 0..raw.len() / 20 { out.push(lib.Oid.at(raw, k * 20)?) }
+    for c in all { if c.new != lib.NO_ID && r.names.find(c.new.raw).is_none() { out.push(c.new) } }
+    if !out.is_empty() {
+        if !transport.whole.all_here(mut store, out)? { fail lost }
+        let tips: Vec<lib.Oid> = [id for (_, id) in here]
+        let heads: Vec<lib.Oid> = []
+        let trees: Vec<lib.Oid> = []
+        let files: Vec<lib.Oid> = []
+        let kinds: Vec<lib.Type> = lib.kinds_of(mut store, out)?
+        for k in 0..out.len() { match kinds[k] { .Tree => trees.push(out[k]), .Blob => files.push(out[k]), _ => heads.push(out[k]) } }
+        if !transport.whole.contents(mut store, trees, files, false)? || !transport.whole.connected(repo, mut store, heads, tips, false) { fail lost }
+    }
+    if transport.sys.stopping() { fail Unfit { why: "stopped" } }
+    if r.count == 0 { return }
+    let limit: u64 = 100
+    for section in ["transfer", "receive"] { if repo.config.text(section, .None, "unpacklimit")? is .Some(n) { limit = std.num.parse_u64(lib.text(n)?) catch { _ => fail Unfit { why: "an odd unpackLimit" } } } }
+    if limit > 0 && r.count < limit { transport.land.scatter(temp, "${repo.common}/objects", r.count, r, mut store)?; return }
+    let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
+    kept = true
+    transport.land.place(temp, dir, sum, .None)?
+}
+
+const CHECKED_OUT: str = "error: By default, updating the current branch in a non-bare repository\nis denied, because it will make the index and work tree inconsistent\nwith what you pushed, and will require 'git reset --hard' to match\nthe work tree to HEAD.\n\nYou can set the 'receive.denyCurrentBranch' configuration variable\nto 'ignore' or 'warn' in the remote repository to allow pushing into\nits current branch; however, this is not recommended unless you\narranged to update its work tree to match what you pushed in some\nother way.\n\nTo squelch this message and still keep the default behaviour, set\n'receive.denyCurrentBranch' configuration variable to 'refuse'.\n"
+const LAST_BRANCH: str = "error: By default, deleting the current branch is denied, because the next\n'git clone' won't result in any file checked out, causing confusion.\n\nYou can set 'receive.denyDeleteCurrent' configuration variable to\n'warn' or 'ignore' in the remote repository to allow deleting the\ncurrent branch, with or without a warning message.\n\nTo squelch this message, you can set it to 'refuse'.\n"
+
+/// `refuse`, `warn` or `ignore`, or nothing when it isn't set.
+fn manner(c: lib.Config, key: str) -> str fails { lib.Pass } {
+    let .Some(v) = c.text("receive", .None, key)? else { return "" }
+    let word: str = std.text.from_utf8_lossy(lib.lower(v).view_of()).clone()
+    if word == "refuse" || word == "warn" || word == "ignore" { return word }
+    if c.flag("receive", .None, key, false)? { "refuse" } else { "ignore" }
+}
+
+/// Moves the refs, each by itself, or with `atomic` all or none.
+fn change(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut all: Vec<Command>, atomic: bool, bands: bool, who: std.bytes.Bytes) needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let h: lib.History = lib.open_history(repo)
+    let r: Result<(), lib.Pass> = try {
+        for k in 0..all.len() {
+            let why: str = refusal(repo, all[k], bands, mut store, mut h)?
+            all[k].bad = why.clone()
+            if why.is_empty() && !atomic { move_ref(repo, mut keeper, mut all[k], bands, who) }
+        }
+        if atomic {
+            let bad: bool = for c in all { if !c.bad.is_empty() { break true } } else { false }
+            let note: str = "atomic push failure"
+            for k in 0..all.len() { if !bad { move_ref(repo, mut keeper, mut all[k], bands, who); if !all[k].bad.is_empty() { bad = true; note = "atomic transaction failed"; all[k].bad = note.clone() } } }
+            if bad {
+                for k in 0..all.len() {
+                    if all[k].done {
+                        // Back to where it was, unless someone has moved it on.
+                        let back: Command = Command { old: all[k].new, new: all[k].old, name: all[k].name.clone() }
+                        move_ref(repo, mut keeper, mut back, bands, who)
+                        all[k].done = false
+                    }
+                    if all[k].bad.is_empty() { all[k].bad = note.clone() }
+                }
+            }
+        }
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// Why this change isn't allowed, or nothing.
+fn refusal(repo: lib.Repo, c: Command, bands: bool, mut store: lib.Store, mut h: lib.History) -> str needs { Sys } fails { lib.Pass } {
+    let name: str = c.name.clone()
+    if !name.starts_with("refs/") || !lib.plain_name(name) || !name[5..].contains("/") { tell("error: refusing to update funny ref '$name' remotely\n", bands); return "funny refname" }
+    let gone: bool = c.new == lib.NO_ID
+    let bare: bool = repo.root.is_empty() && repo.config.flag("core", .None, "bare", false)?
+    if name.starts_with("refs/heads/") {
+        let b: str = name[11..].clone()
+        let current: bool = lib.current_branch(repo)? == .Some(b.clone())
+        if (!bare && current) || checked_out(repo, b, bare)? {
+            let how: str = manner(repo.config, "denycurrentbranch")?
+            if how == "warn" { tell("warning: updating the current branch\n", bands) }
+            else if how != "ignore" {
+                tell("error: refusing to update checked out branch: $name\n${if how.is_empty() { CHECKED_OUT } else { "" }}", bands)
+                return "branch is currently checked out"
+            }
+        }
+        if gone && current {
+            let how: str = manner(repo.config, "denydeletecurrent")?
+            if repo.config.flag("receive", .None, "denydeletes", false)? { tell("error: denying ref deletion for $name\n", bands); return "deletion prohibited" }
+            if how == "warn" { tell("warning: deleting the current branch\n", bands) }
+            else if how != "ignore" {
+                tell("${if how.is_empty() { LAST_BRANCH } else { "" }}error: refusing to delete the current branch: $name\n", bands)
+                return "deletion of the current branch prohibited"
+            }
+        }
+    }
+    if gone && c.old != lib.NO_ID && repo.config.flag("receive", .None, "denydeletes", false)? && name.starts_with("refs/heads/") { tell("error: denying ref deletion for $name\n", bands); return "deletion prohibited" }
+    if !gone && !lib.is_here(mut store, c.new)? { tell("error: unpack should have generated ${c.new.hex()}, but I can't find it!\n", bands); return "bad pack" }
+    if !gone && c.old != lib.NO_ID && name.starts_with("refs/heads/") && repo.config.flag("receive", .None, "denynonfastforwards", false)? {
+        let straight: bool = try { lib.leads_to(mut store, mut h, lib.peel_to_commit(mut store, c.new)?, lib.peel_to_commit(mut store, c.old)?)? } catch { lib.Pass {} => { tell("error: Bad sha1 objects ${c.old.hex()} and ${c.new.hex()} for $name\n", bands); return "bad ref" } }
+        if !straight { tell("error: denying non-fast-forward $name (you should pull first)\n", bands); return "non-fast-forward" }
+    }
+    if hook(repo, "update", [name.clone(), c.old.hex(), c.new.hex()], "", bands) != 0 { tell("error: hook declined to update $name\n", bands); return "hook declined" }
+    if !gone && name.starts_with("refs/heads/") && !(lib.read_object(mut store, c.new)?.kind is .Commit) {
+        tell("error: cannot update ref '$name': trying to write non-commit object ${c.new.hex()} to branch '$name'\n", bands)
+        return "failed to update ref"
+    }
+    ""
+}
+
+/// Whether a worktree has the branch. The repository's own `HEAD` counts only where there are files beside it.
+fn checked_out(repo: lib.Repo, branch: str, bare: bool) -> bool needs { Sys } fails { lib.Pass } {
+    if !lib.named("${repo.common}/worktrees") { return false }
+    let mine: lib.Repo = repo.clone()
+    if bare { mine.git_dir = repo.common.clone() }
+    bit.write.checkout.in_use(mine, branch)?
+}
+
+/// Moves one ref and notes why when that fails.
+fn move_ref(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut c: Command, bands: bool, who: std.bytes.Bytes) needs { Sys } {
+    if c.new == lib.NO_ID && c.old == lib.NO_ID { tell("warning: deleting a non-existent ref\n", bands); return }
+    let gone: bool = c.new == lib.NO_ID
+    let one: bit.refs.Change = bit.refs.Change { name: c.name.clone(), new: if gone { .None } else { .Some(c.new) }, old: .Some(c.old), message: b"push".to_vec() }
+    // Whoever has the lock is done soon.
+    let why: str = ""
+    for _n in 0..6 {
+        why = try { bit.refs.apply(repo, mut keeper, one, who)?; c.done = true; return } catch { bit.refs.Broken { text } => text, lib.Pass {} => bit.refs.trouble(repo, one) }
+        if !why.contains(".lock'") { break }
+        std.time.sleep(std.time.millis(20))
+    }
+    tell("error: ${if gone { "could not delete reference ${c.name}: " } else { "" }}$why\n", bands)
+    c.bad = if gone { "failed to delete" } else { "failed to update ref" }
+}

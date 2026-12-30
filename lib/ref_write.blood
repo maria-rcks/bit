@@ -74,6 +74,38 @@ pub fn blocked(repo: lib.Repo, branch: Option<str>, other: Option<str>) -> Optio
     .None
 }
 
+/// Why [[apply]] couldn't make a change, in git's words.
+pub fn trouble(repo: lib.Repo, c: Change) -> str needs { std.os.Libc, lib.ReadSys, lib.StatSys } {
+    let start: str = "cannot lock ref '${c.name}': "
+    for path in ["${folder(repo, c.name)}/${c.name}", "${repo.git_dir}/HEAD", "${repo.common}/packed-refs"] {
+        if lib.named("$path.lock") { return "$start${bit.lock.Error.text(bit.lock.Error.Held { path: path.clone() })}" }
+    }
+    let why: str = try {
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let all: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
+        lib.unmap(move packed)
+        let refs: lib.Refs = all?
+        let now: Option<lib.Oid> = .None
+        for i in 0..refs.list.len() {
+            let n: str = lib.text(refs.name(i))?.clone()
+            if n == c.name { now = .Some(refs.list[i].id) }
+            if c.new.is_some() && (n.starts_with("${c.name}/") || c.name.starts_with("$n/")) { return "$start'$n' exists; cannot create '${c.name}'" }
+        }
+        let want: lib.Oid = c.old ?? ZERO
+        if now is .Some(id) { if c.old.is_some() && is_zero(want) { "reference already exists" } else if id != want { "is at ${id.hex()} but expected ${want.hex()}" } else { "" } }
+        else if c.old.is_some() && !is_zero(want) { "unable to resolve reference '${c.name}'" } else { "" }
+    } catch { lib.Pass {} => "" }
+    if why.is_empty() { "cannot lock ref '${c.name}'" } else { "$start$why" }
+}
+
+/// Removes a folder that has only folders in it, which deleted refs left. False when there is something.
+priv fn clear(path: str) -> bool needs { std.os.Libc } {
+    let listing: std.os.DirListing = std.os.list_dir_lossless(path) catch { std.os.Errno { .. } => return false }
+    for e in listing.entries { if !clear("$path/${e.name}") { return false } }
+    let gone: Result<(), std.os.Errno> = try std.os.rmdir_bytes(path)
+    gone is .Ok(_)
+}
+
 /// Settings and hooks that change how refs are written.
 priv fn check(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     for key in ["sharedrepository", "prefersymlinkrefs", "filesreflocktimeout", "packedrefstimeout"] {
@@ -90,13 +122,14 @@ priv fn log_of(repo: lib.Repo, name: str, start: bool) -> Option<str> needs { st
     let kind: lib.Kind = lib.look(path).kind
     if kind is .File { if lib.StatSys.access(lib.c_path(path), 2) != 0 { fail lib.Pass {} }; return .Some(path) }
     // An empty folder left by deleted refs, or something stranger.
-    if !(kind is .Missing) { fail lib.Pass {} }
+    if !(kind is .Missing) && !(kind is .Dir && clear(path)) { fail lib.Pass {} }
     // Missing, or behind a folder that keeps us out.
     let st: std.sys.CStat = std.sys.zero_stat()
     let code: i32 = std.os.lstat_bytes_code(path, mut st)
     if code != 0 && code != std.os.ENOENT && code != std.os.ENOTDIR { fail lib.Pass {} }
     let always: bool = false
-    let on: bool = true
+    // Without a working tree there are none unless asked for.
+    let on: bool = !(repo.root.is_empty() && repo.config.flag("core", .None, "bare", false)?)
     if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) {
         always = v.len() == 6 && std.bytes.eq_ignore_ascii_case(v, 0, 6, "always")
         if !always { on = repo.config.flag("core", .None, "logallrefupdates", true)? }
@@ -311,7 +344,9 @@ priv fn check_values(repo: lib.Repo, c: Change, mut steps: Vec<Step>, packed: [u
     let path: str = "${folder(repo, name)}/$name"
     let held: Option<lib.Oid> = .None
     let pointer: bool = false
-    match lib.look(path).kind {
+    let kind: lib.Kind = lib.look(path).kind
+    if kind is .Dir && clear(path) { kind = .Missing }
+    match kind {
         .File => {
             let .Some(data) = lib.read_small(path, 8192)? else { fail lib.Pass {} }
             let d: [u8] = data.view_of()

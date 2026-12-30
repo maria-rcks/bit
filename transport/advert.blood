@@ -1,0 +1,70 @@
+/// What a side says about itself before anybody asks, by gitprotocol-pack(5): all its refs, and what it can do. A push begins
+/// with this, and so does everything with a server that doesn't know version 2.
+namespace transport.advert
+
+pub struct Advert {
+    /// In the order they came. What a tag comes down to is with the tag.
+    pub refs: Vec<transport.fetch_pack.Ref>
+    pub can: Vec<str>
+    /// Where the server sent us, if it did.
+    pub moved: str = ""
+    /// It wants to know who asks.
+    pub locked: bool = false
+}
+
+pub fn Advert.able(a: Advert, word: str) -> bool { for c in a.can { if c == word { return true } }; false }
+
+/// What stands behind `word=`.
+pub fn Advert.says(a: Advert, word: str) -> str { for c in a.can { if c.starts_with("$word=") { return c[word.len() + 1..].clone() } }; "" }
+
+priv const NONE: str = "0000000000000000000000000000000000000000"
+
+/// Asks `path` for what `service` has to say.
+pub fn read(mut s: transport.server.Server, path: str, service: str) -> Advert fails { transport.server.Gone, transport.fetch_pack.Odd } {
+    let r: transport.server.Reply = s.ask("$path/info/refs?service=$service", "", [])?
+    let out: Advert = Advert { refs: [], can: [] }
+    if r.status >= 300 && r.status < 400 && !r.place.is_empty() { s.skip()?; out.moved = r.place; return out }
+    if r.status == 401 { s.skip()?; out.locked = true; return out }
+    if r.status == 404 { fail transport.fetch_pack.Odd { why: "repository '$path' not found" } }
+    if r.status != 200 { fail transport.fetch_pack.Odd { why: "The requested URL returned error: ${r.status}" } }
+    if r.kind != "application/x-$service-advertisement" { fail transport.fetch_pack.Odd { why: "the server has no repository there" } }
+    let l: transport.fetch_pack.Lines = transport.fetch_pack.Lines.new()
+    let k: transport.fetch_pack.Kind = l.next(mut s)?
+    if k == .Data && l.text() == "# service=$service" { if l.next(mut s)? != .Flush { fail transport.fetch_pack.Odd { why: "an unknown greeting" } }; k = l.next(mut s)? }
+    rest(mut l, mut s, k)?
+}
+
+/// Goes on from the first line, which was of kind `first`.
+pub fn rest(mut l: transport.fetch_pack.Lines, mut s: transport.server.Server, first: transport.fetch_pack.Kind) -> Advert fails { transport.server.Gone, transport.fetch_pack.Odd } {
+    let out: Advert = Advert { refs: [], can: [] }
+    let k: transport.fetch_pack.Kind = first
+    let start: bool = true
+    loop {
+        if k == .Flush { break }
+        if k != .Data { fail transport.fetch_pack.Odd { why: "a list of refs without an end" } }
+        let raw: [u8] = l.bytes()
+        let zero: u64 = std.bytes.find_byte(raw, 0, raw.len, 0)
+        let line: str = std.text.from_utf8_slice(raw[0..zero]) catch { std.Malformed { .. } => fail transport.fetch_pack.Odd { why: "a ref whose name isn't UTF-8" } }
+        let text: str = line.trim_end().clone()
+        if start && zero < raw.len {
+            for w in std.text.from_utf8_lossy(raw[zero + 1..]).trim().split(" ") { if !w.is_empty() { out.can.push(w.clone()) } }
+        }
+        if start && text == "version 1" { k = l.next(mut s)?; continue }
+        if text.starts_with("ERR ") { fail transport.fetch_pack.Odd { why: "remote error: ${text[4..]}" } }
+        start = false
+        if !text.starts_with("shallow ") {
+            if text.len() < 42 || !transport.fetch_pack.is_oid(text[0..40]) || text.byte(40) != ' ' { fail transport.fetch_pack.Odd { why: "a ref it can't describe" } }
+            let (id, name): (str, str) = (text[0..40].clone(), text[41..].clone())
+            if name.ends_with("^{}") {
+                let n: u64 = out.refs.len()
+                if n > 0 && name[0..name.len() - 3] == out.refs[n - 1].name { out.refs[n - 1].peeled = id }
+            } else if id != NONE { out.refs.push(transport.fetch_pack.Ref { name, oid: id, peeled: "", target: "" }) }
+            if out.refs.len() > 3_000_000 { fail transport.fetch_pack.Odd { why: "too many refs" } }
+        }
+        k = l.next(mut s)?
+    }
+    l.end(mut s)?
+    for c in out.can { if c.starts_with("symref=") { let cut: u64 = std.bytes.find_byte(c, 0, c.len(), ':'); for i in 0..out.refs.len() { if cut < c.len() && out.refs[i].name == c[7..cut] { out.refs[i].target = c[cut + 1..].clone() } } } }
+    if out.says("object-format") != "" && out.says("object-format") != "sha1" { fail transport.fetch_pack.Odd { why: "a repository with SHA-256" } }
+    out
+}

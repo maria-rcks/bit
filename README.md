@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bit" height="56">
 </picture>
 
-`git` for Linux, written in [Blood](https://blood-lang.org): the everyday commands with the output, files and exit codes of git 2.47.3, `clone`, `fetch` and `pull` over HTTP included. A call it doesn't handle yet goes to the git that is already there, if there is one.
+`git` for Linux, written in [Blood](https://blood-lang.org): the everyday commands with the output, files and exit codes of git 2.47.3, `clone`, `fetch`, `pull`, `push` and `ls-remote` included. A call it doesn't handle yet goes to the git that is already there, if there is one.
 
 If you built `9a3b030` or an earlier version, **rebuild before running `gc`**. Older builds can drop old stash entries when a tool omits a reflog message. Until you update, set `gc.auto` to 0.
 

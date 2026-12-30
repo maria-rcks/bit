@@ -1,0 +1,128 @@
+/// `git ls-remote`: the refs another repository has.
+namespace bit.ls_remote
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+struct Ask {
+    heads: bool = false
+    tags: bool = false
+    /// No `^{}` and no `HEAD`.
+    plain: bool = false
+    links: bool = false
+    quiet: bool = false
+    /// `--exit-code`: 2 when nothing matches.
+    strict: bool = false
+    only_url: bool = false
+    sort: Vec<str> = []
+    words: Vec<str> = []
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(plan(args)?)? } } catch { lib.Pass {} => .Original }
+}
+
+fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        // Everything behind the repository is a pattern, unless it starts with a dash.
+        if a == "--" { while k < args.len() { q.words.push(lib.text(args[k])?); k += 1 }; break }
+        if a.len() < 2 || !a.starts_with("-") { q.words.push(a); continue }
+        match a {
+            "-h" | "--heads" | "-b" | "--branches" => { q.heads = true },
+            "-t" | "--tags" => { q.tags = true },
+            "--refs" => { q.plain = true },
+            "--symref" => { q.links = true },
+            "-q" | "--quiet" => { q.quiet = true },
+            "--exit-code" => { q.strict = true },
+            "--get-url" => { q.only_url = true },
+            _ => {
+                if a == "--sort" { if k >= args.len() { fail lib.Pass {} }; q.sort.push(lib.text(args[k])?); k += 1; continue }
+                if a.starts_with("--sort=") { q.sort.push(a[7..].clone()); continue }
+                fail lib.Pass {}
+            },
+        }
+    }
+    // Alone it asks for help.
+    if args.len() == 2 && q.heads && std.bytes.eq(args[1], b"-h") { fail lib.Pass {} }
+    q
+}
+
+/// One line of the answer.
+struct Row { name: str, oid: str, link: str }
+
+fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
+    transport.front.check_environment()?
+    // It works outside of a repository too, with an address.
+    let inside: Option<lib.Repo> = if lib.in_repository()? { .Some(bit.env.open_shared()?) } else { .None }
+    let c: lib.Config = if inside is .Some(r) { r.config.clone() } else { lib.user_config("/")? }
+    if c.find("versionsort", .None, "suffix").is_some() || c.find("versionsort", .None, "prereleasesuffix").is_some() { fail lib.Pass {} }
+    for one in q.sort { let n: str = if one.starts_with("-") { one[1..].clone() } else { one.clone() }; if n != "refname" && n != "version:refname" && n != "v:refname" && n != "objectname" { fail lib.Pass {} } }
+    let all: Vec<transport.remotes.Remote> = transport.remotes.read(c)?
+    let word: str = if q.words.is_empty() { "" } else { q.words[0].clone() }
+    if word.is_empty() {
+        if !q.words.is_empty() { fail lib.Pass {} }
+        if inside is .Some(r) { if lib.current_branch(r)? is .Some(b) { if c.text("branch", .Some(b), "remote")? is .Some(v) { word = lib.text(v)?.clone() } } }
+        if word.is_empty() { word = if all.len() == 1 { lib.text(all[0].name)?.clone() } else { "origin" } }
+    }
+    let url: str = ""
+    for r in all { if std.bytes.eq(r.name, std.bytes.of_str(word)) { if r.odd { fail lib.Pass {} }; url = lib.text(r.urls[0])?.clone() } }
+    if url.is_empty() {
+        if q.words.is_empty() { std.sys.Stdio.eprintln("fatal: No remote configured to list refs from."); return 128 }
+        // Files in these folders were remotes once.
+        if inside is .Some(r) && !word.contains("/") && (lib.named("${r.common}/remotes/$word") || lib.named("${r.common}/branches/$word")) { fail lib.Pass {} }
+        url = lib.text(transport.remotes.address(c, std.bytes.of_str(word))?)?.clone()
+    }
+    if q.only_url { return if transport.lines.send("$url\n") { 0 } else { 141 } }
+    let at: transport.reach.Place = transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))?
+    let program: str = transport.reach.helper(at, c)?
+    let s: transport.server.Server = transport.reach.open(program, at, c) catch { transport.server.Gone { why } => { std.sys.Stdio.eprintln("fatal: $why"); return 128 }, _ => ? }
+    let r: Result<Vec<transport.fetch_pack.Ref>, str> = try { .Ok(ask(q, c, program, mut at, mut s)?) } catch {
+        transport.server.Gone { why } => .Err(why),
+        transport.fetch_pack.Odd { why } => .Err(why),
+        lib.Pass {} => { s.close(); fail lib.Pass {} },
+    }
+    s.close()
+    let refs: Vec<transport.fetch_pack.Ref> = match r { .Ok(v) => v, .Err(why) => { std.sys.Stdio.eprintln("fatal: ${transport.reach.words(at, url, why)}"); return 128 } }
+    if q.words.is_empty() && !q.quiet { std.sys.Stdio.eprintln("From $url") }
+    let rows: Vec<Row> = []
+    for one in refs {
+        if one.oid == "unborn" { continue }
+        if (q.heads || q.tags) && !(q.heads && one.name.starts_with("refs/heads/")) && !(q.tags && one.name.starts_with("refs/tags/")) { continue }
+        if q.plain && !one.name.starts_with("refs/") { continue }
+        if fits(q.words, one.name) { rows.push(Row { name: one.name.clone(), oid: one.oid.clone(), link: one.target.clone() }) }
+        if !one.peeled.is_empty() && !q.plain && fits(q.words, "${one.name}^{}") { rows.push(Row { name: "${one.name}^{}", oid: one.peeled.clone(), link: "" }) }
+    }
+    // The last one given counts most.
+    for key in q.sort {
+        let down: bool = key.starts_with("-")
+        let by: str = if down { key[1..].clone() } else { key.clone() }
+        rows.sort_by({ (a: Row, b: Row) -> std.Ordering =>
+            let o: std.Ordering = if by == "refname" { std.bytes.cmp(std.bytes.of_str(a.name), std.bytes.of_str(b.name)) } else if by == "objectname" { std.bytes.cmp(std.bytes.of_str(a.oid), std.bytes.of_str(b.oid)) } else { lib.cmp_version(std.bytes.of_str(a.name), std.bytes.of_str(b.name)) }
+            // Equal ones keep the order of their names either way.
+            if o is .Equal { std.bytes.cmp(std.bytes.of_str(a.name), std.bytes.of_str(b.name)) } else if down { if o is .Less { .Greater } else { .Less } } else { o }
+        })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for row in rows { if q.links && !row.link.is_empty() { out.push_str("ref: ${row.link}\t${row.name}\n") }; out.push_str("${row.oid}\t${row.name}\n") }
+    if !transport.lines.send(out) { return 141 }
+    if rows.is_empty() && q.strict { 2 } else { 0 }
+}
+
+fn ask(q: Ask, c: lib.Config, program: str, mut at: transport.reach.Place, mut s: transport.server.Server) -> Vec<transport.fetch_pack.Ref> needs { Sys } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
+    let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at, c)?
+    if o.old is .Some(a) { return a.refs.clone() }
+    let starts: Vec<str> = []
+    if q.heads { starts.push("refs/heads/") }
+    if q.tags { starts.push("refs/tags/") }
+    transport.fetch_pack.list(mut s, at.path, o, starts)?
+}
+
+/// Whether one of the patterns behind the repository matches the end of a name, from a slash on.
+fn fits(words: Vec<str>, name: str) -> bool {
+    if words.len() < 2 { return true }
+    for k in 1..words.len() { if lib.wildmatch(std.bytes.of_str("*/${words[k]}"), std.bytes.of_str("/$name"), false, false) { return true } }
+    false
+}

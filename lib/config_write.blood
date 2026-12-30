@@ -1,0 +1,268 @@
+/// Changes settings in a config file and leaves everything else in it as it is, by git-config(1). A change is made under git's own
+/// lock, from the file as it is then, and replaces it at once.
+namespace bit.config
+
+pub enum Error {
+    /// The name can't be one of a setting. `text` is git's complaint.
+    Name { text: str, code: u8 }
+    /// The setting has several values and only one can be replaced.
+    Several
+    /// There is no such setting, or no such section.
+    Missing
+    /// The file can't be read or written, or somebody holds its lock.
+    Failed { text: str }
+}
+
+/// A setting's name taken apart: the section and the key in the letters they were typed in.
+pub struct Name { pub section: str, pub sub: Option<str>, pub key: str }
+
+pub fn name_of(typed: str) -> Name fails { Error } {
+    let first: u64 = std.bytes.find_byte(typed, 0, typed.len(), '.')
+    let last: u64 = typed.len()
+    while last > 0 && typed.byte(last - 1) != '.' { last -= 1 }
+    if first == typed.len() || first == 0 { fail Error.Name { text: "key does not contain a section: $typed", code: 2 } }
+    if last == typed.len() { fail Error.Name { text: "key does not contain variable name: $typed", code: 2 } }
+    let n: Name = Name { section: typed[0..first].clone(), sub: if last - 1 > first { .Some(typed[first + 1..last - 1].clone()) } else { .None }, key: typed[last..].clone() }
+    for b in std.bytes.of_str(n.section) { if !is_word(b) && b != '-' { fail Error.Name { text: "invalid key: $typed", code: 1 } } }
+    for b in std.bytes.of_str(n.key) { if !is_word(b) && b != '-' { fail Error.Name { text: "invalid key: $typed", code: 1 } } }
+    let b: u8 = n.key.byte(0)
+    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { fail Error.Name { text: "invalid key: $typed", code: 1 } }
+    if n.sub is .Some(s) && s.contains("\n") { fail Error.Name { text: "invalid key (newline): $typed", code: 1 } }
+    n
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+/// One section of the file: where its heading starts, where what is in it starts, and where the next one does.
+priv struct Part { name: str, sub: Option<str>, from: u64, body: u64, to: u64 }
+
+/// One line of a section: where it starts and ends, with the lines it goes on in.
+priv struct Row { part: u64, key: str, value: str, from: u64, to: u64 }
+
+/// Takes a file apart. `Failed` for one that git can't read either.
+priv fn read(d: [u8]) -> (Vec<Part>, Vec<Row>) fails { Error } {
+    let c: lib.Config = lib.Config.empty()
+    let copy_of: std.bytes.Bytes = std.bytes.Bytes.new()
+    copy_of.push_bytes(d)
+    // The same reader as everywhere says what is a setting, so that both agree. Includes are only lines here.
+    c.add_plain(.Local, "", move copy_of) catch { lib.Pass {} => fail Error.Failed { text: "bad config line in file" } }
+    let parts: Vec<Part> = []
+    let rows: Vec<Row> = []
+    let k: u64 = 0
+    let at: u64 = 0
+    while at < d.len {
+        // The next heading outside of the settings.
+        while at < d.len && (d[at] == ' ' || d[at] == '\t' || d[at] == '\n' || d[at] == '\r') { at += 1 }
+        if at >= d.len { break }
+        if d[at] == '#' || d[at] == ';' { at = std.bytes.find_byte(d, at, d.len, '\n'); continue }
+        if d[at] == '[' {
+            let close: u64 = heading_end(d, at)
+            if close >= d.len { fail Error.Failed { text: "bad config line in file" } }
+            if parts.len() > 0 { let n: u64 = parts.len() - 1; parts[n].to = at }
+            let (name, sub): (str, Option<str>) = heading(d[at + 1..close])
+            parts.push(Part { name, sub, from: at, body: close + 1, to: d.len })
+            at = close + 1
+            continue
+        }
+        if k >= c.settings.len() || parts.is_empty() { fail Error.Failed { text: "bad config line in file" } }
+        let s: lib.Setting = c.settings[k]
+        k += 1
+        let end: u64 = c.end_of(s)
+        rows.push(Row { part: parts.len() - 1, key: std.text.from_utf8_lossy(lib.lower(c.key(s))).clone(), value: std.text.from_utf8_lossy(c.value(s) ?? std.bytes.Bytes.new()).clone(), from: at, to: std.num.min(std.bytes.find_byte(d, end, d.len, '\n') + 1, d.len) })
+        at = std.num.max(rows[rows.len() - 1].to, at + 1)
+    }
+    (parts, rows)
+}
+
+/// Where a heading's `]` is.
+priv fn heading_end(d: [u8], from: u64) -> u64 {
+    let quoted: bool = false
+    let i: u64 = from
+    while i < d.len {
+        if quoted && d[i] == '\\' { i += 2; continue }
+        if d[i] == '"' { quoted = !quoted } else if d[i] == ']' && !quoted { return i } else if d[i] == '\n' { return d.len }
+        i += 1
+    }
+    d.len
+}
+
+priv fn heading(d: [u8]) -> (str, Option<str>) {
+    let cut: u64 = std.bytes.find_byte(d, 0, d.len, '"')
+    if cut == d.len { return (std.text.from_utf8_lossy(lib.lower(d)).trim().clone(), .None) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = cut + 1
+    while i < d.len && d[i] != '"' { if d[i] == '\\' && i + 1 < d.len { i += 1 }; out.push_byte(d[i]); i += 1 }
+    (std.text.from_utf8_lossy(lib.lower(d[0..cut])).trim().clone(), .Some(std.text.from_utf8_lossy(out).clone()))
+}
+
+priv fn is_part(p: Part, n: Name) -> bool { std.bytes.eq(lib.lower(std.bytes.of_str(n.section)), std.bytes.of_str(p.name)) && p.sub == n.sub }
+
+/// A value as a config file has it.
+pub fn quoted(value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let around: bool = value.starts_with(" ") || value.ends_with(" ") || value.contains(";") || value.contains("#") || value.contains("\r")
+    if around { out.push_byte('"') }
+    for b in std.bytes.of_str(value) {
+        if b == '\n' { out.push_str("\\n") } else if b == '\t' { out.push_str("\\t") } else { if b == '"' || b == '\\' { out.push_byte('\\') }; out.push_byte(b) }
+    }
+    if around { out.push_byte('"') }
+    std.text.from_utf8_lossy(out).clone()
+}
+
+pub fn heading_of(n: Name) -> str {
+    let .Some(s) = n.sub else { return "[${n.section}]\n" }
+    "[${n.section} \"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"]\n"
+}
+
+/// What to do with a setting.
+pub enum Change { Set { value: str }, Add { value: str }, ReplaceAll { value: str }, Unset, UnsetAll, UnsetValue { value: str } }
+
+/// The text of a file after one change.
+pub fn changed(text: std.bytes.Bytes, n: Name, how: Change) -> std.bytes.Bytes fails { Error } {
+    let d: [u8] = text.view_of()
+    let (parts, rows): (Vec<Part>, Vec<Row>) = read(d)?
+    let key: str = std.text.from_utf8_lossy(lib.lower(std.bytes.of_str(n.key))).clone()
+    let hits: Vec<u64> = [k for k in 0..rows.len() if rows[k].key == key && is_part(parts[rows[k].part], n)]
+    if how is .UnsetValue { value } { hits.retain { k => rows[k].value == value } }
+    let new: Option<str> = match how { .Set { value } => .Some(value.clone()), .Add { value } => .Some(value.clone()), .ReplaceAll { value } => .Some(value.clone()), _ => .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if new is .None {
+        if hits.is_empty() { fail Error.Missing }
+        if how is .Unset && hits.len() > 1 { fail Error.Several }
+        // A section that has nothing left goes too, unless somebody wrote something about it.
+        let cuts: Vec<(u64, u64)> = []
+        let done: Set<u64> = Set.new()
+        for k in hits {
+            let p: u64 = rows[k].part
+            let rest: u64 = 0
+            for j in 0..rows.len() { if rows[j].part == p && !hits.contains(j) { rest += 1 } }
+            if rest == 0 && !has_words(d, parts[p], rows, p) && !is_told(d, parts[p].from) { if done.insert(p) { cuts.push((parts[p].from, parts[p].to)) } } else { cuts.push((line_start(d, rows[k].from), rows[k].to)) }
+        }
+        let at: u64 = 0
+        for (from, to) in cuts { out.push_bytes(d[at..from]); at = to }
+        out.push_bytes(d[at..])
+        return out
+    }
+    let line: str = "\t${n.key} = ${quoted(new ?? "")}\n"
+    if hits.len() > 1 && how is .Set { .. } { fail Error.Several }
+    if hits.len() > 0 && !(how is .Add { .. }) {
+        // The first one makes room for the new value, all others go.
+        let at: u64 = 0
+        for i in 0..hits.len() {
+            let r: Row = rows[hits[i]]
+            let from: u64 = line_start(d, r.from)
+            out.push_bytes(d[at..from])
+            if i + 1 == hits.len() { if from == r.from && from > 0 && d[from - 1] != '\n' { out.push_byte('\n') }; out.push_str(line) }
+            at = r.to
+        }
+        out.push_bytes(d[at..])
+        return out
+    }
+    // Behind the last setting of the last such section, or in a new one at the end.
+    let last: Option<u64> = .None
+    for p in 0..parts.len() { if is_part(parts[p], n) { last = .Some(p) } }
+    if last is .Some(p) {
+        let at: u64 = parts[p].body
+        for r in rows { if r.part == p { at = r.to } }
+        if at == parts[p].body { at = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len) }
+        out.push_bytes(d[0..at])
+        if at > 0 && d[at - 1] != '\n' { out.push_byte('\n') }
+        out.push_str(line)
+        out.push_bytes(d[at..])
+        return out
+    }
+    out.push_bytes(d)
+    if d.len > 0 && d[d.len - 1] != '\n' { out.push_byte('\n') }
+    out.push_str(heading_of(n))
+    out.push_str(line)
+    out
+}
+
+/// Where the line of a setting starts, or the setting itself when something stands before it.
+priv fn line_start(d: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0 && (d[i - 1] == ' ' || d[i - 1] == '\t') { i -= 1 }
+    if i == 0 || d[i - 1] == '\n' { i } else { at }
+}
+
+/// Whether a section has a comment in it.
+priv fn has_words(d: [u8], p: Part, rows: Vec<Row>, k: u64) -> bool {
+    let at: u64 = p.body
+    while at < p.to {
+        let inside: Option<u64> = for r in rows { if r.part == k && r.from <= at && at < r.to { break .Some(r.to) } } else { .None }
+        if inside is .Some(end) {
+            // A comment behind a value is a comment too.
+            let line: [u8] = d[at..end]
+            if std.bytes.find_byte(line, 0, line.len, '#') < line.len || std.bytes.find_byte(line, 0, line.len, ';') < line.len { return true }
+            at = end
+            continue
+        }
+        if d[at] == '#' || d[at] == ';' { return true }
+        at += 1
+    }
+    false
+}
+
+/// Whether the line before a heading is a comment.
+priv fn is_told(d: [u8], from: u64) -> bool {
+    let at: u64 = 0
+    let last: bool = false
+    while at < from {
+        let end: u64 = std.bytes.find_byte(d, at, from, '\n')
+        let line: [u8] = d[at..end]
+        let i: u64 = 0
+        while i < line.len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') { i += 1 }
+        if i < line.len { last = line[i] == '#' || line[i] == ';' }
+        at = end + 1
+    }
+    last
+}
+
+/// The text without a section, or with another name for it.
+pub fn moved(text: std.bytes.Bytes, old: Name, new: Option<Name>) -> std.bytes.Bytes fails { Error } {
+    let d: [u8] = text.view_of()
+    let (parts, _): (Vec<Part>, Vec<Row>) = read(d)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let any: bool = false
+    for p in parts {
+        if !is_part(p, old) { continue }
+        any = true
+        out.push_bytes(d[at..p.from])
+        if new is .Some(n) {
+            let h: str = heading_of(n)
+            out.push_str(h[0..h.len() - 1])
+            at = p.body
+        } else { at = p.to }
+    }
+    if !any { fail Error.Missing }
+    out.push_bytes(d[at..])
+    out
+}
+
+/// A change of a whole file.
+pub enum Work { One { name: Name, how: Change }, Section { old: Name, new: Option<Name> } }
+
+/// Makes changes to the file at `path`, all or none. A file that isn't there begins empty.
+pub fn edit(path: str, work: Vec<Work>, sync: bool) needs { bit.sys.ProcSys, bit.lock.LockSys, std.os.Libc, std.sys.ProcSys, lib.ReadSys } fails { Error } {
+    // A link keeps its place, and the file behind it changes.
+    let real: str = path.clone()
+    for _hop in 0..5 { let to: std.bytes.Bytes = bit.sys.read_link(std.bytes.of_str(real)) catch { std.os.Errno { .. } => break }; let t: str = std.text.from_utf8_lossy(to).clone(); let cut: u64 = real.len(); while cut > 0 && real.byte(cut - 1) != '/' { cut -= 1 }; real = if t.starts_with("/") { t } else { "${real[0..cut]}$t" } }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let there: bool = std.os.lstat_bytes_code(real, mut st) == 0
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(real, if there { std.sys.stat_mode(st).to_u32() & 0o777u32 } else { 0o666u32 }) catch { bit.lock.Error.Held { .. } => fail Error.Failed { text: "could not lock config file $path: File exists" }, bit.lock.Error.Failed { code, .. } => fail Error.Failed { text: "could not lock config file $path: ${std.sys.io_of(code, "").kind.message()}" } }
+    let made: Result<std.bytes.Bytes, Error> = try {
+        let text: std.bytes.Bytes = lib.read_small(real, 67_108_864) catch { lib.Pass {} => fail Error.Failed { text: "unable to read config file '$path'" } } ?? std.bytes.Bytes.new()
+        for w in work { text = match w { .One { name, how } => changed(text, name, how)?, .Section { old, new } => moved(text, old, new)? } }
+        text
+    }
+    match move made {
+        .Err(e) => { keeper.abandon(move l); fail e },
+        .Ok(text) => {
+            let wrote: Result<(), bit.lock.Error> = try l.write(text)
+            if wrote is .Err(_) { keeper.abandon(move l); fail Error.Failed { text: "could not write config file $path" } }
+            keeper.commit(move l, sync) catch { _ => fail Error.Failed { text: "could not write config file $path" } }
+        },
+    }
+}

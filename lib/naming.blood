@@ -38,8 +38,8 @@ pub fn name_rev(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: Histor
     if folder { path = path[0..path.len() - 1].clone() }
     if path.is_empty() { return Named { id: peel_to_tree(mut store, from)?, mode: 0x4000, path: "" } }
     let found: Option<Entry> = try_path(mut store, move top, path)?
-    let .Some(e) = found else { fail NoName { said: missing(repo, if folder { "$path/" } else { path }, rev)? } }
-    if folder && e.mode != 0x4000 { fail NoName { said: missing(repo, "$path/", rev)? } }
+    let .Some(e) = found else { fail NoName { said: missing(repo, mut store, from, if folder { "$path/" } else { path }, rev)? } }
+    if folder && e.mode != 0x4000 { fail NoName { said: missing(repo, mut store, from, "$path/", rev)? } }
     Named { id: e.id, mode: e.mode, path }
 }
 
@@ -51,10 +51,17 @@ priv fn near_path(repo: Repo, typed: str) -> str fails { Pass, NoName } {
 }
 
 /// Git's words for a path that a commit doesn't have. It also says when the file is there on disk.
-priv fn missing(repo: Repo, path: str, rev: str) -> str needs { std.os.Libc } fails { Pass } {
+/// Or that the current folder has it, where a path counts from the top.
+priv fn missing(repo: Repo, mut store: Store, from: Oid, path: str, rev: str) -> str needs { std.os.Libc } fails { Pass } {
     let st: std.sys.CStat = std.sys.zero_stat()
     let there: bool = std.os.lstat_bytes_code("${repo.root}/$path", mut st) == 0
-    if !there && !repo.prefix.is_empty() && std.os.lstat_bytes_code("${repo.root}/${repo.prefix}$path", mut st) == 0 { fail Pass {} }
+    if !there && !repo.prefix.is_empty() {
+        let full: str = "${repo.prefix}$path"
+        let bare: str = if full.ends_with("/") { full[0..full.len() - 1].clone() } else { full.clone() }
+        let top: Object = tree_of(mut store, from)?
+        let found: Option<Entry> = try_path(mut store, move top, bare)?
+        if found is .Some(e) { if e.mode == 0x4000 || bare == full { return "path '$full' exists, but not '$path'\nhint: Did you mean '$rev:$full' aka '$rev:./$path'?" } }
+    }
     if there { "path '$path' exists on disk, but not in '$rev'" } else { "path '$path' does not exist in '$rev'" }
 }
 
@@ -277,10 +284,13 @@ priv fn from_reflog(repo: Repo, packed: std.ReadMap, base: str, n: u64) -> Oid n
         whole
     }
     let shown: str = if base.is_empty() { if full == "HEAD" { "HEAD" } else { full[11..].clone() } } else { base.clone() }
-    let log: Vec<LogLine> = read_reflog(repo, full)? ?? []
+    let kept: Option<Vec<LogLine>> = read_reflog(repo, full)?
+    // A ref without a log can't be asked, unless it is the current branch, of which nobody said the name.
+    if kept.is_none() && !base.is_empty() { fail NoName { said: "" } }
+    let log: Vec<LogLine> = kept ?? []
     if log.is_empty() {
         if n == 0 { if read_ref(repo, packed, full)? is .Some(id) { return id } }
-        fail NoName { said: "log for '$shown' is empty" }
+        fail NoName { said: "log for $full is empty" }
     }
     if n < log.len() { return log[log.len() - 1 - n].new }
     if n == log.len() && log[0].old != NO_ID { return log[0].old }

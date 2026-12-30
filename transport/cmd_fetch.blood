@@ -85,7 +85,6 @@ fn settings(c: lib.Config) fails { lib.Pass } {
         let key: str = lower(c.key(s))
         let odd: bool = match section {
             "transfer" | "remotes" | "bundle" | "pack" | "index" | "feature" | "trace2" | "gitproxy" => true,
-            "http" => s.has_sub || !(key == "postbuffer" || key == "lowspeedlimit" || key == "lowspeedtime" || key == "maxrequests" || key == "minsessions"),
             "protocol" => s.has_sub || key != "version" || !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"2"),
             "extensions" => key != "partialclone" && key != "worktreeconfig" && key != "noop",
             "core" => match key { "sharedrepository" | "bigfilethreshold" | "compression" | "loosecompression" | "gitproxy" | "alternaterefscommand" | "alternaterefsprefixes" | "fsyncmethod" | "fsyncobjectfiles" => true, _ => false },
@@ -216,24 +215,23 @@ struct Job {
 pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     if std.os.target() is .MacOs { fail lib.Pass {} }
     transport.front.check_environment()?
-    transport.reach.direct()?
     let repo: lib.Repo = bit.env.open_shared()?
     settings(repo.config)?
     // The same conditions as for every change of a ref: asked now, while the original can still do it.
     bit.refs.movable(repo)?
     let from: Source = source(q, repo)?
-    let at: transport.reach.Place = transport.reach.place(from.url)?
+    let at: transport.reach.Place = transport.reach.place_for(from.url, "git-upload-pack", .Some(repo.config.clone()))?
     modules(q, repo)?
     let ends: Vec<str> = []
     if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { if l.len() != 40 { fail lib.Pass {} }; ends.push(l.clone()) } }
     if q.all && ends.is_empty() { fail lib.Pass {} }
     if q.depth > 0 || q.all { if lib.named("${repo.common}/shallow.lock") { fail lib.Pass {} } }
-    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
     let mine: Ask = q.clone()
     if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { mine.action = lib.text(v)? }
-    let .Some(program) = transport.server.program() else { fail lib.Pass {} }
+    let program: str = transport.reach.helper(at, repo.config)?
     // The connection is made while we look at what is here.
-    let s: transport.server.Server = transport.server.Server.open(program, at.origin) catch { transport.server.Gone { .. } => fail lib.Pass {} }
+    let s: transport.server.Server = transport.reach.open(program, at, repo.config) catch { transport.server.Gone { .. } => fail lib.Pass {}, _ => ? }
     transport.sys.hold_signals()
     let j: Job = Job { q: mine, path: at.path.clone(), shown: trimmed(from.url), from, repo, ends, longer: [], who, ours: Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }, wide: 10, said: false, head: "", keeper: bit.lock.Keeper.new() }
     let done: Result<u8, Stop> = try whole(mut j, program, at, mut s)
@@ -281,8 +279,8 @@ fn fetch(mut j: Job, program: str, first: transport.reach.Place, mut s: transpor
     needs { Sys } fails { lib.Pass, transport.server.Gone, transport.fetch_pack.Odd, transport.fetch_pack.Refused, transport.land.Lost, transport.refspec.NoRef, std.sys.IoError }
 {
     j.ours = ours(j.repo)?
-    let at: transport.reach.Place = transport.reach.Place { origin: first.origin.clone(), path: first.path.clone() }
-    let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at)?
+    let at: transport.reach.Place = first.clone()
+    let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at, j.repo.config)?
     if at.path != first.path || at.origin != first.origin { fail lib.Pass {} }
     let deep: bool = j.q.depth > 0 || j.q.all
     if (deep || !j.ends.is_empty()) && !o.shallow { fail lib.Pass {} }

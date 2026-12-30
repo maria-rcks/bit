@@ -9,7 +9,8 @@
 /// there is no reply; the reason stands in place of the type. A body that breaks off ends with the
 /// length ffffffff and a line with the reason.
 ///
-/// Nothing here knows a login, and the address can't hold one. A certificate that doesn't fit ends the
+/// `HEADER <line>` before a request is sent with it and with all that follow: a login, which `git` got from a helper of
+/// the user's. The address can't hold one. An empty line forgets them. A certificate that doesn't fit ends the
 /// connection before the request is sent.
 namespace burl
 
@@ -19,7 +20,7 @@ pub struct Original { pub why: str }
 /// The options of burl that its files ask for.
 pub struct Options { pub resolve: Vec<str>, pub ipv4: bool = false, pub http1: bool = true }
 
-struct Asked { post: bool, path: str, kind: str, body: std.bytes.Bytes }
+struct Asked { post: bool, path: str, kind: str, body: std.bytes.Bytes, header: Option<str> = .None }
 
 /// What a server may take to answer or to send the next piece. git waits for ever.
 const PATIENCE: u64 = 600_000_000_000
@@ -46,10 +47,17 @@ fn serve(t: Target) -> u8 needs { Sys } {
     let conn: Vec<Conn> = Vec.new_linear<Conn>()
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let why: str = open(t, mut conn)
+    let more: str = ""
     let status: u8 = loop {
         let asked: Option<Asked> = next(mut rx) catch { std.os.Errno { .. } => break 1 }
         let .Some(q) = asked else { break 0 }
-        let sent: bool = answer(t, q, mut conn, why)
+        if q.header is .Some(line) { if line.is_empty() { more = "" } else { more.push("$line\r\n") }; continue }
+        // A push isn't sent twice: a connection that was kept could end in the middle of it, and nobody would know how far it came.
+        if q.kind.contains("receive-pack") && conn.len() > 0 {
+            loop { let old: Conn = conn.pop_linear() catch { _ => break }; old.close() }
+            why = open(t, mut conn)
+        }
+        let sent: bool = answer(t, q, mut conn, why, more)
         why = ""
         if !sent { break 1 }
     }
@@ -91,8 +99,13 @@ fn next(mut rx: std.bytes.Bytes) -> Option<Asked> needs { std.os.Libc } fails { 
         if !fill(mut rx)? { return .None }
         end = rx.view_of().find_byte(0, rx.len(), '\n')
     }
-    let words: Vec<str> = std.text.from_utf8_lossy(rx.view_range(0, end)).split(" ")
+    let said: str = std.text.from_utf8_lossy(rx.view_range(0, end)).clone()
+    let words: Vec<str> = said.split(" ")
     rx.consume(end + 1)
+    if said.starts_with("HEADER") {
+        if said.contains("\r") { fail std.os.Errno { code: std.os.EINVAL } }
+        return .Some(Asked { post: false, path: "", kind: "", body: std.bytes.Bytes.new(), header: .Some(if said.len() > 7 { said[7..].clone() } else { "" }) })
+    }
     if words.len() < 2 { fail std.os.Errno { code: std.os.EINVAL } }
     let q: Asked = Asked { post: words[0] == "POST", path: words[1].clone(), kind: "", body: std.bytes.Bytes.new() }
     if !q.path.starts_with("/") { fail std.os.Errno { code: std.os.EINVAL } }
@@ -136,17 +149,17 @@ fn piece(data: [u8]) -> bool needs { std.os.Libc } {
 fn plain(text: str) -> str { text.replace("\n", " ").replace("\t", " ") }
 
 /// Sends one request and passes its reply on. False when nobody listens any more.
-fn answer(t: Target, q: Asked, mut conn: Vec<Conn>, first: str) -> bool needs { Sys } {
+fn answer(t: Target, q: Asked, mut conn: Vec<Conn>, first: str, more: str) -> bool needs { Sys } {
     let head: std.bytes.Bytes = std.bytes.Bytes.new()
     head.push_str("${if q.post { "POST" } else { "GET" }} ${q.path} HTTP/1.1\r\nHost: ${t.host_header()}\r\nUser-Agent: git/2.47.3\r\n")
     if q.post {
         head.push_str("Accept: ${q.kind.replace("-request", "-result")}\r\nContent-Type: ${q.kind}\r\nContent-Length: ${q.body.len()}\r\n")
     } else { head.push_str("Accept: */*\r\nPragma: no-cache\r\n") }
-    head.push_str("Git-Protocol: version=2\r\n\r\n")
+    head.push_str("Git-Protocol: version=2\r\n$more\r\n")
     head.push_bytes(q.body.view_of())
     let why: str = first.clone()
-    // A kept connection may have closed meanwhile. All requests only read, so asking again is safe.
-    let reused: bool = conn.len() > 0 && first.is_empty()
+    // A kept connection may have closed meanwhile. All requests on one only read, so asking again is safe.
+    let reused: bool = conn.len() > 0 && first.is_empty() && !q.kind.contains("receive-pack")
     for _try in 0..2 {
         if conn.len() == 0 {
             if why.is_empty() { why = open(t, mut conn) }

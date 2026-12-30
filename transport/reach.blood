@@ -1,23 +1,105 @@
 /// Finds the server behind an address.
 namespace transport.reach
 
-pub struct Place { pub origin: str, pub path: str }
+/// Where a remote is. With HTTP `origin` is the server and `path` the repository there. Otherwise `start` is the program to run,
+/// with its arguments, and the rest is only for people to read.
+pub struct Place { pub origin: str, pub path: str, pub url: str, pub start: Vec<str> = [], pub user: str = "", pub secret: Option<str> = .None }
 
-/// Splits an address. A login in it, and anything that would need care elsewhere, goes to the original.
-pub fn place(url: str) -> Place fails { lib.Pass } {
-    for i in 0..url.len() {
-        let b: u8 = url.byte(i)
-        let fine: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ':' || b == '.' || b == '-' || b == '_' || b == '~' || b == '+'
-        if !fine { fail lib.Pass {} }
+/// Sorts an address for fetching.
+pub fn place(url: str) -> Place needs { std.sys.Env, std.sys.Process, lib.StatSys, lib.ReadSys, std.os.Libc } fails { lib.Pass } { place_for(url, "git-upload-pack", .None)? }
+
+/// Sorts an address for one of the two services. `c` may name another `ssh`.
+pub fn place_for(url: str, service: str, c: Option<lib.Config>) -> Place needs { std.sys.Env, std.sys.Process, lib.StatSys, lib.ReadSys, std.os.Libc } fails { lib.Pass } {
+    match transport.address.read(url)? {
+        .Other => fail lib.Pass {},
+        .Folder { path } => {
+            let own: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail lib.Pass {} }
+            Place { origin: "", path: path.clone(), url: url.clone(), start: [own, service[4..].clone(), path] }
+        },
+        .Ssh { host, port, path } => {
+            let words: Vec<str> = []
+            let command: str = std.sys.Env.var("GIT_SSH_COMMAND") ?? ""
+            if command.is_empty() && c is .Some(config) { if config.text("core", .None, "sshcommand")? is .Some(v) { command = lib.text(v)?.clone() } }
+            // A command is for the shell, a program isn't.
+            if !command.is_empty() { words = ["/bin/sh", "-c", "$command \"$$@\"", command.clone()] } else { words = ["/usr/bin/env", std.sys.Env.var("GIT_SSH") ?? "ssh"] }
+            let kind: str = variant(command, c)?
+            if kind == "ssh" && service == "git-upload-pack" { words.push("-o"); words.push("SendEnv=GIT_PROTOCOL") }
+            if !port.is_empty() {
+                if kind == "simple" { lib.die("fatal: ssh variant 'simple' does not support setting port\n") }
+                words.push(if kind == "ssh" { "-p" } else { "-P" })
+                words.push(port)
+            }
+            words.push(host)
+            words.push("$service ${transport.address.quoted(path)}")
+            Place { origin: "", path, url: url.clone(), start: words }
+        },
+        .Http { user, secret, clean } => {
+            for i in 0..clean.len() {
+                let b: u8 = clean.byte(i)
+                let fine: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ':' || b == '.' || b == '-' || b == '_' || b == '~' || b == '+' || b == '%' || b == ','
+                if !fine { fail lib.Pass {} }
+            }
+            let from: u64 = if clean.starts_with("https://") { 8 } else { 7 }
+            let cut: u64 = from
+            while cut < clean.len() && clean.byte(cut) != '/' { cut += 1 }
+            if cut == from || cut == clean.len() { fail lib.Pass {} }
+            let path: str = clean[cut..].clone()
+            while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+            if path.is_empty() || path.contains("//") || path.contains("/../") || path.contains("/./") { fail lib.Pass {} }
+            Place { origin: clean[0..cut].clone(), path, url: url.clone(), user, secret }
+        },
     }
-    let from: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { fail lib.Pass {} }
-    let cut: u64 = from
-    while cut < url.len() && url.byte(cut) != '/' { cut += 1 }
-    if cut == from || cut == url.len() { fail lib.Pass {} }
-    let path: str = url[cut..].clone()
-    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
-    if path.is_empty() || path.contains("//") || path.contains("/../") || path.contains("/./") { fail lib.Pass {} }
-    Place { origin: url[0..cut].clone(), path }
+}
+
+/// What options the program understands, by `ssh.variant` in git-config(1). One with another name is asked for `-G` first, which
+/// only OpenSSH knows.
+fn variant(command: str, c: Option<lib.Config>) -> str needs { std.sys.Env, std.sys.Process } fails { lib.Pass } {
+    let set: str = std.sys.Env.var("GIT_SSH_VARIANT") ?? ""
+    if set.is_empty() && c is .Some(config) { if config.text("ssh", .None, "variant")? is .Some(v) { set = lib.text(v)?.clone() } }
+    let known: str = set.clone()
+    if known.is_empty() || known == "auto" {
+        let first: str = if command.is_empty() { std.sys.Env.var("GIT_SSH") ?? "ssh" } else { command.trim().split(" ")[0].clone() }
+        if first.contains("'") || first.contains("\"") { fail lib.Pass {} }
+        let parts: Vec<str> = first.split("/")
+        known = parts[parts.len() - 1].clone()
+        if known.ends_with(".exe") { known = known[0..known.len() - 4].clone() }
+        if known != "ssh" && known != "plink" && known != "putty" && known != "tortoiseplink" {
+            let args: Vec<str> = if command.is_empty() { ["-c", "\"$$@\"", first.clone(), first.clone(), "-G", "localhost"] } else { ["-c", "$command \"$$@\"", command.clone(), "-G", "localhost"] }
+            let o = std.sys.Process.run_status(std.sys.Command { program: "/bin/sh", args, cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 }) catch { std.sys.IoError { .. } => fail lib.Pass {} }
+            return if o.status is .Code { code: 0 } { "ssh" } else { "simple" }
+        }
+    }
+    if known == "ssh" || known == "simple" || known == "plink" || known == "putty" { return known }
+    fail lib.Pass {}
+}
+
+/// The program that speaks HTTP, or nothing where another one is started.
+pub fn helper(at: Place, c: lib.Config) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lib.Pass } {
+    if !at.start.is_empty() { return "" }
+    // Proxies, certificates and cookies.
+    for s in c.settings {
+        if !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len, "http") { continue }
+        let known: bool = for k in ["postbuffer", "lowspeedlimit", "lowspeedtime", "maxrequests", "minsessions", "version", "extraheader", "useragent"] { if std.bytes.eq_ignore_ascii_case(c.key(s), 0, c.key(s).len, k) { break true } } else { false }
+        // `sslVerify=true` is what we do.
+        if !known && !(std.bytes.eq_ignore_ascii_case(c.key(s), 0, c.key(s).len, "sslverify") && std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"true")) { fail lib.Pass {} }
+    }
+    transport.reach.direct()?
+    let .Some(p) = transport.server.program() else { fail lib.Pass {} }
+    p
+}
+
+/// Makes the connection.
+pub fn open(program: str, at: Place, c: lib.Config) -> transport.server.Server needs { std.sys.Process, lib.ReadSys } fails { transport.server.Gone, lib.Pass } {
+    if !at.start.is_empty() {
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_PROTOCOL"), lib.c_path("version=2"), 1)
+        let rest: Vec<str> = []
+        for k in 1..at.start.len() { rest.push(at.start[k].clone()) }
+        return transport.server.Server.start(at.start[0], rest)?
+    }
+    let s: transport.server.Server = transport.server.Server.open(program, at.origin)?
+    let r: Result<(), transport.server.Gone> = try { for line in transport.login.extra(c, "${at.origin}${at.path}") catch { lib.Pass {} => [] } { s.with_header(line)? } }
+    if r is .Err(_) { s.close(); fail transport.server.Gone { why: "the connection's program ended" } }
+    s
 }
 
 /// Raises `Pass` when the environment asks for a proxy or for certificates of its own.
@@ -27,24 +109,82 @@ pub fn direct() needs { std.sys.Env } fails { lib.Pass } {
     }
 }
 
-/// What the server at `at` offers. A redirect moves `at`, and `s` to another server if need be.
-pub fn greet(mut s: transport.server.Server, program: str, mut at: Place) -> transport.fetch_pack.Offer needs { std.sys.Process } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
-    let o: transport.fetch_pack.Offer = transport.fetch_pack.greet(mut s, at.path)?
+bundle Login = { std.sys.Env, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+/// What the server at `at` offers. A redirect moves `at`, and `s` to another server if need be. One that asks for a login gets it.
+pub fn greet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.Config) -> transport.fetch_pack.Offer needs { Login } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
     let hops: u64 = 0
-    while !o.moved.is_empty() {
+    let login: Option<transport.login.Login> = .None
+    loop {
+        let o: transport.fetch_pack.Offer = transport.fetch_pack.greet(mut s, at.path)?
+        if o.locked {
+            if login is .Some(l) { l.tell(false); fail transport.server.Gone { why: "Authentication failed for '${at.origin}${at.path}/'" } }
+            login = .Some(log_in(mut s, at, c)?)
+            continue
+        }
+        if o.moved.is_empty() { if login is .Some(l) { l.tell(true) }; return o }
         hops += 1
         let tail: str = "/info/refs?service=git-upload-pack"
         let full: str = if o.moved.starts_with("/") { "${at.origin}${o.moved}" } else { o.moved.clone() }
         if hops > 5 || !full.ends_with(tail) { fail lib.Pass {} }
-        let next: Place = place(full[0..full.len() - tail.len()])?
-        if at.origin.starts_with("https:") && !next.origin.starts_with("https:") { fail lib.Pass {} }
-        if next.origin != at.origin {
-            let other: transport.server.Server = transport.server.Server.open(program, next.origin)?
-            let old = std.mem.replace(mut s, move other)
-            old.close()
-        }
-        at = next
-        o = transport.fetch_pack.greet(mut s, at.path)?
+        follow(mut s, program, mut at, full[0..full.len() - tail.len()].clone(), login.is_some(), c)?
     }
-    o
+}
+
+/// What the server at `at` has, for someone who wants to push there. Redirects and logins as in [[greet]].
+pub fn meet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.Config) -> transport.advert.Advert needs { Login } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
+    let hops: u64 = 0
+    let login: Option<transport.login.Login> = .None
+    loop {
+        let a: transport.advert.Advert = transport.advert.read(mut s, at.path, "git-receive-pack")?
+        if a.locked {
+            if login is .Some(l) { l.tell(false); fail transport.server.Gone { why: "Authentication failed for '${at.origin}${at.path}/'" } }
+            login = .Some(log_in(mut s, at, c)?)
+            continue
+        }
+        if a.moved.is_empty() { if login is .Some(l) { l.tell(true) }; return a }
+        hops += 1
+        let tail: str = "/info/refs?service=git-receive-pack"
+        let full: str = if a.moved.starts_with("/") { "${at.origin}${a.moved}" } else { a.moved.clone() }
+        if hops > 5 || !full.ends_with(tail) { fail transport.server.Gone { why: "the server sends us somewhere else" } }
+        follow(mut s, program, mut at, full[0..full.len() - tail.len()].clone(), login.is_some(), c)?
+    }
+}
+
+/// Goes where a server sends us, but never from an encrypted address to a plain one, and never with a login to another server.
+pub fn follow(mut s: transport.server.Server, program: str, mut at: Place, url: str, logged_in: bool, c: lib.Config) needs { Login } fails { transport.server.Gone, lib.Pass } {
+    let next: Place = place(url)?
+    if at.origin.starts_with("https:") && !next.origin.starts_with("https:") || !next.start.is_empty() { fail lib.Pass {} }
+    if next.origin != at.origin {
+        if logged_in { fail lib.Pass {} }
+        let other: transport.server.Server = open(program, next, c)?
+        let old = std.mem.replace(mut s, move other)
+        old.close()
+    }
+    at.origin = next.origin
+    at.path = next.path
+}
+
+/// Finds a login and has it sent with everything from now on.
+pub fn log_in(mut s: transport.server.Server, at: Place, c: lib.Config) -> transport.login.Login needs { Login } fails { transport.server.Gone, lib.Pass } {
+    let l: transport.login.Login = if at.secret is .Some(p) { transport.login.Login { user: at.user.clone(), secret: p.clone(), helpers: [], ask: "" } } else {
+        let .Some(found) = transport.login.find(c, at.origin, at.path, at.user)? else {
+            let who: str = if at.user.is_empty() { "Username for '${at.origin}'" } else { "Password for '${at.origin[0..std.bytes.find(at.origin, 0, at.origin.len(), "://") + 3]}${at.user}@${at.origin[std.bytes.find(at.origin, 0, at.origin.len(), "://") + 3..]}'" }
+            fail transport.server.Gone { why: "could not read $who: ${if std.sys.Env.var("GIT_TERMINAL_PROMPT") == .Some("0") { "terminal prompts disabled" } else { "No such device or address" }}" }
+        }
+        found
+    }
+    s.with_header(l.header())?
+    l
+}
+
+/// What went wrong with a connection, in words like git's.
+pub fn words(at: Place, url: str, why: str) -> str {
+    if !at.start.is_empty() {
+        let help: str = "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+        return if why.starts_with("cannot run") { "$why\nfatal: $help" } else { help }
+    }
+    if why.starts_with("could not read ") || why.starts_with("Authentication failed") { return why.clone() }
+    if why.starts_with("repository ") && why.ends_with(" not found") { return "repository '${transport.address.shown(url)}/' not found" }
+    "unable to access '${transport.address.shown(url)}/': $why"
 }

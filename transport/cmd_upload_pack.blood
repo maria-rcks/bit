@@ -1,0 +1,265 @@
+/// `git upload-pack FOLDER`: the side that has the objects when somebody fetches, by gitprotocol-v2(5). A client starts it, on this
+/// machine or through `ssh`. It only reads.
+namespace bit.upload
+
+bundle Sys = { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let folder: Option<str> = .None
+    for k in 1..args.len() {
+        let a: str = lib.text(args[k]) catch { lib.Pass {} => return .Original }
+        if a == "--strict" || a == "--no-strict" || a.starts_with("--timeout=") { continue }
+        if a.starts_with("-") || folder.is_some() { return .Original }
+        folder = .Some(a)
+    }
+    let .Some(path) = folder else { return .Original }
+    let .Some(dir) = transport.address.repository(path) else { std.sys.Stdio.eprintln("fatal: '$path' does not appear to be a git repository"); return .Done { status: 128 } }
+    let two: bool = for w in (std.sys.Env.var("GIT_PROTOCOL") ?? "").split(":") { if w == "version=2" { break true } } else { false }
+    // An older client asks in another way.
+    if !two { return .Original }
+    let repo: lib.Repo = lib.open_git_dir(dir) catch { lib.Pass {} => return .Original }
+    // Refs that aren't to be shown, and programs that make packs.
+    for s in repo.config.settings { for k in ["hiderefs", "packobjectshook"] { if repo.config.names(s, "transfer", .None, k) || repo.config.names(s, "uploadpack", .None, k) || repo.config.names(s, "receive", .None, k) { return .Original } } }
+    let why: str = try { return .Done { status: serve(repo)? } } catch {
+        transport.lines.Bad { why } => why,
+        lib.Pass {} => "this repository has something bit can't serve",
+    }
+    std.sys.Stdio.eprintln("fatal: $why")
+    .Done { status: 128 }
+}
+
+fn serve(repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, transport.lines.Bad } {
+    let filter: str = if repo.config.flag("uploadpack", .None, "allowfilter", false)? { " filter" } else { "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for l in ["version 2", "agent=git/2.47.3-bit", "ls-refs=unborn", "fetch=shallow wait-for-done$filter", "object-format=sha1"] { transport.lines.put(l, mut out) }
+    out.push_str("0000")
+    if !transport.lines.send(out) { return 0 }
+    let i: transport.lines.Input = transport.lines.Input.new()
+    loop {
+        match i.next()? { .Data => {}, .Flush => continue, .Over => return 0, _ => fail transport.lines.Bad { why: "a request that makes no sense" } }
+        let name: str = i.text()
+        // What the client can do comes first, then a mark, then what it wants.
+        let asked: Vec<str> = []
+        let behind: bool = false
+        loop { match i.next()? { .Data => if behind { asked.push(i.text()) }, .Delim => { behind = true }, .Flush => break, _ => fail transport.lines.Bad { why: "a request without an end" } } }
+        let more: bool = if name == "command=ls-refs" { refs(repo, asked)? } else if name == "command=fetch" { fetch(repo, asked)? } else { fail transport.lines.Bad { why: "unknown request '$name'" } }
+        if !more { return 0 }
+    }
+}
+
+fn wanted(starts: Vec<str>, name: str) -> bool {
+    for s in starts { if name.starts_with(s) { return true } }
+    starts.is_empty()
+}
+
+fn refs(repo: lib.Repo, asked: Vec<str>) -> bool needs { Sys } fails { lib.Pass } {
+    let starts: Vec<str> = []
+    let (peel, links, unborn): (bool, bool, bool) = (false, false, false)
+    for a in asked { if a == "peel" { peel = true } else if a == "symrefs" { links = true } else if a == "unborn" { unborn = true } else if a.starts_with("ref-prefix ") { starts.push(a[11..].clone()) } }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+    let r: Result<std.bytes.Bytes, lib.Pass> = try {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if wanted(starts, "HEAD") {
+            let branch: Option<str> = lib.current_branch(repo)?
+            let id: Option<lib.Oid> = lib.read_ref(repo, packed, if branch is .Some(b) { "refs/heads/$b" } else { "HEAD" })?
+            let to: str = if links && branch is .Some(b) { " symref-target:refs/heads/$b" } else { "" }
+            if id is .Some(o) { transport.lines.put("${o.hex()} HEAD$to", mut out) } else if unborn && !to.is_empty() { transport.lines.put("unborn HEAD$to", mut out) }
+        }
+        let all: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+        for k in 0..all.list.len() {
+            let name: str = lib.text(all.name(k))?
+            if !wanted(starts, name) { continue }
+            let line: str = "${all.list[k].id.hex()} $name"
+            if links && all.link(k) is .Some(to) { line.push(" symref-target:$to") }
+            if peel && all.list[k].leads != .Straight { let last: lib.Oid = lib.peel(mut store, all.list[k].id)?; if last != all.list[k].id { line.push(" peeled:${last.hex()}") } }
+            transport.lines.put(line, mut out)
+        }
+        out.push_str("0000")
+        out
+    }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    transport.lines.send(r?)
+}
+
+struct Ask { wants: Vec<lib.Oid> = [], haves: Vec<lib.Oid> = [], ends: Vec<lib.Oid> = [], done: bool = false, thin: bool = false, tags: bool = false, quiet: bool = false, depth: u64 = 0, relative: bool = false, filter: str = "", wait: bool = false }
+
+fn fetch(repo: lib.Repo, asked: Vec<str>) -> bool needs { Sys } fails { lib.Pass, transport.lines.Bad } {
+    let q: Ask = Ask {}
+    for a in asked {
+        let cut: u64 = std.bytes.find_byte(a, 0, a.len(), ' ')
+        let rest: str = if cut < a.len() { a[cut + 1..].clone() } else { "" }
+        match a[0..cut].clone() {
+            "want" | "have" | "shallow" => {
+                let .Some(id) = lib.Oid.from_hex(rest) else { fail transport.lines.Bad { why: "an odd name of an object" } }
+                if a.starts_with("want") { q.wants.push(id) } else if a.starts_with("have") { q.haves.push(id) } else { q.ends.push(id) }
+            },
+            "done" => { q.done = true },
+            "thin-pack" => { q.thin = true },
+            "include-tag" => { q.tags = true },
+            "no-progress" => { q.quiet = true },
+            "deepen" => { q.depth = std.num.parse_u64(rest) catch { _ => fail transport.lines.Bad { why: "an odd depth" } } },
+            "deepen-relative" => { q.relative = true },
+            "filter" => { q.filter = rest },
+            "wait-for-done" => { q.wait = true },
+            "ofs-delta" | "server-option" => {},
+            _ => return refuse("unexpected line: '$a'"),
+        }
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<bool, lib.Pass> = try answer(repo, q, mut store)
+    lib.close_store(move store)
+    r?
+}
+
+/// Says no in a way that clients show to people.
+fn refuse(why: str) -> bool needs { std.os.Libc } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    transport.lines.put("ERR upload-pack: $why", mut out)
+    let _ = transport.lines.send(out)
+    false
+}
+
+fn answer(repo: lib.Repo, q: Ask, mut store: lib.Store) -> bool needs { Sys } fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let h: lib.History = lib.open_history(repo)
+    // Every object there is may be asked for by its name: who can start this program can read the repository.
+    for w in q.wants { if !lib.is_here(mut store, w)? { return refuse("not our ref ${w.hex()}") } }
+    let common: Vec<lib.Oid> = []
+    for id in q.haves { if lib.is_here(mut store, id)? { common.push(id) } }
+    if !q.done {
+        transport.lines.put("acknowledgments", mut out)
+        for id in common { transport.lines.put("ACK ${id.hex()}", mut out) }
+        if common.is_empty() { transport.lines.put("NAK", mut out) }
+        // Enough is known once each thing wanted leads to something both have.
+        let enough: bool = !common.is_empty() && !q.wait
+        if enough { for w in q.wants { let c: lib.Oid = lib.peel(mut store, w)?; if !(lib.read_object(mut store, c)?.kind is .Commit) { continue }; if !meets(mut store, mut h, c, common)? { enough = false; break } } }
+        if !enough { out.push_str("0000"); return transport.lines.send(out) }
+        transport.lines.put("ready", mut out)
+        out.push_str("0001")
+    }
+    let .Some(load) = transport.collect.Load.new(q.thin, q.filter) else { return refuse("filter '${q.filter}' is not supported") }
+    let commits: Vec<lib.Oid> = []
+    let singles: Vec<lib.Oid> = []
+    let tags: Vec<lib.Oid> = []
+    for w in q.wants {
+        let at: lib.Oid = w
+        loop {
+            let o: lib.Object = lib.read_object(mut store, at)?
+            if o.kind is .Tag { tags.push(at); let .Some(next) = lib.Oid.from_hex(o.data.view_of()[7..47]) else { fail lib.Pass {} }; at = next; continue }
+            if o.kind is .Commit { commits.push(at) } else { singles.push(at) }
+            break
+        }
+    }
+    let there: Set<lib.Oid> = Set.new()
+    let list: Vec<u64> = []
+    let known: Vec<lib.Oid> = []
+    for c in common { let p: lib.Oid = lib.peel(mut store, c) catch { lib.Pass {} => continue }; if (try lib.read_object(mut store, p)) is .Ok(o) { if o.kind is .Commit { known.push(p) } } }
+    if q.depth > 0 || !q.ends.is_empty() {
+        let (new, gone): (Vec<lib.Oid>, Vec<lib.Oid>) = cut_short(q, commits, known, mut store, mut h, mut list, mut there)?
+        if q.depth > 0 {
+            transport.lines.put("shallow-info", mut out)
+            for e in new { transport.lines.put("shallow ${e.hex()}", mut out) }
+            for e in gone { transport.lines.put("unshallow ${e.hex()}", mut out) }
+            out.push_str("0001")
+        }
+    } else {
+        let w: lib.Walk = lib.Walk.new()
+        for c in known { w.start(mut store, mut h, c, true)? }
+        for c in commits { w.start(mut store, mut h, c, false)? }
+        while w.step(mut store, mut h)? is .Some(i) { list.push(i) }
+        let sent: Set<lib.Oid> = Set.new()
+        for i in list { let _ = sent.insert(h.commits[i].id) }
+        for i in list { for p in h.commits[i].parents { if !sent.contains(p) { let _ = there.insert(p) } } }
+    }
+    load.commits(mut store, mut h, list, there)?
+    for t in tags { let _ = load.add(t, 4) }
+    if q.tags {
+        // Tags of what is sent come along.
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let all: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/tags/")
+        lib.unmap(move packed)
+        let sent: Set<lib.Oid> = Set.new()
+        for i in list { let _ = sent.insert(h.commits[i].id) }
+        for r in all?.list {
+            if r.leads == .Straight || !sent.contains(lib.peel(mut store, r.id)?) { continue }
+            let at: lib.Oid = r.id
+            loop { let o: lib.Object = lib.read_object(mut store, at)?; if !(o.kind is .Tag) { break }; let _ = load.add(at, 4); let .Some(next) = lib.Oid.from_hex(o.data.view_of()[7..47]) else { fail lib.Pass {} }; at = next }
+        }
+    }
+    for s in singles { load.single(mut store, s)? }
+    transport.lines.put("packfile", mut out)
+    let m: transport.pack_out.Maker = transport.pack_out.Maker.new(move load)
+    if !q.quiet { transport.lines.put_band(2, std.bytes.of_str("Enumerating objects: ${m.count()}, done.\n"), mut out) }
+    if !transport.lines.send(out) { return false }
+    while m.next(mut store)? is .Some(piece) {
+        out.clear()
+        transport.lines.put_band(1, piece, mut out)
+        if !transport.lines.send(out) { return false }
+    }
+    out.clear()
+    if !q.quiet { transport.lines.put_band(2, std.bytes.of_str("Total ${m.count()} (delta ${m.deltas}), reused 0 (delta 0), pack-reused 0\n"), mut out) }
+    out.push_str("0000")
+    transport.lines.send(out)
+}
+
+/// Whether a commit leads to one of `ends`.
+fn meets(mut store: lib.Store, mut h: lib.History, from: lib.Oid, ends: Vec<lib.Oid>) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let goal: Set<lib.Oid> = Set.new()
+    for e in ends { let _ = goal.insert(lib.peel(mut store, e)?) }
+    let seen: Set<lib.Oid> = Set.new()
+    let left: Vec<lib.Oid> = [from]
+    while left.len() > 0 {
+        let at: lib.Oid = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        if !seen.insert(at) { continue }
+        if goal.contains(at) { return true }
+        for p in h.commits[h.load(mut store, at)?].parents.clone() { left.push(p) }
+    }
+    false
+}
+
+/// The commits to send to a client whose history ends early, or should. `list` gets them, `there` what it has. Answers where its history
+/// ends from now on, and where it no longer does.
+fn cut_short(q: Ask, commits: Vec<lib.Oid>, known: Vec<lib.Oid>, mut store: lib.Store, mut h: lib.History, mut list: Vec<u64>, mut there: Set<lib.Oid>) -> (Vec<lib.Oid>, Vec<lib.Oid>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let ends: Set<lib.Oid> = Set.new()
+    for e in q.ends { let _ = ends.insert(e) }
+    // What the client has: all behind its commits, but nothing behind where its history ends.
+    let left: Vec<lib.Oid> = known.clone()
+    while left.len() > 0 {
+        let at: lib.Oid = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        if !there.insert(at) || ends.contains(at) { continue }
+        for p in h.commits[h.load(mut store, at)?].parents.clone() { left.push(p) }
+    }
+    // How far each commit is from the nearest one asked for, counted from the client's ends when it goes on from there.
+    let deep: Map<lib.Oid, u64> = Map.new()
+    let row: Vec<lib.Oid> = if q.relative { q.ends.clone() } else { commits.clone() }
+    let most: u64 = if q.depth == 0 { std.u64.MAX } else if q.relative { q.depth + 1 } else { q.depth }
+    let n: u64 = 1
+    let new: Vec<lib.Oid> = []
+    let gone: Vec<lib.Oid> = []
+    let order: Vec<lib.Oid> = []
+    while row.len() > 0 && n <= most {
+        let next: Vec<lib.Oid> = []
+        for at in row {
+            if deep.contains(at) { continue }
+            deep.insert(at, n)
+            order.push(at)
+            let parents: Vec<lib.Oid> = h.commits[h.load(mut store, at)?].parents.clone()
+            // Without a new depth the old ends stay.
+            if q.depth == 0 && ends.contains(at) { continue }
+            // A first commit counts as an end too, as with git.
+            if n == most { if !ends.contains(at) { new.push(at) }; continue }
+            if ends.contains(at) && parents.len() > 0 { gone.push(at) }
+            for p in parents { next.push(p) }
+        }
+        row = next
+        n += 1
+    }
+    // Someone who goes on from the ends may ask for newer commits too.
+    if q.relative { let up: Vec<lib.Oid> = commits.clone(); let seen: Set<lib.Oid> = Set.new(); while up.len() > 0 { let at: lib.Oid = up[up.len() - 1]; up.truncate(up.len() - 1); if there.contains(at) || deep.contains(at) || !seen.insert(at) { continue }; order.push(at); for p in h.commits[h.load(mut store, at)?].parents.clone() { up.push(p) } } }
+    for at in order { if !there.contains(at) { list.push(h.load(mut store, at)?) } }
+    (new, gone)
+}

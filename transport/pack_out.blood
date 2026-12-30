@@ -1,0 +1,116 @@
+/// Writes a pack of the objects in a [[transport.collect.Load]], piece by piece, for whoever takes it.
+namespace transport.pack_out
+
+/// Longer chains of differences make reading slow. git's own limit is the same.
+const DEEPEST: u64 = 50
+/// How many objects are made ready at once, on all cores.
+const LOT: u64 = 512
+/// Larger ones are sent whole: looking for what differs takes memory for both.
+const LARGE: u64 = 67_108_864
+
+struct Ready { kind: u8, size: u64, data: Vec<u8>, lean: bool, bad: bool }
+
+/// A pack being made. `done` and `deltas` tell how far it is.
+pub struct Maker {
+    load: transport.collect.Load
+    sum: std.crypto.Sha1
+    /// Where each object is that has been sent, and how long the chain below it is.
+    starts: Vec<u64>
+    chain: Vec<u64>
+    number: Map<lib.Oid, u64>
+    at: u64
+    pub done: u64 = 0
+    pub deltas: u64 = 0
+    over: bool = false
+}
+
+pub fn Maker.new(move load: transport.collect.Load) -> Maker {
+    let count: u64 = load.items.len()
+    let number: Map<lib.Oid, u64> = Map.new()
+    for i in 0..count { number.insert(load.items[i].id, i) }
+    Maker { load, sum: std.crypto.Sha1.new(), starts: Vec.filled(count, 0u64), chain: Vec.filled(count, 0u64), number, at: 0 }
+}
+
+pub fn Maker.count(m: Maker) -> u64 { m.load.items.len() }
+
+fn head(kind: u8, size: u64, mut out: std.bytes.Bytes) {
+    let left: u64 = size >> 4
+    let b: u8 = (kind << 4) | (size & 15).to_u8()
+    while left > 0 { out.push_byte(b | 0x80); b = (left & 0x7f).to_u8(); left = left >> 7 }
+    out.push_byte(b)
+}
+
+/// How far back a base is, as packs write it.
+fn way_back(n: u64, mut out: std.bytes.Bytes) {
+    let bytes: Vec<u8> = [(n & 0x7f).to_u8()]
+    let left: u64 = n >> 7
+    while left > 0 { left -= 1; bytes.push(0x80 | (left & 0x7f).to_u8()); left = left >> 7 }
+    let k: u64 = bytes.len()
+    while k > 0 { k -= 1; out.push_byte(bytes[k]) }
+}
+
+fn content(packs: Vec<lib.Pack>, dir: str, id: lib.Oid, at: lib.Place, mut scratch: std.compress.deflate.InflateScratch) -> Vec<u8> needs { std.os.Libc } fails { lib.Pass } {
+    if at.pack == lib.LOOSE { lib.loose_object(dir, id, mut scratch)?.data } else { lib.unpack_with(packs[at.pack], at.offset, mut scratch)?.data }
+}
+
+/// The next piece of the pack, or `None` when all has been given out. Raises [[lib.Pass]] when an object can't be read.
+pub fn Maker.next(mut m: Maker, mut store: lib.Store) -> Option<std.bytes.Bytes> needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if m.over { return .None }
+    let count: u64 = m.load.items.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if m.at == 0 {
+        out.push_str("PACK")
+        out.push_u32_be(2u32)
+        out.push_u32_be(count.to_u32())
+    }
+    let from: u64 = m.done
+    let end: u64 = std.num.min(from + LOT, count)
+    // The objects of this lot, and then the bases of those that have one.
+    let ids: Vec<lib.Oid> = [m.load.items[i].id for i in from..end]
+    let bases: Vec<Option<u64>> = []
+    for i in from..end {
+        let base: Option<lib.Oid> = m.load.items[i].base
+        if base is .Some(b) && m.number.lookup(b) is .Some(k) { if k >= i || m.chain[k] + 1 > DEEPEST { base = .None } else { m.chain[i] = m.chain[k] + 1 } }
+        if base is .Some(b) { bases.push(.Some(ids.len())); ids.push(b) } else { bases.push(.None) }
+    }
+    let places: Vec<lib.Place> = lib.place_all(mut store, ids)?
+    let kinds: Vec<u8> = [m.load.items[i].kind for i in from..end]
+    let jobs: Vec<u64> = [k for k in 0..end - from]
+    let dir: str = store.dir.clone()
+    let made: Vec<Ready> = std.tasks.par_map_dynamic(jobs, 8) { k => ready(store.packs, dir, ids, places, bases, kinds[k], k) }
+    let k: u64 = 0
+    for r in move made {
+        if r.bad { fail lib.Pass {} }
+        let i: u64 = from + k
+        k += 1
+        m.starts[i] = m.at + out.len()
+        if !r.lean { m.chain[i] = 0; head(r.kind, r.size, mut out) } else {
+            let .Some(b) = m.load.items[i].base else { fail lib.Pass {} }
+            if m.number.lookup(b) is .Some(n) && n < i { head(6, r.size, mut out); way_back(m.starts[i] - m.starts[n], mut out) } else { head(7, r.size, mut out); out.push_bytes(b.raw) }
+            m.deltas += 1
+        }
+        out.push_bytes(r.data)
+    }
+    m.done = end
+    m.sum.update(out)
+    if end == count { for b in m.sum.finish() { out.push_byte(b) }; m.over = true }
+    m.at += out.len()
+    .Some(out)
+}
+
+/// One object ready to be sent: whole, or as what differs from its base when that is shorter.
+fn ready(packs: Vec<lib.Pack>, dir: str, ids: Vec<lib.Oid>, places: Vec<lib.Place>, bases: Vec<Option<u64>>, kind: u8, k: u64) -> Ready needs { std.os.Libc } {
+    try {
+        let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+        let data: Vec<u8> = content(packs, dir, ids[k], places[k], mut scratch)?
+        if bases[k] is .Some(b) && data.len() > 64 && data.len() < LARGE {
+            let base: Vec<u8> = content(packs, dir, ids[b], places[b], mut scratch)?
+            if base.len() < LARGE {
+                let ix: transport.delta.Index = transport.delta.Index.new(base)
+                let d: Vec<u8> = []
+                if transport.delta.make(ix, base, data, data.len() / 2, mut d) { return Ready { kind: 0, size: d.len(), data: std.compress.deflate.deflate_zlib_level(d, 6), lean: true, bad: false } }
+            }
+        }
+        Ready { kind, size: data.len(), data: std.compress.deflate.deflate_zlib_level(data, 6), lean: false, bad: false }
+    } catch { lib.Pass {} => Ready { kind, size: 0, data: [], lean: false, bad: true } }
+}

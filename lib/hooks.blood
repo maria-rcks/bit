@@ -1,0 +1,47 @@
+/// Programs a user has put in the way of commands, by githooks(5).
+namespace bit.hooks
+
+bundle Sys = { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+/// The hook of this name, if there is one that can be started. One that isn't marked as a program is passed over with a word
+/// about it.
+pub fn find(repo: lib.Repo, name: str) -> Option<str> needs { Sys } fails { lib.Pass } {
+    let dir: str = "${repo.common}/hooks"
+    if repo.config.text("core", .None, "hookspath")? is .Some(raw) {
+        dir = lib.text(raw)?.clone()
+        if dir.starts_with("~/") { let .Some(home) = std.sys.Env.var("HOME") else { fail lib.Pass {} }; dir = "$home/${dir[2..]}" }
+        else if dir.is_empty() || dir.starts_with("~") || dir.starts_with("%") { fail lib.Pass {} }
+        // They run at the top of the working tree, so a relative folder starts there.
+        if !dir.starts_with("/") { dir = "${if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }}/$dir" }
+    }
+    let path: str = "$dir/$name"
+    if !lib.named(path) { return .None }
+    if lib.StatSys.access(lib.c_path(path), 1) == 0 { return .Some(path) }
+    if repo.config.flag("advice", .None, "ignoredhook", true)? { std.sys.Stdio.eprintln("hint: The '$path' hook was ignored because it's not set as executable.\nhint: You can disable this warning with `git config set advice.ignoredHook false`.") }
+    .None
+}
+
+/// Runs the hook of this name, with `input` on its standard input. Answers its exit status, or 0 when there is none. `loud`: what it
+/// prints goes to standard output, where most hooks print to standard error.
+pub fn run(repo: lib.Repo, name: str, args: Vec<str>, input: [u8], loud: bool) -> u64 needs { Sys } fails { lib.Pass } {
+    let .Some(path) = find(repo, name)? else { return 0 }
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_PREFIX"), lib.c_path(repo.prefix), 1)
+    let cwd: str = if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }
+    let status: u64 = start(path, args, cwd, input, loud)
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_PREFIX"), lib.c_path(""), 1)
+    status
+}
+
+/// A file without `#!` is for the shell.
+priv fn start(path: str, args: Vec<str>, cwd: str, input: [u8], loud: bool) -> u64 needs { Sys } {
+    let words: Vec<str> = ["-c", if loud { "exec \"$$0\" \"$$@\"" } else { "exec \"$$0\" \"$$@\" 1>&2" }, path.clone()]
+    for a in args { words.push(a.clone()) }
+    let cmd = std.sys.Command { program: "/bin/sh", args: words, cwd: cwd.clone(), env: .None, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: if input.len > 0 { .Pipe } else { .Null }, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        // It needn't read what it is told.
+        if input.len > 0 { let _ = try child.write_all(input) }
+        std.sys.IoChild.close_stdin(mut child)
+        match std.sys.IoChild.close_exit(move child)? { .Code { code } => code.to_u64(), _ => 128 }
+    } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error: cannot run $path: ${kind.message()}"); 128 } }
+}

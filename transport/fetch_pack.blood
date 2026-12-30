@@ -11,15 +11,15 @@ pub struct Refused { pub why: str }
 pub struct Ref { pub name: str, pub oid: str, pub peeled: str, pub target: str }
 
 @derive(Copy, Eq)
-priv enum Kind { Data, Flush, Delim, Finish, Over }
+pub enum Kind { Data, Flush, Delim, Finish, Over }
 
 /// An answer, line by line.
-priv struct Lines { buf: std.bytes.Bytes, at: u64, from: u64, to: u64 }
+pub struct Lines { buf: std.bytes.Bytes, at: u64, from: u64, to: u64 }
 
-priv fn Lines.new() -> Lines { Lines { buf: std.bytes.Bytes.new(), at: 0, from: 0, to: 0 } }
+pub fn Lines.new() -> Lines { Lines { buf: std.bytes.Bytes.new(), at: 0, from: 0, to: 0 } }
 
 /// Goes on to the next line; its text is `buf[from..to]`.
-priv fn Lines.next(mut l: Lines, mut s: transport.server.Server) -> Kind fails { transport.server.Gone, Odd } {
+pub fn Lines.next(mut l: Lines, mut s: transport.server.Server) -> Kind fails { transport.server.Gone, Odd } {
     if l.at == l.buf.len() { l.buf.clear(); l.at = 0 } else if l.at > 1_048_576 { l.buf.consume(l.at); l.at = 0 }
     while l.buf.len() - l.at < 4 { if !s.more(mut l.buf)? { if l.buf.len() == l.at { return .Over }; fail Odd { why: "a line cut short" } } }
     let n: u64 = 0
@@ -36,9 +36,12 @@ priv fn Lines.next(mut l: Lines, mut s: transport.server.Server) -> Kind fails {
 }
 
 /// An answer has to stop where it says so.
-priv fn Lines.end(mut l: Lines, mut s: transport.server.Server) fails { transport.server.Gone, Odd } { if l.next(mut s)? != .Over { fail Odd { why: "an answer that goes on behind its end" } } }
+pub fn Lines.end(mut l: Lines, mut s: transport.server.Server) fails { transport.server.Gone, Odd } { if l.next(mut s)? != .Over { fail Odd { why: "an answer that goes on behind its end" } } }
 
-priv fn Lines.text(l: Lines) -> str {
+/// The line as it came.
+pub fn Lines.bytes(l: Lines) -> [u8] from { l } { l.buf.view_range(l.from, l.to) }
+
+pub fn Lines.text(l: Lines) -> str {
     let to: u64 = l.to
     if to > l.from && l.buf.byte(to - 1) == '\n' { to -= 1 }
     std.text.from_utf8_lossy(l.buf.view_range(l.from, to)).clone()
@@ -53,7 +56,8 @@ priv fn put(mut b: std.bytes.Bytes, line: str) {
 }
 
 /// What a server offers. `moved` is where it sent us, if it did.
-pub struct Offer { pub shallow: bool, pub filter: bool, pub unborn: bool, pub moved: str }
+/// `locked`: it wants to know who asks.
+pub struct Offer { pub shallow: bool, pub filter: bool, pub unborn: bool, pub moved: str, pub locked: bool = false, pub old: Option<transport.advert.Advert> = .None }
 
 /// Whether the question for `base` was redirected, else what the server offers. Only the first question
 /// follows a redirect, as in git.
@@ -61,12 +65,15 @@ pub fn greet(mut s: transport.server.Server, path: str) -> Offer fails { transpo
     let r: transport.server.Reply = s.ask("$path/info/refs?service=git-upload-pack", "", [])?
     let out: Offer = Offer { shallow: false, filter: false, unborn: false, moved: "" }
     if r.status >= 300 && r.status < 400 && !r.place.is_empty() { s.skip()?; out.moved = r.place; return out }
+    if r.status == 401 { s.skip()?; out.locked = true; return out }
+    if r.status == 404 { fail Odd { why: "repository '$path' not found" } }
     if r.status != 200 { fail Odd { why: "the server answers with ${r.status}" } }
     if r.kind != "application/x-git-upload-pack-advertisement" { fail Odd { why: "the server has no repository there" } }
     let l: Lines = Lines.new()
     let k: Kind = l.next(mut s)?
     if k == .Data && l.text() == "# service=git-upload-pack" { if l.next(mut s)? != .Flush { fail Odd { why: "an unknown greeting" } }; k = l.next(mut s)? }
-    if k != .Data || l.text() != "version 2" { fail Odd { why: "the server speaks an older protocol" } }
+    // One that doesn't know this version lists its refs at once.
+    if k != .Data || l.text() != "version 2" { out.old = .Some(transport.advert.rest(mut l, mut s, k)?); return out }
     let refs: bool = false
     let packs: bool = false
     loop {
@@ -94,7 +101,7 @@ priv fn command(name: str) -> std.bytes.Bytes {
     b
 }
 
-priv fn is_oid(t: str) -> bool {
+pub fn is_oid(t: str) -> bool {
     if t.len() != 40 { return false }
     for i in 0..40 { let b: u8 = t.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
     true
@@ -104,6 +111,7 @@ priv const MOST_REFS: u64 = 3_000_000
 
 /// The refs that start with one of `prefixes`.
 pub fn list(mut s: transport.server.Server, path: str, o: Offer, prefixes: [str]) -> Vec<Ref> fails { transport.server.Gone, Odd } {
+    if o.old.is_some() { fail Odd { why: "the server speaks an older protocol" } }
     let q: std.bytes.Bytes = command("ls-refs")
     put(mut q, "peel")
     put(mut q, "symrefs")
@@ -199,7 +207,7 @@ pub fn ask(mut s: transport.server.Server, path: str, w: Want, known: [str], hav
 /// Takes the pack that follows a [[Turn]], writes it to `fd` and reads it as it comes.
 /// With `progress` the server's words and how far we are go to standard error.
 pub fn take(mut s: transport.server.Server, mut t: Turn, w: Want, lazy: bool, fd: std.os.Fd, mut cut: Cut) -> transport.receive.Receiver
-    needs { std.sys.Fs, std.sys.Stdio, transport.sys.SignalSys } fails { transport.server.Gone, transport.receive.Bad, Odd, Refused, std.sys.IoError }
+    needs { std.sys.Env, lib.ReadSys, std.sys.Fs, std.sys.Stdio, transport.sys.SignalSys } fails { transport.server.Gone, transport.receive.Bad, Odd, Refused, std.sys.IoError }
 {
     let l: Lines = std.mem.replace(mut t.lines, Lines.new())
     // Sections come before the pack, each with its name in the first line.
@@ -252,13 +260,14 @@ pub fn take(mut s: transport.server.Server, mut t: Turn, w: Want, lazy: bool, fd
     r
 }
 
-/// Shows the server's words, each line behind `remote: `.
-priv fn tell(mut said: std.bytes.Bytes, more: [u8]) needs { std.sys.Stdio } {
+/// Shows the server's words, each line behind `remote: `. A line may be written over a longer one, so its rest is cleared.
+pub fn tell(mut said: std.bytes.Bytes, more: [u8]) needs { std.sys.Env, std.sys.Stdio, lib.ReadSys } {
+    let end: str = if lib.ReadSys.isatty(2) != 0 && (std.os.env_bytes("TERM") ?? std.bytes.Bytes.new()).len() > 0 { "\u{1b}[K" } else { "        " }
     said.push_bytes(more)
     let at: u64 = 0
     for i in 0..said.len() {
         if said.byte(i) != '\n' && said.byte(i) != '\r' { continue }
-        try { std.sys.Stdio.write_err_bytes("remote: ${std.text.from_utf8_lossy(said.view_range(at, i))}\u{1b}[K${if said.byte(i) == '\n' { "\n" } else { "\r" }}")? } catch { std.sys.IoError { .. } => {} }
+        try { std.sys.Stdio.write_err_bytes("remote: ${std.text.from_utf8_lossy(said.view_range(at, i))}${if i == at { "" } else { end }}${if said.byte(i) == '\n' { "\n" } else { "\r" }}")? } catch { std.sys.IoError { .. } => {} }
         at = i + 1
     }
     said.consume(at)

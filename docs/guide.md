@@ -14,7 +14,7 @@ You need Linux on x86-64, [Blood](https://blood-lang.org) 0.0.22, clang 16 or ne
 
 ```sh
 ./build.sh               # dist/git
-./build.sh OUT https     # and git-bit-https beside OUT, which `clone`, `fetch` and `pull` need
+./build.sh OUT https     # and git-bit-https beside OUT, which every command that talks to a server over HTTP needs
 ```
 
 `git-bit-https` has AWS-LC inside. The first build with it fetches and compiles that library, for which it needs cmake, ninja and the headers of a C++ library.
@@ -27,12 +27,12 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 
 - **Reading:** `status`, `diff`, `log`, `show`, `grep`, `blame`, `rev-parse`, `rev-list`, `merge-base`, `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `config --get`, `remote -v`, and lists of branches and tags
 - **Writing:** `add`, `commit`, `switch`, `checkout`, `merge`, `stash`, `restore`, `reset`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`
-- **Servers:** `clone`, `fetch` and `pull` over HTTP without a login
+- **Servers:** `clone`, `fetch`, `pull`, `push` and `ls-remote`, over HTTP with or without a login, through `ssh`, and with folders
 - **Clean-up:** `gc` and `maintenance run`, also for partial clones and many worktrees
 
 ## What still goes to git
 
-- `push`, `ls-remote`, logins, and every remote that isn't HTTP
+- proxies, `git://` and signed pushes
 - `rebase`, `cherry-pick`, `revert`, `bisect`
 - `describe`, `reflog`, `shortlog`, `log --graph`
 - hooks, editors, signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable

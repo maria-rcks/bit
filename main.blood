@@ -10,13 +10,18 @@ priv const LIKE: str = "2.47.3"
 pub enum Outcome { Done { status: u8 }, Original }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, transport.sys.PollSys } {
         let args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
         if std.sys.Env.var("BLOOD_TOOLS_OFF") is .Some(v) { if v == "1" { return bit.sys.run_original(args) } }
         transport.sys.restore_sigpipe()
+        // `git-upload-pack FOLDER`, as `ssh` starts it. Finding out how we were called takes a read, so only a word that can't be a
+        // command, or one that nobody knows, makes us look.
+        if args.len() > 0 && args[0].len() > 0 && (args[0].byte(0) == '/' || args[0].byte(0) == '.' || args[0].byte(0) == '~') { args = with_name(args) }
         match dispatch(args) {
             .Done { status } => status,
             .Original => {
+                let whole: Vec<std.bytes.Bytes> = with_name(args)
+                if whole.len() > args.len() { args = whole; if dispatch(args) is .Done { status } { return status } }
                 // Some forms are left to git because it is faster. Where there is none, slower is better than
                 // nothing. Nothing has been printed or changed, so the call can be asked again.
                 if !bit.sys.has_original() {
@@ -31,7 +36,23 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn dispatch(args: Vec<std.bytes.Bytes>) -> Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } {
+/// Puts the command back that stands in the program's name: `git-NAME` is `git NAME`.
+priv fn with_name(args: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> needs { std.os.Libc } {
+    let read: Option<std.bytes.Bytes> = lib.read_small("/proc/self/cmdline", 1 << 24) catch { lib.Pass {} => .None }
+    let .Some(d) = read else { return args.clone() }
+    let end: u64 = std.bytes.find_byte(d, 0, d.len(), 0)
+    let from: u64 = end
+    while from > 0 && d.byte(from - 1) != '/' { from -= 1 }
+    if !lib.starts(d.view_range(from, end), b"git-") { return args.clone() }
+    let out: Vec<std.bytes.Bytes> = []
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    name.push_bytes(d.view_range(from + 4, end))
+    out.push(name)
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+priv fn dispatch(args: Vec<std.bytes.Bytes>) -> Outcome needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, transport.sys.PollSys } {
     if args.len() == 0 { return .Original }
     if args.len() == 1 && (std.bytes.eq(args[0], b"--version") || std.bytes.eq(args[0], b"version") || std.bytes.eq(args[0], b"-v")) {
         return .Done { status: if bit.sys.say("git version $LIKE (bit $REVISION)\n") { 0 } else { 1 } }

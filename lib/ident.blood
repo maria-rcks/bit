@@ -35,6 +35,56 @@ pub fn identity(config: lib.Config, role: str) -> std.bytes.Bytes needs { std.sy
     compose(name, mail, set)?
 }
 
+/// Who moved a ref, for its log. Without a name in the settings that is the account and the machine, which is not good enough for
+/// a commit.
+pub fn logged(config: lib.Config) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    let name: std.bytes.Bytes = part(config, "GIT_COMMITTER_NAME", "committer", "name") catch { lib.Pass {} => account()?.1 }
+    let mail: std.bytes.Bytes = part(config, "GIT_COMMITTER_EMAIL", "committer", "email") catch { lib.Pass {} =>
+        if std.os.env_bytes("EMAIL") is .Some(v) && v.len() > 0 { v.clone() } else {
+            let m: std.bytes.Bytes = account()?.0
+            m.push_byte('@')
+            m.push_str(machine()?)
+            m
+        }
+    }
+    compose(name, mail, std.os.env_bytes("GIT_COMMITTER_DATE") ?? std.bytes.Bytes.new())?
+}
+
+/// The account we run as, and the full name it has.
+priv fn account() -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    let id: str = "${lib.ReadSys.geteuid()}"
+    if lib.read_small("/etc/passwd", 4_194_304)? is .Some(d) {
+        for l in lib.text(d)?.lines() {
+            let w: Vec<str> = l.split(":")
+            if w.len() < 5 || w[2] != id || w[0].is_empty() { continue }
+            let full: str = w[4].split(",")[0].clone()
+            // An `&` stands for the account's name with a capital.
+            if full.contains("&") { fail lib.Pass {} }
+            let (a, b): (std.bytes.Bytes, std.bytes.Bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            a.push_str(w[0])
+            b.push_str(if full.is_empty() { w[0].clone() } else { full })
+            return (a, b)
+        }
+    }
+    fail lib.Pass {}
+}
+
+/// This machine with its domain, as far as `/etc/hosts` knows it.
+priv fn machine() -> str needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("/proc/sys/kernel/hostname", 4096)? else { fail lib.Pass {} }
+    let name: str = lib.text(d)?.trim().clone()
+    if name.contains(".") { return name }
+    if lib.read_small("/etc/hosts", 4_194_304)? is .Some(h) {
+        for l in lib.text(h)?.lines() {
+            let line: str = l.split("#")[0].replace("\t", " ")
+            let w: Vec<str> = []
+            for one in line.split(" ") { if !one.is_empty() { w.push(one.clone()) } }
+            for k in 1..w.len() { if w[k] == name { return if w[1].contains(".") { w[1].clone() } else { "$name.(none)" } } }
+        }
+    }
+    "$name.(none)"
+}
+
 /// Puts a line together from its parts. An empty date means now.
 pub fn compose(name: [u8], mail: [u8], date: [u8]) -> std.bytes.Bytes needs { std.sys.Clock } fails { lib.Pass } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
