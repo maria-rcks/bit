@@ -1,0 +1,97 @@
+/// Which commits we have, newest first, so that a server finds what both sides share.
+namespace transport.haves
+
+/// Reached from one of our refs.
+priv const SEEN: u8 = 1
+/// The server has it, and we needn't say so.
+priv const KNOWN: u8 = 2
+/// The server listed it: it hears of this one, and not of what lies behind.
+priv const LISTED: u8 = 4
+priv const PASSED: u8 = 8
+
+/// `open` counts what waits and isn't known.
+pub struct Haves { priv queue: Vec<u64>, priv marks: Vec<u8>, priv open: u64 }
+
+pub fn Haves.new() -> Haves { Haves { queue: [], marks: [], open: 0 } }
+
+priv fn Haves.at(mut v: Haves, i: u64) -> u8 { while v.marks.len() <= i { v.marks.push(0) }; v.marks[i] }
+
+/// Adds the commits our refs name. `listed` are those the server's refs name.
+pub fn Haves.start(mut v: Haves, mut store: lib.Store, mut h: lib.History, tips: [lib.Oid], listed: Set<lib.Oid>) needs { std.os.Libc, std.tasks.Tasks } {
+    for id in tips {
+        // Something other than a commit has no history to share.
+        let i: u64 = h.load(mut store, id) catch { lib.Pass {} => continue }
+        if v.at(i) & SEEN != 0 { continue }
+        v.marks[i] = SEEN | (if listed.contains(id) { LISTED } else { 0 })
+        v.queue.push(i)
+        v.open += 1
+    }
+    v.queue.sort_by { a, b => h.commits[a].date.cmp(h.commits[b].date) }
+}
+
+priv fn Haves.insert(mut v: Haves, h: lib.History, i: u64) {
+    let date: u64 = h.commits[i].date
+    let low: u64 = 0
+    let high: u64 = v.queue.len()
+    while low < high { let mid: u64 = (low + high) / 2; if h.commits[v.queue[mid]].date < date { low = mid + 1 } else { high = mid } }
+    v.queue.push(i)
+    let k: u64 = v.queue.len() - 1
+    while k > low { v.queue[k] = v.queue[k - 1]; k -= 1 }
+    v.queue[low] = i
+}
+
+/// Takes the newest commit off the queue and puts its parents there.
+priv fn Haves.pass(mut v: Haves, mut store: lib.Store, mut h: lib.History) -> u64 needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let i: u64 = v.queue.pop() catch { _ => fail lib.Pass {} }
+    let m: u8 = v.at(i)
+    v.marks[i] = m | PASSED
+    if m & KNOWN == 0 { v.open -= 1 }
+    let on: u8 = if m & (KNOWN | LISTED) != 0 { KNOWN } else { 0 }
+    for id in h.commits[i].parents.clone() {
+        let p: u64 = h.load(mut store, id)?
+        if v.at(p) & SEEN == 0 {
+            v.marks[p] = SEEN | on
+            if on == 0 { v.open += 1 }
+            v.insert(h, p)
+        } else if on != 0 { v.known(h, p) }
+    }
+    i
+}
+
+/// The next commit to offer, or none when all of ours are said or known.
+pub fn Haves.next(mut v: Haves, mut store: lib.Store, mut h: lib.History) -> Option<lib.Oid> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    while v.open > 0 {
+        let i: u64 = v.pass(mut store, mut h)?
+        if v.marks[i] & KNOWN == 0 { return .Some(h.commits[i].id) }
+    }
+    .None
+}
+
+/// The server has commit `i`, and so all that leads to it.
+pub fn Haves.known(mut v: Haves, h: lib.History, i: u64) {
+    let left: Vec<u64> = [i]
+    while left.len() > 0 {
+        let at: u64 = left.pop() catch { _ => return }
+        let m: u8 = v.at(at)
+        if m & KNOWN != 0 { continue }
+        v.marks[at] = m | KNOWN
+        if m & SEEN != 0 && m & PASSED == 0 { v.open -= 1 }
+        // The parents of one still in the queue hear it from there.
+        if m & PASSED != 0 { for id in h.commits[at].parents { if h.number(id) is .Some(p) { left.push(p) } } }
+    }
+}
+
+/// Whether our refs reach all of `ids`.
+pub fn Haves.reach(mut v: Haves, mut store: lib.Store, mut h: lib.History, ids: [lib.Oid]) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    try {
+        let left: Vec<u64> = []
+        for id in ids { let i: u64 = h.load(mut store, id)?; if v.at(i) & SEEN == 0 { left.push(i) } }
+        while true {
+            left.retain { i => v.marks[i] & SEEN == 0 }
+            if left.is_empty() { return true }
+            if v.queue.is_empty() { return false }
+            for _n in 0..256 { if v.queue.is_empty() { break }; let _ = v.pass(mut store, mut h)? }
+        }
+        false
+    } catch { lib.Pass {} => false }
+}

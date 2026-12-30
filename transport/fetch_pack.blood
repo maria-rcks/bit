@@ -1,0 +1,265 @@
+/// Git's protocol, version 2, as far as reading needs it: which refs a server has, and a pack with what
+/// some of them reach.
+namespace transport.fetch_pack
+
+/// The server doesn't speak version 2, or says something we don't know. Nothing was changed.
+pub struct Odd { pub why: str }
+/// The server refused, in its own words.
+pub struct Refused { pub why: str }
+
+/// One ref: its name, its object, what a tag comes down to, and what a symbolic one points at.
+pub struct Ref { pub name: str, pub oid: str, pub peeled: str, pub target: str }
+
+@derive(Copy, Eq)
+priv enum Kind { Data, Flush, Delim, Finish, Over }
+
+/// An answer, line by line.
+priv struct Lines { buf: std.bytes.Bytes, at: u64, from: u64, to: u64 }
+
+priv fn Lines.new() -> Lines { Lines { buf: std.bytes.Bytes.new(), at: 0, from: 0, to: 0 } }
+
+/// Goes on to the next line; its text is `buf[from..to]`.
+priv fn Lines.next(mut l: Lines, mut s: transport.server.Server) -> Kind fails { transport.server.Gone, Odd } {
+    if l.at == l.buf.len() { l.buf.clear(); l.at = 0 } else if l.at > 1_048_576 { l.buf.consume(l.at); l.at = 0 }
+    while l.buf.len() - l.at < 4 { if !s.more(mut l.buf)? { if l.buf.len() == l.at { return .Over }; fail Odd { why: "a line cut short" } } }
+    let n: u64 = 0
+    for i in l.at..l.at + 4 {
+        let .Some(d) = std.enc.hex_nibble(l.buf.byte(i)) else { fail Odd { why: "an answer in another protocol" } }
+        n = n * 16 + d.to_u64()
+    }
+    if n < 4 { l.at += 4; return if n == 0 { .Flush } else if n == 1 { .Delim } else if n == 2 { .Finish } else { fail Odd { why: "a line of an unknown kind" } } }
+    while l.buf.len() - l.at < n { if !s.more(mut l.buf)? { fail Odd { why: "a line cut short" } } }
+    l.from = l.at + 4
+    l.to = l.at + n
+    l.at = l.to
+    .Data
+}
+
+/// An answer has to stop where it says so.
+priv fn Lines.end(mut l: Lines, mut s: transport.server.Server) fails { transport.server.Gone, Odd } { if l.next(mut s)? != .Over { fail Odd { why: "an answer that goes on behind its end" } } }
+
+priv fn Lines.text(l: Lines) -> str {
+    let to: u64 = l.to
+    if to > l.from && l.buf.byte(to - 1) == '\n' { to -= 1 }
+    std.text.from_utf8_lossy(l.buf.view_range(l.from, to)).clone()
+}
+
+priv fn put(mut b: std.bytes.Bytes, line: str) {
+    let hex: str = "0123456789abcdef"
+    let n: u64 = line.len() + 5
+    for shift in [12u64, 8, 4, 0] { b.push_byte(hex.byte(n >> shift & 15)) }
+    b.push_str(line)
+    b.push_byte('\n')
+}
+
+/// What a server offers. `moved` is where it sent us, if it did.
+pub struct Offer { pub shallow: bool, pub filter: bool, pub unborn: bool, pub moved: str }
+
+/// Whether the question for `base` was redirected, else what the server offers. Only the first question
+/// follows a redirect, as in git.
+pub fn greet(mut s: transport.server.Server, path: str) -> Offer fails { transport.server.Gone, Odd } {
+    let r: transport.server.Reply = s.ask("$path/info/refs?service=git-upload-pack", "", [])?
+    let out: Offer = Offer { shallow: false, filter: false, unborn: false, moved: "" }
+    if r.status >= 300 && r.status < 400 && !r.place.is_empty() { s.skip()?; out.moved = r.place; return out }
+    if r.status != 200 { fail Odd { why: "the server answers with ${r.status}" } }
+    if r.kind != "application/x-git-upload-pack-advertisement" { fail Odd { why: "the server has no repository there" } }
+    let l: Lines = Lines.new()
+    let k: Kind = l.next(mut s)?
+    if k == .Data && l.text() == "# service=git-upload-pack" { if l.next(mut s)? != .Flush { fail Odd { why: "an unknown greeting" } }; k = l.next(mut s)? }
+    if k != .Data || l.text() != "version 2" { fail Odd { why: "the server speaks an older protocol" } }
+    let refs: bool = false
+    let packs: bool = false
+    loop {
+        match l.next(mut s)? { .Data => {}, .Flush => break, _ => fail Odd { why: "a greeting without an end" } }
+        let t: str = l.text()
+        if t == "ls-refs" || t.starts_with("ls-refs=") { refs = true; out.unborn = t.contains("unborn") }
+        if t == "fetch" || t.starts_with("fetch=") { packs = true }
+        if t.starts_with("fetch=") { let can: str = t[6..].clone(); for w in can.split(" ") { if w == "shallow" { out.shallow = true } else if w == "filter" { out.filter = true } } }
+        if t.starts_with("object-format=") && t != "object-format=sha1" { fail Odd { why: "a repository with SHA-256" } }
+    }
+    l.end(mut s)?
+    if !refs { fail Odd { why: "the server can't list its refs" } }
+    if !packs { fail Odd { why: "the server doesn't let anybody fetch" } }
+    out
+}
+
+priv const REQUEST: str = "application/x-git-upload-pack-request"
+
+priv fn command(name: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put(mut b, "command=$name")
+    put(mut b, "agent=git/2.47.3-Linux")
+    put(mut b, "object-format=sha1")
+    b.push_str("0001")
+    b
+}
+
+priv fn is_oid(t: str) -> bool {
+    if t.len() != 40 { return false }
+    for i in 0..40 { let b: u8 = t.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+priv const MOST_REFS: u64 = 3_000_000
+
+/// The refs that start with one of `prefixes`.
+pub fn list(mut s: transport.server.Server, path: str, o: Offer, prefixes: [str]) -> Vec<Ref> fails { transport.server.Gone, Odd } {
+    let q: std.bytes.Bytes = command("ls-refs")
+    put(mut q, "peel")
+    put(mut q, "symrefs")
+    if o.unborn { put(mut q, "unborn") }
+    for p in prefixes { put(mut q, "ref-prefix $p") }
+    q.push_str("0000")
+    let r: transport.server.Reply = s.ask("$path/git-upload-pack", REQUEST, q)?
+    if r.status != 200 { fail Odd { why: "the server answers with ${r.status}" } }
+    let out: Vec<Ref> = []
+    let l: Lines = Lines.new()
+    loop {
+        match l.next(mut s)? { .Data => {}, .Flush => break, _ => fail Odd { why: "a list of refs without an end" } }
+        // Any other name would be stored as one that the server doesn't have.
+        let _ = std.text.from_utf8_slice(l.buf.view_range(l.from, l.to)) catch { std.Malformed { .. } => fail Odd { why: "a ref whose name isn't UTF-8" } }
+        let w: Vec<str> = l.text().split(" ")
+        if w.len() < 2 || (w[0] != "unborn" && !is_oid(w[0])) { fail Odd { why: "a ref it can't describe" } }
+        let one: Ref = Ref { name: w[1].clone(), oid: w[0].clone(), peeled: "", target: "" }
+        for a in w.view_of()[2..] {
+            if a.starts_with("symref-target:") { one.target = a[14..].clone() } else if a.starts_with("peeled:") && is_oid(a[7..]) { one.peeled = a[7..].clone() }
+        }
+        out.push(one)
+        // An endless list would fill the memory. No repository we know of has a tenth of this.
+        if out.len() > MOST_REFS { fail Odd { why: "more than $MOST_REFS refs" } }
+    }
+    l.end(mut s)?
+    out
+}
+
+/// What to ask for.
+pub struct Want {
+    pub oids: Vec<str>
+    /// 0 is all of history, or what we have of it.
+    pub depth: u64 = 0
+    /// `depth` counts from where our history ends.
+    pub deeper: bool = false
+    pub filter: str = ""
+    pub tags: bool = false
+    pub progress: bool = false
+    /// Commits where our history ends.
+    pub ends: Vec<str> = []
+    /// Deltas may build on objects we have.
+    pub thin: bool = false
+    /// Also from a server whose own history is cut short.
+    pub any: bool = false
+}
+
+/// A server's answer to a question for a pack, read up to the pack. With `ready` the pack follows.
+/// `known` has the commits of ours that the server has too.
+pub struct Turn { priv lines: Lines, pub ready: bool, pub known: Vec<str> }
+
+/// Where history ends from now on, and where it no longer does.
+pub struct Cut { pub new: Vec<str>, pub gone: Vec<str> }
+
+/// Asks for a pack. `known` are commits the server said it has, `haves` some it may have. With `done` it
+/// has to make do with those.
+pub fn ask(mut s: transport.server.Server, path: str, w: Want, known: [str], haves: [str], done: bool) -> Turn fails { transport.server.Gone, Odd, Refused } {
+    let q: std.bytes.Bytes = command("fetch")
+    if w.thin { put(mut q, "thin-pack") }
+    put(mut q, "ofs-delta")
+    if !w.progress { put(mut q, "no-progress") }
+    if w.tags { put(mut q, "include-tag") }
+    for e in w.ends { put(mut q, "shallow $e") }
+    if w.depth > 0 { put(mut q, "deepen ${w.depth}") }
+    if w.deeper { put(mut q, "deepen-relative") }
+    if !w.filter.is_empty() { put(mut q, "filter ${w.filter}") }
+    for o in w.oids { put(mut q, "want $o") }
+    for o in known { put(mut q, "have $o") }
+    for o in haves { put(mut q, "have $o") }
+    if done { put(mut q, "done") }
+    q.push_str("0000")
+    let a: transport.server.Reply = s.ask("$path/git-upload-pack", REQUEST, q)?
+    if a.status != 200 { fail Odd { why: "the server answers with ${a.status}" } }
+    let t: Turn = Turn { lines: Lines.new(), ready: done, known: [] }
+    if done { return t }
+    if t.lines.next(mut s)? != .Data { fail Odd { why: "an answer without a word about our commits" } }
+    let name: str = t.lines.text()
+    if name.starts_with("ERR ") { fail Refused { why: name[4..].clone() } }
+    if name != "acknowledgments" { fail Odd { why: "an answer without a word about our commits" } }
+    loop {
+        match t.lines.next(mut s)? {
+            .Data => {
+                let one: str = t.lines.text()
+                if one == "ready" { t.ready = true } else if one.starts_with("ACK ") && is_oid(one[4..]) { t.known.push(one[4..].clone()) } else if one != "NAK" { fail Odd { why: "an odd word about our commits" } }
+            },
+            .Delim => { if !t.ready { fail Odd { why: "a pack before its time" } }; break },
+            .Flush => { if t.ready { fail Odd { why: "an answer without a pack" } }; t.lines.end(mut s)?; break },
+            _ => fail Odd { why: "an answer without an end" },
+        }
+    }
+    t
+}
+
+/// Takes the pack that follows a [[Turn]], writes it to `fd` and reads it as it comes.
+/// With `progress` the server's words and how far we are go to standard error.
+pub fn take(mut s: transport.server.Server, mut t: Turn, w: Want, lazy: bool, fd: std.os.Fd, mut cut: Cut) -> transport.receive.Receiver
+    needs { std.sys.Fs, std.sys.Stdio, transport.sys.SignalSys } fails { transport.server.Gone, transport.receive.Bad, Odd, Refused, std.sys.IoError }
+{
+    let l: Lines = std.mem.replace(mut t.lines, Lines.new())
+    // Sections come before the pack, each with its name in the first line.
+    loop {
+        if l.next(mut s)? != .Data { fail Odd { why: "an answer without a pack" } }
+        let name: str = l.text()
+        if name == "packfile" { break }
+        if name.starts_with("ERR ") { fail Refused { why: name[4..].clone() } }
+        loop {
+            match l.next(mut s)? { .Data => {}, .Delim => break, _ => fail Odd { why: "an answer without a pack" } }
+            if name != "shallow-info" { continue }
+            let one: str = l.text()
+            if one.starts_with("shallow ") && is_oid(one[8..]) { cut.new.push(one[8..].clone()) }
+            else if one.starts_with("unshallow ") && is_oid(one[10..]) { cut.gone.push(one[10..].clone()) }
+            else { fail Odd { why: "an odd end of history" } }
+        }
+    }
+    let last: transport.receive.Names = transport.receive.Names.new()
+    let left: Set<str> = Set.new<str>()
+    for e in cut.gone { let _ = left.insert(e.clone()) }
+    for e in w.ends { if !left.contains(e) { last.put(e) } }
+    let ours: u64 = last.len()
+    for e in cut.new { last.put(e) }
+    if !w.any && w.depth == 0 && cut.gone.is_empty() && last.len() > ours { fail Odd { why: "a server whose own history is cut short" } }
+    let r: transport.receive.Receiver = transport.receive.Receiver.new(transport.receive.Rules { ends: move last, lazy })
+    r.thin = w.thin
+    let held: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144)
+    let bar: transport.progress.Bar = transport.progress.Bar.new("Receiving objects", w.progress)
+    let said: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match l.next(mut s)? { .Data => {}, .Flush => break, _ => fail Odd { why: "a pack without an end" } }
+        if transport.sys.stopping() { fail Refused { why: "stopped" } }
+        if l.from == l.to { fail Odd { why: "a pack in another form" } }
+        match l.buf.byte(l.from) {
+            1u8 => {
+                held.push_bytes(l.buf.view_range(l.from + 1, l.to))
+                if held.len() >= 196_608 { r.feed(held)?; std.sys.Fs.write_all(fd, held)?; bar.got += held.len(); held.clear(); bar.show(r.len(), r.count) }
+            },
+            2u8 => if w.progress { tell(mut said, l.buf.view_range(l.from + 1, l.to)) },
+            3u8 => { l.from += 1; fail Refused { why: l.text() } },
+            _ => fail Odd { why: "a pack in another form" },
+        }
+    }
+    r.feed(held)?
+    r.finish()?
+    std.sys.Fs.write_all(fd, held)?
+    bar.got += held.len()
+    bar.done(r.count)
+    l.end(mut s)?
+    r
+}
+
+/// Shows the server's words, each line behind `remote: `.
+priv fn tell(mut said: std.bytes.Bytes, more: [u8]) needs { std.sys.Stdio } {
+    said.push_bytes(more)
+    let at: u64 = 0
+    for i in 0..said.len() {
+        if said.byte(i) != '\n' && said.byte(i) != '\r' { continue }
+        try { std.sys.Stdio.write_err_bytes("remote: ${std.text.from_utf8_lossy(said.view_range(at, i))}\u{1b}[K${if said.byte(i) == '\n' { "\n" } else { "\r" }}")? } catch { std.sys.IoError { .. } => {} }
+        at = i + 1
+    }
+    said.consume(at)
+}

@@ -1,0 +1,339 @@
+/// `git pull`: a fetch, then a merge or a rebase, as git does it. All that could send the whole call to the
+/// original is found out before the fetch changes anything. Afterwards the original only does the second half.
+namespace bit.pull
+
+@derive(Copy, Eq)
+enum Way { Unsaid, Merge, Rebase }
+
+struct Ask {
+    words: Vec<str>
+    /// What `fetch` and `merge` are told.
+    fetch: Vec<str>
+    merge: Vec<str>
+    quiet: bool = false
+    way: Way = .Unsaid
+    /// `--ff`, `--no-ff` or `--ff-only`.
+    ff: str = ""
+    stash: Option<bool> = .None
+}
+
+/// What is known before the fetch.
+struct Plan {
+    way: Way
+    /// Nothing says how to join two histories.
+    open: bool
+    ff: str
+    branch: str
+    /// The ref the branch follows, when nothing else is asked for.
+    follows: str
+    /// Where our work forked from what we last saw of the other side.
+    fork: Option<lib.Oid>
+    /// Why it stops before the fetch.
+    refused: str
+}
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(args)? } } catch { lib.Pass {} => .Original }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask { words: [], fetch: [], merge: [] }
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        match a {
+            "-q" | "--quiet" => { if !q.quiet { q.fetch.push("-q"); q.merge.push("-q") }; q.quiet = true },
+            "-r" | "--rebase" | "--rebase=true" => { q.way = .Rebase },
+            "--no-rebase" | "--rebase=false" => { q.way = .Merge },
+            "--ff" | "--no-ff" | "--ff-only" => { q.ff = a },
+            "--autostash" => { q.stash = .Some(true) },
+            "--no-autostash" => { q.stash = .Some(false) },
+            "-n" | "--no-stat" => { q.merge.push("--no-stat") },
+            "--no-edit" => { q.merge.push(a) },
+            "-t" | "--tags" | "--no-tags" | "-p" | "--prune" | "--no-prune" | "-f" | "--force" | "--no-recurse-submodules" | "--no-progress" => { q.fetch.push(a) },
+            _ => {
+                // `--depth` too: git joins the histories as they were before the fetch, which ends in odd ways.
+                if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }
+                q.words.push(a)
+            },
+        }
+    }
+    q
+}
+
+/// What a setting for rebasing says. Its other values are for the original.
+fn way_of(c: lib.Config, section: str, sub: Option<str>) -> Way fails { lib.Pass } {
+    if c.find(section, sub, "rebase").is_none() { return .Unsaid }
+    if c.flag(section, sub, "rebase", false)? { .Rebase } else { .Merge }
+}
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass } {
+    let q: Ask = parse(args)?
+    let action: str = "pull"
+    for a in args.view_of()[1..] { action.push(" ${lib.text(a)?}") }
+    if std.os.env_bytes("GIT_REFLOG_ACTION").is_some() { fail lib.Pass {} }
+    let repo: lib.Repo = bit.env.open_shared()?
+    let p: Plan = plan(q, repo)?
+    if !p.refused.is_empty() { return say(p.refused) }
+    let words: Vec<std.bytes.Bytes> = [bytes("fetch")]
+    for one in q.fetch { words.push(bytes(one)) }
+    for one in q.words { words.push(bytes(one)) }
+    let f: bit.fetch.Ask = bit.fetch.parse(words)?
+    f.action = action.clone()
+    if bit.fetch.answer(f)? != 0 { return 1 }
+
+    // From here on nothing can be handed over as a whole any more.
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_REFLOG_ACTION"), lib.c_path(action), 1)
+    // git joins from the top folder, wherever the user is.
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => return say("fatal: cannot change to '${repo.root}'") }
+    try { join(q, p, repo)? } catch { lib.Pass {} => {
+        // Nothing is joined yet. The original finds everything fetched and does the rest.
+        if bit.sys.original_git().is_none() { return say("fatal: everything is fetched, but it can't be joined here without the original git") }
+        let again: Vec<str> = ["pull"]
+        for a in args.view_of()[1..] { again.push(lib.text(a)?) }
+        original(again)
+    } }
+}
+
+fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
+    let c: lib.Config = repo.config
+    for s in c.settings {
+        let section: str = lower(c.section(s))
+        let key: str = lower(c.key(s))
+        if section == "pull" && key != "ff" && key != "rebase" { fail lib.Pass {} }
+        if section == "submodule" && key == "recurse" { fail lib.Pass {} }
+    }
+    let .Some(branch) = lib.current_branch(repo)? else { fail lib.Pass {} }
+    let p: Plan = Plan { way: q.way, open: false, ff: q.ff.clone(), branch: branch.clone(), follows: "", fork: .None, refused: "" }
+    if p.ff.is_empty() { if c.text("pull", .None, "ff")? is .Some(v) {
+        if std.bytes.eq(v, b"only") { p.ff = if q.way == .Unsaid { "--ff-only" } else { "--ff" } }
+        else { p.ff = if c.flag("pull", .None, "ff", true)? { "--ff" } else { "--no-ff" } }
+    } }
+    if p.way == .Unsaid { p.way = way_of(c, "branch", .Some(branch.clone()))? }
+    if p.way == .Unsaid { p.way = way_of(c, "pull", .None)? }
+    if p.way == .Unsaid { p.way = .Merge; p.open = true }
+
+    // What comes has to be something to join: git words it when it isn't.
+    let from: str = "origin"
+    if c.text("branch", .Some(branch.clone()), "remote")? is .Some(v) { from = lib.text(v)? }
+    if q.words.len() < 2 {
+        if !q.words.is_empty() && q.words[0] != from { fail lib.Pass {} }
+        let .Some(v) = c.text("branch", .Some(branch.clone()), "merge")? else { fail lib.Pass {} }
+        p.follows = lib.text(v)?
+    } else { for w in q.words.view_of()[1..] { if w.contains("*") || w == "tag" { fail lib.Pass {} } } }
+
+    if lib.named("${repo.git_dir}/MERGE_HEAD") { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let read: Result<(Option<lib.Oid>, str, Option<lib.Oid>), lib.Pass> = try {
+        // The ref that shows the other side here, by the rules `pull` has for it.
+        let seen: str = if q.words.len() < 2 { lib.upstream_of(repo, branch)? ?? "" } else { tracking(q.words[0], q.words[1]) }
+        (lib.read_ref(repo, packed, "HEAD")?, seen.clone(), if seen.is_empty() || !lib.plain_name(seen) { .None } else { lib.read_ref(repo, packed, seen)? })
+    }
+    lib.unmap(move packed)
+    let (head, seen, last) = read?
+    let .Some(ours) = head else { fail lib.Pass {} }
+    let stash: bool = q.stash ?? c.flag("rebase", .None, "autostash", false)?
+    let (staged, kept): (bool, bool) = settled(repo, ours, p.way == .Rebase || stash)?
+    let clean: bool = staged && kept
+    if p.way == .Rebase {
+        // With changes that aren't committed it doesn't even fetch, or puts them away first.
+        if !clean && stash { fail lib.Pass {} }
+        if !clean {
+            let text: str = if kept { "error: cannot pull with rebase: Your index contains uncommitted changes.\n" } else { "error: cannot pull with rebase: You have unstaged changes.\n" }
+            if !kept && !staged { text.push("error: additionally, your index contains uncommitted changes.\n") }
+            p.refused = "${text}error: Please commit or stash them."
+            return p
+        }
+        if lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply") { fail lib.Pass {} }
+        if last is .Some(tip) {
+            if tip == ours && ends_with("${repo.common}/logs/$seen", tip) { p.fork = .Some(ours) }
+            else if bit.sys.original_git() is .Some(git) {
+                let c: std.sys.Command = std.sys.command(git)
+                for w in ["merge-base", "--fork-point", seen, branch] { std.sys.arg(mut c, w) }
+                try {
+                    let all: Vec<std.sys.BytesOutput> = std.sys.run_capture_batch([c], 1)?
+                    if all[0].status is .Code(0) { p.fork = lib.Oid.from_hex(std.text.from_utf8_lossy(all[0].stdout).trim()) }
+                } catch { std.sys.IoError { .. } => fail lib.Pass {} }
+            }
+        }
+    } else if stash && q.stash.is_some() && !clean { fail lib.Pass {} }
+    p
+}
+
+fn lower(d: [u8]) -> str { std.text.from_utf8_lossy(lib.lower(d).view_of()).clone() }
+
+/// Our ref for what `spec` names at `remote`, as `pull` guesses it.
+fn tracking(remote: str, spec: str) -> str {
+    let s: str = if spec.starts_with("+") { spec[1..].clone() } else { spec.clone() }
+    s = s[0..std.bytes.find_byte(s, 0, s.len(), ':')].clone()
+    if s.is_empty() || s == "@" { s = "HEAD" }
+    if s.starts_with("heads/") { s = s[6..].clone() } else if s.starts_with("refs/heads/") { s = s[11..].clone() }
+    else if s.starts_with("refs/") || s.starts_with("tags/") || s.starts_with("remotes/") { return "" }
+    "refs/remotes/$remote/$s"
+}
+
+/// Whether a ref's log ends with `id`, or there is none.
+fn ends_with(path: str, id: lib.Oid) -> bool needs { std.os.Libc } {
+    let d: std.bytes.Bytes = (lib.read_small(path, 1 << 28) catch { lib.Pass {} => return false }) ?? { return true }
+    if d.len() == 0 { return true }
+    let at: u64 = d.len() - 1
+    while at > 0 && d.byte(at - 1) != '\n' { at -= 1 }
+    if d.len() < at + 82 { return false }
+    if lib.Oid.from_hex(d.view_range(at + 41, at + 81)) is .Some(last) { last == id } else { false }
+}
+
+/// Whether the index is as `HEAD`, and the files as the index. Without `every` only a conflict matters, which
+/// raises `Pass`.
+fn settled(repo: lib.Repo, head: lib.Oid, every: bool) -> (bool, bool) needs { Sys } fails { lib.Pass } {
+    let ix: lib.Index = lib.open_index("${repo.git_dir}/index")?
+    let r: Result<(bool, bool), lib.Pass> = try {
+        for i in 0..ix.count() { if ix.entry(i).stage != 0 { fail lib.Pass {} } }
+        if every { (as_in(repo, ix, head)?, files(repo, ix)?) } else { (true, true) }
+    }
+    lib.close_index(move ix)
+    r?
+}
+
+fn as_in(repo: lib.Repo, ix: lib.Index, head: lib.Oid) -> bool needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<bool, lib.Pass> = try {
+        // The index often remembers that they are equal.
+        if ix.root_tree()? == .Some(lib.peel_to_tree(mut store, head)?) { true } else {
+            let c: lib.Changes = lib.Changes.new()
+            lib.compare_index(mut store, lib.tree_of(mut store, head)?, ix, [], mut c)?
+            c.list.len() == 0
+        }
+    }
+    lib.close_store(move store)
+    r?
+}
+
+fn files(repo: lib.Repo, ix: lib.Index) -> bool needs { Sys } fails { lib.Pass } {
+    let here: str = lib.cwd()?
+    // They are looked at from the top.
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let r: Result<bool, lib.Pass> = try lib.same_on_disk(ix)
+    lib.ReadSys.chdir(lib.c_path(here)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    r?
+}
+
+/// The objects that `FETCH_HEAD` has for merging.
+fn fetched(repo: lib.Repo) -> Vec<lib.Oid> needs { std.os.Libc } fails { lib.Pass } {
+    let out: Vec<lib.Oid> = []
+    let .Some(d) = lib.read_small("${repo.git_dir}/FETCH_HEAD", 1 << 28)? else { return out }
+    for l in lib.text(d)?.lines() {
+        if l.len() < 41 || l[40..].starts_with("\tnot-for-merge\t") { continue }
+        if lib.Oid.from_hex(l[0..40]) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+fn bytes(s: str) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(s); b }
+
+fn say(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); 128 }
+
+fn hint(text: str) needs { std.sys.Stdio } { for l in text.split("\n") { std.sys.Stdio.eprintln(if l.is_empty() { "hint:" } else { "hint: $l" }) } }
+
+/// Joins what was fetched with what is here.
+fn join(q: Ask, p: Plan, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass } {
+    let theirs: Vec<lib.Oid> = fetched(repo)?
+    let rebase: bool = p.way == .Rebase
+    if theirs.is_empty() {
+        if p.follows.is_empty() { std.sys.Stdio.eprintln("There ${if rebase { "is no candidate for rebasing against" } else { "are no candidates for merging" }} among the refs that you just fetched.\nGenerally this means that you provided a wildcard refspec which had no\nmatches on the remote end.") }
+        else { std.sys.Stdio.eprintln("Your configuration specifies to merge with the ref '${p.follows}'\nfrom the remote, but no such ref was fetched.") }
+        return 1
+    }
+    let many: bool = theirs.len() > 1
+    if many && rebase { return say("fatal: Cannot rebase onto multiple branches.") }
+    if many && p.ff == "--ff-only" { return say("fatal: Cannot fast-forward to multiple branches.") }
+    let (forward, done): (bool, bool) = compare(repo, theirs)?
+    let split: bool = !forward && !done
+    if p.ff == "--ff-only" {
+        if split {
+            if repo.config.flag("advice", .None, "diverging", true) ?? true { hint("Diverging branches can't be fast-forwarded, you need to either:\n\n\tgit merge --no-ff\n\nor:\n\n\tgit rebase${if repo.config.find("advice", .None, "diverging").is_none() { "\n\nDisable this message with \"git config advice.diverging false\"" } else { "\n" }}") }
+            return say("fatal: Not possible to fast-forward, aborting.")
+        }
+        rebase = false
+    }
+    if p.ff.is_empty() && p.open && split {
+        hint("You have divergent branches and need to specify how to reconcile them.\nYou can do so by running one of the following commands sometime before\nyour next pull:\n\n  git config pull.rebase false  # merge\n  git config pull.rebase true   # rebase\n  git config pull.ff only       # fast-forward only\n\nYou can replace \"git config\" with \"git config --global\" to set a default\npreference for all repositories. You can also pass --rebase, --no-rebase,\nor --ff-only on the command line to override the configured default per\ninvocation.")
+        return say("fatal: Need to specify how to reconcile divergent branches.")
+    }
+    // A rebase by the original brings its files itself. With all of them here it can take one it has just written for
+    // missing, and stops when the server doesn't have it.
+    if !done && !many && (!rebase || forward) { let ours: Option<lib.Oid> = head_of(repo)?; let _ = bit.fetch.supply(repo, ours, theirs[0], q.quiet) }
+    let stash: str = if q.stash is .Some(on) { if on { "--autostash" } else { "--no-autostash" } } else { "" }
+    if !rebase || forward {
+        let ff: str = if rebase { "--ff-only" } else { p.ff.clone() }
+        let words: Vec<str> = ["merge"]
+        for m in q.merge { words.push(m.clone()) }
+        if !ff.is_empty() { words.push(ff) }
+        // Nothing is there to put away in a clean tree, and where it matters `plan` has looked.
+        let ours: Vec<std.bytes.Bytes> = [bytes(w) for w in words]
+        ours.push(bytes("FETCH_HEAD"))
+        // git speaks of stashed changes after a conflict even when there were none, once it was told to look.
+        if !(split && stash == "--autostash") { if bit.write.merge.run(ours) is .Done { status } { return status } }
+        if !stash.is_empty() { words.push(stash) }
+        words.push("FETCH_HEAD")
+        return original(words)
+    }
+    let words: Vec<str> = ["rebase"]
+    if q.quiet { words.push("-q") }
+    for m in q.merge { if m == "--no-stat" { words.push("--no-stat") } }
+    if !stash.is_empty() { words.push(stash) }
+    words.push("--onto")
+    words.push(theirs[0].hex())
+    words.push(upstream(repo, p.fork, theirs[0])?.hex())
+    original(words)
+}
+
+fn head_of(repo: lib.Repo) -> Option<lib.Oid> needs { std.os.Libc } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, packed, "HEAD")
+    lib.unmap(move packed)
+    r?
+}
+
+/// Whether all of ours is in theirs, and whether all of theirs is in ours.
+fn compare(repo: lib.Repo, theirs: Vec<lib.Oid>) -> (bool, bool) needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<(bool, bool), lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let ours: lib.Oid = bit.names.one(repo, mut store, "HEAD")?
+        let done: bool = true
+        let forward: bool = theirs.len() == 1
+        for t in theirs {
+            let to: lib.Oid = lib.peel_to_commit(mut store, t)?
+            if done && !lib.leads_to(mut store, mut h, ours, to)? { done = false }
+            if forward && !lib.leads_to(mut store, mut h, to, ours)? { forward = false }
+        }
+        (forward, done)
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// From where on commits are ours: the point where they forked, unless theirs still has that one.
+fn upstream(repo: lib.Repo, fork: Option<lib.Oid>, theirs: lib.Oid) -> lib.Oid needs { Sys } fails { lib.Pass } {
+    let .Some(f) = fork else { return theirs }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<bool, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        lib.leads_to(mut store, mut h, lib.peel_to_commit(mut store, theirs)?, f)?
+    }
+    lib.close_store(move store)
+    if r? { theirs } else { f }
+}
+
+/// Runs the original on our streams.
+fn original(words: Vec<str>) -> u8 needs { Sys } {
+    let .Some(path) = bit.sys.original_git() else { return say("fatal: everything is fetched, but 'git ${words[0]}' needs the original git for the rest, which isn't here") }
+    let c: std.sys.Command = std.sys.command(path)
+    for w in words { std.sys.arg(mut c, w) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    try { let r: std.sys.Output = std.sys.Process.run_status(c)?; if r.status is .Code(code) { code } else { 128 } } catch { std.sys.IoError { .. } => 128 }
+}

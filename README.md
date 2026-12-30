@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bit" height="56">
 </picture>
 
-`git` for Linux, written in [Blood](https://blood-lang.org): the everyday commands with the output, files and exit codes of git 2.47.3. Everything else, the network included, goes to the git that is already there.
+`git` for Linux, written in [Blood](https://blood-lang.org): the everyday commands with the output, files and exit codes of git 2.47.3, `clone`, `fetch` and `pull` over HTTP included. A call it doesn't handle yet goes to the git that is already there, if there is one.
 
 If you built `9a3b030` or an earlier version, **rebuild before running `gc`**. Older builds can drop old stash entries when a tool omits a reflog message. Until you update, set `gc.auto` to 0.
 
@@ -20,9 +20,10 @@ Faster than git 2.47.3 in 25 of 28 native read commands (within 10% in 1, behind
 
 ```sh
 ./build.sh               # needs Blood 0.0.22, clang 16 or newer, lld and musl; makes dist/git
+./build.sh OUT https     # also git-bit-https beside it, for servers; needs cmake, ninja and C++ headers too
 ```
 
-Keep the original git installed.
+[What still goes to the original](docs/design.md#what-it-answers)
 
 [In detail](docs/guide.md)
 

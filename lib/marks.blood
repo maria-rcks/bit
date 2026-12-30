@@ -2,11 +2,11 @@
 namespace lib
 
 /// For each commit, its names as git lists them, ready to print.
-pub struct Marks { of: Map<Oid, Vec<str>> }
+pub struct Marks { of: Map<Oid, Vec<str>>, remotes: Set<str> }
 
 /// Collects branches, tags, remote branches and the stash, and where `HEAD` is. With `whole`, full names.
-pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool) -> Marks needs { std.os.Libc } fails { Pass } {
-    let m: Marks = Marks { of: Map.new() }
+pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool) -> Marks needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let m: Marks = Marks { of: Map.new(), remotes: Set.new() }
     let refs: Refs = list_refs(repo, packed, "refs/")?
     let branch: Option<str> = current_branch(repo)?
     let current: str = if branch is .Some(name) { "refs/heads/$name" } else { "" }
@@ -19,9 +19,13 @@ pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool
         if name.eq(current) { continue }
         let cut: u64 = if whole { 0 } else if tag { 10 } else if name.starts_with("refs/heads/") { 11 } else if name.starts_with("refs/remotes/") { 13 } else { 0 }
         let shown: str = name[cut..].clone()
+        if name.starts_with("refs/remotes/") { let _ = m.remotes.insert(shown.clone()) }
         let id: Oid = refs.list[i].id
-        if tag && store.graph.find(id)?.is_none() { id = peel(mut store, id)? }
-        m.add(id, if tag { "tag: $shown" } else { shown })
+        let known: bool = refs.list[i].leads == .Straight || store.graph.find(id)?.is_some()
+        // Git writes the same for any other ref that leads to an annotated tag.
+        let annotated: bool = refs.list[i].leads == .ToTag || !known && kinds_of(mut store, [id])?[0] is .Tag
+        if annotated { id = peel(mut store, id)? }
+        m.add(id, if tag || annotated { "tag: $shown" } else { shown })
     }
     if branch is .Some(name) { m.add(head, if whole { "HEAD -> refs/heads/$name" } else { "HEAD -> $name" }) } else { m.add(head, "HEAD") }
     m
@@ -34,12 +38,24 @@ priv fn Marks.add(mut m: Marks, id: Oid, move name: str) {
 }
 
 /// Writes a commit's names between `before` and `after`, or nothing when it has none.
-pub fn Marks.put(m: Marks, id: Oid, before: str, after: str, mut out: std.bytes.Bytes) {
+pub fn Marks.put(m: Marks, id: Oid, before: str, after: str, p: Paint, mut out: std.bytes.Bytes) {
     let .Some(names) = m.of.get_view(id) else { return }
-    out.push_str(before)
+    p.put("diff.commit", before, mut out)
     for k in 0..names.len() {
-        if k > 0 { out.push_str(", ") }
-        out.push_str(names[names.len() - 1 - k])
+        if k > 0 { p.put("diff.commit", ", ", mut out) }
+        let name: str = names[names.len() - 1 - k].clone()
+        if !p.on { out.push_str(name); continue }
+        let bare: str = if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() }
+        if name.starts_with("HEAD -> ") {
+            p.put("decorate.head", "HEAD", mut out)
+            p.put("diff.commit", " -> ", mut out)
+            p.put("decorate.branch", name[8..], mut out)
+        }
+        else if name == "HEAD" { p.put("decorate.head", name, mut out) }
+        else if name.starts_with("tag: ") { p.put("decorate.tag", "tag: ", mut out); p.put("decorate.tag", name[5..], mut out) }
+        else if name == "refs/stash" { p.put("decorate.stash", name, mut out) }
+        else if m.remotes.contains(name) { p.put("decorate.remotebranch", name, mut out) }
+        else { let _ = bare; p.put("decorate.branch", name, mut out) }
     }
-    out.push_str(after)
+    p.put("diff.commit", after, mut out)
 }

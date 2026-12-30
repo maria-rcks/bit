@@ -1,0 +1,50 @@
+/// Finds the server behind an address.
+namespace transport.reach
+
+pub struct Place { pub origin: str, pub path: str }
+
+/// Splits an address. A login in it, and anything that would need care elsewhere, goes to the original.
+pub fn place(url: str) -> Place fails { lib.Pass } {
+    for i in 0..url.len() {
+        let b: u8 = url.byte(i)
+        let fine: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ':' || b == '.' || b == '-' || b == '_' || b == '~' || b == '+'
+        if !fine { fail lib.Pass {} }
+    }
+    let from: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { fail lib.Pass {} }
+    let cut: u64 = from
+    while cut < url.len() && url.byte(cut) != '/' { cut += 1 }
+    if cut == from || cut == url.len() { fail lib.Pass {} }
+    let path: str = url[cut..].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() || path.contains("//") || path.contains("/../") || path.contains("/./") { fail lib.Pass {} }
+    Place { origin: url[0..cut].clone(), path }
+}
+
+/// Raises `Pass` when the environment asks for a proxy or for certificates of its own.
+pub fn direct() needs { std.sys.Env } fails { lib.Pass } {
+    for name in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "SSLKEYLOGFILE", "OPENSSL_CONF"] {
+        if std.os.env_bytes(name) is .Some(v) { if v.len() > 0 { fail lib.Pass {} } }
+    }
+}
+
+/// What the server at `at` offers. A redirect moves `at`, and `s` to another server if need be.
+pub fn greet(mut s: transport.server.Server, program: str, mut at: Place) -> transport.fetch_pack.Offer needs { std.sys.Process } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
+    let o: transport.fetch_pack.Offer = transport.fetch_pack.greet(mut s, at.path)?
+    let hops: u64 = 0
+    while !o.moved.is_empty() {
+        hops += 1
+        let tail: str = "/info/refs?service=git-upload-pack"
+        let full: str = if o.moved.starts_with("/") { "${at.origin}${o.moved}" } else { o.moved.clone() }
+        if hops > 5 || !full.ends_with(tail) { fail lib.Pass {} }
+        let next: Place = place(full[0..full.len() - tail.len()])?
+        if at.origin.starts_with("https:") && !next.origin.starts_with("https:") { fail lib.Pass {} }
+        if next.origin != at.origin {
+            let other: transport.server.Server = transport.server.Server.open(program, next.origin)?
+            let old = std.mem.replace(mut s, move other)
+            old.close()
+        }
+        at = next
+        o = transport.fetch_pack.greet(mut s, at.path)?
+    }
+    o
+}

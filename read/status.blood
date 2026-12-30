@@ -1,85 +1,135 @@
 /// `git status`.
 namespace read
 
-pub struct StatusQuery { long: bool, branch: bool, untracked: u8, paths: Vec<str>, whole: bool, nul: bool }
+/// `form`: `l` for people, `s` for short, `1` and `2` for scripts.
+pub struct StatusQuery {
+    form: u8 = 'l'
+    branch: Option<bool> = .None
+    /// `n` for folders, `a` for every file, `-` for none; 0 leaves it to the setting.
+    untracked: u8 = 0
+    /// `t` for folders as a whole where they are ignored as a whole, `m` for what a rule names; 0 for none.
+    ignored: u8 = 0
+    paths: Vec<str> = []
+    nul: bool = false
+    stash: Option<bool> = .None
+    ahead: bool = true
+    renames: Option<bool> = .None
+    verbose: bool = false
+    asked: bool = false
+}
+
+priv fn StatusQuery.untracked_by(mut q: StatusQuery, mode: str) fails { lib.Pass } {
+    q.untracked = if mode == "" || mode == "all" || mode == "true" || mode == "yes" || mode == "on" || mode == "1" { 'a' } else if mode == "normal" { 'n' } else if mode == "no" || mode == "false" || mode == "off" || mode == "0" { '-' } else { fail lib.Pass {} }
+}
 
 pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails { lib.Pass } {
-    let q: StatusQuery = StatusQuery { long: true, branch: false, untracked: 'n', paths: [], whole: false, nul: false }
+    let q: StatusQuery = StatusQuery {}
     let split: bool = false
     for k in from..args.len() {
         let a: str = lib.text(args[k])?
-        if split { q.paths.push(a) }
-        else if a.eq("--") { split = true }
-        else if a.eq("-s") || a.eq("--short") { q.long = false; q.whole = false }
-        else if a.starts_with("-su") || a.starts_with("-zu") || a.starts_with("-bu")
-            || a.starts_with("-sbu") || a.starts_with("-bsu")
-            || a.starts_with("-szu") || a.starts_with("-zsu")
-            || a.starts_with("-bzu") || a.starts_with("-zbu")
-            || a.starts_with("-sbzu") || a.starts_with("-szbu")
-            || a.starts_with("-bszu") || a.starts_with("-bzsu")
-            || a.starts_with("-zsbu") || a.starts_with("-zbsu") {
-            // The rest of the argument belongs to -u, even if it looks like more flags.
-            let at: u64 = std.bytes.find_byte(a, 0, a.len(), 'u') + 1
-            let mode: str = a[at..].clone()
-            if mode.len() == 0 || mode.eq("all") { q.untracked = 'a' }
-            else if mode.eq("normal") { q.untracked = 'n' }
-            else if mode.eq("no") { q.untracked = '-' }
-            else { fail lib.Pass {} }
-            if a.contains("s") { q.long = false; q.whole = false }
-            if a.contains("b") { q.branch = true }
-            if a.contains("z") { q.long = false; q.nul = true }
+        if split || !a.starts_with("-") || a == "-" { q.paths.push(a); continue }
+        if a == "--" { split = true; continue }
+        if !a.starts_with("--") {
+            // Letters can stand together. What follows a `u` belongs to it.
+            let i: u64 = 1
+            while i < a.len() {
+                let b: u8 = a.byte(i)
+                i += 1
+                if b == 's' { q.form = 's'; q.asked = true }
+                else if b == 'b' { q.branch = .Some(true) }
+                else if b == 'z' { q.nul = true }
+                else if b == 'v' { if q.verbose { fail lib.Pass {} }; q.verbose = true }
+                else if b == 'u' { q.untracked_by(a[i..].clone())?; break }
+                else { fail lib.Pass {} }
+            }
+            continue
         }
-        else if a.eq("-z") || a.eq("-sz") || a.eq("-zs") { q.long = false; q.nul = true }
-        else if a.eq("-bz") || a.eq("-zb") || a.eq("-sbz") || a.eq("-szb") || a.eq("-bsz") || a.eq("-bzs") || a.eq("-zsb") || a.eq("-zbs") {
-            q.long = false
-            q.branch = true
-            q.nul = true
+        let cut: u64 = std.bytes.find_byte(a, 0, a.len(), '=')
+        let value: Option<str> = if cut < a.len() { .Some(a[cut + 1..].clone()) } else { .None }
+        let name: str = a[2..cut].clone()
+        let plain: bool = value.is_none()
+        if name == "short" && plain { q.form = 's'; q.asked = true }
+        else if name == "long" && plain { q.form = 'l'; q.asked = true }
+        else if name == "porcelain" {
+            let v: str = value ?? "v1"
+            q.form = if v == "v1" || v == "1" { '1' } else if v == "v2" || v == "2" { '2' } else { fail lib.Pass {} }
+            q.asked = true
         }
-        else if a.eq("--porcelain") || a.eq("--porcelain=v1") {
-            // For scripts, names always start at the top folder.
-            q.long = false
-            q.whole = true
-        }
-        else if a.eq("-b") || a.eq("--branch") { q.branch = true }
-        else if a.eq("--no-branch") { q.branch = false }
-        else if a.eq("-sb") || a.eq("-bs") {
-            q.long = false
-            q.whole = false
-            q.branch = true
-        }
-        else if a.eq("-uno") || a.eq("--untracked-files=no") { q.untracked = '-' }
-        else if a.eq("-uall") || a.eq("-u") || a.eq("--untracked-files=all") || a.eq("--untracked-files") { q.untracked = 'a' }
-        // Negation restores the default. Config.plain hands status.showUntrackedFiles to Git.
-        else if a.eq("-unormal") || a.eq("--untracked-files=normal") || a.eq("--no-untracked-files") { q.untracked = 'n' }
-        else if !a.starts_with("-") { q.paths.push(a) }
+        else if name == "branch" && plain { q.branch = .Some(true) }
+        else if name == "no-branch" && plain { q.branch = .Some(false) }
+        else if name == "null" && plain { q.nul = true }
+        else if name == "untracked-files" { q.untracked_by(value ?? "")? }
+        // It takes the option back, and the setting counts again.
+        else if name == "no-untracked-files" && plain { q.untracked = 0 }
+        else if name == "ignored" { let v: str = value ?? "traditional"; q.ignored = if v == "traditional" { 't' } else if v == "matching" { 'm' } else if v == "no" { 0 } else { fail lib.Pass {} } }
+        else if name == "show-stash" && plain { q.stash = .Some(true) }
+        else if name == "no-show-stash" && plain { q.stash = .Some(false) }
+        else if name == "ahead-behind" && plain { q.ahead = true }
+        else if name == "no-ahead-behind" && plain { q.ahead = false }
+        else if (name == "renames" || name == "find-renames") && plain { q.renames = .Some(true) }
+        else if name == "no-renames" && plain { q.renames = .Some(false) }
+        else if name == "verbose" && plain { q.verbose = true }
+        else if name == "no-column" && plain { }
+        // A submodule that is checked out is git's anyway.
+        else if name == "ignore-submodules" { if value is .Some(v) { if v != "none" && v != "untracked" && v != "dirty" && v != "all" { fail lib.Pass {} } } }
         else { fail lib.Pass {} }
     }
-    if q.long && q.paths.len() > 0 { fail lib.Pass {} }
+    if q.nul && q.form == 'l' { q.form = '1'; q.asked = true }
+    if q.verbose && q.form != 'l' { q.verbose = false }
     q
 }
 
-/// One tracked file with something to say, and what each comparison says.
-priv struct Row { name: Vec<u8>, from: Option<Vec<u8>>, staged: u8, disk: u8 }
-
-pub fn status(q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let repo: lib.Repo = lib.open_work(start)?
-    if q.paths.len() == 0 && !q.long && q.untracked == '-' {
-        // The tracked-only comparison assumes the usual file timestamps and ownership.
-        if !repo.config.flag("core", .None, "trustctime", true)? || repo.config.find("core", .None, "checkstat").is_some() { fail lib.Pass {} }
-        // Git still diagnoses invalid boolean settings even when it skips the scan.
-        for key in ["ignorecase", "preloadindex", "commitgraph"] { let _ = repo.config.flag("core", .None, key, false)? }
-    } else if q.paths.len() == 0 {
-        if q.untracked == '-' { lib.leave_slow()? }
-        lib.leave_small_tree(repo)?
+/// Fills in what the command line left open.
+priv fn StatusQuery.settle(mut q: StatusQuery, c: lib.Config) fails { lib.Pass } {
+    for s in c.settings {
+        if s.has_sub || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len, "status") || c.section(s).len != 6 { continue }
+        let key: str = lib.text(lib.lower(c.key(s)))?.clone()
+        if key == "showuntrackedfiles" { if q.untracked == 0 { let v: std.bytes.Bytes = c.value(s) ?? std.bytes.Bytes.new(); q.untracked_by(lib.text(lib.lower(v))?.clone())?; q.untracked += 128 } }
+        else if key == "branch" { if q.branch.is_none() && q.form != '1' && q.form != '2' { if c.flag("status", .None, "branch", false)? { q.branch = .Some(true) } } }
+        else if key == "short" { if !q.asked && c.flag("status", .None, "short", false)? { q.form = 's' } }
+        else if key == "showstash" { if q.stash.is_none() && q.form != '1' && q.form != '2' { q.stash = .Some(c.flag("status", .None, "showstash", false)?) } }
+        else if key == "aheadbehind" { if q.form != '1' && q.form != '2' && !c.flag("status", .None, "aheadbehind", true)? { q.ahead = false } }
+        else if key == "relativepaths" { let _ = c.flag("status", .None, "relativepaths", true)? }
+        else if key == "renames" { if !c.flag("status", .None, "renames", true)? && q.renames.is_none() { q.renames = .Some(false) } }
+        else if key == "submodulesummary" || key == "renamelimit" || key == "displaycommentprefix" { if c.flag("status", .None, key, false)? { fail lib.Pass {} } }
+        else { fail lib.Pass {} }
+        // A later line of the same file counts, so a first answer isn't final.
+        if q.untracked >= 128 { q.untracked -= 128; let last: Option<lib.Setting> = c.find("status", .None, "showuntrackedfiles"); if last is .Some(l) { let v: std.bytes.Bytes = c.value(l) ?? std.bytes.Bytes.new(); q.untracked_by(lib.text(lib.lower(v))?.clone())? } }
     }
+    if q.untracked == 0 { q.untracked = 'n' }
+}
+
+/// One tracked file with something to say, and what each comparison says.
+/// For a file in conflict they say what each side did, and `clash` has a bit for each stage in the index.
+priv struct Row {
+    name: Vec<u8>
+    from: Option<Vec<u8>>
+    staged: u8
+    disk: u8
+    clash: u8
+    /// The file in the commit, in the index, and its mode on disk.
+    head: lib.Version = lib.NOTHING
+    index: lib.Version = lib.NOTHING
+    mode: u32 = 0
+    score: u64 = 0
+}
+
+pub fn status(mut q: StatusQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    // Which times and owners count is for git to say, and a yes or no that is neither.
+    if !repo.config.flag("core", .None, "trustctime", true)? || repo.config.find("core", .None, "checkstat").is_some() { fail lib.Pass {} }
+    for key in ["ignorecase", "preloadindex", "commitgraph"] { let _ = repo.config.flag("core", .None, key, false)? }
     repo.config.plain()?
     repo.config.plain_disk()?
-    let attributes: lib.Attributes = lib.Attributes.new(repo)
+    q.settle(repo.config)?
+    let paint: lib.Paint = lib.Paint.new()
+    if q.form == 'l' || q.form == 's' { paint.settle(repo.config, "status")? }
+    let attributes: lib.Attributes = lib.Attributes.of_content(repo)
     attributes.check_top()?
-    if q.long {
+    if q.form == 'l' {
         for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "advice") { fail lib.Pass {} } }
         // Something in progress adds a paragraph.
-        for file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
+        for file in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
             if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} }
         }
     }
@@ -87,85 +137,142 @@ pub fn status(q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.o
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
     let store: lib.Store = lib.open_store(repo.common)?
-    let index: lib.Index = try { lib.open_index("${repo.git_dir}/index")? } catch {
+    let index: lib.Index = try { lib.open_index(std.sys.Env.var("BLOOD_GIT_INDEX") ?? "${repo.git_dir}/index")? } catch {
         lib.Pass {} => {
             lib.close_store(move store)
             fail lib.Pass {}
         }
     }
-    let done: Option<u8> = try { .Some(print_status(q, repo, packed, index, mut attributes, mut store)?) } catch { lib.Pass {} => .None }
+    let done: Option<u8> = try { .Some(print_status(q, paint, repo, packed, index, mut attributes, mut store)?) } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
     lib.close_index(move index)
     lib.close_store(move store)
     fail lib.Pass {}
 }
 
-priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index: lib.Index, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: std.ReadMap, index: lib.Index, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let specs: Vec<lib.Spec> = []
-    for path in q.paths {
-        let spec: lib.Spec = repo.spec(path)?
-        // An untracked folder can stand for its contents only for literal paths.
-        if spec.exclude || spec.fixed != spec.text.len() { fail lib.Pass {} }
-        if q.untracked != '-' {
-            // Git can warn when the directory it starts in is missing or isn't a directory.
-            let end: u64 = spec.text.len()
-            if !spec.folder {
-                while end > 0 && spec.text[end - 1] != '/' { end -= 1 }
-                if end > 0 { end -= 1 }
+    for path in q.paths { specs.push(repo.spec(path)?) }
+    let patterns: bool = for spec in specs { if spec.exclude || spec.fixed != spec.text.len() { break true } } else { false }
+    // Git starts to look in the folder all paths share, and says so when that is a file.
+    let nowhere: bool = false
+    if q.untracked != '-' {
+        let top: str = lib.text(lib.shared_folder(specs))?.clone()
+        if !top.is_empty() && !(lib.look(top).kind is .Dir) {
+            nowhere = true
+            // It keeps silent when not even the first part of the way is there, or when the rules ignore what is.
+            let at: u64 = 0
+            let why: str = ""
+            let dull: bool = false
+            while at <= top.len() {
+                at = std.bytes.find_byte(top, at, top.len(), '/')
+                let kind: lib.Kind = lib.look(top[0..at].clone()).kind
+                if !(kind is .Dir) { why = if kind is .Missing { "No such file or directory" } else { "Not a directory" }; break }
+                if lib.ignored(repo, std.bytes.of_str(top[0..at]), true)? { dull = true }
+                at += 1
             }
-            if end > 0 && !(lib.look(lib.text(spec.text.view_of()[0..end])?).kind is .Dir) { fail lib.Pass {} }
+            if at < top.len() || top.contains("/") { if !dull && top[0..std.num.min(at, top.len())].contains("/") { let _ = lib.complain("warning: could not open directory '$top/': $why\n") } }
         }
-        specs.push(spec)
     }
+    let long: bool = q.form == 'l'
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stop: u8 = if q.nul { 0 } else { '\n' }
     let branch: Option<str> = lib.current_branch(repo)?
-    let head: lib.Oid = lib.resolve(repo, packed, mut store, "HEAD")?
-    if q.long && branch.is_none() { fail lib.Pass {} }
-    if q.long || q.branch { put_branch(q, repo, packed, mut store, branch, head, mut out)? }
-
-    let staged: lib.Changes = lib.Changes.new()
-    if !matches_tree(repo, mut store, index, head)? {
-        let tree: lib.Object = lib.tree_of(mut store, head)?
-        // A rename with only one end selected is an addition or deletion.
-        lib.compare_index(mut store, tree, index, specs, mut staged)?
-        lib.find_renames(mut store, mut staged)?
+    // A branch without a commit has no ref yet, and everything in the index is new.
+    let head: Option<lib.Oid> = .None
+    if branch is .Some(name) && lib.read_ref(repo, packed, "refs/heads/$name")?.is_none() {
+        if repo.config.find("branch", .Some(name.clone()), "merge").is_some() { fail lib.Pass {} }
+        if long { out.push_str("On branch $name\n\nNo commits yet\n\n") }
+        else if q.form == '2' && (q.branch ?? false) { out.push_str("# branch.oid (initial)"); out.push_byte(stop); out.push_str("# branch.head $name"); out.push_byte(stop) }
+        else if q.branch ?? false { out.push_str("## No commits yet on "); paint.put("status.localbranch", name, mut out); out.push_byte(stop) }
+    } else {
+        head = .Some(lib.resolve(repo, packed, mut store, "HEAD")?)
     }
+    if head is .Some(id) && long && branch.is_none() { 
+        let place: str = lib.detached_name(repo, packed, mut store, id)?
+        let cut: u64 = std.bytes.find_byte(place, 0, place.len(), ' ') + 1
+        paint.put("status.nobranch", "HEAD detached ${place[0..cut]}", mut out)
+        out.push_str("${place[cut..]}\n")
+    }
+    else if head is .Some(id) && (long || (q.branch ?? false)) { put_branch(q, paint, repo, packed, mut store, branch, id, mut out)? }
+    let stashed: u64 = if (q.stash ?? false) && (long || q.form == '2') { (lib.read_reflog(repo, "refs/stash")? ?? []).len() } else { 0 }
+    if q.form == '2' && stashed > 0 { out.push_str("# stash $stashed"); out.push_byte(stop) }
+
+    // Three questions that don't need each other's answers: the files on disk, the unknown ones, and what is staged.
+    let staged: lib.Changes = lib.Changes.new()
     let disk: lib.Changes = lib.Changes.new()
-    let replaced: bool = lib.compare_disk_with_dirs(index, specs, mut disk)?
-    if replaced {
-        // With -uno the deletion is the entire result for the replaced file.
-        // With literal paths and -uall the scan below also lists its children.
-        let supported: bool = if specs.len() == 0 { !q.long && q.untracked == '-' } else { q.untracked == 'a' }
+    let unknown: Vec<Vec<u8>> = []
+    if index.rows.marked { fail lib.Pass {} }
+    // Tracked files named one by one have nothing untracked beside them, unless a folder took a file's place.
+    let named_files: bool = specs.len() > 0 && !patterns && !nowhere && for spec in specs { if spec.folder || !index.search(spec.text).1 || lib.look(lib.text(spec.text)?).kind is .Dir { break false } } else { true }
+    let hunt: Option<lib.Hunt> = if q.untracked == '-' || named_files || nowhere { .None } else { .Some(lib.plan_hunt_for(repo, index, q.untracked == 'a', specs)?) }
+    let states: Vec<u8> = []
+    look_all(repo, mut store, head, index, index.rows, index.bytes(), hunt, specs, q.renames ?? true, mut staged, mut states, mut unknown)?
+    if disk.add_disk(index, lib.settle_states(repo, index, move states, mut disk)?) {
+        // With -uno the deletion is all there is to say about a file that a folder replaced. With paths and -uall the
+        // search lists what is in the folder.
+        let supported: bool = if specs.len() == 0 { !long && q.untracked == '-' } else { q.untracked == 'a' }
         if !supported { fail lib.Pass {} }
     }
-    if disk.list.len() > 0 {
-        lib.check_missing_attributes(index)?
-        attributes.check(disk.touched()?)?
-    }
+    lib.check_missing_attributes(index)?
+    attributes.check(disk.looked)?
+    // With a conflict, git's status can keep silent about a file missing on disk that its diff lists. Only it knows when.
+    if index.rows.unmerged && !lib.is_alone() { for e in disk.list { if e.new.mode == 0 { fail lib.Pass {} } } }
     let rows: Vec<Row> = []
     for i in 0..staged.list.len() {
         let e: lib.Changed = staged.list[i]
-        if e.old.mode != 0 && e.new.mode != 0 && (e.old.mode ^ e.new.mode) & 0xF000 != 0 { fail lib.Pass {} }
-        let code: u8 = if e.score > 0 { 'R' } else if e.old.mode == 0 { 'A' } else if e.new.mode == 0 { 'D' } else { 'M' }
+        let code: u8 = e.letter()
         let from: Option<Vec<u8>> = if e.score > 0 { .Some(std.slice.to_vec(staged.old_name(i))) } else { .None }
-        rows.push(Row { name: std.slice.to_vec(staged.name(i)), from, staged: code, disk: ' ' })
+        rows.push(Row { name: std.slice.to_vec(staged.name(i)), from, staged: code, disk: ' ', clash: 0, head: e.old, index: e.new, mode: e.new.mode, score: e.score })
     }
     let known: Map<Vec<u8>, u64> = Map.new()
     for i in 0..rows.len() { known.insert(rows[i].name.clone(), i) }
     for i in 0..disk.list.len() {
         let name: Vec<u8> = std.slice.to_vec(disk.name(i))
-        let code: u8 = if disk.list[i].new.mode == 0 { 'D' } else { 'M' }
-        if known.lookup(name) is .Some(at) { rows[at].disk = code } else { rows.push(Row { name, from: .None, staged: ' ', disk: code }) }
+        let code: u8 = disk.list[i].letter()
+        let mode: u32 = disk.list[i].new.mode
+        if known.lookup(name) is .Some(at) { rows[at].disk = code; rows[at].mode = mode } else { rows.push(Row { name, from: .None, staged: ' ', disk: code, clash: 0, head: disk.list[i].old, index: disk.list[i].old, mode }) }
     }
+    if index.rows.unmerged { add_clashes(index, mut rows) }
     rows.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
-    let unknown: Vec<Vec<u8>> = if q.untracked == '-' { [] } else { lib.untracked(repo, index, q.untracked == 'a', specs, replaced)? }
-    let from: str = if q.whole { "" } else { repo.prefix.clone() }
-    if q.long {
-        put_long(q, rows, unknown, from, mut out)
+    let dull: Vec<Vec<u8>> = if q.ignored != 0 && q.untracked != '-' { lib.ignored_files(repo, index, q.untracked == 'a', q.ignored == 'm')? } else { [] }
+    if specs.len() > 0 { dull.retain { name => covered(specs, name) } }
+    let from: str = if q.form == '1' || q.nul || !repo.config.flag("status", .None, "relativepaths", true)? { "" } else { repo.prefix.clone() }
+    if long {
+        // Git has other words for a conflict before the first commit.
+        if head.is_none() && (index.rows.unmerged || lib.named("${repo.git_dir}/MERGE_HEAD")) { fail lib.Pass {} }
+        put_long(q, paint, rows, unknown, dull, from, head.is_none(), lib.named("${repo.git_dir}/MERGE_HEAD"), mut out)
+        if stashed > 0 { out.push_str(if stashed == 1 { "Your stash currently has 1 entry\n" } else { "Your stash currently has $stashed entries\n" }) }
+        if q.verbose && staged.list.len() > 0 {
+            let shape: Shape = Shape.new(true)
+            shape.patch = true
+            shape.style.paint.settle(repo.config, "diff")?
+            staged.ask(mut attributes)?
+            let none: lib.Cooked = lib.Cooked.none()
+            shape.put(mut store, staged, mut out, mut none, 0)?
+        }
+    } else if q.form == '2' {
+        // Two kinds of rows, and what is in conflict comes after both.
+        for row in rows { if row.clash == 0 { put_second(row, q.nul, from, mut out) } }
+        for row in rows { if row.clash != 0 { put_second_clash(index, row, q.nul, from, mut out)? } }
+        for (sign, list) in [("? ", unknown.clone()), ("! ", dull.clone())] {
+            for name in list {
+                out.push_str(sign)
+                if q.nul { out.push_bytes(name) } else { lib.put_name("", lib.relative(name, from), true, mut out) }
+                out.push_byte(stop)
+            }
+        }
     } else {
         for row in rows {
-            out.push_byte(row.staged)
-            out.push_byte(row.disk)
+            if row.clash != 0 {
+                let both: std.bytes.Bytes = std.bytes.Bytes.new()
+                both.push_byte(row.staged)
+                both.push_byte(row.disk)
+                put_mark(paint, "status.unmerged", both, mut out)
+            } else {
+                if row.staged == ' ' { out.push_byte(' ') } else { put_mark(paint, "status.updated", [row.staged], mut out) }
+                if row.disk == ' ' { out.push_byte(' ') } else { put_mark(paint, "status.changed", [row.disk], mut out) }
+            }
             out.push_byte(' ')
             if q.nul {
                 // No quoting, and the destination comes first.
@@ -181,15 +288,49 @@ priv fn print_status(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, index:
             put_short_name(lib.relative(row.name, from), mut out)
             out.push_byte('\n')
         }
-        for name in unknown {
-            out.push_str("?? ")
-            if q.nul { out.push_bytes(name); out.push_byte(0); continue }
-            put_short_name(lib.relative(name, from), mut out)
-            out.push_byte('\n')
+        for (sign, list) in [("??", unknown.clone()), ("!!", dull.clone())] {
+            for name in list {
+                put_mark(paint, "status.untracked", sign, mut out)
+                out.push_byte(' ')
+                if q.nul { out.push_bytes(name); out.push_byte(0); continue }
+                put_short_name(lib.relative(name, from), mut out)
+                out.push_byte('\n')
+            }
         }
     }
-    if out.len() == 0 { return 0 }
-    lib.write_out(out)?
+    let code: u8 = if out.len() == 0 { 0 } else { lib.write_out(out)? }
+    if disk.stale { bit.renew.quietly(repo) }
+    code
+}
+
+/// Compares the index with the commit while other threads look at the files on disk and, with a `hunt`, for unknown
+/// ones. `rows` and `d` are the index's own: threads may borrow those.
+priv fn look_all(repo: lib.Repo, mut store: lib.Store, head: Option<lib.Oid>, index: lib.Index, rows: lib.Rows, d: [u8], hunt: Option<lib.Hunt>, specs: Vec<lib.Spec>, renames: bool, mut staged: lib.Changes, mut states: Vec<u8>, mut unknown: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    scope {
+        let files: std.tasks.Task<Vec<u8>, std.tasks.NoError> = fork { lib.look_at_disk(rows, d, specs) }
+        let others: std.tasks.Task<Vec<Vec<u8>>, lib.Pass> = fork { if hunt is .Some(h) { h.go(rows, d)? } else { [] } }
+        let good: bool = try { compare_staged(repo, mut store, index, head, specs, renames, mut staged)?; true } catch { lib.Pass {} => false }
+        states = files.join_ok()
+        let found: Result<Vec<Vec<u8>>, lib.Pass> = others.join()
+        if !good { fail lib.Pass {} }
+        unknown = found?
+    }
+}
+
+/// What the index has that the commit doesn't, with renames.
+priv fn compare_staged(repo: lib.Repo, mut store: lib.Store, index: lib.Index, head: Option<lib.Oid>, specs: Vec<lib.Spec>, renames: bool, mut staged: lib.Changes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if head is .Some(id) && matches_tree(repo, mut store, index, id)? { return }
+    let tree: lib.Object = if head is .Some(id) { lib.tree_of(mut store, id)? } else { lib.Object { kind: .Tree, data: [] } }
+    // A rename with only one end selected is an addition or a deletion.
+    lib.compare_index(mut store, tree, index, specs, mut staged, true)?
+    // How alike two files are counts line ends in another way for a file that attributes call binary.
+    let come: bool = for e in staged.list { if e.old.mode == 0 { break true } } else { false }
+    let gone: bool = for e in staged.list { if e.new.mode == 0 { break true } } else { false }
+    if come && gone && renames {
+        let strict: lib.Attributes = lib.Attributes.new(repo, false, false)
+        strict.check(staged.touched()?)?
+    }
+    if renames { lib.find_renames(mut store, mut staged)? }
 }
 
 /// Whether the index remembers being equal to the commit's tree, which saves reading that.
@@ -206,31 +347,114 @@ priv fn put_short_name(name: [u8], mut out: std.bytes.Bytes) {
     if quote { out.push_byte('"') }
 }
 
-priv fn put_branch(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, branch: Option<str>, head: lib.Oid, mut out: std.bytes.Bytes) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+/// A mark in its colour, which only it has.
+priv fn put_mark(paint: lib.Paint, name: str, mark: [u8], mut out: std.bytes.Bytes) { paint.put(name, mark, mut out) }
+
+/// Whether the paths asked for cover a name, or something in the folder it stands for.
+priv fn covered(specs: Vec<lib.Spec>, name: [u8]) -> bool {
+    if name.len > 0 && name[name.len - 1] == '/' { lib.covers(specs, name[0..name.len - 1]) || lib.covers(specs, name) } else { lib.covers(specs, name) }
+}
+
+priv fn put_octal(mode: u32, mut out: std.bytes.Bytes) { if mode == 0 { out.push_str("000000") } else { lib.put_mode(mode, mut out) } }
+
+/// A row of the second format for scripts.
+priv fn put_second(row: Row, nul: bool, from: str, mut out: std.bytes.Bytes) {
+    out.push_str(if row.from.is_some() { "2 " } else { "1 " })
+    out.push_byte(if row.staged == ' ' { '.' } else { row.staged })
+    out.push_byte(if row.disk == ' ' { '.' } else { row.disk })
+    // A submodule says what became of it.
+    let module: bool = for m in [row.head.mode, row.index.mode, row.mode] { if m & 0xF000 == 0xE000 { break true } } else { false }
+    out.push_str(if module { " S... " } else { " N... " })
+    for m in [row.head.mode, row.index.mode, row.mode] { put_octal(m, mut out); out.push_byte(' ') }
+    out.push_str("${row.head.id.hex()} ${row.index.id.hex()} ")
+    if row.from.is_some() { out.push_str("R${row.score * 100 / lib.FULL_SCORE} ") }
+    if nul { out.push_bytes(row.name) } else { lib.put_name("", lib.relative(row.name, from), true, mut out) }
+    if row.from is .Some(old) {
+        out.push_byte(if nul { 0 } else { '\t' })
+        if nul { out.push_bytes(old) } else { lib.put_name("", lib.relative(old, from), true, mut out) }
+    }
+    out.push_byte(if nul { 0 } else { '\n' })
+}
+
+/// A file in conflict in that format, with its three sides.
+priv fn put_second_clash(index: lib.Index, row: Row, nul: bool, from: str, mut out: std.bytes.Bytes) needs { lib.StatSys } fails { lib.Pass } {
+    out.push_str("u ")
+    out.push_byte(row.staged)
+    out.push_byte(row.disk)
+    out.push_str(" N... ")
+    let modes: [u32; 3] = [0; 3]
+    let ids: [lib.Oid; 3] = [lib.NO_ID; 3]
+    let (at, _): (u64, bool) = index.search(row.name)
+    let k: u64 = at
+    while k < index.count() && std.bytes.eq(index.name(k), row.name) {
+        let e: lib.IndexEntry = index.entry(k)
+        if e.stage > 0 { modes[(e.stage - 1).to_u64()] = e.mode; ids[(e.stage - 1).to_u64()] = e.id }
+        k += 1
+    }
+    for m in modes { put_octal(m, mut out); out.push_byte(' ') }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let there: bool = lib.StatSys.lstat(lib.c_path(lib.text(row.name)?), mut st) == 0
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    put_octal(if !there { 0 } else if mode & 0xF000 == 0x8000 { if mode & 0o100 != 0 { 0x81ED } else { 0x81A4 } } else if mode & 0xF000 == 0xA000 { 0xA000 } else { 0 }, mut out)
+    out.push_byte(' ')
+    for id in ids { out.push_str("${id.hex()} ") }
+    if nul { out.push_bytes(row.name) } else { lib.put_name("", lib.relative(row.name, from), true, mut out) }
+    out.push_byte(if nul { 0 } else { '\n' })
+}
+
+priv fn put_branch(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, branch: Option<str>, head: lib.Oid, mut out: std.bytes.Bytes) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let stop: u8 = if q.nul { 0 } else { '\n' }
+    let long: bool = q.form == 'l'
+    if q.form == '2' {
+        out.push_str("# branch.oid ${head.hex()}")
+        out.push_byte(stop)
+        out.push_str("# branch.head ${branch ?? "(detached)"}")
+        out.push_byte(stop)
+    }
     let .Some(name) = branch else {
-        out.push_str("## HEAD (no branch)")
-        out.push_byte(if q.nul { 0 } else { '\n' })
+        if q.form == '2' { return }
+        out.push_str("## ")
+        paint.put("status.nobranch", "HEAD (no branch)", mut out)
+        out.push_byte(stop)
         return
     }
-    out.push_str(if q.long { "On branch $name\n" } else { "## $name" })
+    if long { out.push_str("On branch $name\n") } else if q.form != '2' { out.push_str("## "); paint.put("status.localbranch", name, mut out) }
     if lib.upstream_of(repo, name)? is .Some(full) {
         let short: str = lib.short_remote(repo, packed, full)?
         let there: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
         let gone: bool = there.is_none()
         let counts: (u64, u64) = (0, 0)
-        if there is .Some(id) {
-            let history: lib.History = lib.open_history(repo)?
+        let same: bool = there == .Some(head)
+        if there is .Some(id) && q.ahead {
+            let history: lib.History = lib.open_history(repo)
             counts = lib.ahead_behind(mut store, mut history, head, id)?
         }
         let (ahead, behind) = counts
-        if !q.long {
-            out.push_str("...$short")
+        if q.form == '2' {
+            out.push_str("# branch.upstream $short")
+            out.push_byte(stop)
+            if !gone {
+                out.push_str(if q.ahead || same { "# branch.ab +$ahead -$behind" } else { "# branch.ab +? -?" })
+                out.push_byte(stop)
+            }
+            return
+        }
+        if !long {
+            out.push_str("...")
+            paint.put("status.remotebranch", short, mut out)
             if gone { out.push_str(" [gone]") }
-            else if ahead > 0 && behind > 0 { out.push_str(" [ahead $ahead, behind $behind]") }
-            else if ahead > 0 { out.push_str(" [ahead $ahead]") }
-            else if behind > 0 { out.push_str(" [behind $behind]") }
+            else if !q.ahead { if !same { out.push_str(" [different]") } }
+            else if ahead > 0 || behind > 0 {
+                out.push_str(" [")
+                if ahead > 0 { out.push_str("ahead "); paint.put("status.localbranch", "$ahead", mut out) }
+                if ahead > 0 && behind > 0 { out.push_str(", ") }
+                if behind > 0 { out.push_str("behind "); paint.put("status.remotebranch", "$behind", mut out) }
+                out.push_str("]")
+            }
         } else if gone {
             out.push_str("Your branch is based on '$short', but the upstream is gone.\n  (use \"git branch --unset-upstream\" to fixup)\n\n")
+        } else if !q.ahead && !same {
+            out.push_str("Your branch and '$short' refer to different commits.\n  (use \"git status --ahead-behind\" for details)\n\n")
         } else if ahead == 0 && behind == 0 {
             out.push_str("Your branch is up to date with '$short'.\n\n")
         } else if behind == 0 {
@@ -241,64 +465,137 @@ priv fn put_branch(q: StatusQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             out.push_str("Your branch and '$short' have diverged,\nand have $ahead and $behind different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n\n")
         }
     }
-    if !q.long { out.push_byte(if q.nul { 0 } else { '\n' }) }
+    if q.form == '1' || q.form == 's' { out.push_byte(stop) }
 }
 
 priv fn plural(n: u64) -> str { if n == 1 { "commit" } else { "commits" } }
 
-priv fn put_long(q: StatusQuery, rows: Vec<Row>, unknown: Vec<Vec<u8>>, prefix: str, mut out: std.bytes.Bytes) {
+priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<Vec<u8>>, dull: Vec<Vec<u8>>, prefix: str, unborn: bool, merging: bool, mut out: std.bytes.Bytes) {
+    let clashes: Vec<u64> = [k for k in 0..rows.len() if rows[k].clash != 0]
+    if merging {
+        out.push_str(if clashes.len() > 0 { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
+    }
     let staged: bool = false
     let changed: bool = false
     let deleted: bool = false
     for row in rows {
+        if row.clash != 0 { continue }
         if row.staged != ' ' { staged = true }
         if row.disk != ' ' { changed = true }
         if row.disk == 'D' { deleted = true }
     }
+    // A merge without conflicts can be committed even if it changes nothing.
+    let ready: bool = staged || (merging && clashes.len() == 0)
     if staged {
-        out.push_str("Changes to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n")
+        out.push_str(if merging { "Changes to be committed:\n" } else if unborn { "Changes to be committed:\n  (use \"git rm --cached <file>...\" to unstage)\n" } else { "Changes to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n" })
         for row in rows {
-            if row.staged == ' ' { continue }
-            put_label(row.staged, mut out)
+            if row.staged == ' ' || row.clash != 0 { continue }
+            let line: std.bytes.Bytes = std.bytes.Bytes.new()
+            put_label(row.staged, mut line)
             if row.from is .Some(from) {
-                lib.put_name("", lib.relative(from, prefix), true, mut out)
-                out.push_str(" -> ")
+                lib.put_name("", lib.relative(from, prefix), true, mut line)
+                line.push_str(" -> ")
             }
-            lib.put_name("", lib.relative(row.name, prefix), true, mut out)
+            lib.put_name("", lib.relative(row.name, prefix), true, mut line)
+            out.push_byte('\t')
+            put_mark(paint, "status.updated", line, mut out)
             out.push_byte('\n')
         }
         out.push_byte('\n')
     }
+    if clashes.len() > 0 { put_clashes(paint, rows, clashes, prefix, merging, mut out) }
     if changed {
         out.push_str("Changes not staged for commit:\n  (use \"git add")
         if deleted { out.push_str("/rm") }
         out.push_str(" <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n")
         for row in rows {
-            if row.disk == ' ' { continue }
-            put_label(row.disk, mut out)
-            lib.put_name("", lib.relative(row.name, prefix), true, mut out)
+            if row.disk == ' ' || row.clash != 0 { continue }
+            let line: std.bytes.Bytes = std.bytes.Bytes.new()
+            put_label(row.disk, mut line)
+            lib.put_name("", lib.relative(row.name, prefix), true, mut line)
+            out.push_byte('\t')
+            put_mark(paint, "status.changed", line, mut out)
             out.push_byte('\n')
         }
         out.push_byte('\n')
     }
     if unknown.len() > 0 {
         out.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n")
-        for name in unknown {
-            out.push_byte('\t')
-            lib.put_name("", lib.relative(name, prefix), true, mut out)
-            out.push_byte('\n')
-        }
-        out.push_byte('\n')
-    } else if q.untracked == '-' && staged {
+        put_names(paint, unknown, prefix, mut out)
+    } else if q.untracked == '-' && ready {
         out.push_str("Untracked files not listed (use -u option to show untracked files)\n")
     }
-    if staged { return }
-    if changed { out.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n") }
+    if dull.len() > 0 {
+        out.push_str("Ignored files:\n  (use \"git add -f <file>...\" to include in what will be committed)\n")
+        put_names(paint, dull, prefix, mut out)
+    }
+    if ready { return }
+    if changed || clashes.len() > 0 { out.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n") }
     else if unknown.len() > 0 { out.push_str("nothing added to commit but untracked files present (use \"git add\" to track)\n") }
+    else if unborn { out.push_str("nothing to commit (create/copy files and use \"git add\" to track)\n") }
     else if q.untracked == '-' { out.push_str("nothing to commit (use -u to show untracked files)\n") }
     else { out.push_str("nothing to commit, working tree clean\n") }
 }
 
+priv fn put_names(paint: lib.Paint, names: Vec<Vec<u8>>, prefix: str, mut out: std.bytes.Bytes) {
+    for name in names {
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        lib.put_name("", lib.relative(name, prefix), true, mut line)
+        out.push_byte('\t')
+        put_mark(paint, "status.untracked", line, mut out)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+}
+
+/// Adds the files in conflict, each once.
+priv fn add_clashes(index: lib.Index, mut rows: Vec<Row>) {
+    let i: u64 = 0
+    while i < index.count() {
+        let stage: u8 = index.entry(i).stage
+        if stage == 0 {
+            i += 1
+            continue
+        }
+        let name: Vec<u8> = std.slice.to_vec(index.name(i))
+        let clash: u8 = 0
+        while i < index.count() && std.bytes.eq(index.name(i), name) {
+            clash = clash | (1u8 << (index.entry(i).stage - 1))
+            i += 1
+        }
+        // By which of the three are there: the common one, ours and theirs.
+        let (ours, theirs): (u8, u8) = if clash == 1 { ('D', 'D') } else if clash == 2 { ('A', 'U') } else if clash == 3 { ('U', 'D') }
+            else if clash == 4 { ('U', 'A') } else if clash == 5 { ('D', 'U') } else if clash == 6 { ('A', 'A') } else { ('U', 'U') }
+        rows.push(Row { name, from: .None, staged: ours, disk: theirs, clash })
+    }
+    rows.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+}
+
+priv fn put_clashes(paint: lib.Paint, rows: Vec<Row>, clashes: Vec<u64>, prefix: str, merging: bool, mut out: std.bytes.Bytes) {
+    let gone: bool = true
+    let half: bool = false
+    let none_gone: bool = true
+    for k in clashes {
+        let clash: u8 = rows[k].clash
+        if clash != 1 { gone = false } else { none_gone = false }
+        if clash == 3 || clash == 5 { half = true }
+    }
+    out.push_str("Unmerged paths:\n")
+    if !merging { out.push_str("  (use \"git restore --staged <file>...\" to unstage)\n") }
+    out.push_str(if gone { "  (use \"git rm <file>...\" to mark resolution)\n" } else if half || !none_gone { "  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n" } else { "  (use \"git add <file>...\" to mark resolution)\n" })
+    for k in clashes {
+        let clash: u8 = rows[k].clash
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str(if clash == 1 { "both deleted:    " } else if clash == 2 { "added by us:     " } else if clash == 3 { "deleted by them: " } else if clash == 4 { "added by them:   " }
+            else if clash == 5 { "deleted by us:   " } else if clash == 6 { "both added:      " } else { "both modified:   " })
+        lib.put_name("", lib.relative(rows[k].name, prefix), true, mut line)
+        out.push_byte('\t')
+        put_mark(paint, "status.unmerged", line, mut out)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+}
+
 priv fn put_label(code: u8, mut out: std.bytes.Bytes) {
-    out.push_str(if code == 'A' { "\tnew file:   " } else if code == 'D' { "\tdeleted:    " } else if code == 'R' { "\trenamed:    " } else { "\tmodified:   " })
+    out.push_str(if code == 'A' { "new file:   " } else if code == 'D' { "deleted:    " } else if code == 'R' { "renamed:    " } else if code == 'T' { "typechange: " } else { "modified:   " })
 }

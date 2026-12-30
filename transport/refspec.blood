@@ -1,0 +1,173 @@
+/// Refspecs, `[+]SOURCE[:DESTINATION]`, and what a fetch brings by them. Written from git-fetch(1), and gitrevisions(7)
+/// for what a short name can mean.
+namespace transport.refspec
+
+pub struct Spec { pub from: str, pub to: str, pub force: bool, pub glob: bool, pub exact: bool }
+
+/// Raises [[lib.Pass]] for one that isn't supported: a negative one, or one git refuses.
+pub fn parse(text: str) -> Spec fails { lib.Pass } {
+    let s: Spec = Spec { from: "", to: "", force: text.starts_with("+"), glob: false, exact: false }
+    let rest: str = if s.force { text[1..].clone() } else { text.clone() }
+    if rest.starts_with("^") { fail lib.Pass {} }
+    let cut: u64 = std.bytes.find_byte(rest, 0, rest.len(), ':')
+    s.from = rest[0..cut].clone()
+    if cut < rest.len() { s.to = rest[cut + 1..].clone() }
+    // Without a source it is what the server has checked out.
+    if s.from.is_empty() || s.from == "@" { s.from = "HEAD" }
+    let stars: u64 = count_stars(s.from)
+    s.glob = stars > 0
+    if stars > 1 || count_stars(s.to) > 1 || (cut < rest.len() && !s.to.is_empty() && (count_stars(s.to) == 1) != s.glob) { fail lib.Pass {} }
+    s.exact = s.from.len() == 40 && lib.Oid.from_hex(s.from).is_some()
+    for side in [s.from.clone(), s.to.clone()] {
+        if side.is_empty() || side == "HEAD" { continue }
+        let plain: str = side.replace("*", "x")
+        if !lib.plain_name(plain) { fail lib.Pass {} }
+    }
+    s
+}
+
+fn count_stars(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if b == '*' { n += 1 } }
+    n
+}
+
+/// `name` seen through one side of a refspec and out of the other. `None` when it doesn't fit.
+fn through(pattern: str, name: str, other: str) -> Option<str> {
+    let star: u64 = std.bytes.find_byte(pattern, 0, pattern.len(), '*')
+    if star == pattern.len() { return if pattern == name { .Some(other.clone()) } else { .None } }
+    let tail: u64 = pattern.len() - star - 1
+    if name.len() < star + tail || !name.starts_with(pattern[0..star]) || !name.ends_with(pattern[star + 1..]) { return .None }
+    let hole: u64 = std.bytes.find_byte(other, 0, other.len(), '*')
+    if hole == other.len() { return .None }
+    .Some("${other[0..hole]}${name[star..name.len() - tail]}${other[hole + 1..]}")
+}
+
+/// The server's ref that a ref of ours is a copy of.
+pub fn Spec.source(s: Spec, name: str) -> Option<str> { if s.to.is_empty() { .None } else { through(full(s.to), name, s.from) } }
+
+/// A destination by its whole name. A short one is a branch.
+pub fn full(name: str) -> str {
+    if name.is_empty() || name.starts_with("refs/") { return name.clone() }
+    if name.starts_with("heads/") || name.starts_with("tags/") || name.starts_with("remotes/") { "refs/$name" } else { "refs/heads/$name" }
+}
+
+/// What a short name can stand for, the first that exists counts.
+pub fn meanings(name: str) -> Vec<str> { [name.clone(), "refs/$name", "refs/tags/$name", "refs/heads/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"] }
+
+/// `Silent` moves a ref of ours and isn't noted in `FETCH_HEAD`.
+@derive(Copy, Eq)
+pub enum Merge { Now, Not, Silent }
+
+/// One ref of the server and where it goes; `to` is empty when it only goes to `FETCH_HEAD`.
+pub struct Row { pub name: str, pub id: lib.Oid, pub to: str, pub force: bool, pub merge: Merge, pub old: Option<lib.Oid> }
+
+/// The server has no ref of this name.
+pub struct NoRef { pub name: str }
+
+/// `asked` comes from the command line, `usual` from `remote.NAME.fetch`, `merges` from `branch.NAME.merge`.
+pub struct Plan { pub asked: Vec<Spec>, pub usual: Vec<Spec>, pub merges: Vec<str>, pub all_tags: bool }
+
+/// Whether anything is stored in a ref of ours. Only then do tags follow.
+pub fn Plan.follows(p: Plan) -> bool {
+    for s in (if p.asked.is_empty() { p.usual } else { p.asked }) { if !s.to.is_empty() { return true } }
+    false
+}
+
+/// What the names of the refs we want to hear about begin with.
+pub fn Plan.prefixes(p: Plan, tags: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let specs: Vec<Spec> = if p.asked.is_empty() { p.usual.clone() } else { p.asked.clone() }
+    for s in specs {
+        if s.exact { continue }
+        if s.glob { out.push(s.from[0..std.bytes.find_byte(s.from, 0, s.from.len(), '*')].clone()); continue }
+        for one in meanings(s.from) { out.push(one.clone()) }
+    }
+    if p.asked.is_empty() {
+        for m in p.merges { for one in meanings(m) { out.push(one.clone()) } }
+        if specs.is_empty() { out.push("HEAD") }
+    }
+    if tags { out.push("refs/tags/") }
+    out
+}
+
+fn find(listed: [Row], name: str) -> Option<u64> {
+    for one in meanings(name) { for i in 0..listed.len { if listed[i].name == one { return .Some(i) } } }
+    .None
+}
+
+/// Everything the fetch brings on purpose.
+pub fn Plan.rows(p: Plan, listed: [Row]) -> Vec<Row> fails { lib.Pass, NoRef } {
+    let out: Vec<Row> = []
+    let typed: bool = !p.asked.is_empty()
+    let specs: Vec<Spec> = if typed { p.asked.clone() } else { p.usual.clone() }
+    if specs.is_empty() && p.merges.is_empty() { specs.push(Spec { from: "HEAD", to: "", force: false, glob: false, exact: false }) }
+    for k in 0..specs.len() {
+        let s: Spec = specs[k].clone()
+        // What was typed is there to be merged. Of the usual ones only a first plain one is, unless the branch says otherwise.
+        let merge: Merge = if typed || (k == 0 && !s.glob && p.merges.is_empty()) { .Now } else { .Not }
+        if s.exact {
+            let .Some(id) = lib.Oid.from_hex(s.from) else { fail lib.Pass {} }
+            out.push(Row { name: s.from.clone(), id, to: full(s.to), force: s.force, merge, old: .None })
+            continue
+        }
+        if s.glob {
+            for r in listed {
+                let .Some(to) = through(s.from, r.name, if s.to.is_empty() { "*" } else { full(s.to) }) else { continue }
+                out.push(Row { name: r.name.clone(), id: r.id, to: if s.to.is_empty() { "" } else { to }, force: s.force, merge, old: .None })
+            }
+            continue
+        }
+        let .Some(at) = find(listed, s.from) else { fail NoRef { name: s.from.clone() } }
+        // A short destination takes the kind of its source: a tag stays a tag.
+        let to: str = if s.to.is_empty() || s.to.starts_with("refs/") || !listed[at].name.starts_with("refs/tags/") { full(s.to) } else { "refs/tags/${s.to}" }
+        out.push(Row { name: listed[at].name.clone(), id: listed[at].id, to, force: s.force, merge, old: .None })
+    }
+    if typed { return out }
+    for m in p.merges {
+        let known: bool = false
+        for one in meanings(m) {
+            for r in mut out { if r.name == one { r.merge = .Now; known = true } }
+            if known { break }
+        }
+        if known { continue }
+        // The branch follows one that isn't among the usual ones. When the server has none, there is nothing to merge.
+        let .Some(at) = find(listed, m) else { continue }
+        out.push(Row { name: listed[at].name.clone(), id: listed[at].id, to: "", force: false, merge: .Now, old: .None })
+    }
+    out
+}
+
+/// Adds every tag, for `--tags`.
+pub fn Plan.rest(p: Plan, listed: [Row], mut out: Vec<Row>) fails { lib.Pass, NoRef } {
+    let there: Set<str> = Set.new<str>()
+    for r in out { let _ = there.insert(r.to.clone()) }
+    for r in listed { if r.name.starts_with("refs/tags/") && !there.contains(r.name) { out.push(Row { name: r.name.clone(), id: r.id, to: r.name.clone(), force: false, merge: .Not, old: .None }) } }
+}
+
+/// Adds the refs of ours that the usual refspecs tie to the first `first` rows, when others were typed.
+pub fn Plan.also(p: Plan, first: u64, mut out: Vec<Row>) fails { lib.Pass, NoRef } {
+    if p.asked.is_empty() { return }
+    for i in 0..first {
+        let r: Row = out[i].clone()
+        for s in p.usual {
+            if s.to.is_empty() || s.exact { continue }
+            let .Some(to) = through(s.from, r.name, full(s.to)) else { continue }
+            out.push(Row { name: r.name.clone(), id: r.id, to, force: s.force, merge: .Silent, old: .None })
+        }
+    }
+}
+
+/// Leaves out what is there twice. Two refs of the server can't go to one of ours.
+pub fn unique(rows: [Row]) -> Vec<Row> fails { lib.Pass } {
+    let from: Map<str, str> = Map.new<str, str>()
+    let out: Vec<Row> = []
+    for r in rows {
+        if !r.to.is_empty() {
+            if from.lookup(r.to) is .Some(other) { if other != r.name { fail lib.Pass {} }; continue }
+            from.insert(r.to.clone(), r.name.clone())
+        }
+        out.push(r.clone())
+    }
+    out
+}

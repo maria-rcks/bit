@@ -33,33 +33,90 @@ priv struct Classes { heads: Vec<u32>, next: Vec<u32>, hash: Vec<u64>, side: Vec
 priv const NONE: u32 = 0xFFFFFFFF
 
 pub fn diff_lines(a: [u8], b: [u8], minimal: bool) -> Diff {
+    let room: DiffRoom = DiffRoom.new()
+    room.diff(a, b, minimal)
+}
+
+/// The buffers of a diff, to use again for the next one. Giving memory back interrupts all cores of the process, so
+/// threads that compare many files must not do it for each.
+pub struct DiffRoom { c: Classes, x: Side, y: Side, t: Tracks }
+
+/// How far the search for a way through both files has got, on each diagonal.
+priv struct Tracks { forward: Vec<i64>, backward: Vec<i64> }
+
+fn Tracks.new() -> Tracks { Tracks { forward: [], backward: [] } }
+
+pub fn DiffRoom.new() -> DiffRoom {
+    DiffRoom { c: Classes { heads: [], next: [], hash: [], side: [], at: [], end: [], first: [], second: [] }, x: Side.empty(), y: Side.empty(), t: Tracks.new() }
+}
+
+priv fn Side.empty() -> Side { Side { starts: [], class: [], changed: [], kept: [], kept_class: [] } }
+
+/// [[diff_lines]] in this room. Hand the answer back with [[DiffRoom.take_back]]. Without `nice` a change that fits in several
+/// places is at the last one.
+pub fn DiffRoom.diff(mut r: DiffRoom, a: [u8], b: [u8], minimal: bool, nice: bool = true) -> Diff {
     let guess: u64 = (a.len + b.len) / 32 + 16
     let size: u64 = 16
     while size < guess { size *= 2 }
-    let c: Classes = Classes { heads: Vec.filled(size, NONE), next: [], hash: [], side: [], at: [], end: [], first: [], second: [] }
-    let x: Side = split_lines(a, b, 0, mut c)
-    let y: Side = split_lines(a, b, 1, mut c)
-    drop_ends_and_noise(mut x, mut y, c)
-    mark(mut x, mut y, minimal)
-    slide(mut x, mut y, a)
-    slide(mut y, mut x, b)
+    r.c.clear(size)
+    let x: Side = std.mem.replace(mut r.x, Side.empty())
+    let y: Side = std.mem.replace(mut r.y, Side.empty())
+    split_into(a, b, 0, mut r.c, mut x)
+    split_into(a, b, 1, mut r.c, mut y)
+    drop_ends_and_noise(mut x, mut y, r.c.first, r.c.second)
+    mark(mut x, mut y, minimal, mut r.t)
+    slide_by(mut x, mut y, a, nice)
+    slide_by(mut y, mut x, b, nice)
     let changes: Vec<Change> = collect(x, y)
     Diff { a: x, b: y, changes }
 }
 
+pub fn DiffRoom.take_back(mut r: DiffRoom, move d: Diff) {
+    let Diff { a, b, changes: _ } = d
+    r.x = move a
+    r.y = move b
+}
+
+priv fn Classes.clear(mut c: Classes, size: u64) {
+    c.heads.clear()
+    zeros<u32>(mut c.heads, size, NONE)
+    c.next.clear()
+    c.hash.clear()
+    c.side.clear()
+    c.at.clear()
+    c.end.clear()
+    c.first.clear()
+    c.second.clear()
+}
+
+/// Appends `n` times `x`.
+priv fn zeros<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) {
+    v.reserve(n)
+    for _k in 0..n { v.push(x.clone()) }
+}
+
 priv fn split_lines(a: [u8], b: [u8], side: u8, mut c: Classes) -> Side {
+    let s: Side = Side.empty()
+    split_into(a, b, side, mut c, mut s)
+    s
+}
+
+priv fn split_into(a: [u8], b: [u8], side: u8, mut c: Classes, mut s: Side) {
     let d: [u8] = if side == 0 { a } else { b }
-    let starts: Vec<u64> = [0]
-    let class: Vec<u32> = []
+    s.starts.clear()
+    s.class.clear()
+    s.changed.clear()
+    s.kept.clear()
+    s.kept_class.clear()
+    s.starts.push(0)
     let at: u64 = 0
     while at < d.len {
         let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
-        class.push(classify(a, b, d[at..end], side, at, mut c))
-        starts.push(end)
+        s.class.push(classify(a, b, d[at..end], side, at, mut c))
+        s.starts.push(end)
         at = end
     }
-    let changed: Vec<u8> = Vec.filled(class.len() + 2, 0)
-    Side { starts, class, changed, kept: [], kept_class: [] }
+    zeros<u8>(mut s.changed, s.class.len() + 2, 0)
 }
 
 @overflow(wrap)
@@ -121,7 +178,7 @@ priv const MOST_EQUAL: u64 = 1024
 
 /// Skips the equal lines at both ends, then marks lines without a partner as changed and drops
 /// lines with very many partners among those.
-priv fn drop_ends_and_noise(mut x: Side, mut y: Side, c: Classes) {
+priv fn drop_ends_and_noise(mut x: Side, mut y: Side, first: Vec<u32>, second: Vec<u32>) {
     let n: u64 = x.class.len()
     let m: u64 = y.class.len()
     let limit: u64 = std.num.min(n, m)
@@ -129,8 +186,8 @@ priv fn drop_ends_and_noise(mut x: Side, mut y: Side, c: Classes) {
     while start < limit && x.class[start] == y.class[start] { start += 1 }
     let tail: u64 = 0
     while tail < limit - start && x.class[n - 1 - tail] == y.class[m - 1 - tail] { tail += 1 }
-    keep(mut x, c.second, start, n - tail)
-    keep(mut y, c.first, start, m - tail)
+    keep(mut x, second, start, n - tail)
+    keep(mut y, first, start, m - tail)
 }
 
 /// `partners` counts each class in the other file.
@@ -182,12 +239,14 @@ priv const FAR: i64 = 0x7FFFFFFFFFFFFFFF
 @derive(Copy)
 priv struct Split { i: i64, j: i64, low_minimal: bool, high_minimal: bool }
 
-priv fn mark(mut x: Side, mut y: Side, minimal: bool) {
+priv fn mark(mut x: Side, mut y: Side, minimal: bool, mut t: Tracks) {
     let n: i64 = x.kept.len().to_i64()
     let m: i64 = y.kept.len().to_i64()
     let diagonals: u64 = (n + m + 3).to_u64()
-    let forward: Vec<i64> = Vec.filled(diagonals + 1, 0)
-    let backward: Vec<i64> = Vec.filled(diagonals + 1, 0)
+    t.forward.clear()
+    t.backward.clear()
+    zeros<i64>(mut t.forward, diagonals + 1, 0)
+    zeros<i64>(mut t.backward, diagonals + 1, 0)
     let most: i64 = std.num.max(rough_root(diagonals), 256).to_i64()
     // Boxes still to compare: both ranges and whether to look for the shortest diff.
     let boxes: Vec<(i64, i64, i64, i64, bool)> = [(0, n, 0, m, minimal)]
@@ -217,7 +276,7 @@ priv fn mark(mut x: Side, mut y: Side, minimal: bool) {
                 o1 += 1
             }
         } else {
-            let s: Split = middle(x.kept_class, o1, l1, y.kept_class, o2, l2, mut forward, mut backward, (m + 1), need, most)
+            let s: Split = middle(x.kept_class, o1, l1, y.kept_class, o2, l2, mut t.forward, mut t.backward, (m + 1), need, most)
             boxes.push((s.i, l1, s.j, l2, s.high_minimal))
             boxes.push((o1, s.i, o2, s.j, s.low_minimal))
         }
@@ -415,7 +474,10 @@ priv fn slide_up(mut s: Side, mut g: Group) -> bool {
 }
 
 /// Moves each group to where it reads best, joining groups that meet.
-priv fn slide(mut s: Side, mut other: Side, d: [u8]) {
+priv fn slide(mut s: Side, mut other: Side, d: [u8]) { slide_by(mut s, mut other, d, true) }
+
+/// Without `nice`, a group that fits in several places stays at the last one, whatever its indentation.
+priv fn slide_by(mut s: Side, mut other: Side, d: [u8], nice: bool) {
     let g: Group = group_first(s)
     let o: Group = group_first(other)
     while true {
@@ -441,7 +503,7 @@ priv fn slide(mut s: Side, mut other: Side, d: [u8]) {
                         slide_up(mut s, mut g)
                         group_previous(other, mut o)
                     }
-                } else {
+                } else if nice {
                     let best: u64 = best_end(s, d, g, size, earliest)
                     while g.end > best {
                         slide_up(mut s, mut g)
@@ -561,7 +623,7 @@ priv fn collect(x: Side, y: Side) -> Vec<Change> {
 }
 
 /// Prints the hunks with `context` lines around each change.
-pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, mut out: std.bytes.Bytes) {
+pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, language: Language, mut out: std.bytes.Bytes) {
     let x: Side = diff.a
     let y: Side = diff.b
     let k: u64 = 0
@@ -582,7 +644,7 @@ pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, mut out: std.bytes.
         let rest: u64 = std.num.min(context, std.num.min(x.count() - end.old - end.old_count, y.count() - end.new - end.new_count))
         let e1: u64 = end.old + end.old_count + rest
         let e2: u64 = end.new + end.new_count + rest
-        find_function(x, a, s1.to_i64() - 1, searched, mut name)
+        find_function(x, a, s1.to_i64() - 1, searched, language, mut name)
         searched = s1.to_i64() - 1
         out.push_str("@@ -")
         put_range(s1, e1 - s1, mut out)
@@ -628,13 +690,13 @@ pub fn put_diff_line(mark: u8, line: [u8], mut out: std.bytes.Bytes) {
 
 /// Looks up from line `from` for one that starts a function, and keeps the last name when there is
 /// none before `stop`.
-priv fn find_function(x: Side, a: [u8], from: i64, stop: i64, mut name: std.bytes.Bytes) {
+priv fn find_function(x: Side, a: [u8], from: i64, stop: i64, language: Language, mut name: std.bytes.Bytes) {
     let i: i64 = from
     // git searches downwards when it starts above where it stopped, and finds nothing new.
     while i > stop && i >= 0 {
         let line: [u8] = x.line(a, i.to_u64())
         let b: u8 = if line.len > 0 { line[0] } else { 0 }
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' {
+        if if language == .C { is_c_heading(line) } else { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' } {
             let end: u64 = std.num.min(line.len, 80)
             while end > 0 && is_space(line[end - 1]) { end -= 1 }
             // Git stops at the first broken character, such as one cut in two here.
@@ -645,6 +707,29 @@ priv fn find_function(x: Side, a: [u8], from: i64, stop: i64, mut name: std.byte
         i -= 1
     }
 }
+
+/// Whether git shows a line of a C file as the function a hunk is in: one that starts with a name, or with `::` and
+/// one, but not a label with nothing or a comment after it.
+priv fn is_c_heading(line: [u8]) -> bool {
+    let at: u64 = 0
+    let global: bool = line.len > 2 && line[0] == ':' && line[1] == ':'
+    if global {
+        at = 2
+        while at < line.len && line[at] != '\n' && is_any_space(line[at]) { at += 1 }
+    }
+    if at >= line.len || !(line[at] == '_' || is_letter(line[at])) { return false }
+    // Git's pattern has to reach the end of the line, and it can't pass a broken character.
+    if whole_characters(line) < line.len { return false }
+    if global { return true }
+    while at < line.len && (line[at] == '_' || is_letter(line[at]) || (line[at] >= '0' && line[at] <= '9')) { at += 1 }
+    if at >= line.len || line[at] != ':' { return true }
+    at += 1
+    while at < line.len && is_any_space(line[at]) { at += 1 }
+    !(at >= line.len || (line[at] == '/' && at + 1 < line.len && (line[at + 1] == '/' || line[at + 1] == '*')))
+}
+
+/// Space as patterns see it: with the vertical tab and the form feed.
+priv fn is_any_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
 
 /// How many bytes at the start are whole UTF-8 characters that git accepts.
 priv fn whole_characters(d: [u8]) -> u64 {

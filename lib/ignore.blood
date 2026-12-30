@@ -207,7 +207,7 @@ pub fn Rules.judge(r: Rules, path: [u8], folder: bool, fold: bool) -> Option<boo
 /// The rules in force for one folder: its own files' and those of the folders above.
 priv struct RuleLevel { rules: Option<Rules>, above: Option<u64> }
 
-priv struct Scan { levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool }
+priv struct Scan { levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool, empty: bool = false }
 
 priv fn Scan.ignores(scan: Scan, own: Option<Rules>, above: Option<u64>, path: [u8], folder: bool) -> bool {
     if own is .Some(rules) && rules.judge(path, folder, scan.fold) is .Some(verdict) { return verdict }
@@ -227,18 +227,23 @@ priv fn Scan.ignores(scan: Scan, own: Option<Rules>, above: Option<u64>, path: [
 @derive(Copy)
 priv struct Folder { at: u64, to: u64, above: Option<u64> }
 
-priv struct Seen { rules: Option<Rules>, unknown: Vec<Vec<u8>>, folders: Vec<Vec<u8>>, bad: bool }
+/// What a folder holds. `known` has the numbers of `folders` in git's memory, or is empty.
+priv struct Seen { rules: Option<Rules>, unknown: Vec<Vec<u8>>, folders: Vec<Vec<u8>>, known: Vec<Option<u64>>, bad: bool }
 
-/// Lists untracked paths matching literal specs. A folder with nothing tracked is one
-/// entry ending in a slash, unless `every` or a more specific path asks for its contents.
-pub fn untracked(repo: Repo, index: Index, every: bool, specs: Vec<Spec>, replaced: bool) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    if specs.len() > 0 && !replaced {
-        let tracked: bool = true
-        // A trailing slash selects a directory that may have replaced the indexed file.
-        for spec in specs { if spec.folder || !index.search(spec.text).1 { tracked = false; break } }
-        if tracked { return [] }
-    }
-    scan_folders(repo, index, every, b"", specs)?
+/// Lists untracked files. A folder with nothing tracked is one entry ending in a slash, unless `every`.
+pub fn untracked(repo: Repo, index: Index, every: bool) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    untracked_in(repo, index, every, b"")?
+}
+
+/// Every untracked file, and folders with nothing in them, whose names end in a slash. An empty folder that
+/// has tracked files is among them.
+pub fn untracked_all(repo: Repo, index: Index) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let hunt: Hunt = plan_hunt(repo, index, true, b"")?
+    // git's memory knows nothing of empty folders.
+    hunt.memory = .None
+    for job in mut hunt.level { job.known = .None }
+    hunt.scan.empty = true
+    hunt.go(index.rows, index.bytes())?
 }
 
 /// The rules that count everywhere: the user's and the repository's own.
@@ -290,28 +295,54 @@ pub fn ignored(repo: Repo, path: [u8], folder: bool) -> bool needs { std.sys.Env
 
 /// [[untracked]] below one folder, whose name ends in a slash. Nothing when the folder is ignored.
 pub fn untracked_in(repo: Repo, index: Index, every: bool, start: [u8]) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    scan_folders(repo, index, every, start, [])?
+    let hunt: Hunt = plan_hunt(repo, index, every, start)?
+    hunt.go(index.rows, index.bytes())?
 }
 
-priv fn scan_folders(repo: Repo, index: Index, every: bool, start: [u8], specs: Vec<Spec>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+/// Everything a search for untracked files needs to know before it starts. `level` is where, or nowhere. With `specs`,
+/// plain paths, only what they name is found.
+pub struct Hunt { scan: Scan, memory: Option<Unseen>, level: Vec<Job>, specs: Vec<Spec> = [] }
+
+/// [[plan_hunt]] for plain paths.
+pub fn plan_hunt_for(repo: Repo, index: Index, every: bool, specs: Vec<Spec>) -> Hunt needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let hunt: Hunt = plan_hunt(repo, index, every, b"")?
+    if specs.len() == 0 { return hunt }
+    hunt.specs = specs.clone()
+    hunt.memory = .None
+    for job in mut hunt.level { job.known = .None }
+    hunt
+}
+
+pub fn plan_hunt(repo: Repo, index: Index, every: bool, start: [u8]) -> Hunt needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
     check_left_out(index)?
     let scan: Scan = new_scan(repo, every)?
     let (open, first): (bool, Option<u64>) = enter(mut scan, start)?
-    if !open { return [] }
+    if !open { return Hunt { scan, memory: .None, level: [] } }
+    // What git remembers about these folders, when it can still be true.
+    let memory: Option<Unseen> = if start.len == 0 { read_unseen(repo, index, every) } else { .None }
+    let level: Vec<Job> = [Job { folder: std.slice.to_vec(start), above: first, known: if memory.is_some() { .Some(0) } else { .None } }]
+    Hunt { scan, memory, level }
+}
+
+/// The search itself. It can run beside other work.
+pub fn Hunt.go(hunt: Hunt, rows: Rows, d: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
+    let scan: Scan = hunt.scan.clone()
+    let level: Vec<Job> = hunt.level.clone()
     let found: Vec<Vec<u8>> = []
-    let level: Vec<(Vec<u8>, Option<u64>)> = [(std.slice.to_vec(start), first)]
     while level.len() > 0 {
-        let seen: Vec<Seen> = std.tasks.par_map_dynamic(level, 4) { job => look_into(scan, index, job.0, job.1, specs) }
-        let next: Vec<(Vec<u8>, Option<u64>)> = []
+        let seen: Vec<Seen> = std.tasks.par_map_dynamic(level, 32) { job =>
+            if job.known is .Some(i) && hunt.memory is .Some(u) { recall(u, i, scan, rows, d, job) } else { look_into(scan, rows, d, job.folder, job.above, hunt.specs) }
+        }
+        let next: Vec<Job> = []
         for k in 0..seen.len() {
             if seen[k].bad { fail Pass {} }
-            let above: Option<u64> = level[k].1
+            let above: Option<u64> = level[k].above
             if seen[k].rules is .Some(rules) {
                 scan.levels.push(RuleLevel { rules: .Some(rules.clone()), above })
                 above = .Some(scan.levels.len() - 1)
             }
             for name in seen[k].unknown { found.push(name.clone()) }
-            for folder in seen[k].folders { next.push((folder.clone(), above)) }
+            for n in 0..seen[k].folders.len() { next.push(Job { folder: seen[k].folders[n].clone(), above, known: if n < seen[k].known.len() { seen[k].known[n] } else { .None } }) }
         }
         level = move next
     }
@@ -319,10 +350,91 @@ priv fn scan_folders(repo: Repo, index: Index, every: bool, start: [u8], specs: 
     found
 }
 
+/// A folder to look into: its path, the rules above it, and its number in git's memory.
+priv struct Job { folder: Vec<u8>, above: Option<u64>, known: Option<u64> }
+
+/// [[look_into]], from memory when the folder still looks as it did then. What git remembers is only good for the names
+/// in the folder itself. Whether a folder without tracked files is listed depends on what is below it, and git's notes
+/// about that are kept in several places that don't always agree. So those are looked at again, up to their first file.
+priv fn recall(u: Unseen, i: u64, scan: Scan, rows: Rows, d: [u8], job: Job) -> Seen needs { std.os.Libc, StatSys } {
+    // Folders to look into, and those that are listed as one or not at all. Which is which depends on the index of now.
+    let open: Vec<u64> = []
+    let closed: Vec<Vec<u8>> = []
+    let stale: bool = !u.holds(i, job.folder)
+    let odd: bool = false
+    if !stale {
+        for name in u.names(i) {
+            if name[name.len() - 1] == '/' { closed.push(name.clone()) } else {
+                let path: Vec<u8> = job.folder.clone()
+                path.push_bytes(name)
+                // It is in the index by now.
+                if rows.search(d, path).1 { stale = true }
+            }
+        }
+        // With every file listed, only another repository is one line.
+        if scan.every && closed.len() > 0 { odd = true }
+        for k in u.below(i) {
+            let name: Vec<u8> = std.slice.to_vec(u.name(k))
+            name.push('/')
+            let path: Vec<u8> = job.folder.clone()
+            path.push_bytes(name)
+            if has_tracked(rows, d, path) { open.push(k) }
+            else if scan.every {
+                if rows.search(d, path.view_of()[0..path.len() - 1]).1 { stale = true }
+                if try { named("${text(path)?}.git") } catch { Pass {} => true } { odd = true }
+                open.push(k)
+            }
+            else {
+                let twice: bool = for one in closed { if std.bytes.eq(one, name) { break true } } else { false }
+                if !twice { closed.push(name) }
+            }
+        }
+        for name in closed {
+            let path: Vec<u8> = job.folder.clone()
+            path.push_bytes(name)
+            // Something in it, or a submodule, is in the index by now.
+            if has_tracked(rows, d, path) || rows.search(d, path.view_of()[0..path.len() - 1]).1 { stale = true }
+        }
+    }
+    if stale {
+        let seen: Seen = look_into(scan, rows, d, job.folder, job.above, [])
+        // What is remembered below it was found under the same ignore file, or it is worth nothing.
+        if u.same_rules(i, job.folder) {
+            for path in seen.folders { seen.known.push(u.find(i, path.view_of()[job.folder.len()..path.len() - 1])) }
+        }
+        return seen
+    }
+    let seen: Seen = Seen { rules: .None, unknown: [], folders: [], known: [], bad: odd }
+    let own: Vec<u8> = job.folder.clone()
+    own.push_bytes(b".gitignore")
+    if closed.len() > 0 || u.has_rules(i) || rows.search(d, own).1 { seen.rules = try { read_rules(job.folder)? } catch { Pass {} => { seen.bad = true; .None } } }
+    for name in u.names(i) {
+        if name[name.len() - 1] == '/' { continue }
+        let path: Vec<u8> = job.folder.clone()
+        path.push_bytes(name)
+        seen.unknown.push(move path)
+    }
+    for name in closed {
+        let path: Vec<u8> = job.folder.clone()
+        path.push_bytes(name)
+        if scan.ignores(seen.rules, job.above, path.view_of()[0..path.len() - 1], true) { continue }
+        let filled: bool = try { holds_unknown(scan, path, seen.rules, job.above, [], [])? } catch { Pass {} => { seen.bad = true; false } }
+        if filled { seen.unknown.push(move path) }
+    }
+    for k in open {
+        let path: Vec<u8> = job.folder.clone()
+        path.push_bytes(u.name(k))
+        path.push('/')
+        seen.folders.push(move path)
+        seen.known.push(.Some(k))
+    }
+    seen
+}
+
 /// Whether the index has anything in the folder `path`, which ends in a slash.
-pub fn has_tracked(index: Index, path: [u8]) -> bool {
-    let (i, _) = index.search(path)
-    i < index.entries.len() && starts(index.name(i), path)
+pub fn has_tracked(rows: Rows, d: [u8], path: [u8]) -> bool {
+    let (i, _) = rows.search(d, path)
+    i < rows.count() && starts(rows.name(d, i), path)
 }
 
 priv fn read_rules(folder: [u8]) -> Option<Rules> needs { std.os.Libc } fails { Pass } {
@@ -340,9 +452,10 @@ priv fn check_nul(d: [u8]) fails { Pass } { if std.bytes.find_byte(d, 0, d.len, 
 
 /// Raises [[Pass]] when the index has an ignore file that was left out of the working tree: git takes the index's.
 pub fn check_left_out(index: Index) needs { StatSys } fails { Pass } {
-    for i in 0..index.entries.len() {
+    if !index.rows.marked { return }
+    for i in 0..index.count() {
         let name: [u8] = index.name(i)
-        if index.entries[i].skip_worktree && name.len >= 10 && std.bytes.eq(name[name.len - 10..], b".gitignore") && !named(text(name)?) { fail Pass {} }
+        if name.len >= 10 && std.bytes.eq(name[name.len - 10..], b".gitignore") && !named(text(name)?) { fail Pass {} }
     }
 }
 
@@ -360,11 +473,12 @@ priv fn has_entry(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
 }
 
 /// Reads one folder that has tracked files.
-priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>, specs: Vec<Spec>) -> Seen needs { std.os.Libc, StatSys } {
-    let seen: Seen = Seen { rules: .None, unknown: [], folders: [], bad: false }
+priv fn look_into(scan: Scan, rows: Rows, d: [u8], folder: [u8], above: Option<u64>, specs: Vec<Spec>) -> Seen needs { std.os.Libc, StatSys } {
+    let seen: Seen = Seen { rules: .None, unknown: [], folders: [], known: [], bad: false }
     let good: bool = try {
         let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
         if has_entry(entries, ".gitignore") { seen.rules = read_rules(folder)? }
+        if scan.empty && entries.len() == 0 && folder.len > 0 { seen.unknown.push(std.slice.to_vec(folder)) }
         for entry in entries {
             if entry.name.eq(".git") { continue }
             let path: Vec<u8> = std.slice.to_vec(folder)
@@ -373,21 +487,17 @@ priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>, sp
                 .Dir => {
                     let slashed: Vec<u8> = path.clone()
                     slashed.push('/')
-                    // Even in normal mode, a path inside an untracked folder requires
-                    // looking inside it rather than reporting the folder itself.
+                    // A path or a pattern for something inside an untracked folder asks to look there. One for the folder
+                    // itself takes it as a whole.
                     let deeper: bool = false
-                    if specs.len() > 0 {
-                        for spec in specs {
-                            // An explicit trailing slash selects the folder as a unit.
-                            if spec.folder && std.bytes.eq(spec.text, path) { deeper = false; break }
-                            if starts(spec.text, slashed) { deeper = true }
-                        }
-                        if !deeper && !covers(specs, slashed) { continue }
+                    if specs.len() > 0 && !takes_folder(specs, slashed) {
+                        if !enters(specs, slashed) { continue }
+                        deeper = true
                     }
-                    let (at, known) = index.search(path)
+                    let (at, known) = rows.search(d, path)
                     // A submodule speaks for itself.
-                    if known && index.entries[at].mode & 0xF000 == 0xE000 { continue }
-                    let tracked: bool = has_tracked(index, slashed)
+                    if known && rows.entry(d, at).mode & 0xF000 == 0xE000 { continue }
+                    let tracked: bool = has_tracked(rows, d, slashed)
                     // Below an ignored folder everything is ignored, tracked files or not.
                     if scan.ignores(seen.rules, above, path, true) { continue }
                     if tracked {
@@ -405,10 +515,10 @@ priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>, sp
                         if named("${text(slashed)?}.git") { fail Pass {} }
                         seen.folders.push(slashed)
                     }
-                    else if holds_unknown(scan, slashed, seen.rules, above, [])? { seen.unknown.push(slashed) }
+                    else if holds_unknown(scan, slashed, seen.rules, above, [], specs)? { seen.unknown.push(slashed) }
                 }
                 .File | .Symlink => {
-                    if (specs.len() == 0 || covers(specs, path)) && !index.search(path).1 && !scan.ignores(seen.rules, above, path, false) { seen.unknown.push(path) }
+                    if (specs.len() == 0 || covers(specs, path)) && !rows.search(d, path).1 && !scan.ignores(seen.rules, above, path, false) { seen.unknown.push(path) }
                 }
                 _ => {}
             }
@@ -420,7 +530,7 @@ priv fn look_into(scan: Scan, index: Index, folder: [u8], above: Option<u64>, sp
 }
 
 /// Whether an untracked folder has anything in it that isn't ignored.
-priv fn holds_unknown(scan: Scan, folder: [u8], first: Option<Rules>, above: Option<u64>, chain: Vec<Rules>) -> bool needs { std.os.Libc, StatSys } fails { Pass } {
+priv fn holds_unknown(scan: Scan, folder: [u8], first: Option<Rules>, above: Option<u64>, chain: Vec<Rules>, specs: Vec<Spec>) -> bool needs { std.os.Libc, StatSys } fails { Pass } {
     let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
     // Another repository, or something that looks like one.
     if has_entry(entries, ".git") { fail Pass {} }
@@ -440,10 +550,76 @@ priv fn holds_unknown(scan: Scan, folder: [u8], first: Option<Rules>, above: Opt
             verdict = deeper[k].judge(path, is_folder, scan.fold)
         }
         if verdict ?? scan.ignores(first, above, path, is_folder) { continue }
+        let is_out: bool = false
+        // What the paths leave out doesn't make a folder worth a line.
+        for spec in specs { if spec.exclude && spec.covers(path) { is_out = true } }
+        if is_out { continue }
         if !is_folder { return true }
         path.push('/')
         inside.push(path)
     }
-    for path in inside { if holds_unknown(scan, path, first, above, deeper)? { return true } }
+    for path in inside { if holds_unknown(scan, path, first, above, deeper, specs)? { return true } }
     false
+}
+
+/// Everything the rules ignore. A folder counts as one, with a slash at the end, when all in it is ignored: always when a
+/// rule names it, and otherwise unless `by_rule`. With `every`, and without `by_rule`, single files are listed instead.
+pub fn ignored_files(repo: Repo, index: Index, every: bool, by_rule: bool) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let scan: Scan = new_scan(repo, true)?
+    let (open, above): (bool, Option<u64>) = enter(mut scan, b"")?
+    let out: Vec<Vec<u8>> = []
+    if open { let _ = dull_in(mut scan, index, b"", above, false, every, by_rule, mut out)? }
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+/// Collects what is ignored in one folder. With `all` the folder itself is, but has something tracked in it. Answers whether the folder has a file that is neither tracked nor ignored, or a tracked one.
+priv fn dull_in(mut scan: Scan, index: Index, folder: [u8], above: Option<u64>, all: bool, every: bool, by_rule: bool, mut out: Vec<Vec<u8>>) -> bool needs { std.os.Libc, StatSys } fails { Pass } {
+    let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
+    let above: Option<u64> = above
+    let rules: Option<Rules> = if has_entry(entries, ".gitignore") { read_rules(folder)? } else { .None }
+    if rules is .Some(r) { scan.levels.push(RuleLevel { rules: .Some(r.clone()), above }); above = .Some(scan.levels.len() - 1) }
+    let live: bool = false
+    for entry in entries {
+        if entry.name.eq(".git") { if folder.len > 0 { return true }; continue }
+        let path: Vec<u8> = std.slice.to_vec(folder)
+        path.push_bytes(entry.name)
+        let is_folder: bool = entry.kind is .Dir
+        if !is_folder && !(entry.kind is .File) && !(entry.kind is .Symlink) { continue }
+        let (at, known): (u64, bool) = index.search(path)
+        if known { live = true; if !is_folder || index.entry(at).mode & 0xF000 == 0xE000 { continue } }
+        let off: bool = all || scan.ignores(.None, above, path, is_folder)
+        if !is_folder { if off { out.push(path) } else { live = true }; continue }
+        path.push('/')
+        let tracked: bool = has_tracked(index.rows, index.bytes(), path)
+        if off && !tracked {
+            if every && !by_rule { files_below(path, mut out)? } else if by_rule || holds_file(path)? { out.push(path) }
+            continue
+        }
+        let inner: Vec<Vec<u8>> = []
+        let busy: bool = dull_in(mut scan, index, path, above, off, every, by_rule, mut inner)?
+        if busy || tracked { live = true }
+        if !busy && !tracked && inner.len() > 0 && !by_rule && !every { out.push(path); continue }
+        for one in move inner { out.push(one) }
+    }
+    live
+}
+
+priv fn holds_file(folder: [u8]) -> bool needs { std.os.Libc } fails { Pass } {
+    for entry in list_folder(folder)? {
+        if !(entry.kind is .Dir) { return true }
+        let path: Vec<u8> = std.slice.to_vec(folder)
+        path.push_bytes(entry.name)
+        path.push('/')
+        if holds_file(path)? { return true }
+    }
+    false
+}
+
+priv fn files_below(folder: [u8], mut out: Vec<Vec<u8>>) needs { std.os.Libc } fails { Pass } {
+    for entry in list_folder(folder)? {
+        let path: Vec<u8> = std.slice.to_vec(folder)
+        path.push_bytes(entry.name)
+        if entry.kind is .Dir { path.push('/'); files_below(path, mut out)? } else { out.push(path) }
+    }
 }

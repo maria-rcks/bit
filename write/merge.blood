@@ -13,36 +13,52 @@ struct Ask {
     stop: bool = false
     plain: bool = false
     message: Option<Vec<u8>> = .None
-    favor: wlib.MergeFavor = .None
+    favor: lib.MergeFavor = .None
 }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
 {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
-    let r: Result<u8, wlib.Pass> = try {
+    if args.len() == 2 && (std.bytes.eq(args[1], b"--abort") || std.bytes.eq(args[1], b"--quit")) { return stop(std.bytes.eq(args[1], b"--quit")) }
+    let r: Result<u8, lib.Pass> = try {
         let q: Ask = parse(args)?
-        let repo: wlib.Repo = bit.env.open_shared()?
-        for key in ["ff", "stat", "autostash", "verifysignatures", "log", "suppressdest", "branchdesc", "renormalize"] { if repo.config.find("merge", .None, key).is_some() { fail wlib.Pass {} } }
-        if wlib.current_branch(repo)? is .Some(b) { if repo.config.find("branch", .Some(b), "mergeoptions").is_some() { fail wlib.Pass {} } }
-        let to: wlib.Oid = other_side(repo, q.word)?
-        if repo.prefix.len() > 0 { wlib.ReadSys.chdir(wlib.c_path(repo.root)) catch { std.os.Errno { .. } => fail wlib.Pass {} } }
+        let repo: lib.Repo = bit.env.open_shared()?
+        for key in ["ff", "stat", "autostash", "verifysignatures", "log", "suppressdest", "branchdesc", "renormalize"] { if repo.config.find("merge", .None, key).is_some() { fail lib.Pass {} } }
+        if lib.current_branch(repo)? is .Some(b) { if repo.config.find("branch", .Some(b), "mergeoptions").is_some() { fail lib.Pass {} } }
+        let to: lib.Oid = other_side(repo, q.word)?
+        if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
         let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
-        let action: str = if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { wlib.text(v)? } else if q.word == "FETCH_HEAD" { "merge ${to.hex()}" } else { q.action.clone() }
-        let moved: Result<u8, wlib.Pass> = if q.always { try both(repo, mut keeper, q, to, action) } else { try forward(repo, mut keeper, to, q.quiet, q.stat, action, q.message.is_some()) }
+        let action: str = if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { lib.text(v)? } else if q.word == "FETCH_HEAD" { "merge ${to.hex()}" } else { q.action.clone() }
+        let moved: Result<u8, lib.Pass> = if q.always { try both(repo, mut keeper, q, to, action) } else { try forward(repo, mut keeper, to, q.quiet, q.stat, action, q.message.is_some()) }
         // Nothing has changed yet when it can't just move forward.
-        if moved is .Ok(status) { status } else { if q.only || q.always { fail wlib.Pass {} }; both(repo, mut keeper, q, to, action)? }
+        if moved is .Ok(status) { status } else { if q.only || q.always { fail lib.Pass {} }; both(repo, mut keeper, q, to, action)? }
     }
     if r is .Ok(status) { return .Done { status } }
-    wlib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+    lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
     .Original
 }
 
-priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { wlib.Pass } {
+/// `--abort` puts everything back as it was before the merge, `--quit` only forgets about it.
+priv fn stop(quits: bool) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+{
+    let ready: Result<lib.Repo, lib.Pass> = try {
+        let repo: lib.Repo = bit.env.open_shared()?
+        if !lib.named("${repo.git_dir}/MERGE_HEAD") || lib.named("${repo.git_dir}/MERGE_AUTOSTASH") || lib.named("${repo.git_dir}/MERGE_RR") { fail lib.Pass {} }
+        repo
+    }
+    let .Ok(repo) = ready else { return .Original }
+    if !quits { return bit.write.checkout.run(.Reset, bit.sys.words(["reset", "--merge"])) }
+    for file in ["AUTO_MERGE", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] { std.os.unlink_bytes_quiet("${repo.git_dir}/$file") }
+    .Done { status: 0 }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
     let q: Ask = Ask {}
     let k: u64 = 1
     while k < args.len() {
-        let a: str = wlib.text(args[k])?
+        let a: str = lib.text(args[k])?
         k += 1
         match a {
             // Quiet, it has no list of files either.
@@ -54,105 +70,109 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { wlib.Pass } {
             "--no-commit" => { q.stop = true },
             "--no-edit" => { q.plain = true },
             "-m" | "-X" => {
-                if k >= args.len() { fail wlib.Pass {} }
+                if k >= args.len() { fail lib.Pass {} }
                 if a == "-m" {
-                    if q.message.is_some() || args[k].len() == 0 || args[k].byte(args[k].len() - 1) == '\n' { fail wlib.Pass {} }
+                    if q.message.is_some() || args[k].len() == 0 || args[k].byte(args[k].len() - 1) == '\n' { fail lib.Pass {} }
+                    // git leaves the merge open then, and says why.
+                    if bit.messages.blank(bit.messages.tidy(args[k])) { fail lib.Pass {} }
                     q.message = .Some(args[k].view_of().to_vec())
-                } else { q.favor = match wlib.text(args[k])? { "ours" => .Ours, "theirs" => .Theirs, _ => fail wlib.Pass {} } }
+                } else { q.favor = match lib.text(args[k])? { "ours" => .Ours, "theirs" => .Theirs, _ => fail lib.Pass {} } }
                 k += 1
             },
             _ => {
-                if a.starts_with("-") || a.len() == 0 || q.word.len() > 0 { fail wlib.Pass {} }
+                if a.starts_with("-") || a.len() == 0 || q.word.len() > 0 { fail lib.Pass {} }
                 q.word = a.clone()
                 q.action = "merge $a"
             },
         }
     }
-    if q.word.len() == 0 { fail wlib.Pass {} }
+    if q.word.len() == 0 { fail lib.Pass {} }
     q
 }
 
 /// The commit to go to. git moves forward to a tag with an object of its own only when it has that tag
 /// under the same name.
-priv fn other_side(repo: wlib.Repo, word: str) -> wlib.Oid needs { std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass } {
-    let store: wlib.Store = wlib.open_store(repo.common)?
-    let r: Result<wlib.Oid, wlib.Pass> = try {
-        let id: wlib.Oid = if word == "FETCH_HEAD" { fetched(repo)? } else {
-            if bit.names.doubtful(repo, word)? { fail wlib.Pass {} }
+priv fn other_side(repo: lib.Repo, word: str) -> lib.Oid needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<lib.Oid, lib.Pass> = try {
+        let id: lib.Oid = if word == "FETCH_HEAD" { fetched(repo)? } else {
+            if bit.names.doubtful(repo, word)? { fail lib.Pass {} }
             bit.names.one(repo, mut store, word)?
         }
-        let o: wlib.Object = wlib.read_object(mut store, id)?
+        let o: lib.Object = lib.read_object(mut store, id)?
         if o.kind is .Tag {
             let d: [u8] = o.data.view_of()
             let from: u64 = std.bytes.find(d, 0, d.len, "\ntag ") + 5
-            if from >= d.len { fail wlib.Pass {} }
-            let name: str = wlib.text(d[from..std.bytes.find_byte(d, from, d.len, '\n')])?
-            if !wlib.plain_name("refs/tags/$name") || bit.names.one(repo, mut store, "refs/tags/$name")?.raw != id.raw { fail wlib.Pass {} }
-            id = wlib.peel(mut store, id)?
-            if !(wlib.read_object(mut store, id)?.kind is .Commit) { fail wlib.Pass {} }
-        } else if !(o.kind is .Commit) { fail wlib.Pass {} }
+            if from >= d.len { fail lib.Pass {} }
+            let name: str = lib.text(d[from..std.bytes.find_byte(d, from, d.len, '\n')])?
+            if !lib.plain_name("refs/tags/$name") || bit.names.one(repo, mut store, "refs/tags/$name")?.raw != id.raw { fail lib.Pass {} }
+            id = lib.peel(mut store, id)?
+            if !(lib.read_object(mut store, id)?.kind is .Commit) { fail lib.Pass {} }
+        } else if !(o.kind is .Commit) { fail lib.Pass {} }
         id
     }
-    wlib.close_store(move store)
+    lib.close_store(move store)
     r?
 }
 
 /// What the last fetch left for merging, if that is one thing.
-priv fn fetched(repo: wlib.Repo) -> wlib.Oid needs { std.os.Libc } fails { wlib.Pass } {
-    let .Some(d) = wlib.read_small("${repo.git_dir}/FETCH_HEAD", 16777216)? else { fail wlib.Pass {} }
-    let found: Option<wlib.Oid> = .None
+priv fn fetched(repo: lib.Repo) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("${repo.git_dir}/FETCH_HEAD", 16777216)? else { fail lib.Pass {} }
+    let found: Option<lib.Oid> = .None
     let at: u64 = 0
     while at < d.len() {
         let end: u64 = std.bytes.find_byte(d, at, d.len(), '\n')
         let l: [u8] = d.view_of()[at..end]
         at = end + 1
-        if l.len < 42 || l[40] != '\t' { fail wlib.Pass {} }
-        if wlib.starts(l[41..], b"not-for-merge\t") { continue }
-        if found.is_some() { fail wlib.Pass {} }
-        found = wlib.Oid.from_hex(l[0..40])
+        if l.len < 42 || l[40] != '\t' { fail lib.Pass {} }
+        if lib.starts(l[41..], b"not-for-merge\t") { continue }
+        if found.is_some() { fail lib.Pass {} }
+        found = lib.Oid.from_hex(l[0..40])
     }
-    found ?? { fail wlib.Pass {} }
+    found ?? { fail lib.Pass {} }
 }
 
 /// Moves `HEAD`, its branch, index and files forward to `to`, as `git merge --ff-only` does, and says so.
 /// `action` is what the reflog says before the colon. `worded`: there is a message, and nothing to use it for. The current folder is the top one. Raises `Pass` with
 /// nothing changed: when `to` doesn't lead on from here, when a local change is in the way, and for
 /// everything a switch leaves to the original.
-pub fn forward(repo: wlib.Repo, mut keeper: bit.lock.Keeper, to: wlib.Oid, quiet: bool, stat: bool, action: str, worded: bool) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { wlib.Pass }
+pub fn forward(repo: lib.Repo, mut keeper: bit.lock.Keeper, to: lib.Oid, quiet: bool, stat: bool, action: str, worded: bool) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass }
 {
     bit.write.checkout.ready(repo)?
-    if bit.env.has_hook(repo, "post-merge")? || wlib.named("${repo.git_dir}/AUTO_MERGE") { fail wlib.Pass {} }
-    if repo.config.find("core", .None, "abbrev").is_some() { fail wlib.Pass {} }
-    let branch: Option<str> = wlib.current_branch(repo)?
-    if bit.refs.blocked(repo, branch, .None).is_some() || wlib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail wlib.Pass {} }
+    if bit.env.has_hook(repo, "post-merge")? { fail lib.Pass {} }
+    if repo.config.find("core", .None, "abbrev").is_some() { fail lib.Pass {} }
+    let branch: Option<str> = lib.current_branch(repo)?
+    if bit.refs.blocked(repo, branch, .None).is_some() || lib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
     let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
-    let store: wlib.Store = wlib.open_store(repo.common)?
-    let r: Result<u8, wlib.Pass> = try {
-        let was: wlib.Oid = bit.names.one(repo, mut store, "HEAD")?
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u8, lib.Pass> = try {
+        let was: lib.Oid = bit.names.one(repo, mut store, "HEAD")?
         let mark: bit.refs.Change = bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: std.bytes.of_str("updating ORIG_HEAD") }
         if leads_to(repo, mut store, to, was)? {
             // With unresolved conflicts git refuses even when there is nothing to do.
-            if bit.index.conflicts_in(bit.env.index_of(repo)?) ?? true { fail wlib.Pass {} }
-            refs(repo, mut keeper, [mark], who, true)?
-            if !quiet && !bit.sys.say("Already up to date.\n") { 128 } else { 0 }
+            if bit.index.conflicts_in(bit.env.index_of(repo)?) ?? true { fail lib.Pass {} }
+            let marked: u8 = refs(repo, mut keeper, [mark], who, true)?
+            if marked == 0 { bit.refs.forget_merge(repo) }
+            if marked != 0 { marked } else if !quiet && !bit.sys.say("Already up to date.\n") { 128 } else { 0 }
         } else {
-            if !leads_to(repo, mut store, was, to)? { fail wlib.Pass {} }
+            if !leads_to(repo, mut store, was, to)? { fail lib.Pass {} }
             let ignored: str = if worded { " (no commit created; -m option ignored)" } else { "" }
             let digits: u64 = store.usual_length()?
             let words: str = "Updating ${was.hex()[0..store.unique_length(was, digits)?]}..${to.hex()[0..store.unique_length(to, digits)?]}\n"
-            let state: u8 = bit.write.checkout.advance(repo, mut keeper, mut store, branch, was, to, if !quiet && wlib.ReadSys.isatty(1) != 0 { words.clone() } else { "" })?
+            let state: u8 = bit.write.checkout.advance(repo, mut keeper, mut store, branch, was, to, if !quiet && lib.ReadSys.isatty(1) != 0 { words.clone() } else { "" })?
             if state == bit.write.checkout.REFUSED {
                 // git has written this down before it looks at the files.
                 let _ = refs(repo, mut keeper, [mark], who, false)?
                 // In a pipe git's own output comes last, on a terminal at once.
-                if !quiet && wlib.ReadSys.isatty(1) == 0 { let _ = bit.sys.say(words) }
+                if !quiet && lib.ReadSys.isatty(1) == 0 { let _ = bit.sys.say(words) }
                 1
             } else if state != 0 { state } else {
                 let step: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(to), old: .Some(was), message: std.bytes.of_str("$action: Fast-forward$ignored") }
                 let status: u8 = refs(repo, mut keeper, [mark, step], who, false)?
                 if status == 0 && !quiet { if !bit.sys.say("${words}Fast-forward$ignored\n") { status = 128 } }
                 if status == 0 {
+                    bit.refs.forget_merge(repo)
                     bit.write.commit.maintain(repo, quiet)
                     if stat { show(was, to) }
                 }
@@ -160,26 +180,26 @@ pub fn forward(repo: wlib.Repo, mut keeper: bit.lock.Keeper, to: wlib.Oid, quiet
             }
         }
     }
-    wlib.close_store(move store)
+    lib.close_store(move store)
     r?
 }
 
 /// Whether `new` has `old` in its past, or is the same.
-priv fn leads_to(repo: wlib.Repo, mut store: wlib.Store, old: wlib.Oid, new: wlib.Oid) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { wlib.Pass } {
+priv fn leads_to(repo: lib.Repo, mut store: lib.Store, old: lib.Oid, new: lib.Oid) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     if old.raw == new.raw { return true }
-    let h: wlib.History = wlib.open_history(repo)?
-    let bases: Vec<wlib.Oid> = wlib.merge_bases(mut store, mut h, old, new)?
+    let h: lib.History = lib.open_history(repo)
+    let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut h, old, new)?
     bases.len() == 1 && bases[0].raw == old.raw
 }
 
 /// Makes the changes. `fresh`: nothing has changed yet, so the original may still take over.
-priv fn refs(repo: wlib.Repo, mut keeper: bit.lock.Keeper, changes: Vec<bit.refs.Change>, who: [u8], fresh: bool) -> u8
-    needs { std.sys.Env, std.sys.Stdio, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass }
+pub fn refs(repo: lib.Repo, mut keeper: bit.lock.Keeper, changes: Vec<bit.refs.Change>, who: [u8], fresh: bool) -> u8
+    needs { std.sys.Env, std.sys.Stdio, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
 {
     for c in changes {
         let bad: Option<str> = try { bit.refs.apply(repo, mut keeper, c, who)?; .None } catch {
             bit.refs.Broken { text } => .Some(text.clone()),
-            wlib.Pass {} => { if fresh { fail wlib.Pass {} }; .Some(bit.refs.blocked(repo, wlib.current_branch(repo) ?? .None, .None) ?? "unable to update ${c.name}") },
+            lib.Pass {} => { if fresh { fail lib.Pass {} }; .Some(bit.refs.blocked(repo, lib.current_branch(repo) ?? .None, .None) ?? "unable to update ${c.name}") },
         }
         if bad is .Some(text) { std.sys.Stdio.eprintln("fatal: update_ref failed for ref '${c.name}': $text"); return 128 }
     }
@@ -187,7 +207,7 @@ priv fn refs(repo: wlib.Repo, mut keeper: bit.lock.Keeper, changes: Vec<bit.refs
 }
 
 /// The list of changed files, by a program of its own: `diff` ends its process when it has answered.
-priv fn show(was: wlib.Oid, to: wlib.Oid) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
+priv fn show(was: lib.Oid, to: lib.Oid) needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
     let _ = try {
         let c: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
         for a in ["--no-pager", "diff", "--stat", "--summary", "-M", was.hex(), to.hex()] { std.sys.arg(mut c, a) }
@@ -203,61 +223,61 @@ priv fn show(was: wlib.Oid, to: wlib.Oid) needs { std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Merges two histories. Raises `Pass` with nothing changed but objects nobody refers to.
-priv fn both(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, to: wlib.Oid, action: str) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { wlib.Pass }
+priv fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, to: lib.Oid, action: str) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass }
 {
     bit.write.checkout.ready(repo)?
     bit.commits.check(repo)?
-    if !q.plain && q.message.is_none() && std.os.env_bytes("GIT_MERGE_AUTOEDIT").is_some() { fail wlib.Pass {} }
+    if !q.plain && q.message.is_none() && std.os.env_bytes("GIT_MERGE_AUTOEDIT").is_some() { fail lib.Pass {} }
     if asks(q) { bit.write.edit.check(repo.config)? }
     for s in repo.config.settings {
-        for one in ["commit", "rerere"] { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, one) { fail wlib.Pass {} } }
+        for one in ["commit", "rerere"] { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, one) { fail lib.Pass {} } }
     }
-    for (section, key) in [("diff", "algorithm"), ("core", "abbrev")] { if repo.config.find(section, .None, key).is_some() { fail wlib.Pass {} } }
-    if wlib.named("${repo.common}/rr-cache") || wlib.named("${repo.git_dir}/AUTO_MERGE") { fail wlib.Pass {} }
-    for hook in ["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge", "reference-transaction"] { if bit.env.has_hook(repo, hook)? { fail wlib.Pass {} } }
-    let branch: Option<str> = wlib.current_branch(repo)?
-    if bit.refs.blocked(repo, branch, .None).is_some() || wlib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail wlib.Pass {} }
+    for (section, key) in [("diff", "algorithm"), ("core", "abbrev")] { if repo.config.find(section, .None, key).is_some() { fail lib.Pass {} } }
+    if lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
+    for hook in ["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge", "reference-transaction"] { if bit.env.has_hook(repo, hook)? { fail lib.Pass {} } }
+    let branch: Option<str> = lib.current_branch(repo)?
+    if bit.refs.blocked(repo, branch, .None).is_some() || lib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
     let author: std.bytes.Bytes = bit.ident.identity(repo.config, "author")?
     let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
     // Asked also when the words are given: it leaves tags with an object of their own to the original.
     let named: Vec<u8> = title(repo, q.word, to, branch)?
     let message: Vec<u8> = q.message.clone() ?? named
-    let store: wlib.Store = wlib.open_store(repo.common)?
-    let r: Result<u8, wlib.Pass> = try {
-        let was: wlib.Oid = bit.names.one(repo, mut store, "HEAD")?
-        let h: wlib.History = wlib.open_history(repo)?
-        let bases: Vec<wlib.Oid> = wlib.merge_bases(mut store, mut h, was, to)?
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u8, lib.Pass> = try {
+        let was: lib.Oid = bit.names.one(repo, mut store, "HEAD")?
+        let h: lib.History = lib.open_history(repo)
+        let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut h, was, to)?
         // When theirs is the base, there is nothing to do, and without one git refuses. When ours is, git only
         // moves forward; it takes a failed try at that to get here.
-        if bases.len() == 0 || bases[0].raw == to.raw || (bases[0].raw == was.raw && !q.always) { fail wlib.Pass {} }
-        let (ours, theirs): (wlib.Oid, wlib.Oid) = (wlib.read_commit(mut store, was)?.tree, wlib.read_commit(mut store, to)?.tree)
-        let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail wlib.Pass {} }
-        for e in ix.entries { if e.stage() != 0 || e.ext != 0 { fail wlib.Pass {} } }
-        if bit.trees.short(bit.trees.plan(ix).root)?.raw != ours.raw { fail wlib.Pass {} }
+        if bases.len() == 0 || bases[0].raw == to.raw || (bases[0].raw == was.raw && !q.always) { fail lib.Pass {} }
+        let (ours, theirs): (lib.Oid, lib.Oid) = (lib.read_commit(mut store, was)?.tree, lib.read_commit(mut store, to)?.tree)
+        let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+        for e in ix.entries { if e.stage() != 0 || e.ext != 0 { fail lib.Pass {} } }
+        if bit.trees.short(bit.trees.plan(ix).root)?.raw != ours.raw { fail lib.Pass {} }
         let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
         w.sync = bit.settings.sync_of(repo.config)?.loose
-        let (old, label): (wlib.Oid, str) = bit.ort.ancestor(repo, mut store, mut w, ix, mut h, bases, 0)?
+        let (old, label): (lib.Oid, str) = bit.ort.ancestor(repo, mut store, mut w, ix, mut h, bases, 0)?
         let names: bit.ort.Names = bit.ort.Names { theirs: if q.word == "FETCH_HEAD" { to.hex() } else { q.word.clone() }, old: label, favor: q.favor }
         if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
         let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, old, ours, theirs, names)?
         let state: u8 = bit.write.checkout.enter(repo, mut keeper, mut store, was, ours, m.tree, m.clashes, [])?
         if state != 0 { state } else { settle(repo, mut keeper, q, m, was, to, message, author, who, mut store, mut w, action)? }
     }
-    wlib.close_store(move store)
+    lib.close_store(move store)
     r?
 }
 
 /// Whether somebody sits at a terminal, who gets an editor for the message.
-priv fn asks(q: Ask) -> bool needs { std.os.Libc, wlib.ReadSys } {
-    if q.plain || q.message.is_some() || q.stop || wlib.ReadSys.isatty(0) == 0 || wlib.ReadSys.isatty(1) == 0 { return false }
+priv fn asks(q: Ask) -> bool needs { std.os.Libc, lib.ReadSys } {
+    if q.plain || q.message.is_some() || q.stop || lib.ReadSys.isatty(0) == 0 || lib.ReadSys.isatty(1) == 0 { return false }
     // The same terminal on both sides.
     try { std.sys.stat_ino(std.os.stat_bytes("/dev/fd/0")?) == std.sys.stat_ino(std.os.stat_bytes("/dev/fd/1")?) } catch { std.os.Errno { .. } => true }
 }
 
 /// The files are merged: writes the commit, or what is needed to finish by hand.
-priv fn settle(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.Merged, was: wlib.Oid, to: wlib.Oid, message: Vec<u8>, author: [u8], who: [u8], mut store: wlib.Store, mut w: bit.objects.Writer, action: str) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { wlib.Pass }
+priv fn settle(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.Merged, was: lib.Oid, to: lib.Oid, message: Vec<u8>, author: [u8], who: [u8], mut store: lib.Store, mut w: bit.objects.Writer, action: str) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass }
 {
     let status: u8 = refs(repo, mut keeper, [bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: std.bytes.of_str("updating ORIG_HEAD") }], who, false)?
     if status != 0 { return status }
@@ -265,15 +285,7 @@ priv fn settle(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.
     if m.clashes.len() > 0 || q.stop {
         let text: Vec<u8> = message.clone()
         text.push('\n')
-        if m.clashes.len() > 0 {
-            text.push_str("\n# Conflicts:\n")
-            for c in m.clashes {
-                text.push_str("#\t")
-                // A name can have line breaks, and every line is a comment.
-                for b in c.path { text.push(b); if b == '\n' { text.push_str("# ") } }
-                text.push('\n')
-            }
-        }
+        if m.clashes.len() > 0 { list_clashes(m, mut text) }
         let wrote: Result<(), std.os.Errno> = try {
             leave(repo, q, m, to)?
             bit.sys.write_file("${repo.git_dir}/MERGE_MSG", text)?
@@ -291,7 +303,7 @@ priv fn settle(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.
         let left: Vec<u8> = text.clone()
         left.push_str(bit.write.edit.MERGE_HELP[1..])
         let wrote: Result<(), std.os.Errno> = try { leave(repo, q, m, to)?; bit.sys.write_file(file, left)? }
-        let typed: bool = wrote is .Ok(_) && (bit.write.edit.open(repo.config, file, "${repo.git_dir}/index", repo.prefix, author, false) catch { wlib.Pass {} => false })
+        let typed: bool = wrote is .Ok(_) && (bit.write.edit.open(repo.config, file, "${repo.git_dir}/index", repo.prefix, author, false) catch { lib.Pass {} => false })
         let raw: std.bytes.Bytes = std.bytes.Bytes.new()
         if typed { std.os.read_file_bytes(file, mut raw) catch { std.os.Errno { .. } => {} } }
         words = bit.messages.tidy(bit.write.edit.uncommented(raw))
@@ -305,7 +317,7 @@ priv fn settle(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.
     let body: std.bytes.Bytes = bit.commits.body(m.tree, [was, to], author, who, words)
     if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
     let made: git.Oid = w.put_shared(mut store, .Commit, body) catch { _ => { std.sys.Stdio.eprintln("fatal: failed to write commit object"); return 128 } }
-    let id: wlib.Oid = bit.trees.short(made)?
+    let id: lib.Oid = bit.trees.short(made)?
     if !q.quiet { let _ = bit.sys.say("Merge made by the 'ort' strategy.\n") }
     let last: u8 = refs(repo, mut keeper, [bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(was), message: std.bytes.of_str("$action: Merge made by the 'ort' strategy.") }], who, false)?
     if last != 0 { return last }
@@ -316,7 +328,18 @@ priv fn settle(repo: wlib.Repo, mut keeper: bit.lock.Keeper, q: Ask, m: bit.ort.
 }
 
 /// The files that tell other commands of a merge under way.
-priv fn leave(repo: wlib.Repo, q: Ask, m: bit.ort.Merged, to: wlib.Oid) needs { std.os.Libc } fails { std.os.Errno } {
+/// The files in conflict, as comments at the end of a message.
+pub fn list_clashes(m: bit.ort.Merged, mut text: Vec<u8>) {
+    text.push_str("\n# Conflicts:\n")
+    for c in m.clashes {
+        text.push_str("#\t")
+        // A name can have line breaks, and every line is a comment.
+        for b in c.path { text.push(b); if b == '\n' { text.push_str("# ") } }
+        text.push('\n')
+    }
+}
+
+priv fn leave(repo: lib.Repo, q: Ask, m: bit.ort.Merged, to: lib.Oid) needs { std.os.Libc } fails { std.os.Errno } {
     bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${m.tree.hex()}\n"))?
     bit.sys.write_file("${repo.git_dir}/MERGE_HEAD", std.bytes.of_str("${to.hex()}\n"))?
     bit.sys.write_file("${repo.git_dir}/MERGE_MODE", std.bytes.of_str(if q.always { "no-ff" } else { "" }))?
@@ -324,49 +347,49 @@ priv fn leave(repo: wlib.Repo, q: Ask, m: bit.ort.Merged, to: wlib.Oid) needs { 
 
 /// What git calls the merge: by what kind of name the other side has, and where it goes unless that is
 /// `main` or `master`.
-priv fn title(repo: wlib.Repo, word: str, to: wlib.Oid, branch: Option<str>) -> Vec<u8> needs { std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass } {
+priv fn title(repo: lib.Repo, word: str, to: lib.Oid, branch: Option<str>) -> Vec<u8> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let what: str = if word == "FETCH_HEAD" { fetched_name(repo)? } else { kind_of(repo, word)? }
     let here: str = branch ?? "HEAD"
     std.bytes.of_str(if here == "main" || here == "master" { "Merge $what" } else { "Merge $what into $here" })
 }
 
-priv fn there(repo: wlib.Repo, name: str) -> bool needs { std.os.Libc } fails { wlib.Pass } {
-    if !wlib.plain_name(name) { return false }
-    let packed: std.ReadMap = wlib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
-    let r: Result<Option<wlib.Oid>, wlib.Pass> = try wlib.read_ref(repo, packed, name)
-    wlib.unmap(move packed)
+priv fn there(repo: lib.Repo, name: str) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    if !lib.plain_name(name) { return false }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, packed, name)
+    lib.unmap(move packed)
     r?.is_some()
 }
 
-priv fn kind_of(repo: wlib.Repo, word: str) -> str needs { std.os.Libc, wlib.ReadSys, wlib.StatSys, lib.ReadSys, lib.StatSys } fails { wlib.Pass } {
-    if word.starts_with("refs/") || word.starts_with("heads/") || word.starts_with("tags/") || word.starts_with("remotes/") || word.contains("@") || word.contains("^") || word.contains(":") || word.contains("HEAD") { fail wlib.Pass {} }
+priv fn kind_of(repo: lib.Repo, word: str) -> str needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if word.starts_with("refs/") || word.starts_with("heads/") || word.starts_with("tags/") || word.starts_with("remotes/") || word.contains("@") || word.contains("^") || word.contains(":") || word.contains("HEAD") { fail lib.Pass {} }
     if there(repo, "refs/heads/$word")? { return "branch '$word'" }
     if there(repo, "refs/tags/$word")? {
         // One with an object of its own brings its message along.
-        let store: wlib.Store = wlib.open_store(repo.common)?
-        let r: Result<bool, wlib.Pass> = try { wlib.read_object(mut store, bit.names.one(repo, mut store, "refs/tags/$word")?)?.kind is .Commit }
-        wlib.close_store(move store)
-        if !r? { fail wlib.Pass {} }
+        let store: lib.Store = lib.open_store(repo.common)?
+        let r: Result<bool, lib.Pass> = try { lib.read_object(mut store, bit.names.one(repo, mut store, "refs/tags/$word")?)?.kind is .Commit }
+        lib.close_store(move store)
+        if !r? { fail lib.Pass {} }
         return "tag '$word'"
     }
     if there(repo, "refs/remotes/$word")? { return "remote-tracking branch '$word'" }
     let parts: Vec<str> = word.split("~")
     if parts.len() == 1 { return "commit '$word'" }
     // `NAME~2` is an early part of a branch.
-    if parts.len() != 2 || parts[1].len() == 0 || parts[1].starts_with("0") || !there(repo, "refs/heads/${parts[0]}")? { fail wlib.Pass {} }
-    let _ = std.num.parse_u64(parts[1]) catch { _ => fail wlib.Pass {} }
+    if parts.len() != 2 || parts[1].len() == 0 || parts[1].starts_with("0") || !there(repo, "refs/heads/${parts[0]}")? { fail lib.Pass {} }
+    let _ = std.num.parse_u64(parts[1]) catch { _ => fail lib.Pass {} }
     "branch '${parts[0]}' (early part)"
 }
 
 /// The words of a fetch: `branch 'x' of ADDRESS`.
-priv fn fetched_name(repo: wlib.Repo) -> str needs { std.os.Libc } fails { wlib.Pass } {
-    let .Some(d) = wlib.read_small("${repo.git_dir}/FETCH_HEAD", 16777216)? else { fail wlib.Pass {} }
-    let text: str = wlib.text(d)?
+priv fn fetched_name(repo: lib.Repo) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("${repo.git_dir}/FETCH_HEAD", 16777216)? else { fail lib.Pass {} }
+    let text: str = lib.text(d)?
     for line in text.split("\n") {
         if line.len() < 43 || line.contains("\tnot-for-merge\t") { continue }
         let what: str = line[42..].clone()
-        if !what.starts_with("branch '") || what.split("' of ").len() != 2 || what.ends_with(" of .") { fail wlib.Pass {} }
+        if !what.starts_with("branch '") || what.split("' of ").len() != 2 || what.ends_with(" of .") { fail lib.Pass {} }
         return what
     }
-    fail wlib.Pass {}
+    fail lib.Pass {}
 }

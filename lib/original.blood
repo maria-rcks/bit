@@ -1,0 +1,159 @@
+/// Finds the original git, and never one of our own tools: those would hand the call on without end. The rules are the
+/// ones all Blood tools share, as in bproc's `build/start.c` (MIT). Our files carry a mark, this process knows its own
+/// file, and a script is passed over when it leads to us. Any other script is started, whatever it does.
+namespace bit.sys
+
+/// The usual folders. Behind them come those that `PATH` names in full.
+priv const FOLDERS: [str; 10] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/local/bin", "/run/wrappers/bin", "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin", "/opt/homebrew/bin"]
+
+/// `AT_ENTRY` and `AT_EXECFN` of `getauxval`.
+priv const ENTRY: u64 = 9
+priv const STARTED_AS: u64 = 31
+
+/// Every path where the original could be, in the order they are tried. `BLOOD_GIT_ORIGINAL` goes first.
+priv fn places() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("BLOOD_GIT_ORIGINAL") is .Some(p) { if p.starts_with("/") { out.push(p.clone()) } }
+    for f in FOLDERS { out.push("$f/git") }
+    for f in (std.sys.Env.var("PATH") ?? "").split(":") { if f.starts_with("/") { out.push(if f.ends_with("/") { "${f}git" } else { "$f/git" }) } }
+    out
+}
+
+/// Which file this process runs from. The kernel says so, in `/proc` or without it.
+priv fn own_file() -> Option<std.sys.FileId> needs { ProcSys, std.sys.Fs, std.sys.Process } {
+    let seen: Option<std.sys.FileId> = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.sys.Process.self_path()?))?.file_id()
+    } catch { std.sys.IoError { .. } => .None }
+    if seen.is_some() { return seen }
+    let name: u64 = ProcSys.getauxval(STARTED_AS)
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if name != 0 && ProcSys.stat_at(name, mut st) == 0 { .Some(std.stat_number(st)) } else { .None }
+}
+
+/// Which file a path leads to, if it is a file.
+priv fn file_at(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let st: std.sys.CStat = std.os.stat_bytes(path) catch { std.os.Errno { .. } => return .None }
+    if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o100000u32 { .Some(std.stat_number(st)) } else { .None }
+}
+
+/// The original after the first `from` places, and the number of its place.
+priv fn find(from: u64) -> Option<(u64, str)> needs { ProcSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let own: Option<std.sys.FileId> = own_file()
+    let all: Vec<str> = places()
+    let seen: Vec<std.sys.FileId> = []
+    for i in 0..all.len() {
+        let .Some(id) = file_at(all[i]) else { continue }
+        // This very file, or one that had its turn under another path.
+        if own is .Some(me) && me == id { continue }
+        if seen.contains(id) { continue }
+        seen.push(id)
+        if i < from { continue }
+        let d: std.bytes.Bytes = start_of(all[i], 1024)
+        if is_ours(d) || !is_program(all[i]) { continue }
+        if d.len() > 2 && d.byte(0) == '#' && d.byte(1) == '!' && leads_to_us(start_of(all[i], 65536)) { continue }
+        // A file that hides what it is gets started once: if it is ours, it finds only itself then. Two such copies
+        // could start each other, so from one of them there is no way back to one before it.
+        if d.len() == 0 || std.bytes.find(d, 0, d.len(), "UPX!") < d.len() {
+            let .Some(me) = own else { continue }
+            let mine: Option<u64> = for k in i + 1..all.len() { if file_at(all[k]) is .Some(other) { if other == me { break .Some(k) } } } else { .None }
+            if mine is .Some(k) { if !is_ours(start_of(all[k], 1024)) { continue } }
+        }
+        return .Some((i, all[i].clone()))
+    }
+    .None
+}
+
+/// The original git, by its full path.
+pub fn original_git() -> Option<str> needs { ProcSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if find(0) is .Some((_, path)) { .Some(path) } else { .None }
+}
+
+/// Whether any `git` is there that isn't surely ours. That is another question than which one to start: what this
+/// program only does where there is no other git, it leaves alone beside a script that names us or a file it can't read.
+pub fn has_original() -> bool needs { ProcSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let own: Option<std.sys.FileId> = own_file()
+    for p in places() {
+        let .Some(id) = file_at(p) else { continue }
+        if own is .Some(me) && me == id { continue }
+        if !is_ours(start_of(p, 1024)) { return true }
+    }
+    false
+}
+
+/// Whether the first bytes of a file say that it is one of our tools. The linker puts the mark there. `blood.tool` is how
+/// ours was written at first. A copy without it still starts at the same address as this very build.
+priv fn is_ours(d: [u8]) -> bool needs { ProcSys } {
+    for mark in ["blood-tool", "blood.tool"] {
+        let at: u64 = std.bytes.find(d, 0, d.len, mark)
+        if at + 10 < d.len && d[at + 10] == 0 { return true }
+    }
+    if d.len < 64 || d[0] != 127 || d[1] != 'E' { return false }
+    let entry: u64 = 0
+    for k in 0..8u64 { entry = entry | (d[24 + k].to_u64() << (k * 8)) }
+    entry == ProcSys.getauxval(ENTRY)
+}
+
+priv fn in_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.bytes.find_byte(b"_/.-+@%:,", 0, 9, b) < 9 }
+
+/// Whether a script names a file of ours, in its first line or below, also from `~` or `$HOME`. Comments don't count.
+priv fn leads_to_us(d: [u8]) -> bool needs { ProcSys, std.os.Libc, std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let at: u64 = 2
+    while at < d.len {
+        if d[at] == '#' && (d[at - 1] == ' ' || d[at - 1] == '\t' || d[at - 1] == '\n') {
+            while at < d.len && d[at] != '\n' { at += 1 }
+            continue
+        }
+        let from: u64 = at
+        while at < d.len && in_word(d[at]) { at += 1 }
+        if at == from { at += 1; continue }
+        let word: std.bytes.Bytes = std.bytes.Bytes.new()
+        if d[from] == '/' && (d[from - 1] == '~' || (from >= 7 && std.bytes.eq(d[from - 7..from], b"$${HOME}"))) { word.push_str(home); word.push_bytes(d[from..at]) }
+        else if d[from - 1] == '$' && at - from > 5 && std.bytes.eq(d[from..from + 5], b"HOME/") { word.push_str(home); word.push_bytes(d[from + 4..at]) }
+        else { word.push_bytes(d[from..at]) }
+        if word.len() < 2 || word.byte(0) != '/' { continue }
+        let path: str = word.to_str() ?? continue
+        if file_at(path).is_some() && is_ours(start_of(path, 1024)) { return true }
+    }
+    false
+}
+
+priv fn is_program(path: str) -> bool needs { std.os.Libc, ProcSys } {
+    provide { std.mem.Arena } { try { ProcSys.access(std.ffi.CStr.from_str(path)?, 1) == 0 } catch { std.Malformed { .. } => false } }
+}
+
+/// The first `size` bytes of a file, or nothing.
+priv fn start_of(path: str, size: u64) -> std.bytes.Bytes needs { std.os.Libc } {
+    try {
+        let fd: i32 = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0)?
+        let start: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
+        let got: i64 = try { std.os.Libc.read(fd, mut start.slice_mut(0, size))? } catch { std.os.Errno { .. } => 0 }
+        std.os.close_quiet(std.os.from_raw(fd))
+        start.truncate(got.to_u64())
+        start
+    } catch { std.os.Errno { .. } => std.bytes.Bytes.new() }
+}
+
+/// Becomes the original git with the same arguments, byte for byte. Returns only when that failed.
+pub fn run_original(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let failed: str = ""
+    let from: u64 = 0
+    while true {
+        let .Some((at, path)) = find(from) else { break }
+        from = at + 1
+        provide { std.mem.Arena } {
+            try {
+                let program: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+                let argv: Vec<u64> = [program.as_ptr()]
+                for a in args { argv.push(std.ffi.CStr.from_bytes(a)?.as_ptr()) }
+                argv.push(0u64)
+                let _ = ProcSys.execv(program, argv)?
+            } catch {
+                std.os.Errno { code } => { if failed.len() == 0 { failed = "fatal: cannot run ${path}: ${std.sys.io_of(code, "")}" } },
+                std.Malformed { .. } => return 127,
+            }
+        }
+    }
+    std.sys.Stdio.eprintln(if failed.len() > 0 { failed } else { "fatal: the original git was not found; set BLOOD_GIT_ORIGINAL to its absolute path" })
+    127
+}

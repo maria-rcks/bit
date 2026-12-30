@@ -1,24 +1,58 @@
-/// Whether any attributes could matter. Reading them properly comes later.
+/// Which attributes matter to a command. Files that have one of those are left to git, but for the languages in
+/// [[Language]].
 namespace lib
 
-/// The attributes files looked at so far. None said anything about diffs or binary files.
-pub struct Attributes { repo: str, seen: Set<str>, ready: bool }
+/// The attributes files looked at so far, and their lines that matter.
+pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, drivers: Drivers, lines: Vec<Line> }
 
-pub fn Attributes.new(repo: Repo) -> Attributes { Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false } }
+/// What to make of `diff=NAME`, which names a language or a way to compare that the user set up.
+@derive(Copy, Eq)
+priv enum Drivers { Ignored, Headings, Foreign }
 
-/// Raises [[Pass]] when the index lists an attributes file that the working tree lacks. Git would
-/// read that one from the index.
-pub fn check_missing_attributes(index: Index) needs { StatSys } fails { Pass } {
-    for i in 0..index.entries.len() {
+/// The files a line of an attributes file is for, and what it says about them.
+priv struct Line { files: Rules, says: Verdict }
+
+@derive(Copy, Eq)
+priv enum Verdict { Foreign, C }
+
+/// How git finds the line it shows after `@@`.
+@derive(Copy, Eq)
+pub enum Language { Plain, C }
+
+/// For commands that print changes: anything about diffs, binary files or conversions matters. `headings` says
+/// whether hunks are printed, and `faults` whether faults in white space are.
+pub fn Attributes.new(repo: Repo, headings: bool = true, faults: bool = true) -> Attributes {
+    let words: Vec<str> = ["diff", "binary", "[attr]", "filter", "ident", "encoding", "eol"]
+    if faults { words.push("whitespace") }
+    let own: bool = for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "diff") && repo.config.sub(s).len() > 0 { break true } } else { false }
+    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, drivers: if own { .Foreign } else if headings { .Headings } else { .Ignored }, lines: [] }
+}
+
+/// For commands that only ask whether a file changed: what git does to its content on the way in. Line ends
+/// need no word here, because a file with a carriage return is left to git anyway.
+pub fn Attributes.of_content(repo: Repo) -> Attributes { Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words: ["[attr]", "filter", "ident", "encoding"], drivers: .Ignored, lines: [] } }
+
+/// For files whose attributes make no difference, but that git asks about: only what git complains about counts.
+pub fn Attributes.of_complaints(repo: Repo) -> Attributes { Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words: [], drivers: .Ignored, lines: [] } }
+
+/// Raises [[Pass]] when the index lists an attributes file that the working tree lacks, which git would read from the index, or one
+/// that git complains about.
+pub fn check_missing_attributes(index: Index) needs { std.os.Libc, StatSys } fails { Pass } {
+    for i in 0..index.count() {
         let name: [u8] = index.name(i)
-        if name.len >= 14 && name[name.len - 1] == 's' && std.bytes.eq(name[name.len - 14..], b".gitattributes") && !named(text(name)?) { fail Pass {} }
+        if name.len >= 14 && name[name.len - 1] == 's' && std.bytes.eq(name[name.len - 14..], b".gitattributes") { check_quiet(text(name)?)? }
     }
 }
 
-/// Raises [[Pass]] when an attributes file that could speak for one of `names` says anything about
-/// diffs, binary files or conversions. The current folder is the top one.
+/// Raises [[Pass]] when an attributes file isn't there or git has something to say about it.
+pub fn check_quiet(path: str) needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_small(path, 1048576)? else { fail Pass {} }
+    if complained_of(data) { fail Pass {} }
+}
+
+/// Raises [[Pass]] when an attributes file gives one of `names` an attribute that matters and that only git
+/// understands. The current folder is the top one.
 pub fn Attributes.check(mut a: Attributes, names: Vec<str>) needs { std.sys.Env, std.os.Libc } fails { Pass } {
-    if names.len() == 0 { return }
     a.check_top()?
     for name in names {
         let end: u64 = name.len()
@@ -27,9 +61,19 @@ pub fn Attributes.check(mut a: Attributes, names: Vec<str>) needs { std.sys.Env,
             if name.byte(end) != '/' { continue }
             // A folder seen before has had its parents checked too.
             if !a.seen.insert(name[0..end].clone()) { break }
-            check_attribute_file("${name[0..end]}/.gitattributes")?
+            a.read("${name[0..end]}/.gitattributes", "${name[0..end]}/")?
         }
     }
+    if a.lines.len() == 0 { return }
+    for name in names { for line in a.lines { if line.says == .Foreign && line.is_for(name) { fail Pass {} } } }
+}
+
+priv fn Line.is_for(line: Line, name: [u8]) -> bool { starts(name, line.files.base) && line.files.judge(name, false, false) == .Some(true) }
+
+/// The language git takes a file for. Only after [[Attributes.check]].
+pub fn Attributes.language(a: Attributes, name: [u8]) -> Language {
+    for line in a.lines { if line.says == .C && line.is_for(name) { return .C } }
+    .Plain
 }
 
 /// [[Attributes.check]] for the files that speak for every name. Asked first, it saves the work of an answer
@@ -42,22 +86,100 @@ pub fn Attributes.check_top(mut a: Attributes) needs { std.sys.Env, std.os.Libc 
         .Some(value) if value.len() > 0 => text(value)?,
         _ => "$user/.config",
     }
-    if !env_flag("GIT_ATTR_NOSYSTEM")? { check_attribute_file("/etc/gitattributes")? }
-    for file in ["$xdg/git/attributes", "${a.repo}/info/attributes", ".gitattributes"] { check_attribute_file(file)? }
+    if !env_flag("GIT_ATTR_NOSYSTEM")? { a.read("/etc/gitattributes", "")? }
+    for file in ["$xdg/git/attributes", "${a.repo}/info/attributes", ".gitattributes"] { a.read(file, "")? }
 }
 
-pub fn check_top_attributes(repo: Repo) needs { std.sys.Env, std.os.Libc } fails { Pass } {
-    let a: Attributes = Attributes.new(repo)
-    a.check_top()?
-}
-
-priv fn check_attribute_file(path: str) needs { std.os.Libc } fails { Pass } {
+/// Keeps the lines of one file that matter. Raises [[Pass]] for one that matters to every file, or that takes
+/// more than this to understand.
+priv fn Attributes.read(mut a: Attributes, path: str, base: str) needs { std.os.Libc } fails { Pass } {
     let .Some(data) = read_attributes(path)? else { return }
     check_lines(data)?
-    // `eol=crlf`: git warns about a file that should have a carriage return on disk and doesn't.
-    for word in ["diff", "binary", "[attr]", "filter", "ident", "encoding", "whitespace", "eol=crlf"] {
-        if std.bytes.find(data, 0, data.len(), word) < data.len() { fail Pass {} }
+    if complained_of(data) { fail Pass {} }
+    let any: bool = for word in a.words { if std.bytes.find(data, 0, data.len(), word) < data.len() { break true } } else { false }
+    if !any { return }
+    // `[attr]` gives a name to several attributes at once.
+    if std.bytes.find(data, 0, data.len(), "[attr]") < data.len() || std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { fail Pass {} }
+    let at: u64 = if starts(data, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < data.len() {
+        let end: u64 = std.bytes.find_byte(data, at, data.len(), '\n')
+        let line: [u8] = data.view_range(at, end)
+        at = end + 1
+        let from: u64 = skip_gap(line, 0)
+        if from == line.len || line[from] == '#' { continue }
+        let to: u64 = word_end(line, from)
+        let says: Option<Verdict> = .None
+        let i: u64 = skip_gap(line, to)
+        while i < line.len {
+            let stop: u64 = word_end(line, i)
+            if a.weigh(line[i..stop]) is .Some(next) {
+                // Two different words about one pattern, where the last one counts, are git's to sort out.
+                says = if says.is_some() && says != .Some(next) { .Some(.Foreign) } else { .Some(next) }
+            }
+            i = skip_gap(line, stop)
+        }
+        let .Some(verdict) = says else { continue }
+        let pattern: [u8] = line[from..to]
+        // Quoted patterns, and ones that git refuses.
+        if line.len > 2000 || pattern[0] == '"' || pattern[0] == '!' { fail Pass {} }
+        if verdict == .Foreign && base.len() == 0 && std.bytes.eq(pattern, b"*") { fail Pass {} }
+        a.lines.push(Line { files: parse_rules(pattern, base), says: verdict })
     }
+}
+
+/// Whether git could have something to say about a line, whatever the attribute is: a name it doesn't allow, a pattern that starts with
+/// `!`, or a line it finds too long. It says so on every command that reads the file.
+priv fn complained_of(d: [u8]) -> bool {
+    let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let line: [u8] = d[at..end]
+        at = end + 1
+        if line.len > 2000 { return true }
+        let from: u64 = skip_gap(line, 0)
+        if from == line.len || line[from] == '#' { continue }
+        if line[from] == '!' || line[from] == '"' || line[from] == '[' { return true }
+        let i: u64 = skip_gap(line, word_end(line, from))
+        while i < line.len {
+            let stop: u64 = word_end(line, i)
+            let start: u64 = if line[i] == '-' || line[i] == '!' { i + 1 } else { i }
+            let to: u64 = std.bytes.find_byte(line, start, stop, '=')
+            if to == start || line[start] == '-' || starts(line[start..to], b"builtin_") { return true }
+            for b in line[start..to] { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.') { return true } }
+            i = skip_gap(line, stop)
+        }
+    }
+    false
+}
+
+/// What one attribute of a line means here. `None` when it doesn't matter.
+priv fn Attributes.weigh(a: Attributes, word: [u8]) -> Option<Verdict> {
+    let signed: bool = word[0] == '-' || word[0] == '!'
+    let from: u64 = if signed { 1 } else { 0 }
+    let to: u64 = std.bytes.find_byte(word, from, word.len, '=')
+    let name: [u8] = word[from..to]
+    let known: bool = for one in a.words { if std.bytes.eq(name, one) || (one.eq("encoding") && std.bytes.eq(name, b"working-tree-encoding")) { break true } } else { false }
+    if !known { return .None }
+    // Files that should have a carriage return on disk and don't: git warns about each.
+    if std.bytes.eq(name, b"eol") { return if !signed && std.bytes.eq(word[std.num.min(to + 1, word.len)..], b"crlf") { .Some(.Foreign) } else { .None } }
+    if std.bytes.eq(name, b"diff") && !signed && to < word.len && a.drivers != .Foreign {
+        // Without settings of its own, a language only decides which line is shown after `@@`.
+        if a.drivers == .Ignored { return .None }
+        if std.bytes.eq(word[to + 1..], b"cpp") { return .Some(.C) }
+    }
+    .Some(.Foreign)
+}
+
+priv fn skip_gap(d: [u8], from: u64) -> u64 {
+    let at: u64 = from
+    while at < d.len && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+    at
+}
+
+priv fn word_end(d: [u8], from: u64) -> u64 {
+    let at: u64 = from
+    while at < d.len && d[at] != ' ' && d[at] != '\t' { at += 1 }
+    at
 }
 
 /// Raises [[Pass]] for an attributes file that git warns about, or takes for something else than it looks like: a NUL

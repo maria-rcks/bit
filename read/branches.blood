@@ -1,0 +1,139 @@
+/// The lists of `branch` and `tag`.
+namespace read
+
+/// What `branch` was asked to list. `wordy` is how often `-v` was there.
+pub struct BranchQuery { heads: bool, remotes: bool, wordy: u64, patterns: Vec<str> }
+
+pub fn parse_branches(words: Vec<str>) -> BranchQuery fails { lib.Pass } {
+    let q: BranchQuery = BranchQuery { heads: true, remotes: false, wordy: 0, patterns: [] }
+    let listed: bool = false
+    for w in words {
+        if (w.eq("-r") || w.eq("--remotes") || w.starts_with("-a") || w.eq("--all") || w.eq("-va") || w.eq("-vva")) && q.remotes { fail lib.Pass {} }
+        if w.eq("-a") || w.eq("--all") { q.remotes = true }
+        else if w.eq("-r") || w.eq("--remotes") { q.heads = false; q.remotes = true }
+        else if w.eq("--list") || w.eq("-l") { listed = true }
+        else if w.eq("-v") || w.eq("--verbose") { q.wordy += 1 }
+        else if w.eq("-vv") { q.wordy += 2 }
+        else if w.eq("-av") || w.eq("-va") { q.remotes = true; q.wordy += 1 }
+        else if w.eq("-avv") || w.eq("-vva") { q.remotes = true; q.wordy += 2 }
+        else if w.starts_with("-") || w.len() == 0 { fail lib.Pass {} }
+        else { q.patterns.push(w.clone()) }
+    }
+    // Without `--list` a name makes a branch.
+    if q.patterns.len() > 0 && !listed { fail lib.Pass {} }
+    q
+}
+
+pub fn parse_tags(words: Vec<str>) -> Vec<str> fails { lib.Pass } {
+    let patterns: Vec<str> = []
+    let listed: bool = false
+    for w in words {
+        if w.eq("-l") || w.eq("--list") { listed = true } else if w.starts_with("-") || w.len() == 0 { fail lib.Pass {} } else { patterns.push(w.clone()) }
+    }
+    if patterns.len() > 0 && !listed { fail lib.Pass {} }
+    patterns
+}
+
+/// One line of the list: the mark, the name as shown, and what it stands for.
+priv struct BranchLine { mark: u8, name: str, id: lib.Oid, to: Option<str>, branch: Option<str>, place: Option<str> }
+
+pub fn put_tags(repo: lib.Repo, packed: std.ReadMap, patterns: Vec<str>, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { lib.Pass } {
+    if repo.config.find("tag", .None, "sort").is_some() { fail lib.Pass {} }
+    let refs: lib.Refs = lib.list_refs(repo, packed, "refs/tags/")?
+    for i in 0..refs.list.len() {
+        let name: [u8] = refs.name(i)[10..]
+        if !matches_any(patterns, name) { continue }
+        out.push_bytes(name)
+        out.push_byte('\n')
+    }
+}
+
+priv fn matches_any(patterns: Vec<str>, name: [u8]) -> bool {
+    for p in patterns { if lib.wildmatch(p, name, false, false) { return true } }
+    patterns.len() == 0
+}
+
+pub fn put_branches(q: BranchQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if repo.config.find("branch", .None, "sort").is_some() { fail lib.Pass {} }
+    // Git wants a commit there for any list, or a branch that has none yet.
+    let unborn: bool = lib.unborn_branch(repo, packed)?.is_some()
+    let head: lib.Oid = if unborn { lib.NO_ID } else { lib.resolve(repo, packed, mut store, "HEAD")? }
+    let history: lib.History = lib.open_history(repo)
+    let lines: Vec<BranchLine> = []
+    if q.heads {
+        let current: Option<str> = lib.current_branch(repo)?
+        if current.is_none() {
+            // Whether a pattern covers this line, and where a rebase or a bisection stands, is git's to say.
+            if q.patterns.len() > 0 { fail lib.Pass {} }
+            lines.push(BranchLine { mark: '*', name: "(HEAD detached ${lib.detached_name(repo, packed, mut store, head)?})", id: head, to: .None, branch: .None, place: .None })
+        }
+        let elsewhere: Map<str, str> = lib.checked_out(repo, q.wordy > 1)?
+        let refs: lib.Refs = lib.list_refs(repo, packed, "refs/heads/")?
+        for i in 0..refs.list.len() {
+            let name: str = lib.text(refs.name(i)[11..])?
+            if !matches_any(q.patterns, name) { continue }
+            let mine: bool = current == .Some(name.clone())
+            let place: Option<str> = if mine { .None } else { elsewhere.lookup(name) }
+            // With details, a branch that stands for another is shown like any other.
+            let to: Option<str> = if q.wordy == 0 && refs.link(i) is .Some(full) { .Some(shown_target(repo, packed, full)?) } else { .None }
+            lines.push(BranchLine { mark: if mine { '*' } else if place.is_some() { '+' } else { ' ' }, name: name.clone(), id: refs.list[i].id, to, branch: .Some(name), place })
+        }
+    }
+    if q.remotes {
+        let refs: lib.Refs = lib.list_refs(repo, packed, "refs/remotes/")?
+        for i in 0..refs.list.len() {
+            let name: str = lib.text(refs.name(i)[13..])?
+            if !matches_any(q.patterns, name) { continue }
+            let to: Option<str> = if refs.link(i) is .Some(full) { .Some(shown_target(repo, packed, full)?) } else { .None }
+            lines.push(BranchLine { mark: ' ', name: if q.heads { "remotes/$name" } else { name }, id: refs.list[i].id, to, branch: .None, place: .None })
+        }
+    }
+    let width: u64 = 0
+    if q.wordy > 0 {
+        // Git has read the first commit when it shortens its name. What else it has read by then we can't say.
+        store.use_all()
+        for line in lines {
+            if line.to.is_none() {
+                store.sure(line.id)?
+                break
+            }
+        }
+        for line in lines {
+            if !std.bytes.is_ascii(line.name) { fail lib.Pass {} }
+            width = std.num.max(width, line.name.len())
+        }
+    }
+    for line in lines {
+        out.push_byte(line.mark)
+        out.push_byte(' ')
+        out.push_str(line.name)
+        if q.wordy > 0 { for _k in line.name.len()..width { out.push_byte(' ') } }
+        if line.to is .Some(target) { out.push_str(" -> $target") } else if q.wordy > 0 {
+            let c: lib.Commit = lib.read_commit(mut store, line.id)?
+            if lib.header_line(c, b"encoding ").is_some() || std.bytes.find_byte(c.text, 0, c.text.len(), '\r') < c.text.len() { fail lib.Pass {} }
+            out.push_byte(' ')
+            out.push_str(line.id.hex()[0..store.short_length(line.id)?])
+            if q.wordy > 1 && line.place is .Some(place) { out.push_str(" ($place)") }
+            if line.branch is .Some(name) { put_standing(repo, packed, mut store, mut history, name, line.id, q.wordy > 1, mut out)? }
+            out.push_byte(' ')
+            lib.put_subject_of(c, mut out)
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// How a branch stands to its upstream, in brackets.
+priv fn put_standing(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, name: str, id: lib.Oid, named: bool, mut out: std.bytes.Bytes) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let .Some(full) = lib.upstream_of(repo, name)? else { return }
+    let short: str = if named { lib.short_remote(repo, packed, full)? } else { "" }
+    let there: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
+    let state: str = "gone"
+    if there is .Some(theirs) {
+        let (ahead, behind): (u64, u64) = lib.ahead_behind(mut store, mut history, id, theirs)?
+        state = if ahead > 0 && behind > 0 { "ahead $ahead, behind $behind" } else if ahead > 0 { "ahead $ahead" } else if behind > 0 { "behind $behind" } else { "" }
+    }
+    if named { out.push_str(if state.len() > 0 { " [$short: $state]" } else { " [$short]" }) } else if state.len() > 0 { out.push_str(" [$state]") }
+}
+
+/// Where a ref that stands for another points, as lists show it: longer when another ref has the short name too.
+priv fn shown_target(repo: lib.Repo, packed: std.ReadMap, full: str) -> str needs { std.os.Libc } fails { lib.Pass } { lib.short_remote(repo, packed, full)? }

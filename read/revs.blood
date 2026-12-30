@@ -1,27 +1,47 @@
 /// `git rev-parse` and `git merge-base`.
 namespace read
 
-/// A question about names that needs an open repository.
-priv enum Ask {
-    Names { revs: Vec<str>, short: Option<u64>, verify: bool }
-    Branch { name: str }
-    Bases { left: str, right: str, ancestor: bool }
+/// How `rev-parse` prints a name.
+@derive(Copy, Eq)
+priv enum Print { Hex, Full, Short, Typed }
+
+/// Everything `rev-parse` was told so far. It goes through its words in order, so an option counts for what comes after it.
+priv struct Parse {
+    out: std.bytes.Bytes
+    print: Print
+    /// The length `--short` asks for, 0 for the usual one.
+    least: Option<u64>
+    verify: bool
+    quiet: bool
+    /// Names after `--not`.
+    against: bool
+    full: bool
+    revs_only: bool
+    no_revs: bool
+    flags_only: bool
+    no_flags: bool
+    usual: str
+    /// The single name of `--verify`.
+    one: Option<(lib.Oid, str, bool)>
+    count: u64
+    shown: bool
+    /// A path came: the rest are paths too.
+    paths: bool
 }
 
-/// Opens the repository, answers, and prints.
-priv fn ask(question: Ask, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn rev_parse(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if words.len() == 0 { return 0 }
+    for w in words { if w.starts_with("--sq") || w == "--parseopt" || w == "--stdin" || w.starts_with("--resolve-git-dir") || w.starts_with("--since") || w.starts_with("--until") || w.starts_with("--before") || w.starts_with("--after") || w == "-h" || w.starts_with("--disambiguate") { fail lib.Pass {} } }
     let repo: lib.Repo = lib.open_work(start)?
     repo.config.plain()?
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
     let store: lib.Store = lib.open_store(repo.common)?
+    let p: Parse = Parse { out: std.bytes.Bytes.new(), print: .Hex, least: .None, verify: false, quiet: false, against: false, full: false, revs_only: false, no_revs: false, flags_only: false, no_flags: false, usual: "", one: .None, count: 0, shown: false, paths: false }
     let done: Option<u8> = try {
-        let history: lib.History = lib.open_history(repo)?
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        let code: u8 = answer_ask(question, repo, packed, mut store, mut history, mut out)?
-        store.settle_length()?
-        if out.len() > 0 { lib.write_out(out)? }
+        let history: lib.History = lib.open_history(repo)
+        let code: u8 = p.go(words, repo, packed, mut store, mut history)?
         .Some(code)
     } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
@@ -29,100 +49,205 @@ priv fn ask(question: Ask, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
     fail lib.Pass {}
 }
 
-pub fn rev_parse(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    if words.len() == 0 { fail lib.Pass {} }
-    // Questions about places, answered in the order they were asked, and at most one name at the end.
-    if words[0].starts_with("--show-") || words[0].starts_with("--is-") || words[0].starts_with("--git-") || words[0].starts_with("--path-") || words[0].eq("--absolute-git-dir") { return places(words, start)? }
-    let short: Option<u64> = .None
-    let verify: bool = false
-    let branch: bool = false
-    let revs: Vec<str> = []
-    for w in words {
-        if w.eq("--short") { short = .Some(0) }
-        else if w.starts_with("--short=") { short = .Some(std.num.max(number(w[8..].clone())?, 4)) }
-        else if w.eq("--verify") { verify = true }
-        else if w.eq("--abbrev-ref") { branch = true }
-        else if w.starts_with("-") { fail lib.Pass {} }
-        else { revs.push(w.clone()) }
-    }
-    if revs.len() == 0 || (verify && revs.len() > 1) || (short.is_some() && revs.len() > 1) { fail lib.Pass {} }
-    if branch {
-        if revs.len() != 1 || !revs[0].eq("HEAD") || short.is_some() || verify { fail lib.Pass {} }
-        let repo: lib.Repo = lib.open_work(start)?
-        repo.config.plain()?
-        let .Some(name) = lib.current_branch(repo)? else { fail lib.Pass {} }
-        // A tag or another ref with this name would make the short form unclear, and a branch without commits an error.
-        for other in ["$name", "refs/$name", "refs/tags/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"] {
-            if lib.named("${repo.common}/$other") || lib.named("${repo.git_dir}/$other") { fail lib.Pass {} }
-        }
-        return ask(.Branch { name }, start)?
-    }
-    ask(.Names { revs, short, verify }, start)?
+/// Prints what there is so far, then git's words, and ends.
+priv fn Parse.end(p: Parse, words: str) -> u8 needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    if p.out.len() > 0 { let _ = lib.write_out(p.out)? }
+    lib.complain(words)
 }
 
-/// `--show-toplevel`, `--git-dir` and the like.
-priv fn places(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let repo: lib.Repo = lib.open_work(start)?
-    repo.config.plain()?
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let linked: bool = !repo.git_dir.eq(repo.common)
-    // `.git` can also be a file that names a folder elsewhere.
-    let away: bool = !repo.git_dir.eq("${repo.root}/.git")
-    // In a linked worktree these come from files, where they may be spelled in other ways.
-    if away && (!lib.is_real(repo.git_dir) || (linked && !lib.is_real(repo.common) && !repo.common.ends_with("/../.."))) { fail lib.Pass {} }
-    let common: str = if linked { lib.text(repo_common(repo)?)? } else { repo.common.clone() }
-    let full: bool = false
-    let names: Vec<str> = []
-    let verify: bool = false
+priv fn Parse.go(mut p: Parse, words: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let plain: bool = false
     let k: u64 = 0
     while k < words.len() {
         let w: str = words[k].clone()
         k += 1
-        if names.len() > 0 { fail lib.Pass {} }
-        if w.eq("--path-format=absolute") { full = true }
-        else if w.eq("--show-toplevel") { out.push_str("${repo.root}\n") }
-        else if w.eq("--show-prefix") { out.push_str("${repo.prefix}\n") }
-        else if w.eq("--show-cdup") {
-            for _i in 0..std.bytes.count_byte(repo.prefix, '/') { out.push_str("../") }
-            out.push_byte('\n')
+        if p.paths {
+            if !repo.has(w) && w != "--" { return p.end("fatal: $w: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.\n")? }
+            p.word(w)
+            continue
         }
-        else if w.eq("--is-inside-work-tree") { out.push_str("true\n") }
-        else if w.eq("--is-inside-git-dir") || w.eq("--is-bare-repository") { out.push_str("false\n") }
-        else if w.eq("--is-shallow-repository") { out.push_str(if lib.named("${repo.common}/shallow") { "true\n" } else { "false\n" }) }
-        else if w.eq("--absolute-git-dir") { out.push_str("${repo.git_dir}\n") }
-        else if w.eq("--git-dir") { out.push_str(if full || away || repo.prefix.len() > 0 { "${repo.git_dir}\n" } else { ".git\n" }) }
-        else if w.eq("--git-common-dir") { put_place(repo, common, "", full || away, mut out) }
-        else if w.eq("--git-path") && k < words.len() {
-            let file: str = words[k].clone()
-            k += 1
-            // Files every worktree has for itself. Others may be shared, or moved by a setting.
-            let own: bool = for one in ["index", "HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "ORIG_HEAD", "rebase-merge", "rebase-apply"] { if file.eq(one) { break true } } else { false }
-            if !own { fail lib.Pass {} }
-            if full && lib.named("${repo.git_dir}/$file") && !lib.is_plain("${repo.git_dir}/$file") { fail lib.Pass {} }
-            put_place(repo, repo.git_dir, "/$file", full || away, mut out)
+        if w == "--" { if !p.revs_only && !p.verify { p.out.push_str("--\n"); for j in k..words.len() { p.word(words[j]) } }; break }
+        if w.starts_with("-") && w.len() > 1 && !plain {
+            if w == "--end-of-options" { plain = true; if !p.verify && !p.revs_only { p.out.push_str("$w\n") }; continue }
+            if place_option(w) { p.place(repo, w, if k < words.len() { words[k].clone() } else { "" })?; if w == "--git-path" { k += 1 }; continue }
+            if w == "--short" || w.starts_with("--short=") {
+                p.verify = true
+                p.least = .Some(if w == "--short" { 0 } else { std.num.clamp(number(w[8..].clone())?, 4, 40) })
+            }
+            else if w == "--verify" { p.verify = true }
+            else if w == "-q" || w == "--quiet" { p.quiet = true }
+            else if w == "--symbolic-full-name" { if p.print != .Short { p.print = .Full } }
+            else if w == "--abbrev-ref" || w == "--abbrev-ref=strict" { p.print = .Short }
+            else if w == "--symbolic" { p.print = .Typed }
+            else if w == "--not" { p.against = !p.against }
+            else if w == "--revs-only" { p.revs_only = true }
+            else if w == "--no-revs" { p.no_revs = true }
+            else if w == "--flags" { p.flags_only = true }
+            else if w == "--no-flags" { p.no_flags = true }
+            else if w == "--default" { if k >= words.len() { fail lib.Pass {} }; p.usual = words[k].clone(); k += 1 }
+            else if w == "--all" || w == "--branches" || w == "--tags" || w == "--remotes" {
+                let from: str = if w == "--all" { "refs/" } else if w == "--branches" { "refs/heads/" } else if w == "--tags" { "refs/tags/" } else { "refs/remotes/" }
+                let refs: lib.Refs = lib.list_refs(repo, packed, from)?
+                for i in 0..refs.list.len() {
+                    if p.print == .Hex { p.name(refs.list[i].id, "", false, repo, packed, mut store)? }
+                    else if p.print == .Typed { p.out.push_bytes(refs.name(i)[from.len()..]); p.out.push_byte('\n') }
+                    else { p.name(refs.list[i].id, lib.text(refs.name(i))?, false, repo, packed, mut store)? }
+                }
+            }
+            else if w.starts_with("--glob") || w.starts_with("--branches=") || w.starts_with("--tags=") || w.starts_with("--remotes=") || w.starts_with("--exclude") || w.starts_with("--abbrev-ref=") || w.starts_with("--output-object-format") { fail lib.Pass {} }
+            else if p.verify { if p.quiet { return 1 }; return p.end("fatal: Needed a single revision\n")? }
+            // What it doesn't know is for the command that gets its answer.
+            else if !p.revs_only && !p.no_flags { p.out.push_str("$w\n") }
+            continue
         }
-        else if w.eq("--verify") { verify = true }
-        else if w.eq("--quiet") || w.eq("-q") { }
-        else if w.starts_with("-") { fail lib.Pass {} }
-        else { names.push(w) }
+        let known: Result<bool, lib.NoName> = try { .Ok(p.revision(w, repo, packed, mut store, mut history)?) } catch { lib.NoName { said } => .Err(lib.NoName { said }), _ => ? }
+        let said: str = match known { .Ok(_) => { continue; "" }, .Err(lib.NoName { said }) => said }
+        // These say it even when they were told to be quiet.
+        if !said.is_empty() && (w.contains("@{") || (w.contains(":") && !p.verify)) {
+            if !w.contains("@{") && !p.revs_only { p.word(w) }
+            return p.end("fatal: $said\n")?
+        }
+        if p.verify { if p.quiet { return 1 }; if !said.is_empty() && w.contains(":") { return p.end("fatal: $said\n")? }; return p.end("fatal: Needed a single revision\n")? }
+        if !repo.has(w) {
+            if p.revs_only { continue }
+            p.word(w)
+            return p.end("fatal: ambiguous argument '$w': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'\n")?
+        }
+        p.paths = true
+        p.word(w)
     }
-    if names.len() == 0 {
-        if verify { fail lib.Pass {} }
-        return lib.write_out(out)?
+    if p.verify {
+        if p.one is .Some((id, typed, minus)) && p.count == 1 {
+            p.verify = false
+            if minus { p.out.push_byte('^') }
+            p.name(id, typed, false, repo, packed, mut store)?
+        } else if p.count == 0 && !p.usual.is_empty() {
+            p.verify = false
+            let word: str = p.usual.clone()
+            try { let _ = p.revision(word, repo, packed, mut store, mut history)? } catch { lib.NoName { .. } => fail lib.Pass {}, _ => ? }
+        } else { if p.quiet { return 1 }; return p.end("fatal: Needed a single revision\n")? }
+    } else if !p.shown && !p.usual.is_empty() {
+        let word: str = p.usual.clone()
+        try { let _ = p.revision(word, repo, packed, mut store, mut history)? } catch { lib.NoName { .. } => fail lib.Pass {}, _ => ? }
     }
-    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
-    defer lib.unmap(move packed)
-    if lib.replaces(packed)? || (!verify && repo.has(names[0])) { fail lib.Pass {} }
-    let store: lib.Store = lib.open_store(repo.common)?
-    let done: Option<u8> = try {
-        let history: lib.History = lib.open_history(repo)?
-        if names[0].contains("..") || names[0].starts_with("^") { fail lib.Pass {} }
-        out.push_str("${lib.resolve_rev(repo, packed, mut store, mut history, names[0])?.hex()}\n")
-        .Some(lib.write_out(out)?)
-    } catch { lib.Pass {} => .None }
-    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
-    lib.close_store(move store)
-    fail lib.Pass {}
+    if p.out.len() == 0 { return 0 }
+    lib.write_out(p.out)?
+}
+
+/// A word that isn't a revision, as it was typed.
+priv fn Parse.word(mut p: Parse, w: str) { if !p.revs_only && !p.flags_only { p.out.push_str("$w\n") } }
+
+/// Prints a revision, `^REV`, `A..B` or `A...B`.
+priv fn Parse.revision(mut p: Parse, w: str, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, lib.NoName } {
+    let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
+    if dots < w.len() && lib.colon_of(w) == w.len() && w != ".." {
+        let three: bool = w[dots + 2..].starts_with(".")
+        let left: str = if dots == 0 { "HEAD" } else { w[0..dots].clone() }
+        let right: str = w[dots + (if three { 3 } else { 2 })..].clone()
+        if right.is_empty() { right = "HEAD" }
+        let a: lib.Oid = lib.name_rev(repo, packed, mut store, mut history, left)?.id
+        let b: lib.Oid = lib.name_rev(repo, packed, mut store, mut history, right)?.id
+        if p.verify { p.count += 2; return true }
+        if three {
+            p.name(b, right, false, repo, packed, mut store)?
+            p.name(a, left, false, repo, packed, mut store)?
+            let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, lib.peel_to_commit(mut store, a)?, lib.peel_to_commit(mut store, b)?)?
+            for base in bases { p.name(base, "", true, repo, packed, mut store)? }
+        } else {
+            p.name(b, right, false, repo, packed, mut store)?
+            p.name(a, left, true, repo, packed, mut store)?
+        }
+        return true
+    }
+    let minus: bool = w.starts_with("^") && w.len() > 1
+    let word: str = if minus { w[1..].clone() } else { w.clone() }
+    let id: lib.Oid = lib.name_rev(repo, packed, mut store, mut history, word)?.id
+    if p.verify { p.count += 1; p.one = .Some((id, word, minus)); return true }
+    p.name(id, word, minus, repo, packed, mut store)?
+    true
+}
+
+/// Prints one name the way that was asked for. `typed` is empty for one that nobody typed.
+priv fn Parse.name(mut p: Parse, id: lib.Oid, typed: str, minus: bool, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) needs { std.os.Libc } fails { lib.Pass } {
+    p.shown = true
+    if p.no_revs || p.flags_only { return }
+    let sign: str = if minus != p.against { "^" } else { "" }
+    if p.print != .Hex && !typed.is_empty() {
+        if p.print == .Typed { p.out.push_str("$sign$typed\n"); return }
+        let full: Option<str> = .None
+        if typed == "HEAD" || typed == "@" { full = .Some(if lib.current_branch(repo)? is .Some(b) { "refs/heads/$b" } else { "HEAD" }) }
+        else if typed.contains("@{") && (typed.ends_with("}")) {
+            let brace: u64 = std.bytes.find(typed, 0, typed.len(), "@{")
+            let what: str = lib.text(lib.lower(typed[brace + 2..typed.len() - 1]))?.clone()
+            if what != "u" && what != "upstream" { fail lib.Pass {} }
+            full = .Some(try { lib.upstream_name(repo, packed, typed[0..brace].clone())? } catch { lib.NoName { .. } => fail lib.Pass {}, _ => ? })
+        } else { full = lib.whole_name(repo, packed, typed)? }
+        // One that is no ref has no such name, and nothing is printed for it.
+        let .Some(name) = full else { return }
+        p.out.push_str("$sign${if p.print == .Short { lib.shorten(repo, packed, name)? } else { name }}\n")
+        return
+    }
+    let hex: str = id.hex()
+    if p.least is .Some(n) {
+        // Git doesn't look at what a plain name stands for.
+        if lib.only_names(typed) { store.settle_unread()? }
+        hex = hex[0..store.unique_length(id, if n == 0 { store.name_length()? } else { n })?].clone()
+    }
+    p.out.push_str("$sign$hex\n")
+}
+
+priv fn place_option(w: str) -> bool {
+    for one in ["--path-format=absolute", "--path-format=relative", "--show-toplevel", "--show-prefix", "--show-cdup", "--show-superproject-working-tree", "--show-object-format", "--show-object-format=storage", "--show-ref-format", "--is-inside-work-tree", "--is-inside-git-dir", "--is-bare-repository",
+        "--is-shallow-repository", "--absolute-git-dir", "--git-dir", "--git-common-dir", "--git-path", "--local-env-vars", "--show-superproject"] { if w == one { return true } }
+    false
+}
+
+/// `--show-toplevel`, `--git-dir` and the like.
+priv fn Parse.place(mut p: Parse, repo: lib.Repo, w: str, next: str) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let linked: bool = !repo.git_dir.eq(repo.common)
+    // `.git` can also be a file that names a folder elsewhere.
+    let away: bool = !repo.git_dir.eq("${repo.root}/.git")
+    // In a linked worktree these come from files, where they may be spelled in other ways.
+    if away && w.contains("git-") && (!lib.is_real(repo.git_dir) || (linked && !lib.is_real(repo.common) && !repo.common.ends_with("/../.."))) { fail lib.Pass {} }
+    let common: str = if linked && (w == "--git-common-dir" || w == "--git-path") { lib.text(repo_common(repo)?)? } else { repo.common.clone() }
+    if w == "--path-format=absolute" { p.full = true }
+    else if w == "--show-toplevel" { p.out.push_str("${repo.root}\n") }
+    else if w == "--show-prefix" { p.out.push_str("${repo.prefix}\n") }
+    else if w == "--show-cdup" {
+        for _i in 0..std.bytes.count_byte(repo.prefix, '/') { p.out.push_str("../") }
+        p.out.push_byte('\n')
+    }
+    else if w == "--show-superproject-working-tree" {
+        // A submodule keeps its folder inside of the outer repository's.
+        if repo.git_dir.contains("/modules/") { fail lib.Pass {} }
+        let up: str = repo.root.clone()
+        while up.len() > 1 { let cut: u64 = up.len(); while cut > 0 && up.byte(cut - 1) != '/' { cut -= 1 }; up = up[0..std.num.max(cut, 1) - (if cut > 1 { 1 } else { 0 })].clone(); if up.is_empty() { break }; if lib.named("$up/.git") { fail lib.Pass {} } }
+    }
+    else if w == "--show-object-format" || w == "--show-object-format=storage" { p.out.push_str("sha1\n") }
+    else if w == "--show-ref-format" { p.out.push_str("files\n") }
+    else if w == "--is-inside-work-tree" { p.out.push_str("true\n") }
+    else if w == "--is-inside-git-dir" || w == "--is-bare-repository" { p.out.push_str("false\n") }
+    else if w == "--is-shallow-repository" { p.out.push_str(if lib.named("${repo.common}/shallow") { "true\n" } else { "false\n" }) }
+    else if w == "--absolute-git-dir" { p.out.push_str("${repo.git_dir}\n") }
+    else if w == "--git-dir" { p.out.push_str(if p.full || away || repo.prefix.len() > 0 { "${repo.git_dir}\n" } else { ".git\n" }) }
+    else if w == "--git-common-dir" { put_place(repo, common, "", p.full || away, mut p.out) }
+    else if w == "--git-path" {
+        if next.is_empty() || std.os.env_bytes("GIT_INDEX_FILE").is_some() || std.os.env_bytes("GIT_OBJECT_DIRECTORY").is_some() { fail lib.Pass {} }
+        if next == "hooks" || next.starts_with("hooks/") { if repo.config.find("core", .None, "hookspath").is_some() { fail lib.Pass {} } }
+        // Files every worktree has for itself. Others are shared.
+        let own: bool = !linked || !shared_path(next)
+        let folder: str = if own { repo.git_dir.clone() } else { common.clone() }
+        if p.full && lib.named("$folder/$next") && !lib.is_plain("$folder/$next") { fail lib.Pass {} }
+        put_place(repo, folder, "/$next", p.full || away, mut p.out)
+    }
+    else { fail lib.Pass {} }
+}
+
+/// Whether all worktrees of a repository share this file, by gitrepository-layout(5).
+priv fn shared_path(file: str) -> bool {
+    for one in ["refs/bisect", "refs/worktree", "refs/rewritten", "logs/HEAD", "logs/refs/bisect", "logs/refs/worktree", "logs/refs/rewritten", "info/sparse-checkout"] { if file == one || file.starts_with("$one/") { return false } }
+    for one in ["branches", "common", "config", "gc.pid", "hooks", "info", "logs", "lost-found", "modules", "objects", "packed-refs", "refs", "remotes", "rr-cache", "shallow", "svn", "worktrees"] { if file == one || file.starts_with("$one/") { return true } }
+    false
 }
 
 /// The shared folder of a linked worktree, whose `commondir` file usually says `../..`.
@@ -146,47 +271,61 @@ priv fn put_place(repo: lib.Repo, folder: str, file: str, full: bool, mut out: s
     }
 }
 
-priv fn answer_ask(question: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, mut out: std.bytes.Bytes) -> u8 needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    match question {
-        .Branch { name } => {
-            if lib.read_ref(repo, packed, "refs/heads/$name")?.is_none() || lib.read_ref(repo, packed, "refs/tags/$name")?.is_some() || lib.read_ref(repo, packed, "refs/remotes/$name")?.is_some() { fail lib.Pass {} }
-            out.push_str("$name\n")
-            0
-        }
-        .Names { revs, short, verify } => {
-            for w in revs {
-                // A range prints two lines, and an unknown word is printed as it is.
-                if w.contains("..") || w.starts_with("^") || (!verify && repo.has(w)) { fail lib.Pass {} }
-                let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, w)?
-                let hex: str = id.hex()
-                if short is .Some(n) {
-                    let least: u64 = if n == 0 { store.likely_length()? } else { n }
-                    if least > 40 { fail lib.Pass {} }
-                    let length: u64 = store.unique_length(id, least)?
-                    hex = hex[0..length].clone()
-                }
-                out.push_str("$hex\n")
-            }
-            0
-        }
-        .Bases { left, right, ancestor } => {
-            let a: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, left)?
-            let b: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, right)?
-            a = lib.peel_to_commit(mut store, a)?
-            b = lib.peel_to_commit(mut store, b)?
-            let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, a, b)?
-            if ancestor { return if bases.len() == 1 && bases[0] == a { 0 } else { 1 } }
-            if bases.len() == 0 { return 1 }
-            out.push_str("${bases[0].hex()}\n")
-            0
-        }
+pub fn merge_base(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let how: str = ""
+    let revs: Vec<str> = []
+    for w in words {
+        if w == "--is-ancestor" || w == "--fork-point" || w == "--octopus" || w == "--independent" { if !how.is_empty() { fail lib.Pass {} }; how = w.clone() }
+        else if w == "-a" || w == "--all" { if how == "" { how = "--all" } else if how != "--all" { fail lib.Pass {} } }
+        else if w == "--" && revs.is_empty() { }
+        else if w.starts_with("-") { fail lib.Pass {} }
+        else { revs.push(w.clone()) }
     }
+    if how == "--octopus" || how == "--independent" || (how == "--fork-point" && (revs.len() < 1 || revs.len() > 2)) || (how == "--is-ancestor" && revs.len() != 2) || (how != "--fork-point" && revs.len() < 2) || (revs.len() > 2) { fail lib.Pass {} }
+    let repo: lib.Repo = lib.open_work(start)?
+    repo.config.plain()?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try { .Some(bases(how, revs, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
 }
 
-pub fn merge_base(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let ancestor: bool = words.len() == 3 && words[0].eq("--is-ancestor")
-    if !ancestor && words.len() != 2 { fail lib.Pass {} }
-    let first: u64 = if ancestor { 1 } else { 0 }
-    if words[first].starts_with("-") || words[first + 1].starts_with("-") { fail lib.Pass {} }
-    ask(.Bases { left: words[first].clone(), right: words[first + 1].clone(), ancestor }, start)?
+priv fn bases(how: str, revs: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let history: lib.History = lib.open_history(repo)
+    let ids: Vec<lib.Oid> = []
+    for r in revs {
+        let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut history, r)?.id } catch { lib.NoName { said } => return lib.complain(if said.is_empty() { "fatal: Not a valid object name $r\n" } else { "fatal: $said\n" }), _ => ? }
+        ids.push(lib.peel_to_commit(mut store, id)?)
+    }
+    if how == "--fork-point" { return fork_point(revs[0], if ids.len() > 1 { ids[1] } else { lib.peel_to_commit(mut store, lib.resolve(repo, packed, mut store, "HEAD")?)? }, repo, packed, mut store, mut history)? }
+    if how == "--is-ancestor" { return if lib.leads_to(mut store, mut history, ids[1], ids[0])? { 0 } else { 1 } }
+    let found: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, ids[0], ids[1])?
+    if found.len() == 0 { return 1 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..(if how == "--all" { found.len() } else { 1 }) { out.push_str("${found[i].hex()}\n") }
+    lib.write_out(out)?
+}
+
+/// Where a branch began, also when the one it began on has been rewritten since: the ancestor of `at` that the reflog of `name` has.
+priv fn fork_point(name: str, at: lib.Oid, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let .Some(full) = lib.whole_name(repo, packed, name)? else { return lib.complain("fatal: No such ref: '$name'\n") }
+    let seen: Set<lib.Oid> = Set.new()
+    let tips: Vec<lib.Oid> = []
+    for line in lib.read_reflog(repo, full)? ?? [] { for id in [line.old, line.new] { if id != lib.NO_ID && seen.insert(id) && lib.is_here(mut store, id)? { tips.push(id) } } }
+    if tips.is_empty() { tips.push(lib.peel_to_commit(mut store, lib.resolve(repo, packed, mut store, name)?)?) }
+    let best: Option<lib.Oid> = .None
+    for t in tips {
+        for b in lib.merge_bases(mut store, mut history, at, t)? {
+            if best is .Some(o) { if o == b || lib.leads_to(mut store, mut history, o, b)? { continue }; if !lib.leads_to(mut store, mut history, b, o)? { fail lib.Pass {} } }
+            best = .Some(b)
+        }
+    }
+    let .Some(b) = best else { return 1 }
+    // It has to be one of those the branch was at.
+    if !seen.contains(b) && seen.len() > 0 { return 1 }
+    lib.write_out("${b.hex()}\n")?
 }

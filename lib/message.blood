@@ -2,7 +2,7 @@
 namespace lib
 
 @derive(Copy, Eq)
-pub enum Layout { Oneline, Short, Medium, Full, Fuller, Custom }
+pub enum Layout { Oneline, Short, Medium, Full, Fuller, Raw, Custom }
 
 priv const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -122,8 +122,10 @@ pub fn put_pattern(time: u64, zone: i64, pattern: str, mut out: std.bytes.Bytes)
 }
 
 /// The line of a commit's header that starts with `key`, without it.
-pub fn header_line(c: Commit, key: [u8]) -> Option<[u8]> from { c } {
-    let d: [u8] = c.text.view_of()
+pub fn header_line(c: Commit, key: [u8]) -> Option<[u8]> from { c } { header_of(c.text.view_of(), key) }
+
+/// [[header_line]] for the bytes of a commit or a tag.
+pub fn header_of(d: [u8], key: [u8]) -> Option<[u8]> from { d } {
     let at: u64 = 0
     while at < d.len && d[at] != '\n' {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
@@ -156,6 +158,21 @@ priv fn skip_blank(d: [u8], from: u64) -> u64 {
     at
 }
 
+/// The first paragraph of a commit's message on one line, as lists of refs show it: with the spaces at its end.
+pub fn put_subject_of(c: Commit, mut out: std.bytes.Bytes) {
+    let d: [u8] = message_of(c)
+    let at: u64 = skip_blank(d, 0)
+    let first: bool = true
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end == at { return }
+        if !first { out.push_byte(' ') }
+        out.push_bytes(d[at..end])
+        first = false
+        at = end + 1
+    }
+}
+
 /// Writes the first paragraph on one line and returns where it ended.
 pub fn put_subject(d: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
     let at: u64 = from
@@ -184,16 +201,20 @@ pub fn put_commit(mut store: Store, c: Commit, layout: Layout, look: Look, mut o
         return
     }
     let begin: u64 = out.len()
-    if c.parents.len() > 1 {
+    if layout == .Raw {
+        let d: [u8] = c.text.view_of()
+        out.push_bytes(d[0..std.num.min(std.bytes.find(d, 0, d.len, b"\n\n") + 1, d.len)])
+    }
+    if layout != .Raw && c.parents.len() > 1 {
         out.push_str("Merge:")
         for p in c.parents {
             out.push_byte(' ')
-            out.push_str(p.hex()[0..store.unique_length(p, look.digits)?])
+            out.push_str(p.hex()[0..store.short_length(p)?])
         }
         out.push_byte('\n')
     }
     let .Some(author) = header_line(c, b"author ") else { fail Pass {} }
-    put_person("Author", author, layout, look, mut out)?
+    if layout != .Raw { put_person("Author", author, layout, look, mut out)? }
     if layout == .Full || layout == .Fuller {
         let .Some(committer) = header_line(c, b"committer ") else { fail Pass {} }
         put_person("Commit", committer, layout, look, mut out)?
@@ -208,7 +229,7 @@ pub fn put_commit(mut store: Store, c: Commit, layout: Layout, look: Look, mut o
         if to == at && !first && layout == .Short { break }
         if to > at || !first {
             out.push_str("    ")
-            if layout == .Short { out.push_bytes(message[at..to]) } else { put_untabbed(message[at..to], mut out)? }
+            if layout == .Short || layout == .Raw { out.push_bytes(message[at..to]) } else { put_untabbed(message[at..to], mut out)? }
             out.push_byte('\n')
         }
         first = false
@@ -250,9 +271,16 @@ priv fn put_person(what: str, line: [u8], layout: Layout, look: Look, mut out: s
     let p: Person = person(line)?
     out.push_str(what)
     out.push_str(if layout == .Fuller { ":     " } else { ": " })
-    out.push_bytes(line[0..p.name_to])
-    out.push_str(" <")
-    out.push_bytes(line[p.mail_from..p.mail_to])
+    if look.people is .Some(map) {
+        let (name, mail) = map.find(line[0..p.name_to], line[p.mail_from..p.mail_to])
+        out.push_bytes(name)
+        out.push_str(" <")
+        out.push_bytes(mail)
+    } else {
+        out.push_bytes(line[0..p.name_to])
+        out.push_str(" <")
+        out.push_bytes(line[p.mail_from..p.mail_to])
+    }
     out.push_str(">\n")
     if layout == .Medium { out.push_str("Date:   ") } else if layout == .Fuller { out.push_str("${what}Date: ") } else { return }
     look.put_time(p.time, p.zone, mut out)?
@@ -267,6 +295,8 @@ pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: O
     let message: [u8] = message_of(c)
     let start: u64 = skip_blank(message, 0)
     let i: u64 = 0
+    // After `%C(auto)` names have their own colours.
+    let tinted: bool = false
     while i < format.len {
         let b: u8 = format[i]
         i += 1
@@ -286,15 +316,17 @@ pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: O
             out.push_byte((x << 4) | y)
             i += 2
         }
-        else if k == 'H' { out.push_str(c.id.hex()) }
-        else if k == 'h' { out.push_str(c.id.hex()[0..store.unique_length(c.id, look.digits)?]) }
+        else if k == 'H' || k == 'h' {
+            let shown: str = c.id.hex()[0..if k == 'H' { 40 } else { store.short_length(c.id)? }].clone()
+            if tinted { look.paint.put("diff.commit", shown, mut out) } else { out.push_str(shown) }
+        }
         else if k == 'T' { out.push_str(c.tree.hex()) }
-        else if k == 't' { out.push_str(c.tree.hex()[0..store.unique_length(c.tree, look.digits)?]) }
+        else if k == 't' { out.push_str(c.tree.hex()[0..store.short_length(c.tree)?]) }
         else if k == 'P' || k == 'p' {
             for n in 0..c.parents.len() {
                 if n > 0 { out.push_byte(' ') }
                 let hex: str = c.parents[n].hex()
-                let length: u64 = if k == 'P' { 40 } else { store.unique_length(c.parents[n], look.digits)? }
+                let length: u64 = if k == 'P' { 40 } else { store.short_length(c.parents[n])? }
                 out.push_str(hex[0..length])
             }
         }
@@ -311,7 +343,11 @@ pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: O
             let p: Person = person(line)?
             let f: u8 = format[i]
             i += 1
-            if f == 'n' || f == 'N' { out.push_bytes(line[0..p.name_to]) }
+            if (f == 'N' || f == 'E') && look.people is .Some(map) {
+                let (name, mail) = map.find(line[0..p.name_to], line[p.mail_from..p.mail_to])
+                out.push_bytes(if f == 'N' { name } else { mail })
+            }
+            else if f == 'n' || f == 'N' { out.push_bytes(line[0..p.name_to]) }
             else if f == 'e' || f == 'E' { out.push_bytes(line[p.mail_from..p.mail_to]) }
             else if f == 't' { out.push_u64(p.time) }
             else if f == 'd' { look.put_time(p.time, p.zone, mut out)? }
@@ -322,7 +358,7 @@ pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: O
         }
         else if k == 'd' || k == 'D' {
             let .Some(marks) = look.marks else { fail Pass {} }
-            marks.put(c.id, if k == 'd' { " (" } else { "" }, if k == 'd' { ")" } else { "" }, mut out)
+            marks.put(c.id, if k == 'd' { " (" } else { "" }, if k == 'd' { ")" } else { "" }, if tinted { look.paint } else { Paint.new() }, mut out)
         }
         else if k == 'g' {
             if i >= format.len { fail Pass {} }
@@ -331,18 +367,39 @@ pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: O
             i += 1
         }
         else if k == 'C' {
-            // Colours, which only a terminal gets.
             let rest: [u8] = format[i..]
+            let words: str = ""
+            let always: bool = false
             if rest.len > 0 && rest[0] == '(' {
                 let end: u64 = std.bytes.find_byte(rest, 0, rest.len, ')')
-                if end == rest.len || starts(rest, b"(always") { fail Pass {} }
+                if end == rest.len { fail Pass {} }
+                words = text(rest[1..end])?.clone()
                 i += end + 1
+                if words == "auto" { tinted = true; continue }
+                if words.starts_with("auto,") { words = words[5..].clone() } else if words.starts_with("always,") { words = words[7..].clone(); always = true }
             } else {
-                let known: u64 = for word in ["red", "green", "blue", "reset"] { if starts(rest, word) { break word.len() } } else { 0 }
-                if known == 0 { fail Pass {} }
-                i += known
+                for word in ["red", "green", "blue", "reset"] { if starts(rest, word) { words = word.clone(); break } }
+                if words.is_empty() { fail Pass {} }
+                i += words.len()
             }
+            if look.paint.on || always { out.push_str(colour(words)?) }
         }
         else { fail Pass {} }
     }
 }
+
+/// Who wrote a commit, by the line of its header, with the mail map: name, address, time and time zone.
+pub fn Look.author(look: Look, line: [u8]) -> (str, str, u64, i64) fails { Pass } {
+    let p: Person = person(line)?
+    let name: Vec<u8> = std.slice.to_vec(line[0..p.name_to])
+    let mail: Vec<u8> = std.slice.to_vec(line[p.mail_from..p.mail_to])
+    if look.people is .Some(map) {
+        let (new_name, new_mail) = map.find(name, mail)
+        name = new_name
+        mail = new_mail
+    }
+    (text(name)?.clone(), text(mail)?.clone(), p.time, p.zone)
+}
+
+/// Who made a tag, as `show` prints it.
+pub fn put_tagger(line: [u8], layout: Layout, look: Look, mut out: std.bytes.Bytes) fails { Pass } { put_person("Tagger", line, layout, look, mut out)? }

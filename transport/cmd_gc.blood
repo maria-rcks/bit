@@ -265,9 +265,10 @@ priv fn seconds_given() -> u64 needs { std.sys.Env } {
 priv const STEP: u64 = 600
 priv const GRACE: u64 = 30
 
-/// Runs one step with the original git. Its errors go where ours do.
-priv fn original(root: str, sets: Vec<str>, words: Vec<str>) -> bool needs { std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(program) = bit.sys.original_git() else { return false }
+/// Runs one step with the original git. Its errors go where ours do. Where no other git can be started the step is left out:
+/// each of them only tidies up or makes later calls faster, and what is in the repository is complete without it.
+priv fn original(root: str, sets: Vec<str>, words: Vec<str>) -> bool needs { bit.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = bit.sys.original_git() else { return true }
     // What is missing in a partial clone stays missing: nothing here may start a fetch.
     let env: Vec<str> = ["GIT_NO_LAZY_FETCH=1"]
     for e in std.os.environ_bytes() { try { env.push(e.to_str()?) } catch { std.Malformed { .. } => {} } }
@@ -275,7 +276,7 @@ priv fn original(root: str, sets: Vec<str>, words: Vec<str>) -> bool needs { std
     for s in sets { all.push("-c"); all.push(s.clone()) }
     for w in words { all.push(w.clone()) }
     try {
-        let cmd = std.sys.Command { program, args: all, cwd: root.clone(), env: .Some(env), stdout: .Null, stderr: .Inherit, timeout_ns: 0 }
+        let cmd = std.sys.Command { program: program.clone(), args: all, cwd: root.clone(), env: .Some(env), stdout: .Null, stderr: .Inherit, timeout_ns: 0 }
         let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
         // It removes its locks when asked to end, and leaves them behind when it is killed.
         let end: Option<std.sys.Exit> = c.wait_within(STEP * 1_000_000_000) ?? .None
@@ -286,7 +287,7 @@ priv fn original(root: str, sets: Vec<str>, words: Vec<str>) -> bool needs { std
         }
         let status = std.sys.IoChild.close_exit(move c)?
         status is .Code { code: 0 }
-    } catch { std.sys.IoError { .. } => false }
+    } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: git ${words[0]} can't be started: ${if path.is_empty() { program } else { path }}: ${kind.message()}"); false } }
 }
 
 /// `worktree prune`: removes what is kept for worktrees whose folder is certainly gone, whose index is
@@ -392,6 +393,7 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
         transport.front.check_environment()?
         at = "the kind of repository or its settings"
         let repo = lib.open_repo_with(f)?
+        bit.guard.check(repo)?
         at = ""
         let l = limits(repo.config, mut last)?
         (repo, l)

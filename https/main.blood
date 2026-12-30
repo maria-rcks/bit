@@ -1,0 +1,233 @@
+/// Requests to one server, for the `git` that started this program. `conn`, `secure`, `awslc`, `names`, `reply`
+/// and `url` are burl's files, unchanged, and `../tls` is bh's.
+///
+///     git-bit-https https://host[:port]
+///
+/// Standard input has requests, one after the other: `GET <path>`, or `POST <path> <type> <length>`
+/// and that many bytes. For each, standard output gets a line `<status> TAB <type> TAB <location>`,
+/// then pieces of the body, each behind its length as 4 bytes, and a length of 0. Status 0 means that
+/// there is no reply; the reason stands in place of the type. A body that breaks off ends with the
+/// length ffffffff and a line with the reason.
+///
+/// Nothing here knows a login, and the address can't hold one. A certificate that doesn't fit ends the
+/// connection before the request is sent.
+namespace burl
+
+/// Why burl would leave a call to curl; here, why there is no reply.
+pub struct Original { pub why: str }
+
+/// The options of burl that its files ask for.
+pub struct Options { pub resolve: Vec<str>, pub ipv4: bool = false, pub http1: bool = true }
+
+struct Asked { post: bool, path: str, kind: str, body: std.bytes.Bytes }
+
+/// What a server may take to answer or to send the next piece. git waits for ever.
+const PATIENCE: u64 = 600_000_000_000
+const DIAL: u64 = 120_000_000_000
+/// More than this is a large answer.
+const LARGE: u64 = 1_048_576
+
+bundle Sys = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc, awslc.Native, names.Source, SocketOptions }
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { awslc.Native, names.Source, SocketOptions } {
+            provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+                let args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
+                let given: str = if args.len() == 1 { std.text.from_utf8_lossy(args[0]).clone() } else { "" }
+                let t: Target = parse_url(given, true, false) catch { Original { .. } => { std.sys.Stdio.eprintln("usage: git-bit-https http[s]://host[:port]"); return 2 } }
+                serve(t)
+            }
+        }
+    }
+}
+
+fn serve(t: Target) -> u8 needs { Sys } {
+    let conn: Vec<Conn> = Vec.new_linear<Conn>()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let why: str = open(t, mut conn)
+    let status: u8 = loop {
+        let asked: Option<Asked> = next(mut rx) catch { std.os.Errno { .. } => break 1 }
+        let .Some(q) = asked else { break 0 }
+        let sent: bool = answer(t, q, mut conn, why)
+        why = ""
+        if !sent { break 1 }
+    }
+    conn.drain_with { move c => c.close() }
+    status
+}
+
+/// Connects; the reason when that fails.
+fn open(t: Target, mut conn: Vec<Conn>) -> str needs { Sys } {
+    let o: Options = Options { resolve: [] }
+    try {
+        let limit: u64 = std.sys.Clock.now() + DIAL
+        let addrs: Vec<str> = lookup(o, t, limit)?
+        let at: u64 = 0
+        conn.push_linear(connect(o, t, addrs, limit, mut at)?)
+        ""
+    } catch {
+        Original { why } => why.clone(),
+        NoAddress { late } => if late { "Resolving timed out" } else { "Could not resolve host: ${t.bare_host()}" },
+        DialError.Refused => "Failed to connect to ${t.bare_host()} port ${t.port}: Could not connect to server",
+        DialError.Timeout { .. } => "the server takes too long to connect",
+        DialError.Failed { why } => said(why),
+    }
+}
+
+/// The library's reason, in words like curl's.
+fn said(why: str) -> str {
+    if !why.starts_with("tls: ") { return why.clone() }
+    let what: str = why[5..].clone()
+    if what == "Hostname mismatch" || what == "IP address mismatch" { return "SSL certificate problem: it is for another name than this server's" }
+    if what.contains("certificate") || what.contains("CRL") || what.contains("path length") { return "SSL certificate problem: $what" }
+    "SSL connection failed: $what"
+}
+
+/// The next request, or none at the end of the input.
+fn next(mut rx: std.bytes.Bytes) -> Option<Asked> needs { std.os.Libc } fails { std.os.Errno } {
+    let end: u64 = rx.view_of().find_byte(0, rx.len(), '\n')
+    while end == rx.len() {
+        if !fill(mut rx)? { return .None }
+        end = rx.view_of().find_byte(0, rx.len(), '\n')
+    }
+    let words: Vec<str> = std.text.from_utf8_lossy(rx.view_range(0, end)).split(" ")
+    rx.consume(end + 1)
+    if words.len() < 2 { fail std.os.Errno { code: std.os.EINVAL } }
+    let q: Asked = Asked { post: words[0] == "POST", path: words[1].clone(), kind: "", body: std.bytes.Bytes.new() }
+    if !q.path.starts_with("/") { fail std.os.Errno { code: std.os.EINVAL } }
+    if q.post {
+        if words.len() != 4 { fail std.os.Errno { code: std.os.EINVAL } }
+        q.kind = words[2].clone()
+        let size: u64 = std.num.parse_u64(words[3]) ?? 0
+        while rx.len() < size { if !fill(mut rx)? { fail std.os.Errno { code: std.os.EPIPE } } }
+        q.body.push_bytes(rx.view_range(0, size))
+        rx.consume(size)
+    }
+    .Some(q)
+}
+
+fn fill(mut rx: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let room: std.bytes.Bytes = std.bytes.Bytes.zeroed(65_536)
+    let got: i64 = loop {
+        try { break std.os.Libc.read(0i32, mut room.slice_mut(0, 65_536))? } catch { std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } } }
+    }
+    if got <= 0 { return false }
+    rx.push_bytes(room.view_range(0, got.to_u64()))
+    true
+}
+
+fn put(data: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = std.os.Libc.write(1i32, data[at..data.len()]) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false } }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+fn piece(data: [u8]) -> bool needs { std.os.Libc } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_u32_be(data.len().to_u32())
+    put(head) && put(data)
+}
+
+fn plain(text: str) -> str { text.replace("\n", " ").replace("\t", " ") }
+
+/// Sends one request and passes its reply on. False when nobody listens any more.
+fn answer(t: Target, q: Asked, mut conn: Vec<Conn>, first: str) -> bool needs { Sys } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_str("${if q.post { "POST" } else { "GET" }} ${q.path} HTTP/1.1\r\nHost: ${t.host_header()}\r\nUser-Agent: git/2.47.3\r\n")
+    if q.post {
+        head.push_str("Accept: ${q.kind.replace("-request", "-result")}\r\nContent-Type: ${q.kind}\r\nContent-Length: ${q.body.len()}\r\n")
+    } else { head.push_str("Accept: */*\r\nPragma: no-cache\r\n") }
+    head.push_str("Git-Protocol: version=2\r\n\r\n")
+    head.push_bytes(q.body.view_of())
+    let why: str = first.clone()
+    // A kept connection may have closed meanwhile. All requests only read, so asking again is safe.
+    let reused: bool = conn.len() > 0 && first.is_empty()
+    for _try in 0..2 {
+        if conn.len() == 0 {
+            if why.is_empty() { why = open(t, mut conn) }
+            if conn.len() == 0 { return put("0\t${plain(why)}\t\n") }
+        }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144)
+        let h: Reading = Reading.new(false)
+        let shown: std.bytes.Bytes = std.bytes.Bytes.new()
+        let c: Conn = conn.pop_linear() catch { _ => return false }
+        let _ = try c.send(head, std.sys.Clock.now() + PATIENCE)
+        why = ""
+        while !h.done && why.is_empty() {
+            let r: Result<bool, Fault> = try c.read(mut rx, std.sys.Clock.now() + PATIENCE)
+            match r {
+                .Err(f) => { why = fault(f) },
+                .Ok(more) => {
+                    if !more { why = "the server closed the connection without an answer" }
+                    else if (try h.feed(mut rx, mut shown)) is .Err(b) { why = b.text.clone() }
+                    shown.clear()
+                },
+            }
+        }
+        if !why.is_empty() {
+            c.close()
+            if reused && _try == 0 && h.counted == 0 { why = ""; continue }
+            return put("0\t${plain(why)}\t\n")
+        }
+        let kind: str = if h.content_type is .Some(k) { std.text.from_utf8_lossy(k.view_of()) } else { "" }
+        if !put("${h.status}\t${plain(kind)}\t${plain(std.text.from_utf8_lossy(h.location.view_of()))}\n") { c.close(); return false }
+        let (heard, broken): (bool, str) = body(mut c, h, mut rx)
+        if heard && broken.is_empty() && h.keep() { conn.push_linear(move c) } else { c.close() }
+        if !heard { return false }
+        if broken.is_empty() { return put(b"\x00\x00\x00\x00") }
+        return put(b"\xff\xff\xff\xff") && put("${plain(broken)}\n")
+    }
+    false
+}
+
+/// Passes the body on: whether somebody still listens, and why it broke off.
+fn body(mut c: Conn, h: Reading, mut rx: std.bytes.Bytes) -> (bool, str) needs { Sys } {
+    let left: u64 = 0
+    let kind: Framing = h.framing()
+    match kind { .None => return (true, ""), .Sized { len } => { left = len }, _ => {} }
+    let chunks: Chunks = Chunks.new()
+    let seen: u64 = 0
+    defer c.bulk = false
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if rx.len() > 0 {
+            seen += rx.len()
+            match kind {
+                .Sized { .. } => {
+                    let n: u64 = std.num.min<u64>(rx.len(), left)
+                    if n > 0 && !piece(rx.view_range(0, n)) { return (false, "") }
+                    left -= n
+                },
+                .Chunked => {
+                    out.clear()
+                    if (try chunks.feed(rx, mut out)) is .Err(b) { return (true, b.text.clone()) }
+                    if out.len() > 0 && !piece(out) { return (false, "") }
+                },
+                _ => if !piece(rx) { return (false, "") },
+            }
+            rx.clear()
+        }
+        if kind is .Sized { .. } && left == 0 || kind is .Chunked && chunks.done() { return (true, "") }
+        // A pack rarely says how long it is. Once a megabyte has come, more is likely, and it may gather.
+        c.bulk = if kind is .Sized { .. } { left > LARGE } else { seen > LARGE }
+        // What is there already is collected, so that small packets don't each make a piece.
+        let r: Result<bool, Fault> = try c.read(mut rx, std.sys.Clock.now() + PATIENCE)
+        match r {
+            .Err(f) => return (true, fault(f)),
+            .Ok(more) => if !more { return (true, if kind is .UntilClose { "" } else { "the connection ended before the answer did" }) },
+        }
+    }
+}
+
+fn fault(f: Fault) -> str {
+    match f {
+        .Timeout => "the server stopped answering",
+        .Io { code } => std.sys.io_of(code, "").kind.message().clone(),
+        .Tls { text } => if text is .Some(said) { said.clone() } else { "the encrypted connection broke" },
+    }
+}

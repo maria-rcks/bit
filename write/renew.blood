@@ -1,0 +1,35 @@
+/// Brings the index up to date on the side, as `status` and `diff` do in git: files that only have new times get those
+/// noted, so that the next command needn't read them again. Nobody waits for it and nobody hears of it: when another
+/// program holds the lock, or anything is unusual, the index stays as it is.
+namespace bit.renew
+
+pub fn quietly(repo: lib.Repo) needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } {
+    if !lib.locks_wanted() || std.os.env_bytes("GIT_INDEX_FILE").is_some() || std.os.env_bytes("BLOOD_GIT_INDEX").is_some() { return }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let path: str = "${repo.git_dir}/index"
+    let taken: Result<bit.lock.Lock, bit.lock.Error> = try {
+        try { bit.env.plain_index(repo)?; bit.settings.files(repo.config)? } catch { lib.Pass {} => return }
+        // A link would be replaced by a file.
+        if !lib.is_plain(path) { return }
+        keeper.take(path, 0o666u32)?
+    }
+    let .Ok(l) = move taken else { return }
+    // Read under the lock: what was read before it may be old.
+    let next: Option<(std.bytes.Bytes, bool)> = try { fresh(repo, path)? } catch { lib.Pass {} => .None }
+    let .Some((bytes, sync)) = move next else { keeper.abandon(move l); return }
+    let wrote: Result<(), bit.lock.Error> = try l.write(bytes)
+    if wrote is .Err(_) { keeper.abandon(move l); return }
+    let _ = try keeper.commit(move l, sync)
+}
+
+/// The index with the times of now, or `None` when it has them already.
+priv fn fresh(repo: lib.Repo, path: str) -> Option<(std.bytes.Bytes, bool)> needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    let racy: bool = for e in ix.entries { if e.stage() == 0 && ix.doubtful(e) { break true } } else { false }
+    let changed: bool = ix.refresh(repo)?
+    if !changed && !racy { return .None }
+    let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
+    bit.write.add.unconverted(repo, ix.smudge_racy(repo.root, []))?
+    .Some((ix.to_bytes(), sync.index))
+}

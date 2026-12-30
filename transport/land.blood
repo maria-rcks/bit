@@ -22,6 +22,56 @@ pub fn resolve(temp: str, shown: bool, mut r: transport.receive.Receiver) needs 
     if built is .Err(b) { fail Lost { text: "the server sent ${b.why} (at byte ${b.at} of the pack)" } }
 }
 
+/// [[resolve]] for a thin pack: the bases it leaves out come from `store` and are added at its end, as
+/// `git index-pack --fix-thin` does. `fd` is the open file at `temp`.
+pub fn complete(fd: std.os.Fd, temp: str, shown: bool, mut r: transport.receive.Receiver, mut store: lib.Store) needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.sys.Stdio, transport.sys.SignalSys } fails { Lost, std.sys.IoError } {
+    resolve(temp, shown, mut r)?
+    let before: u64 = r.len()
+    while true {
+        let names: Vec<Vec<u8>> = r.bases()
+        if names.is_empty() { break }
+        let from: u64 = r.end
+        let more: Vec<u8> = []
+        for n in names {
+            let id: lib.Oid = lib.Oid.at(n, 0) catch { lib.Pass {} => fail Lost { text: "a base without a name" } }
+            // Not here: then it should turn up in the pack once the others are built.
+            let o: lib.Object = lib.read_object(mut store, id) catch { lib.Pass {} => continue }
+            more.push_bytes(r.append(match o.kind { .Commit => 1, .Tree => 2, .Blob => 3, .Tag => 4 }, o.data))
+        }
+        if more.is_empty() { fail Lost { text: "the server sent a delta without its base" } }
+        let wrote: Result<(), std.os.Errno> = try write_at(fd, more, from)
+        if wrote is .Err(_) { fail Lost { text: "unable to write to '$temp'" } }
+        resolve(temp, shown, mut r)?
+    }
+    if r.len() == before { return }
+    if r.doubled() { fail Lost { text: "the server sent an object that we have as its base" } }
+    // Another count and another checksum.
+    let done: Result<(), std.os.Errno> = try {
+        let head: std.bytes.Bytes = std.bytes.Bytes.new()
+        head.push_u32_be(r.len().to_u32())
+        write_at(fd, head, 8)?
+        let sum: transport.hash.Hasher = transport.hash.Hasher.new(20)
+        let piece: Vec<u8> = Vec.filled<u8>(1_048_576, 0)
+        let at: u64 = 0
+        while at < r.end {
+            let n: u64 = fd.pread(mut piece[0..std.num.min<u64>(piece.len(), r.end - at)], at)?
+            if n == 0 { fail std.os.Errno { code: std.os.EIO } }
+            sum.update(piece.view_of()[0..n])
+            at += n
+        }
+        r.sum = []
+        sum.finish_into(mut r.sum)
+        write_at(fd, r.sum, r.end)?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    if done is .Err(_) { fail Lost { text: "unable to write to '$temp'" } }
+}
+
+fn write_at(fd: std.os.Fd, d: [u8], at: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < d.len() { done += fd.pwrite(d[done..], at + done)? }
+}
+
 /// Writes the index and the reverse index beside `temp`. Answers the pack's name.
 pub fn write_index(temp: str, dir: str, mut r: transport.receive.Receiver) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let e = transport.idx.Entries { width: 20, oids: std.mem.take(mut r.names.oids), crcs: std.mem.take(mut r.crcs), offsets: std.mem.take(mut r.offsets) }
@@ -41,6 +91,24 @@ pub fn place(temp: str, dir: str, sum: Vec<u8>, promised: Option<str>) needs { s
     std.sys.Fs.rename("$temp.rev", "$base.rev")?
     if promised is .Some(text) { save_as("$temp.promisor", text, 0o600)?; std.sys.Fs.rename("$temp.promisor", "$base.promisor")? }
     std.sys.Fs.rename("$temp.idx", "$base.idx")?
+}
+
+/// Stores each of the first `many` objects of a small pack on its own, as git does below `fetch.unpackLimit`.
+pub fn scatter(temp: str, dir: str, many: u64, r: transport.receive.Receiver, mut store: lib.Store) needs { std.sys.Fs, std.os.Libc } fails { Lost, std.sys.IoError } {
+    let w: bit.objects.Writer = bit.objects.Writer.at(dir, git.ObjectFormat.Sha1)
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .Read)?
+    let bad: str = ""
+    for k in 0..many {
+        try {
+            let (kind, data): (u8, Vec<u8>) = r.object(fd, k)?
+            let _ = w.put_shared(mut store, if kind == 1 { .Commit } else if kind == 2 { .Tree } else if kind == 3 { .Blob } else { .Tag }, data)?
+        } catch {
+            transport.receive.Bad { why, .. } => { bad = "the server sent $why"; break },
+            _ => { bad = "unable to write objects to '$dir'"; break },
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    if !bad.is_empty() { fail Lost { text: bad } }
 }
 
 fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { save_as(path, bytes, 0o444)? }

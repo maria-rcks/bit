@@ -29,8 +29,11 @@ pub linear struct Pack {
     pub pack: std.ReadMap
     pub open: bool
     pub gone: bool
-    /// Whether git reads something from it for this command, as far as we know.
+    /// Whether git may have read something from it by now, and whether it surely has. [[Store.name_length]] asks.
     pub used: bool
+    pub sure: bool
+    /// How often [[probe]] has opened its index.
+    asked: u64
 }
 
 pub linear struct Store {
@@ -41,13 +44,24 @@ pub linear struct Store {
     pub listed: bool
     /// The pack that had the last object, where the next one likely is.
     pub last: u64
+    /// The packs outside of the multi-pack index, the one that had something last first.
+    order: Vec<u64>
     /// Trees read lately. Walking a history compares the same ones again and again.
     trees: Map<Oid, Vec<u8>>
+    /// Always empty.
+    trees_none: Vec<u8>
     /// Set by commands that read many versions of the same files.
     pub kept: Kept
-    /// After [[Store.likely_length]]: how many objects more would make names a digit longer.
-    room: Option<u64>
+    /// Whether git may know some commits already, so that it doesn't read them for a step like `~1`.
+    pub begun: bool
+    /// What [[Store.name_length]] said.
+    length: Option<u64>
     pub graph: Graph
+    common: str
+    /// Where a shallow clone ends: git knows of no parents for these commits, whatever is stored in them. Read when
+    /// somebody asks, because it can be long and most small commands read no commit.
+    shallow: Set<Oid>
+    edges_read: bool
 }
 
 /// Objects unpacked lately, by where they are in their pack: the next one is often built on one of
@@ -64,9 +78,11 @@ priv struct Spot { kind: Type, from: u64, to: u64 }
 @derive(Copy)
 pub struct Held { young: bool, kind: Type, from: u64, to: u64 }
 
-priv const SHELF: u64 = 16777216
+const SHELF: u64 = 16777216
 
 pub fn Kept.new(limit: u64) -> Kept { Kept { on: false, limit, young: Shelf { bytes: [], at: Map.new() }, old: Shelf { bytes: [], at: Map.new() }, work: [], deltas: [], scratch: std.compress.deflate.InflateScratch.new() } }
+
+pub fn Held.is_blob(h: Held) -> bool { h.kind is .Blob }
 
 pub fn Kept.view(k: Kept, h: Held) -> [u8] from { k } { if h.young { k.young.bytes.view_of()[h.from..h.to] } else { k.old.bytes.view_of()[h.from..h.to] } }
 
@@ -83,6 +99,8 @@ priv fn Kept.put(mut k: Kept, at: Place, kind: Type) -> Held {
         k.young.bytes.clear()
         k.young.at.clear()
     }
+    // All at once: growing would copy it again and again.
+    if k.young.bytes.len() == 0 { k.young.bytes.reserve(SHELF) }
     let from: u64 = k.young.bytes.len()
     k.young.bytes.push_bytes(k.work)
     let to: u64 = k.young.bytes.len()
@@ -247,7 +265,71 @@ pub fn Store.tree(mut store: Store, id: Oid) -> Vec<u8> needs { std.os.Libc } fa
     object.data
 }
 
+/// Makes sure two trees are among those remembered, for [[Store.loaded]].
+pub fn Store.load_both(mut store: Store, a: Option<Oid>, b: Option<Oid>) needs { std.os.Libc } fails { Pass } {
+    if store.trees.len() >= 511 { store.trees.clear() }
+    for one in [a, b] {
+        let .Some(id) = one else { continue }
+        if store.trees.contains(id) { continue }
+        let object: Object = read_object(mut store, id)?
+        if !(object.kind is .Tree) { fail Pass {} }
+        store.trees.insert(id, object.data)
+    }
+}
+
+/// A remembered tree. Nothing for `None`.
+pub fn Store.loaded(store: Store, id: Option<Oid>) -> [u8] from { store } {
+    if id is .Some(tree) && store.trees.get_view(tree) is .Some(known) { return known.view_of() }
+    store.trees_none.view_of()
+}
+
+/// The entry of a tree with this name. Searches a tree read before without copying it.
+pub fn Store.entry_of(mut store: Store, id: Oid, name: [u8]) -> Option<Entry> needs { std.os.Libc } fails { Pass } {
+    // Without a copy where the store keeps objects anyway. On many threads, copies would all wait for memory.
+    if store.kept.on && store.hold(id)? is .Some(held) {
+        if !(held.kind is .Tree) { fail Pass {} }
+        return named_entry(store.kept.view(held), name)?
+    }
+    if store.trees.get_view(id) is .Some(known) { return named_entry(known.view_of(), name)? }
+    let object: Object = read_object(mut store, id)?
+    if !(object.kind is .Tree) { fail Pass {} }
+    let found: Option<Entry> = named_entry(object.data, name)?
+    if store.trees.len() >= 512 { store.trees.clear() }
+    store.trees.insert(id, object.data)
+    found
+}
+
+fn named_entry(tree: [u8], name: [u8]) -> Option<Entry> fails { Pass } {
+    let at: u64 = 0
+    while next_entry(tree, mut at)? is .Some(e) {
+        if e.to - e.from == name.len && std.bytes.eq(tree[e.from..e.to], name) { return .Some(e) }
+    }
+    .None
+}
+
 priv fn be64(d: [u8], at: u64) -> u64 fails { Pass } { (be32(d, at)? << 32) | be32(d, at + 4)? }
+
+/// The commits in the file `shallow`, or none.
+pub fn shallow_in(common: str) -> Set<Oid> needs { std.os.Libc } fails { Pass } {
+    let out: Set<Oid> = Set.new()
+    if read_small("$common/shallow", 16777216)? is .Some(data) {
+        let d: [u8] = data.view_of()
+        // One name of 40 letters in each line. Anything else, the last line without an end too, is for git.
+        if d.len % 41 != 0 { fail Pass {} }
+        for k in 0..d.len / 41 {
+            if d[k * 41 + 40] != '\n' { fail Pass {} }
+            let .Some(id) = Oid.from_hex(d[k * 41..k * 41 + 40]) else { fail Pass {} }
+            out.insert(id)
+        }
+    }
+    out
+}
+
+/// Whether a shallow clone ends at this commit.
+pub fn Store.is_edge(mut s: Store, id: Oid) -> bool needs { std.os.Libc } fails { Pass } {
+    if !s.edges_read { s.shallow = shallow_in(s.common)?; s.edges_read = true }
+    s.shallow.contains(id)
+}
 
 pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
     let dir: str = "$common/objects"
@@ -255,7 +337,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
         .Some(map) => map,
         .None => std.ReadMap.empty(),
     }
-    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, trees: Map.new(), kept: Kept.new(SHELF), room: .None, graph: open_graph(common) }
+    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false }
     let good: bool = !store.graph.odd && try { name_packs(mut store)?; true } catch { Pass {} => false }
     if !good {
         close_store(move store)
@@ -265,7 +347,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
 }
 
 pub fn close_store(move store: Store) {
-    let Store { dir: _, multi, packs, listed: _, last: _, trees: _, kept: _, room: _, graph } = store
+    let Store { dir: _, multi, packs, listed: _, last: _, order: _, trees: _, trees_none: _, kept: _, begun: _, length: _, graph, common: _, shallow: _, edges_read: _ } = store
     close_graph(move graph)
     unmap(move multi)
     close_packs(move packs)
@@ -302,7 +384,7 @@ priv fn need_chunk(d: [u8], id: [u8]) -> (u64, u64) fails { Pass } {
 }
 
 priv fn add_pack(mut store: Store, move base: str) {
-    store.packs.push_linear(Pack { base, idx: std.ReadMap.empty(), pack: std.ReadMap.empty(), open: false, gone: false, used: false })
+    store.packs.push_linear(Pack { base, idx: std.ReadMap.empty(), pack: std.ReadMap.empty(), open: false, gone: false, used: false, sure: false, asked: 0 })
 }
 
 priv fn name_packs(mut store: Store) fails { Pass } {
@@ -441,6 +523,8 @@ priv fn find_in(pack: Pack, id: Oid) -> Option<u64> fails { Pass } {
 /// Most names read at once when looking into an index without mapping it.
 priv const FEW: u64 = 512
 
+priv const PATIENCE: u64 = 4
+
 /// Whether pack `i` has `id`, from two short reads of its index. Mapping thousands of files to look
 /// for one object takes longer than everything else.
 priv fn probe(store: Store, i: u64, id: Oid, mut buffer: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Pass } {
@@ -489,22 +573,35 @@ priv fn list_packs(mut store: Store) needs { std.os.Libc } fails { Pass } {
     }
 }
 
+/// Whether objects are spread over many packs without a multi-pack index.
+pub fn Store.scattered(store: Store) -> bool { store.order.len() > 32 }
+
 pub fn place(mut store: Store, id: Oid) -> Option<Place> needs { std.os.Libc } fails { Pass } {
     if find_multi(store, id)? is .Some(found) {
         if ready(mut store, found.pack, false)? { return .Some(found) }
     }
     if store.last < store.packs.len() && place_in(mut store, store.last, id)? is .Some(found) { return .Some(found) }
     list_packs(mut store)?
-    let i: u64 = if store.multi.len() == 0 { 0 } else { be32(store.multi.view_of(), 8)? }
+    let from: u64 = if store.multi.len() == 0 { 0 } else { be32(store.multi.view_of(), 8)? }
+    if store.order.len() != store.packs.len() - from { store.order = [i for i in from..store.packs.len()] }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(FEW * 20)
-    while i < store.packs.len() {
-        if i != store.last && (store.packs[i].idx.len() > 0 || probe(store, i, id, mut buffer)?) {
-            if place_in(mut store, i, id)? is .Some(found) {
-                store.last = i
-                return .Some(found)
+    for k in 0..store.order.len() {
+        let i: u64 = store.order[k]
+        if i == store.last { continue }
+        // Asked again and again, an index is better mapped after all.
+        if store.packs[i].idx.len() == 0 { store.packs[i].asked += 1 }
+        if store.packs[i].idx.len() == 0 && store.packs[i].asked <= PATIENCE && !probe(store, i, id, mut buffer)? { continue }
+        if place_in(mut store, i, id)? is .Some(found) {
+            store.last = i
+            // Objects asked for one after the other often came in the same few packs.
+            let at: u64 = k
+            while at > 0 {
+                store.order[at] = store.order[at - 1]
+                at -= 1
             }
+            store.order[0] = i
+            return .Some(found)
         }
-        i += 1
     }
     .None
 }
@@ -594,6 +691,64 @@ pub fn place_all(mut store: Store, ids: Vec<Oid>) -> Vec<Place> needs { std.os.L
     out
 }
 
+/// Which of `ids` are in no pack, by their place in the list. On all cores, each with a stretch of the list.
+pub fn unpacked(mut store: Store, ids: Vec<Oid>) -> Vec<u64> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    list_packs(mut store)?
+    // Few packs, all there. Otherwise every name would be looked up many times.
+    let easy: bool = store.multi.len() == 0 && store.packs.len() <= 16 && ids.len() > 512
+    if easy { for i in 0..store.packs.len() { if !ready(mut store, i, false)? { easy = false; break } } }
+    if !easy {
+        let all: Vec<Option<Place>> = known_all(mut store, ids)?
+        return [k for k in 0..ids.len() if all[k].is_none()]
+    }
+    let parts: Vec<u64> = [p for p in 0..(ids.len() + 1023) / 1024]
+    let found: Vec<Result<Vec<u64>, Pass>> = std.tasks.par_map_dynamic(parts, 1) { p =>
+        try {
+            let out: Vec<u64> = []
+            // Where the last one was, the next one most likely is too.
+            let last: u64 = 0
+            for k in p * 1024..std.num.min(p * 1024 + 1024, ids.len()) {
+                let there: bool = false
+                for n in 0..store.packs.len() {
+                    let i: u64 = (last + n) % store.packs.len()
+                    if find_in(store.packs[i], ids[k])?.is_some() { last = i; there = true; break }
+                }
+                if !there { out.push(k) }
+            }
+            out
+        }
+    }
+    let out: Vec<u64> = []
+    for part in move found { for k in (move part)? { out.push(k) } }
+    out
+}
+
+/// How large many objects are, without unpacking them: a delta says so at its start.
+pub fn Store.sizes_of(mut store: Store, ids: Vec<Oid>) -> Vec<u64> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let places: Vec<Place> = place_all(mut store, ids)?
+    let sizes: Vec<u64> = Vec.with_capacity(ids.len())
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let part: Vec<u8> = []
+    for k in 0..ids.len() {
+        if places[k].pack == LOOSE {
+            sizes.push(loose_object(store.dir, ids[k], mut scratch)?.data.len())
+            continue
+        }
+        let d: [u8] = store.packs[places[k].pack].pack.view_of()
+        let e: PackEntry = read_entry(store.packs[places[k].pack], d, places[k].offset)?
+        if e.base.is_none() {
+            sizes.push(e.size)
+            continue
+        }
+        part.clear()
+        inflate_entry(d, e, mut scratch, mut part)?
+        let at: u64 = 0
+        let _ = delta_size(part, mut at)?
+        sizes.push(delta_size(part, mut at)?)
+    }
+    sizes
+}
+
 /// Where many objects are, for writers. Loose ones count as not found. Names are looked up in order, so
 /// a pack's index is read from front to back.
 pub fn known_all(mut store: Store, ids: Vec<Oid>) -> Vec<Option<Place>> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
@@ -633,7 +788,7 @@ pub fn known_all(mut store: Store, ids: Vec<Oid>) -> Vec<Option<Place>> needs { 
     out
 }
 
-priv fn is_loose(store: Store, id: Oid) -> bool needs { std.os.Libc } {
+fn is_loose(store: Store, id: Oid) -> bool needs { std.os.Libc } {
     let hex: str = id.hex()
     let st: std.sys.CStat = std.sys.zero_stat()
     std.os.lstat_bytes_code("${store.dir}/${hex[0..2]}/${hex[2..]}", mut st) == 0
@@ -864,6 +1019,40 @@ fn unpack_beside(pack: Pack, offset: u64, other: Option<u64>, shared: u64, data:
     fail Pass {}
 }
 
+/// What a worker keeps to read many packed objects. With buffers of their own for each, threads spend
+/// their time in the kernel, giving memory back and telling each other about it.
+pub struct Unpacker { pub data: Vec<u8>, other: Vec<u8>, deltas: Vec<Vec<u8>>, scratch: std.compress.deflate.InflateScratch }
+
+pub fn Unpacker.new() -> Unpacker { Unpacker { data: [], other: [], deltas: [], scratch: std.compress.deflate.InflateScratch.new() } }
+
+/// [[unpack]] into `data`. Answers the kind.
+pub fn Unpacker.read(mut u: Unpacker, pack: Pack, offset: u64) -> Type fails { Pass } {
+    let d: [u8] = pack.pack.view_of()
+    let start: u64 = offset
+    let count: u64 = 0
+    while count < DEEPEST {
+        let e: PackEntry = read_entry(pack, d, start)?
+        u.data.clear()
+        inflate_entry(d, e, mut u.scratch, mut u.data)?
+        if e.base is .Some(next) {
+            if count == u.deltas.len() { u.deltas.push([]) }
+            std.mem.swap(mut u.data, mut u.deltas[count])
+            count += 1
+            start = next
+            continue
+        }
+        let kind: Type = plain_type(e.form)?
+        while count > 0 {
+            count -= 1
+            u.other.clear()
+            if patch_into(u.data, u.deltas[count], MOST, mut u.other)? > MOST { fail Pass {} }
+            std.mem.swap(mut u.data, mut u.other)
+        }
+        return kind
+    }
+    fail Pass {}
+}
+
 /// The header of a commit stored whole, up to its committer. `None` when it is built on another object or
 /// its header is long.
 fn commit_start(pack: Pack, offset: u64, mut scratch: std.compress.deflate.InflateScratch) -> Option<Vec<u8>> fails { Pass } {
@@ -931,6 +1120,12 @@ priv fn patch_into(base: [u8], delta: [u8], most: u64, mut out: Vec<u8>) -> u64 
 
 /// Whether exactly one object's name starts with `hex`, and which.
 pub fn expand(mut store: Store, hex: [u8]) -> Oid needs { std.os.Libc } fails { Pass } {
+    let .Some(id) = beginning_with(mut store, hex)? else { fail Pass {} }
+    id
+}
+
+/// The one object whose name starts with `hex`, or `None`. Raises [[Pass]] when there are several.
+pub fn beginning_with(mut store: Store, hex: [u8]) -> Option<Oid> needs { std.os.Libc } fails { Pass } {
     let found: Option<Oid> = .None
     if store.multi.len() > 0 {
         let d: [u8] = store.multi.view_of()
@@ -957,8 +1152,7 @@ pub fn expand(mut store: Store, hex: [u8]) -> Oid needs { std.os.Libc } fails { 
             if Oid.from_hex("$folder${entry.name}") is .Some(id) { same(id, mut found)? }
         }
     }
-    let .Some(id) = found else { fail Pass {} }
-    id
+    found
 }
 
 priv fn same(id: Oid, mut found: Option<Oid>) fails { Pass } {
@@ -1053,11 +1247,39 @@ pub fn Store.usual_length(mut store: Store) -> u64 needs { std.os.Libc } fails {
     digits_for(count)
 }
 
-/// [[Store.usual_length]] for a command that calls [[Store.settle_length]] before it prints anything. Git
-/// counts a pack again only once it has read from it, and it recounts for every name, so the length is
-/// certain when all the packs a command reads from together can't make it longer.
-pub fn Store.likely_length(mut store: Store) -> u64 needs { std.os.Libc } fails { Pass } {
-    if store.multi.len() == 0 { return store.usual_length()? }
+/// How many digits git shows in this command. Git settles that at the first name it shortens, and counts the packs
+/// of a multi-pack index again when it has read from them by then. So this has to be called when git gets to its
+/// first name, with [[Store.sure]] for what it has surely read. Raises [[Pass]] when what it may have read beside
+/// that makes a difference.
+pub fn Store.name_length(mut store: Store) -> u64 needs { std.os.Libc } fails { Pass } {
+    if store.length is .Some(known) { return known }
+    let digits: u64 = if store.multi.len() == 0 { store.usual_length()? } else {
+        let least: u64 = objects_once(mut store)?
+        let most: u64 = least
+        for i in 0..be32(store.multi.view_of(), 8)? {
+            if !store.packs[i].used { continue }
+            if !ready(mut store, i, true)? { fail Pass {} }
+            let more: u64 = be32(store.packs[i].idx.view_of(), 8 + 255 * 4)?
+            most += more
+            if store.packs[i].sure { least += more }
+        }
+        if digits_for(least) != digits_for(most) { fail Pass {} }
+        digits_for(least)
+    }
+    store.length = .Some(digits)
+    digits
+}
+
+/// Whether the length of short names is settled, or depends on nothing that is read.
+pub fn Store.knows_length(store: Store) -> bool { store.length.is_some() || store.multi.len() == 0 }
+
+/// [[Store.name_length]] where git shortens a name before it has read from any pack.
+pub fn Store.settle_unread(mut store: Store) needs { std.os.Libc } fails { Pass } {
+    if store.length.is_none() && store.multi.len() > 0 { store.length = .Some(digits_for(objects_once(mut store)?)) }
+}
+
+/// The objects of the multi-pack index and of the packs beside it.
+priv fn objects_once(mut store: Store) -> u64 needs { std.os.Libc } fails { Pass } {
     let d: [u8] = store.multi.view_of()
     let from: u64 = be32(d, 8)?
     let (fan, _) = need_chunk(d, b"OIDF")?
@@ -1066,43 +1288,24 @@ pub fn Store.likely_length(mut store: Store) -> u64 needs { std.os.Libc } fails 
     for i in from..store.packs.len() {
         if ready(mut store, i, true)? { count += be32(store.packs[i].idx.view_of(), 8 + 255 * 4)? }
     }
-    let digits: u64 = digits_for(count)
-    let room: u64 = 1
-    while digits_for(count + room) == digits { room *= 2 }
-    // The exact step lies between the last two.
-    let low: u64 = room / 2
-    while low + 1 < room {
-        let mid: u64 = (low + room) / 2
-        if digits_for(count + mid) == digits { low = mid } else { room = mid }
-    }
-    store.room = .Some(room)
-    digits
+    count
 }
 
-/// Raises [[Pass]] when the packs read from since could have changed what [[Store.likely_length]] said.
-pub fn Store.settle_length(mut store: Store) needs { std.os.Libc } fails { Pass } {
-    let .Some(room) = store.room else { return }
-    let again: u64 = 0
-    for i in 0..be32(store.multi.view_of(), 8)? {
-        if !store.packs[i].used { continue }
-        // The size of a pack's index says how many objects it has, or a few more.
-        let st: std.sys.CStat = std.sys.zero_stat()
-        if std.os.lstat_code("${store.dir}/pack/${store.packs[i].base}.idx", mut st) != 0 { fail Pass {} }
-        again += std.sys.stat_size(st).to_u64() / 28
-    }
-    if again >= room { fail Pass {} }
-}
-
-/// Whether the length of short names is still in question after [[Store.likely_length]].
-pub fn Store.is_unsure(store: Store) -> bool { store.room.is_some() }
-
-/// Counts every pack as read from, where we can't say which ones git reads.
+/// Counts every pack as one git may have read from, where we can't say which ones it reads.
 pub fn Store.use_all(mut store: Store) { for i in 0..store.packs.len() { store.packs[i].used = true } }
 
-/// Notes that git reads an object that we knew from the commit graph.
-pub fn Store.touch(mut store: Store, id: Oid) fails { Pass } {
+/// Notes that git may have read an object that we knew from the commit graph.
+pub fn Store.touch(mut store: Store, id: Oid) fails { Pass } { note(mut store, id, false)? }
+
+/// Notes that git has surely read an object by now.
+pub fn Store.sure(mut store: Store, id: Oid) fails { Pass } { note(mut store, id, true)? }
+
+priv fn note(mut store: Store, id: Oid, sure: bool) fails { Pass } {
     if store.multi.len() == 0 { return }
-    if find_multi(store, id)? is .Some(found) { store.packs[found.pack].used = true }
+    if find_multi(store, id)? is .Some(found) {
+        store.packs[found.pack].used = true
+        if sure { store.packs[found.pack].sure = true }
+    }
 }
 
 priv fn digits_for(objects: u64) -> u64 {
@@ -1114,6 +1317,12 @@ priv fn digits_for(objects: u64) -> u64 {
     }
     // The bit count of nothing is 0, and git's is one more than its highest bit.
     std.num.max((bits + 1) / 2, 7)
+}
+
+/// How many digits git shows of `id`.
+pub fn Store.short_length(mut store: Store, id: Oid) -> u64 needs { std.os.Libc } fails { Pass } {
+    let least: u64 = store.name_length()?
+    store.unique_length(id, least)?
 }
 
 /// How many digits of `id`, at least `least`, no other object starts with.

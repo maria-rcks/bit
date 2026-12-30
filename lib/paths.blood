@@ -12,7 +12,10 @@ pub fn Files.name(files: Files, i: u64) -> [u8] from { files } {
 }
 
 /// A path as typed after `--`: a file, a folder, or a pattern of `*` and `?`.
-pub struct Spec { pub text: Vec<u8>, pub fixed: u64, pub folder: bool, pub exclude: bool }
+///
+/// `way` says how a pattern matches: `*` for stars that pass slashes, `w` for brackets and backslashes too, and `g` for
+/// `:(glob)`, where a star stays between two slashes.
+pub struct Spec { pub text: Vec<u8>, pub fixed: u64, pub folder: bool, pub exclude: bool, pub way: u8 = '*' }
 
 /// Reads a path typed in the top folder `root`.
 pub fn spec_of(root: str, typed: [u8]) -> Spec fails { Pass } {
@@ -31,14 +34,15 @@ pub fn spec_of(root: str, typed: [u8]) -> Spec fails { Pass } {
     }
     if std.bytes.find(d, 0, d.len, b"//") < d.len || std.bytes.find(d, 0, d.len, b"/.") < d.len && has_dot_part(d) { fail Pass {} }
     let fixed: u64 = d.len
+    let way: u8 = '*'
     for i in 0..d.len {
-        if d[i] == '[' || d[i] == '\\' { fail Pass {} }
-        if (d[i] == '*' || d[i] == '?') && fixed == d.len { fixed = i }
+        if (d[i] == '*' || d[i] == '?' || d[i] == '[' || d[i] == '\\') && fixed == d.len { fixed = i }
+        if d[i] == '[' || d[i] == '\\' { way = 'w' }
     }
     let folder: bool = d[d.len - 1] == '/'
     if folder && fixed < d.len { fail Pass {} }
     let end: u64 = if folder { d.len - 1 } else { d.len }
-    Spec { text: std.slice.to_vec(d[0..end]), fixed: std.num.min(fixed, end), folder, exclude }
+    Spec { text: std.slice.to_vec(d[0..end]), fixed: std.num.min(fixed, end), folder, exclude, way }
 }
 
 /// Whether the letters after a colon end before this byte. More punctuation would be one of them.
@@ -76,7 +80,8 @@ pub fn Spec.covers(spec: Spec, path: [u8]) -> bool {
     if path.len >= s.len && std.bytes.eq(path[0..s.len], s) {
         if path.len == s.len { if !spec.folder { return true } } else if path[s.len] == '/' { return true }
     }
-    spec.fixed < s.len && wild(s, path)
+    if spec.fixed >= s.len { return false }
+    if spec.way == '*' { wild(s, path) } else { wildmatch(s, path, spec.way == 'g', false) }
 }
 
 /// Whether anything below the folder `path` could be covered.
@@ -90,6 +95,35 @@ pub fn enters(specs: Vec<Spec>, path: [u8]) -> bool {
         if std.bytes.eq(path[0..n], s[0..n]) { return true }
     }
     !asked
+}
+
+/// Whether the folder `slashed`, whose name ends in a slash, is asked for as a whole. A pattern has to match the slash too.
+pub fn takes_folder(specs: Vec<Spec>, slashed: [u8]) -> bool {
+    let asked: bool = false
+    let taken: bool = false
+    let path: [u8] = slashed[0..slashed.len - 1]
+    for spec in specs {
+        let hit: bool = spec.covers(slashed) || (spec.fixed >= spec.text.len() && spec.covers(path))
+        if spec.exclude { if hit { return false } } else { asked = true; taken = taken || hit }
+    }
+    taken || !asked
+}
+
+/// The folder that everything asked for lies in, without a slash at the end; empty for the top one.
+pub fn shared_folder(specs: Vec<Spec>) -> Vec<u8> {
+    let best: Option<Vec<u8>> = .None
+    for spec in specs {
+        if spec.exclude { continue }
+        let s: [u8] = spec.text.view_of()[0..spec.fixed]
+        let n: u64 = s.len
+        if best is .Some(b) { let k: u64 = 0; while k < n && k < b.len() && s[k] == b[k] { k += 1 }; n = k }
+        best = .Some(std.slice.to_vec(s[0..n]))
+    }
+    let out: Vec<u8> = best ?? []
+    let end: u64 = out.len()
+    while end > 0 && out[end - 1] != '/' { end -= 1 }
+    out.truncate(if end > 0 { end - 1 } else { 0 })
+    out
 }
 
 /// `*` matches any run, slashes too, and `?` any one byte.
@@ -135,12 +169,13 @@ pub fn index_files(index: std.ReadMap, specs: Vec<Spec>) -> Files fails { Pass }
         // Assumed unchanged, extended flags (skipped or not yet added), or in conflict.
         if flags & 0xF000 != 0 { fail Pass {} }
         let from: u64 = at + 62
+        let id: Oid = Oid.at(d, at + 40)?
         if version == 4 {
             at = next_name(d, from, d.len - 20, mut path)?
             if mode & 0xF000 == 0x8000 && covers(specs, path) {
                 let start: u64 = files.names.len()
                 files.names.push_bytes(path)
-                files.list.push(File { at: start, to: files.names.len(), id: Oid { raw: [0; 20] }, rev: 0 })
+                files.list.push(File { at: start, to: files.names.len(), id, rev: 0 })
             }
             continue
         }
@@ -149,7 +184,7 @@ pub fn index_files(index: std.ReadMap, specs: Vec<Spec>) -> Files fails { Pass }
         if mode & 0xF000 == 0x8000 && covers(specs, d[from..end]) {
             let start: u64 = files.names.len()
             files.names.push_bytes(d[from..end])
-            files.list.push(File { at: start, to: files.names.len(), id: Oid { raw: [0; 20] }, rev: 0 })
+            files.list.push(File { at: start, to: files.names.len(), id, rev: 0 })
         }
         at += (62 + (end - from) + 8) / 8 * 8
     }
@@ -167,9 +202,9 @@ priv fn check_extensions(d: [u8], from: u64) fails { Pass } {
     }
 }
 
-/// Raises [[Pass]] when the index lists an attributes file the working tree lacks: git would
-/// read that one from the index.
-pub fn check_indexed_attributes(index: std.ReadMap) needs { ReadSys, StatSys } fails { Pass } {
+/// Raises [[Pass]] when the index lists an attributes file the working tree lacks, which git would read from the index, or one
+/// that git complains about.
+pub fn check_indexed_attributes(index: std.ReadMap) needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let d: [u8] = index.view_of()
     if d.len > 32 && be32(d, 4)? == 4 { return check_short_names(d)? }
     let at: u64 = 0
@@ -183,19 +218,19 @@ pub fn check_indexed_attributes(index: std.ReadMap) needs { ReadSys, StatSys } f
             if length == hit + 14 - from { break }
             from -= 1
         }
-        if !named(text(d[from..hit + 14])?) { fail Pass {} }
+        check_quiet(text(d[from..hit + 14])?)?
         at = hit + 14
     }
 }
 
 /// The same in version 4, where a name is spread over several entries.
-priv fn check_short_names(d: [u8]) needs { ReadSys, StatSys } fails { Pass } {
+priv fn check_short_names(d: [u8]) needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let at: u64 = 12
     let path: Vec<u8> = []
     for _i in 0..be32(d, 8)? {
         if at + 62 > d.len - 20 { fail Pass {} }
         at = next_name(d, at + 62 + (if d[at + 60] & 0x40 != 0 { 2 } else { 0 }), d.len - 20, mut path)?
-        if path.len() >= 14 && std.bytes.eq(path.view_of()[path.len() - 14..], b".gitattributes") && !named(text(path)?) { fail Pass {} }
+        if path.len() >= 14 && std.bytes.eq(path.view_of()[path.len() - 14..], b".gitattributes") { check_quiet(text(path)?)? }
     }
 }
 

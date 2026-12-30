@@ -1,0 +1,181 @@
+/// What git looks at before it does anything, whether the command needs it or not: a setting it can't read, a damaged
+/// `HEAD` or `packed-refs`, a folder nobody may write. It refuses then. So every command that writes asks here first and
+/// hands such a repository over.
+namespace bit.guard
+
+/// The values a setting may have: `b` yes or no, `n` a number, `z` how hard to compress, `c` a colour, `t` any text, `x` some text in one line, `l` how to lay out columns; other
+/// words stand for themselves. A setting that isn't listed isn't read by git either, or not by these commands.
+priv const KNOWN: [(str, str); 28] = [
+    ("core", "filemode=b bare=b ignorecase=b symlinks=b trustctime=b checkstat=default|minimal quotepath=b logallrefupdates=b|always safecrlf=b|warn autocrlf=b|input preloadindex=b sparsecheckout=b sparsecheckoutcone=b precomposeunicode=b protecthfs=b protectntfs=b multipackindex=b commitgraph=b untrackedcache=b|keep splitindex=b ignorestat=b usereplacerefs=b warnambiguousrefs=b abbrev=a packedgitlimit=n packedgitwindowsize=n deltabasecachelimit=n bigfilethreshold=n maxtreedepth=n compression=z loosecompression=z editor=t excludesfile=t attributesfile=t hookspath=t commentchar=x commentstring=x pager=t askpass=t createobject=rename|link eol=lf|crlf|native fsync=t fsyncmethod=t fsyncobjectfiles=b sharedrepository=t worktree=t whitespace=t notesref=t"),
+    ("user", "useconfigonly=b name=t email=t signingkey=t"), ("author", "name=t email=t"), ("committer", "name=t email=t"),
+    ("index", "version=2|3|4 sparse=b skiphash=b threads=b|n recordendofindexentries=b recordoffsettable=b"), ("feature", "manyfiles=b experimental=b"),
+    ("commit", "gpgsign=b status=b verbose=b|n cleanup=default|verbatim|whitespace|strip|scissors template=t"), ("tag", "gpgsign=b forcesignannotated=b sort=t"),
+    ("status", "branch=b short=b relativepaths=b showstash=b aheadbehind=b renames=b|copies|copy renamelimit=n submodulesummary=b|n showuntrackedfiles=b|normal|all displaycommentprefix=b"),
+    ("diff", "renames=b|copies|copy renamelimit=n context=n interhunkcontext=n noprefix=b mnemonicprefix=b autorefreshindex=b suppressblankempty=b indentheuristic=b statgraphwidth=n algorithm=default|myers|minimal|patience|histogram orderfile=t external=t"),
+    ("merge", "renames=b|copies|copy renamelimit=n conflictstyle=merge|diff3|zdiff3 ff=b|only stat=b autostash=b renormalize=b log=b|n directoryrenames=b|conflict verbosity=n verifysignatures=b tool=t"),
+    ("stash", "showpatch=b showstat=b showincludeuntracked=b"), ("branch", "autosetupmerge=b|always|inherit|simple autosetuprebase=never|local|remote|always sort=t"),
+    ("pack", "compression=z packsizelimit=n window=n depth=n threads=n windowmemory=n deltacachesize=n deltacachelimit=n indexversion=1|2 usebitmaps=b usesparse=b writereverseindex=b readreverseindex=b allowpackreuse=b|single|multi"),
+    ("gc", "auto=n autopacklimit=n autodetach=b aggressivewindow=n aggressivedepth=n bigpackthreshold=n cruftpacks=b writecommitgraph=b packrefs=b|notbare pruneexpire=t worktreepruneexpire=t logexpiry=t"),
+    ("maintenance", "auto=b autodetach=b strategy=t"), ("pull", "rebase=b|merges|interactive|m|i ff=b|only octopus=t twohead=t"), ("rebase", "autostash=b autosquash=b updaterefs=b stat=b backend=apply|merge abbreviatecommands=b reschedulefailedexec=b forkpoint=b missingcommitscheck=warn|error|ignore"),
+    ("rerere", "enabled=b autoupdate=b"), ("submodule", "recurse=b"), ("extensions", "worktreeconfig=b"), ("init", "defaultbranch=t templatedir=t"), ("fetch", "prune=b prunetags=b fsckobjects=b writecommitgraph=b parallel=n showforcedupdates=b"),
+    ("log", "showsignature=b showroot=b mailmap=b abbrevcommit=b follow=b date=t decorate=b|short|full|auto"), ("include", "path=t"), ("revert", "reference=b"), ("trace2", "configparams=t"), ("column", "ui=l status=l branch=l tag=l"),
+]
+
+/// The same for settings with a name in the middle, such as `branch.main.merge`.
+priv const NAMED: [(str, str); 5] = [("filter", "required=b clean=t smudge=t process=t"), ("branch", "merge=t remote=t rebase=b|merges|interactive|m|i pushremote=t description=t"), ("remote", "url=t fetch=t push=t pushurl=t mirror=b prune=b prunetags=b skipdefaultupdate=b skipfetchall=b promisor=b tagopt=t"), ("includeif", "path=t"), ("diff", "binary=b|auto cachetextconv=b command=t textconv=t xfuncname=t funcname=t wordregex=t")]
+
+/// Raises `Pass` where git would stop.
+pub fn check(repo: lib.Repo) needs { bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    settings(repo.config)?
+    let .Some(head) = lib.read_small("${repo.git_dir}/HEAD", 8192)? else { fail lib.Pass {} }
+    if !is_head(head) { fail lib.Pass {} }
+    if head.byte(0) == 'r' {
+        // The branch it is on, unless that is packed or not there yet.
+        if lib.read_small("${repo.common}/${lib.text(head.view_range(5, head.len() - 1))?}", 8192)? is .Some(d) { if d.len() != 41 || d.byte(40) != '\n' || !is_hex(d.view_range(0, 40)) { fail lib.Pass {} } }
+    }
+    if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) {
+        if d.len() % 41 != 0 { fail lib.Pass {} }
+        for k in 0..d.len() / 41 { if d.byte(k * 41 + 40) != '\n' { fail lib.Pass {} } }
+    }
+    if bit.refs.linked("${repo.git_dir}/index") { fail lib.Pass {} }
+    if lib.named("${repo.git_dir}/AUTO_MERGE.lock") || !may(repo.root, 7) || !may("${repo.common}/refs", 7) || !may("${repo.common}/objects", 7) || !may(repo.git_dir, 7) || (!may("${repo.common}/logs", 7) && lib.named("${repo.common}/logs")) { fail lib.Pass {} }
+    let .Some(map) = lib.map_file("${repo.common}/packed-refs")? else { return }
+    let fine: bool = are_refs(map.view_of())
+    lib.unmap(move map)
+    if !fine { fail lib.Pass {} }
+}
+
+/// Whether this process may do with a path what `how` says: 4 read, 2 write, 1 go in.
+pub fn may(path: str, how: i32) -> bool needs { bit.sys.ProcSys } {
+    provide { std.mem.Arena } { try { bit.sys.ProcSys.access(std.ffi.CStr.from_str(path)?, how) == 0 } catch { std.Malformed { .. } => false } }
+}
+
+priv fn is_hex(d: [u8]) -> bool { for b in d { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }; true }
+
+priv fn is_head(d: [u8]) -> bool {
+    if d.len == 0 || d[d.len - 1] != '\n' { return false }
+    let l: [u8] = d[0..d.len - 1]
+    if l.len == 40 { return is_hex(l) }
+    lib.starts(l, b"ref: refs/") && l.len > 10 && std.bytes.find_byte(l, 5, l.len, ' ') == l.len && std.bytes.find_byte(l, 0, l.len, '\n') == l.len && std.bytes.find(l, 0, l.len, "..") == l.len
+}
+
+/// How much of `packed-refs` is worth reading before each command.
+priv const MOST: u64 = 4_194_304
+
+/// Whether each line of `packed-refs` has the shape git takes: a name behind its object, or `^` and the object of a tag.
+priv fn are_refs(d: [u8]) -> bool {
+    if d.len == 0 || d.len > MOST { return true }
+    if d[d.len - 1] != '\n' { return false }
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if d[at] == '#' { if at > 0 { return false } }
+        else if d[at] == '^' { if end - at != 41 || at == 0 || !is_hex(d[at + 1..at + 3]) { return false } }
+        else if end - at < 47 || d[at + 40] != ' ' || !is_hex(d[at..at + 2]) || !is_hex(d[at + 38..at + 40]) || d[at + 41] != 'r' || d[at + 45] != '/' { return false }
+        at = end + 1
+    }
+    true
+}
+
+priv fn same(d: [u8], word: str) -> bool { d.len == word.len() && std.bytes.eq_ignore_ascii_case(d, 0, d.len, word) }
+
+/// Whether a key is this one, which is written in small letters.
+priv fn alike(small: [u8], key: [u8]) -> bool {
+    for i in 0..small.len { let b: u8 = key[i]; if small[i] != (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) { return false } }
+    true
+}
+
+/// Raises `Pass` for a setting whose value git can't read.
+pub fn settings(c: lib.Config) fails { lib.Pass } {
+    // Settings of one section follow each other, so its row is only looked for once.
+    let last: [u8] = b""
+    let named: bool = false
+    let row: Row = Row.None
+    for s in c.settings {
+        let section: [u8] = c.section(s)
+        if s.has_sub != named || !std.bytes.eq(section, last) {
+            row = row_of(section, s.has_sub)
+            last = section
+            named = s.has_sub
+        }
+        match row {
+            Row.None => {},
+            // Every piece of advice is a yes or a no.
+            Row.Advice => { if !allows("b", c.value(s)) { fail lib.Pass {} } },
+            // Colours have a part of the output in the middle, or say when.
+            Row.Colour => { if !allows(if named { "c" } else { "b|always|never|auto|c" }, c.value(s)) { fail lib.Pass {} } },
+            Row.At { k } => {
+                let keys: str = if named { NAMED[k].1 } else { KNOWN[k].1 }
+                let d: [u8] = keys
+                let key: [u8] = c.key(s)
+                let at: u64 = 0
+                while at < d.len {
+                    let cut: u64 = std.bytes.find_byte(d, at, d.len, '=')
+                    let end: u64 = std.bytes.find_byte(d, cut, d.len, ' ')
+                    if cut - at == key.len && alike(d[at..cut], key) {
+                        // Any text will do for most of them.
+                        if end == cut + 2 && d[cut + 1] == 't' { if !s.has_value { fail lib.Pass {} } } else if !allows(keys[cut + 1..end], c.value(s)) { fail lib.Pass {} }
+                        break
+                    }
+                    at = end + 1
+                }
+            },
+        }
+    }
+}
+
+/// Where the settings of a section are described.
+@derive(Copy)
+priv enum Row { None, Advice, Colour, At { k: u64 } }
+
+priv fn row_of(section: [u8], named: bool) -> Row {
+    if same(section, "advice") { return if named { Row.None } else { Row.Advice } }
+    if same(section, "color") { return Row.Colour }
+    if named { for k in 0..NAMED.len { if same(section, NAMED[k].0) { return Row.At { k } } } } else { for k in 0..KNOWN.len { if same(section, KNOWN[k].0) { return Row.At { k } } } }
+    Row.None
+}
+
+/// Whether a value is of one of these kinds. None at all means yes.
+priv fn allows(kinds: str, value: Option<std.bytes.Bytes>) -> bool {
+    let .Some(v) = value else { return kinds == "b" || kinds.starts_with("b|") }
+    for kind in kinds.split("|") {
+        let good: bool = match kind {
+            "t" => true,
+            "x" => v.len() > 0 && std.bytes.find_byte(v, 0, v.len(), '\n') == v.len(),
+            "l" => { let fine: bool = true; for w in (v.to_str() ?? "?").split(" ") { if !" always never auto column row plain dense nodense ".contains(" $w ") { fine = false } }; fine },
+            "b" => { let hit: bool = v.len() == 0; for w in ["true", "false", "yes", "no", "on", "off", "1", "0"] { if same(v, w) { hit = true } }; hit },
+            "n" => is_number(v),
+            "z" => (v.len() == 1 && v.byte(0) >= '0' && v.byte(0) <= '9') || std.bytes.eq(v, b"-1"),
+            "a" => { let n: u64 = plain_number(if v.len() < 3 { v.to_str() ?? "x" } else { "x" }); same(v, "auto") || same(v, "no") || same(v, "false") || same(v, "off") || (n >= 4 && n <= 40) },
+            "c" => is_colour(v),
+            _ => same(v, kind),
+        }
+        if good { return true }
+    }
+    false
+}
+
+priv fn plain_number(s: str) -> u64 { std.num.parse_u64(s) catch { _ => 0 } }
+
+/// Digits, and one letter for a thousand and more. Nothing so large that it might not fit.
+priv fn is_number(d: [u8]) -> bool {
+    let from: u64 = if d.len > 0 && d[0] == '-' { 1 } else { 0 }
+    let to: u64 = d.len
+    if to > from { let b: u8 = d[to - 1] | 32; if b == 'k' || b == 'm' || b == 'g' { to -= 1 } }
+    if to == from || to - from > 9 || (to < d.len && to - from > 4) { return false }
+    for b in d[from..to] { if b < '0' || b > '9' { return false } }
+    true
+}
+
+priv fn is_colour(d: [u8]) -> bool {
+    let text: str = d.to_str() ?? return false
+    for word in text.split(" ") {
+        if word.len() == 0 { continue }
+        let w: str = word.clone()
+        if w.starts_with("#") { if (w.len() != 7 && w.len() != 4) || !is_hex(std.bytes.of_str(w[1..])) { return false }; continue }
+        let hit: bool = false
+        for one in ["normal", "default", "reset", "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "bold", "dim", "ul", "blink", "reverse", "italic", "strike"] { if w == one || w == "bright$one" || w == "no$one" || w == "no-$one" { hit = true } }
+        if !hit && !(w.len() < 4 && plain_number(w) < 256 && (plain_number(w) > 0 || w == "0")) && w != "-1" { return false }
+    }
+    true
+}

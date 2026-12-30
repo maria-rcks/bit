@@ -1,0 +1,85 @@
+/// Whether objects are here with everything they lead to.
+namespace transport.whole
+
+/// Whether each of `ids` is here.
+pub fn all_here(mut store: lib.Store, ids: Vec<lib.Oid>) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    for one in here(mut store, ids)? { if !one { return false } }
+    true
+}
+
+pub fn here(mut store: lib.Store, ids: Vec<lib.Oid>) -> Vec<bool> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let out: Vec<bool> = []
+    let packed: Vec<Option<lib.Place>> = lib.known_all(mut store, ids)?
+    for i in 0..ids.len() {
+        if packed[i].is_some() { out.push(true); continue }
+        let hex: str = ids[i].hex()
+        out.push(lib.named("${store.dir}/${hex[0..2]}/${hex[2..]}"))
+    }
+    out
+}
+
+/// Whether `trees` and `files` are here, and all that the trees hold. With `lazy` files may be missing.
+/// Submodules are never looked for.
+pub fn contents(mut store: lib.Store, trees: [lib.Oid], files: [lib.Oid], lazy: bool) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let seen: Set<lib.Oid> = Set.new()
+    let blobs: Vec<lib.Oid> = []
+    let now: Vec<lib.Oid> = []
+    for f in files { if seen.insert(f) { blobs.push(f) } }
+    for t in trees { if seen.insert(t) { now.push(t) } }
+    while now.len() > 0 {
+        if !all_here(mut store, now)? { return false }
+        let next: Vec<lib.Oid> = []
+        for t in now {
+            let o: lib.Object = lib.read_object(mut store, t)?
+            if !(o.kind is .Tree) { return false }
+            let at: u64 = 0
+            while lib.next_entry(o.data, mut at)? is .Some(e) {
+                let form: u32 = e.mode & 0o170000u32
+                if !(form == 0o040000u32 || form == 0o100000u32 || form == 0o120000u32) || !seen.insert(e.id) { continue }
+                if form == 0o040000u32 { next.push(e.id) } else { blobs.push(e.id) }
+            }
+        }
+        now = next
+    }
+    lazy || all_here(mut store, blobs)?
+}
+
+/// Whether the trees of `commits` name each of `files`.
+pub fn named(mut store: lib.Store, commits: [lib.Oid], files: Set<lib.Oid>) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    let seen: Set<lib.Oid> = Set.new()
+    let left: u64 = files.len()
+    for c in commits {
+        let stack: Vec<lib.Oid> = [lib.read_commit(mut store, c)?.tree]
+        while stack.len() > 0 {
+            let t: lib.Oid = stack.pop() catch { _ => return false }
+            if !seen.insert(t) { continue }
+            let o: lib.Object = lib.read_object(mut store, t)?
+            let at: u64 = 0
+            while lib.next_entry(o.data, mut at)? is .Some(e) {
+                if (e.mode & 0o170000u32) == 0o040000u32 { stack.push(e.id); continue }
+                if files.contains(e.id) && seen.insert(e.id) { left -= 1; if left == 0 { return true } }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `ids` are here with all of their history that `tips` don't have. `tips` are taken as whole.
+pub fn connected(repo: lib.Repo, mut store: lib.Store, ids: [lib.Oid], tips: [lib.Oid], lazy: bool) -> bool needs { std.os.Libc, std.tasks.Tasks, lib.ReadSys, lib.StatSys } {
+    try {
+        let h: lib.History = lib.open_history(repo)
+        let w: lib.Walk = lib.Walk.new()
+        let trees: Vec<lib.Oid> = []
+        let files: Vec<lib.Oid> = []
+        let any: bool = false
+        for id in ids {
+            let to: lib.Oid = lib.peel(mut store, id)?
+            match lib.read_object(mut store, to)?.kind { .Commit => { w.start(mut store, mut h, to, false)?; any = true }, .Tree => trees.push(to), _ => files.push(to) }
+        }
+        if any {
+            for t in tips { let c: lib.Oid = lib.peel_to_commit(mut store, t) catch { lib.Pass {} => continue }; w.start(mut store, mut h, c, true)? }
+            while w.step(mut store, mut h)? is .Some(i) { trees.push(h.commits[i].tree) }
+        }
+        contents(mut store, trees, files, lazy)?
+    } catch { lib.Pass {} => false }
+}

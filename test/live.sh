@@ -1,11 +1,12 @@
 #!/bin/bash
-# live.sh BIN: which calls BIN answers itself and which go to git, for the file `build.sh OUT live` makes. Made-up data.
-B=$(realpath "$1"); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; R=/opt/git-2.47.3/bin/git; bad=0; cd "$W"; mkdir -p up/bin
+# live.sh BIN: which calls BIN answers itself and which go to git, and whether the answers are the same. Made-up data.
+B=$(realpath "$1"); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; R=${GIT:-/opt/git-2.47.3/bin/git}; bad=0; [ -x "$R" ] || { echo "live.sh: no git at $R; name one with GIT" >&2; exit 1; }; cd "$W" || exit 1; mkdir -p up/bin
 printf '#!/bin/sh\necho "$1" >> %s/handed\nexec %s "$@"\n' "$W" $R > up/bin/git; chmod +x up/bin/git; ln -s "${R%/bin/git}/share" up/share
 export HOME=$W GIT_CONFIG_NOSYSTEM=1 BLOOD_GIT_ORIGINAL=$W/up/bin/git GIT_EDITOR=true GIT_{AUTHOR,COMMITTER}_NAME=a GIT_{AUTHOR,COMMITTER}_EMAIL=a@b; unset BLOOD_GIT_SLOW
-fresh() { rm -rf r w2 c2; $R init -q -b main r; cd r; mkdir d; for f in a b d/e; do echo $f > $f; done; $R add -A; $R commit -qm one; $R branch side; $R branch old; $R tag v0; echo two > b; $R commit -qam two; echo local >> a; $R diff > ../p; $R branch -q other side; }
+# Everything happens in W, or nothing does: without its folder this would go on in the one above.
+fresh() { cd "$W" || exit 1; rm -rf "$W/r" "$W/w2" "$W/c2"; $R init -q -b main r && cd "$W/r" || exit 1; mkdir d; for f in a b d/e; do echo $f > $f; done; $R add -A; $R commit -qm one; $R branch side; $R branch old; $R tag v0; echo two > b; $R commit -qam two; echo local >> a; $R diff > ../p; $R branch -q other side; }
 # The first call that is not a background step decides.
-t() { local want=$1 made=$2; shift 2; fresh; eval "$made"; : > ../handed; "$B" "$@" > ../out 2>&1; local s=$? got=ours; grep -qx -- "${3:-$1}\|$1\|-C\|-c" ../handed && got=git; cd ..; [ $got = $want ] || { bad=$((bad+1)); echo "BAD  $* : $got, wanted $want"; }; [ $s -lt 2 ] || [ $want = git ] || { bad=$((bad+1)); echo "BAD  $* : exit $s: $(head -c 200 out)"; }; }
+t() { local want=$1 made=$2; shift 2; fresh; eval "$made"; : > ../handed; "$B" "$@" > ../out 2>&1; local s=$? got=ours; grep -qx -- "${3:-$1}\|$1\|-C\|-c" ../handed && got=git; cd "$W" || exit 1; [ $got = $want ] || { bad=$((bad+1)); echo "BAD  $* : $got, wanted $want"; }; [ $s -lt 2 ] || [ $want = git ] || { bad=$((bad+1)); echo "BAD  $* : exit $s: $(head -c 200 out)"; }; }
 for f in 'init' 'init new' 'commit -qam x' 'commit -m x --allow-empty' 'commit' 'restore a' 'restore --staged a' 'restore --staged .' 'restore a b' 'tag v1' 'tag -a v1 -m x' 'tag -d v0' 'branch n' 'branch -f side main' 'branch -d side' 'branch -D old' 'stash' 'stash push -u' 'update-ref refs/heads/x HEAD' 'update-ref -d refs/heads/old' 'add -A' 'write-tree' 'read-tree HEAD'; do t ours '$R add a' $f; done
 # The same rename appears as a deletion, an addition or a pair depending on the paths.
 for args in '--porcelain -- a' '--porcelain -- b' '--porcelain -- d/' '--porcelain=v1 -z -- b d' '-sz -uall -- d/e' '-szu -- b d'; do
@@ -46,12 +47,15 @@ for args in '-suall' '-sbuall -z' '-uno -suall' '-sbuall -uno' '-b -suall' \
   t ours 'mkdir -p d/new/sub; touch "d/new/sub/a file" d/new/sub/skip.log; echo "*.log" > d/.gitignore' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  status $args -- d"; bad=$((bad+1)); }
 done
-t git '$R config status.showUntrackedFiles all' status -s --no-untracked-files -- d
+t ours '$R config status.showUntrackedFiles all' status -s --no-untracked-files -- d
+$R -C r status -s --no-untracked-files -- d 2>&1 | cmp - out || { echo "BAD  status -s --no-untracked-files -- d"; bad=$((bad+1)); }
 t git '' status -s --no-untracked-files=no -- d
 t ours 'touch -- -su -sbu -szu -zsu' status -s -- -su -sbu -szu -zsu
 $R -C r status -s -- -su -sbu -szu -zsu | cmp - out || { echo "BAD  status -s -- -su -sbu -szu -zsu"; bad=$((bad+1)); }
-t git '' status -su
-t git '' status -sbu
+t ours '' status -su
+$R -C r status -su 2>&1 | cmp - out || { echo "BAD  status -su"; bad=$((bad+1)); }
+t ours '' status -sbu
+$R -C r status -sbu 2>&1 | cmp - out || { echo "BAD  status -sbu"; bad=$((bad+1)); }
 for args in '-sbuall' '-bsu' '-bsuall -z' '-sbunormal' '-b -zsunormal' '-sbz' '--branch -zu' '-zbu' '-sbzuall'; do
   t git '$R init -q d/nested' status $args -- d
   $R -C r status $args -- d | cmp - out || { echo "BAD  nested status $args -- d"; bad=$((bad+1)); }
@@ -69,7 +73,8 @@ for args in '-bu' '-buno' '-buall' '-bunormal' '--porcelain=v1 -buno' '--porcela
   BLOOD_GIT_SLOW=1 t ours 'echo local >> d/e; mkdir d/new; touch "d/new/a file" "outside file"' -C d status $args
   $R -C r/d status $args | cmp - out || { echo "BAD  -C d status $args"; bad=$((bad+1)); }
 done
-t git '' status -buno
+t ours '' status -buno
+$R -C r status -buno 2>&1 | cmp - out || { echo "BAD  status -buno"; bad=$((bad+1)); }
 t git '' status --porcelain=v1 -buallz -- d
 # The last branch flag controls the short header, including in NUL-delimited porcelain.
 for args in '-sb --no-branch' '--porcelain -b --no-branch -z' '-sb --no-branch --branch' '--no-branch -sb'; do
@@ -91,14 +96,16 @@ for args in '-bsuno' '-z -sbuno' '-sbz -uno' '--porcelain -suno' '-suno --porcel
   t ours '$R update-ref --no-deref HEAD "$($R rev-parse HEAD)"; touch d/unknown' -C d status $args
   $R -C r/d status $args | cmp - out || { echo "BAD  -C d status $args"; bad=$((bad+1)); }
 done
-t git '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno -z
+t ours '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno -z
 $R -C r status -sbuno -z | cmp - out || { echo "BAD  unborn status -sbuno -z"; bad=$((bad+1)); }
-t git '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno --no-branch
+t ours '$R symbolic-ref HEAD refs/heads/unborn' status -sbuno --no-branch
+$R -C r status -sbuno --no-branch 2>&1 | cmp - out || { echo "BAD  status -sbuno --no-branch"; bad=$((bad+1)); }
 t git '' status -sunox
 t git '' status -bsunox
 t git '' status -szunox
 t git 'mv a aa; ln -s b a' status --porcelain -uno
-t git '$R config status.relativePaths false' status --short -uno
+t ours '$R config status.relativePaths false' status --short -uno
+$R -C r status --short -uno 2>&1 | cmp - out || { echo "BAD  status --short -uno"; bad=$((bad+1)); }
 t git '$R config core.trustctime false' status --porcelain -uno
 t git '$R config core.checkStat minimal' status -s -uno
 # The same packed blob can appear under both revisions. Keep each match and its revision prefix.
@@ -145,7 +152,8 @@ for revs in 'HEAD~1 HEAD' 'HEAD HEAD~1'; do
 done
 t ours '$R checkout -q a' apply ../p
 for f in 'switch -q old' 'switch -c n' 'checkout -q old' 'checkout -b n' 'checkout -- a' 'merge side' 'merge --no-edit other'; do t ours '$R checkout -q a' $f; done
-for f in 'restore .' 'restore d' 'checkout -- .' 'reset' 'reset -q' 'reset --hard' 'reset --hard HEAD~1' 'reset --soft HEAD~1' 'stash list' 'stash clear' 'branch -m side n' 'clone . ../c2' 'fetch' 'worktree list' 'worktree prune' 'cherry-pick side' 'rebase side' 'revert --no-edit HEAD' 'clean -fd' 'rm b' 'mv b c' 'merge-file a b a' 'merge-base-x' 'push' 'config user.name x' 'gc-x'; do t git '' $f; done
+for f in 'restore .' 'restore d' 'checkout -- .' 'reset -q' 'reset --hard' 'reset --hard HEAD~1' 'reset --soft HEAD~1' 'merge-file a b a'; do t ours '$R add a' $f; done
+for f in 'reset' 'stash list' 'stash clear' 'branch -m side n' 'clone . ../c2' 'fetch' 'worktree list' 'worktree prune' 'cherry-pick side' 'rebase side' 'revert --no-edit HEAD' 'clean -fd' 'rm b' 'mv b c' 'merge-base-x' 'push' 'config user.name x' 'gc-x'; do t git '' $f; done
 # git makes the worktree's own files, ours fills it.
 t git '' worktree add ../w2 side
 echo "live: $bad calls went elsewhere"; [ $bad = 0 ]

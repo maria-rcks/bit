@@ -1,0 +1,357 @@
+/// Everything gitrevisions(7) lets a word name, with git's words for one that names nothing.
+///
+/// [[resolve_rev]] stays the short way for refs, object names and steps from there. This adds paths (`REV:PATH`, `:PATH`),
+/// upstreams (`@{u}`) and reflogs (`@{1}`, `@{-1}`), and it tells a name that doesn't exist from one only git can judge.
+namespace lib
+
+/// The name stands for nothing. `said` is what git says about it, or empty when it only finds the whole word unknown.
+pub struct NoName { pub said: str }
+
+/// What a word names. `mode` is the entry's in its folder or in the index, or 0 for a name without a path.
+pub struct Named { pub id: Oid, pub mode: u32, pub path: str }
+
+/// Where the first `:` outside of braces is, or the end.
+pub fn colon_of(word: [u8]) -> u64 {
+    let deep: u64 = 0
+    for i in 0..word.len {
+        if word[i] == '{' { deep += 1 } else if word[i] == '}' && deep > 0 { deep -= 1 } else if word[i] == ':' && deep == 0 { return i }
+    }
+    word.len
+}
+
+/// The object a word names.
+pub fn name_rev(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: History, word: str) -> Named needs { std.os.Libc, std.tasks.Tasks } fails { Pass, NoName } {
+    let d: [u8] = word
+    let colon: u64 = colon_of(d)
+    if colon == d.len { return Named { id: name_steps(repo, packed, mut store, mut h, word)?, mode: 0, path: "" } }
+    if colon == 0 { return name_staged(repo, word[1..].clone())? }
+    let rev: str = word[0..colon].clone()
+    let from: Oid = try { name_steps(repo, packed, mut store, mut h, rev)? } catch {
+        NoName { said } => fail NoName { said: if said.is_empty() { "invalid object name '$rev'." } else { said } },
+        _ => ?,
+    }
+    let typed: str = word[colon + 1..].clone()
+    let path: str = near_path(repo, typed)?
+    let top: Object = tree_of(mut store, from)?
+    store.begun = true
+    let folder: bool = path.ends_with("/")
+    if folder { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() { return Named { id: peel_to_tree(mut store, from)?, mode: 0x4000, path: "" } }
+    let found: Option<Entry> = try_path(mut store, move top, path)?
+    let .Some(e) = found else { fail NoName { said: missing(repo, if folder { "$path/" } else { path }, rev)? } }
+    if folder && e.mode != 0x4000 { fail NoName { said: missing(repo, "$path/", rev)? } }
+    Named { id: e.id, mode: e.mode, path }
+}
+
+/// The path behind a `:`. One that starts with `./` or `../` counts from the current folder, all others from the top.
+priv fn near_path(repo: Repo, typed: str) -> str fails { Pass, NoName } {
+    if typed.starts_with("/") || typed.contains("//") { fail Pass {} }
+    if !typed.starts_with("./") && !typed.starts_with("../") { return typed.clone() }
+    text(repo.path(typed)?)?.clone()
+}
+
+/// Git's words for a path that a commit doesn't have. It also says when the file is there on disk.
+priv fn missing(repo: Repo, path: str, rev: str) -> str needs { std.os.Libc } fails { Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let there: bool = std.os.lstat_bytes_code("${repo.root}/$path", mut st) == 0
+    if !there && !repo.prefix.is_empty() && std.os.lstat_bytes_code("${repo.root}/${repo.prefix}$path", mut st) == 0 { fail Pass {} }
+    if there { "path '$path' exists on disk, but not in '$rev'" } else { "path '$path' does not exist in '$rev'" }
+}
+
+/// [[find_path]] that answers `None` for a path that isn't there.
+pub fn try_path(mut store: Store, move tree: Object, path: [u8]) -> Option<Entry> needs { std.os.Libc } fails { Pass } {
+    let from: u64 = 0
+    while true {
+        let to: u64 = std.bytes.find_byte(path, from, path.len, '/')
+        if to == from { return .None }
+        let .Some(e) = named_entry(tree.data, path[from..to])? else { return .None }
+        if to >= path.len { return .Some(e) }
+        if e.mode != 0x4000 { return .None }
+        tree = read_object(mut store, e.id)?
+        if !(tree.kind is .Tree) { fail Pass {} }
+        from = to + 1
+    }
+    .None
+}
+
+/// `PATH` or `N:PATH` behind a colon: an entry of the index.
+priv fn name_staged(repo: Repo, typed: str) -> Named needs { std.os.Libc } fails { Pass, NoName } {
+    let stage: u8 = 0
+    let rest: str = typed.clone()
+    if typed.starts_with("/") { fail Pass {} }
+    if typed.len() > 1 && typed.byte(1) == ':' && typed.byte(0) >= '0' && typed.byte(0) <= '3' { stage = typed.byte(0) - '0'; rest = typed[2..].clone() }
+    let path: str = near_path(repo, rest)?
+    let map: std.ReadMap = map_file("${repo.git_dir}/index")? ?? std.ReadMap.empty()
+    let found: Result<Option<Named>, Pass> = try {
+        let rows: Rows = parse_index(map.view_of())?
+        let (at, known): (u64, bool) = rows.search(map.view_of(), path)
+        let hit: Option<Named> = .None
+        let k: u64 = at
+        while known && k < rows.count() && std.bytes.eq(rows.name(map.view_of(), k), path) {
+            let e: IndexEntry = rows.entry(map.view_of(), k)
+            if e.stage == stage { hit = .Some(Named { id: e.id, mode: e.mode, path: path.clone() }); break }
+            k += 1
+        }
+        // It is there, but not that side of it, or a folder: git has more to say then.
+        if hit.is_none() && (known || has_tracked(rows, map.view_of(), "$path/")) { fail Pass {} }
+        hit
+    }
+    unmap(move map)
+    if found? is .Some(n) { return n }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if !repo.prefix.is_empty() { fail Pass {} }
+    fail NoName { said: if std.os.lstat_bytes_code("${repo.root}/$path", mut st) == 0 { "path '$path' exists on disk, but not in the index" } else { "path '$path' does not exist (neither on disk nor in the index)" } }
+}
+
+/// A name with any number of `~N`, `^N` and `^{KIND}` behind it.
+fn name_steps(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: History, word: str) -> Oid needs { std.os.Libc, std.tasks.Tasks } fails { Pass, NoName } {
+    let d: [u8] = word
+    let at: u64 = 0
+    let deep: u64 = 0
+    while at < d.len {
+        if d[at] == '{' { deep += 1 } else if d[at] == '}' && deep > 0 { deep -= 1 } else if deep == 0 && (d[at] == '~' || d[at] == '^') { break }
+        at += 1
+    }
+    if at == 0 { fail NoName { said: "" } }
+    let id: Oid = name_start(repo, packed, mut store, word[0..at].clone())?
+    if at == d.len { store.begun = true; return id }
+    // The object may not be there: a full name is taken without a look.
+    if !is_here(mut store, id)? { fail NoName { said: "" } }
+    while at < d.len {
+        let op: u8 = d[at]
+        at += 1
+        if op == '^' && at < d.len && d[at] == '{' {
+            let end: u64 = std.bytes.find_byte(d, at, d.len, '}')
+            if end >= d.len { fail NoName { said: "" } }
+            let kind: str = word[at + 1..end].clone()
+            at = end + 1
+            if store.begun { store.touch(id)? } else { store.sure(id)? }
+            if kind.is_empty() { id = peel(mut store, id)?; continue }
+            if kind == "object" { continue }
+            if kind == "tag" { if !(read_object(mut store, id)?.kind is .Tag) { fail Pass {} }; continue }
+            let last: Oid = peel(mut store, id)?
+            let found: Type = read_object(mut store, last)?.kind
+            if kind == "commit" { if !(found is .Commit) { fail Pass {} }; id = last }
+            else if kind == "tree" { if found is .Blob { fail Pass {} }; id = peel_to_tree(mut store, last)? }
+            else if kind == "blob" { if !(found is .Blob) { fail Pass {} }; id = last }
+            else { fail Pass {} }
+            continue
+        }
+        if op != '^' && op != '~' { fail NoName { said: "" } }
+        let n: u64 = 1
+        let from: u64 = at
+        while at < d.len && d[at] >= '0' && d[at] <= '9' { at += 1 }
+        if at > from {
+            if at - from > 9 { fail NoName { said: "" } }
+            n = try { std.num.parse_u64(word[from..at])? } catch { _ => fail Pass {} }
+        }
+        id = peel_to_commit(mut store, id)?
+        if store.begun { store.touch(id)? } else { store.sure(id)? }
+        for _k in 0..(if op == '~' { n } else { std.num.min(n, 1) }) {
+            let i: u64 = h.load(mut store, id)?
+            let which: u64 = if op == '~' { 0 } else { n - 1 }
+            if h.commits[i].parents.len() <= which { fail NoName { said: "" } }
+            id = h.commits[i].parents[which]
+            store.touch(id)?
+        }
+    }
+    store.begun = true
+    id
+}
+
+/// Whether an object is in the repository.
+pub fn is_here(mut store: Store, id: Oid) -> bool needs { std.os.Libc } fails { Pass } {
+    is_loose(store, id) || place(mut store, id)?.is_some()
+}
+
+/// A ref, an object name, or one of the forms in `@{}`.
+priv fn name_start(repo: Repo, packed: std.ReadMap, mut store: Store, word: str) -> Oid needs { std.os.Libc } fails { Pass, NoName } {
+    if word == "@" { return resolve(repo, packed, mut store, "HEAD")? }
+    let brace: u64 = std.bytes.find(word, 0, word.len(), "@{")
+    if brace < word.len() {
+        if !word.ends_with("}") { fail NoName { said: "" } }
+        let what: str = word[brace + 2..word.len() - 1].clone()
+        let base: str = word[0..brace].clone()
+        if what.contains("}") { fail Pass {} }
+        let low: str = text(lower(what))?.clone()
+        if low == "u" || low == "upstream" {
+            let full: str = upstream_name(repo, packed, base)?
+            let .Some(id) = read_ref(repo, packed, full)? else { fail NoName { said: "" } }
+            return id
+        }
+        if low.starts_with("-") {
+            if !base.is_empty() { fail NoName { said: "" } }
+            let .Some(name) = earlier_branch(repo, low[1..].clone())? else { fail NoName { said: "" } }
+            return resolve(repo, packed, mut store, name)?
+        }
+        if low == "push" || low == "p" { fail Pass {} }
+        for b in std.bytes.of_str(low) { if b < '0' || b > '9' { fail Pass {} } }
+        return from_reflog(repo, packed, base, try { std.num.parse_u64(low)? } catch { _ => fail Pass {} })?
+    }
+    if !plain_name(word) {
+        // What no ref can be called names nothing.
+        for b in std.bytes.of_str(word) { if b <= ' ' || b == '*' || b == '?' || b == '[' || b == '\\' { fail NoName { said: "" } } }
+        if word.starts_with("-") { fail Pass {} }
+        if word.starts_with("/") || word.starts_with(".") || word.ends_with("/") || word.ends_with(".") || word.contains("..") || word.contains("//") || word.contains("/.") { fail NoName { said: "" } }
+        fail Pass {}
+    }
+    if find_ref(repo, packed, word)?.is_some() { return resolve(repo, packed, mut store, word)? }
+    if Oid.from_hex(word) is .Some(id) { return id }
+    let hex: str = word.clone()
+    // `v1.0-3-gabc1234`, as `describe` writes it.
+    if describes(word) { let cut: u64 = word.len(); while cut > 0 && word.byte(cut - 1) != 'g' { cut -= 1 }; hex = word[cut..].clone() }
+    if hex.len() < 4 || hex.len() > 40 { fail NoName { said: "" } }
+    for b in std.bytes.of_str(hex) { if std.enc.hex_nibble(b).is_none() { fail NoName { said: "" } } }
+    let .Some(id) = beginning_with(mut store, lower(hex))? else { fail NoName { said: "" } }
+    id
+}
+
+/// The upstream of a branch, or of the current one, by its whole name.
+pub fn upstream_name(repo: Repo, packed: std.ReadMap, base: str) -> str needs { std.os.Libc } fails { Pass, NoName } {
+    let branch: str = base.clone()
+    if base.is_empty() || base == "HEAD" || base == "@" {
+        let .Some(now) = current_branch(repo)? else { fail NoName { said: "HEAD does not point to a branch" } }
+        branch = now
+    }
+    if branch.starts_with("refs/heads/") { branch = branch[11..].clone() }
+    if !plain_name(branch) || read_ref(repo, packed, "refs/heads/$branch")?.is_none() { fail NoName { said: "no such branch: '$branch'" } }
+    let none: bool = repo.config.find("branch", .Some(branch.clone()), "merge").is_none()
+    if none { fail NoName { said: "no upstream configured for branch '$branch'" } }
+    let .Some(full) = upstream_of(repo, branch)? else { fail Pass {} }
+    if read_ref(repo, packed, full)?.is_none() { fail Pass {} }
+    full
+}
+
+/// The whole name of the ref a short one means. `None` when there is none.
+pub fn whole_name(repo: Repo, packed: std.ReadMap, name: str) -> Option<str> needs { std.os.Libc } fails { Pass } {
+    if !plain_name(name) { return .None }
+    let _ = find_ref(repo, packed, name)?
+    for full in [name.clone(), "refs/$name", "refs/tags/$name", "refs/heads/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"] {
+        if (full.starts_with("refs/") || own_to_worktree(full)) && read_ref(repo, packed, full)?.is_some() { return .Some(full.clone()) }
+    }
+    .None
+}
+
+/// The shortest name that means this ref and no other.
+pub fn shorten(repo: Repo, packed: std.ReadMap, full: str) -> str needs { std.os.Libc } fails { Pass } {
+    for (before, after) in [("refs/remotes/", "/HEAD"), ("refs/remotes/", ""), ("refs/heads/", ""), ("refs/tags/", ""), ("refs/", "")] {
+        if full.len() <= before.len() + after.len() || !full.starts_with(before) || !full.ends_with(after) { continue }
+        let short: str = full[before.len()..full.len() - after.len()].clone()
+        let other: bool = false
+        for one in [short.clone(), "refs/$short", "refs/tags/$short", "refs/heads/$short", "refs/remotes/$short", "refs/remotes/$short/HEAD"] {
+            if one != full && plain_name(one) && read_ref(repo, packed, one)?.is_some() { other = true; break }
+        }
+        if !other { return short }
+    }
+    full.clone()
+}
+
+/// One line of a reflog.
+pub struct LogLine { pub old: Oid, pub new: Oid, pub who: str, pub time: u64, pub zone: i64, pub text: str }
+
+/// The reflog of a ref by its whole name, the oldest entry first. `None` when it has none.
+pub fn read_reflog(repo: Repo, full: str) -> Option<Vec<LogLine>> needs { std.os.Libc } fails { Pass } {
+    let .Some(data) = read_small("${if own_to_worktree(full) { repo.git_dir } else { repo.common }}/logs/$full", 1073741824)? else { return .None }
+    let d: [u8] = data.view_of()
+    let out: Vec<LogLine> = []
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end >= d.len { fail Pass {} }
+        let line: [u8] = d[at..end]
+        at = end + 1
+        let tab: u64 = std.bytes.find_byte(line, 0, line.len, '\t')
+        if line.len < 84 || line[40] != ' ' || line[81] != ' ' || !entry_counts(line) { fail Pass {} }
+        let .Some(old) = ref_id(line[0..40]) else { fail Pass {} }
+        let .Some(new) = ref_id(line[41..81]) else { fail Pass {} }
+        let p: Person = person(line[82..tab])?
+        out.push(LogLine { old, new, who: text(line[82..82 + p.mail_to + 1])?.clone(), time: p.time, zone: p.zone, text: if tab < line.len { text(line[tab + 1..])?.clone() } else { "" } })
+    }
+    .Some(out)
+}
+
+/// What a ref was `n` changes ago.
+priv fn from_reflog(repo: Repo, packed: std.ReadMap, base: str, n: u64) -> Oid needs { std.os.Libc } fails { Pass, NoName } {
+    let full: str = if base.is_empty() { if current_branch(repo)? is .Some(b) { "refs/heads/$b" } else { "HEAD" } } else {
+        let .Some(whole) = whole_name(repo, packed, if base == "@" { "HEAD" } else { base })? else { fail NoName { said: "" } }
+        whole
+    }
+    let shown: str = if base.is_empty() { if full == "HEAD" { "HEAD" } else { full[11..].clone() } } else { base.clone() }
+    let log: Vec<LogLine> = read_reflog(repo, full)? ?? []
+    if log.is_empty() {
+        if n == 0 { if read_ref(repo, packed, full)? is .Some(id) { return id } }
+        fail NoName { said: "log for '$shown' is empty" }
+    }
+    if n < log.len() { return log[log.len() - 1 - n].new }
+    if n == log.len() && log[0].old != NO_ID { return log[0].old }
+    fail NoName { said: "log for '$shown' only has ${log.len()} entries" }
+}
+
+/// The branch or commit that was checked out `n` switches ago, as it was typed. `None` when there weren't so many.
+pub fn earlier_branch(repo: Repo, n: str) -> Option<str> needs { std.os.Libc } fails { Pass } {
+    let left: u64 = try { std.num.parse_u64(n)? } catch { _ => return .None }
+    if left == 0 { return .None }
+    let log: Vec<LogLine> = read_reflog(repo, "HEAD")? ?? []
+    let k: u64 = log.len()
+    while k > 0 {
+        k -= 1
+        let t: str = log[k].text
+        if !t.starts_with("checkout: moving from ") { continue }
+        left -= 1
+        if left > 0 { continue }
+        let rest: str = t[22..].clone()
+        let cut: u64 = std.bytes.find(rest, 0, rest.len(), " to ")
+        return if cut < rest.len() { .Some(rest[0..cut].clone()) } else { .None }
+    }
+    .None
+}
+
+/// Whether a word of a command line that isn't behind `--` names a revision (`true`) or files, by the rules of git: a word that
+/// is both, or neither, ends the program with git's words. With `early` a path came before it, so it has to be one too.
+pub fn sort_word(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: History, word: str, early: bool) -> bool needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    // `:/x`, `:!x` and `:^x` are files when `x` is one.
+    let sign: bool = word.len() > 1 && word.byte(0) == ':' && (word.byte(1) == '/' || word.byte(1) == '!' || word.byte(1) == '^')
+    let there: bool = !word.is_empty() && (repo.has(word) || (sign && (word.len() == 2 || repo.has(word[2..].clone()))))
+    if early {
+        if there || is_pattern(word) || word.starts_with(":(") { return false }
+        if word.starts_with("-") { die("fatal: option '$word' must come before non-option arguments\n") }
+        die("fatal: $word: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.\n")
+    }
+    let known: Result<bool, NoName> = try { let _ = name_range(repo, packed, mut store, mut h, word)?; .Ok(true) } catch { NoName { said } => .Err(NoName { said }), _ => ? }
+    match known {
+        .Ok(_) => {
+            // One with a colon can't be meant as a file.
+            if there && colon_of(word) == word.len() { die("fatal: ambiguous argument '$word': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'\n") }
+            true
+        },
+        .Err(NoName { said }) => {
+            if there || is_pattern(word) || word.starts_with(":(") { return false }
+            if !said.is_empty() { die("fatal: $said\n") }
+            // What starts like this can't be meant as a file.
+            if word.starts_with("^") && word.len() > 1 { die("fatal: bad revision '$word'\n") }
+            let _ = say_unknown(word)
+            ReadSys.leave(128)
+            false
+        },
+    }
+}
+
+/// Whether a word has something in it that matches more than itself.
+pub fn is_pattern(word: str) -> bool { for b in std.bytes.of_str(word) { if b == '*' || b == '?' || b == '[' || b == '\\' { return true } }; false }
+
+/// Checks a revision, `^REV`, `A..B` or `A...B`.
+pub fn name_range(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: History, word: str) needs { std.os.Libc, std.tasks.Tasks } fails { Pass, NoName } {
+    let dots: u64 = std.bytes.find(word, 0, word.len(), "..")
+    if dots < word.len() && colon_of(word) == word.len() && !word.contains("^{/") {
+        let three: bool = word[dots + 2..].starts_with(".")
+        let right: str = word[dots + (if three { 3 } else { 2 })..].clone()
+        // `..` alone is the folder above.
+        if dots == 0 && right.is_empty() { fail NoName { said: "" } }
+        for side in [word[0..dots].clone(), right] { if !side.is_empty() { let _ = name_rev(repo, packed, mut store, mut h, side)? } }
+        return
+    }
+    let _ = name_rev(repo, packed, mut store, mut h, if word.starts_with("^") && word.len() > 1 { word[1..].clone() } else { word.clone() })?
+}
+
+/// Prints git's last words and ends the program. Only before anything was printed or changed, and never with a lock in hand.
+pub fn die(words: str) needs { std.os.Libc, ReadSys } { ReadSys.leave(complain(words).to_i32()) }

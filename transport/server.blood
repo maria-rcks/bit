@@ -1,0 +1,94 @@
+/// A connection to a server that speaks HTTP, through the small program beside this one,
+/// `git-bit-https`. This program has no network code of its own.
+namespace transport.server
+
+/// No answer, or one that broke off.
+pub struct Gone { pub why: str }
+
+pub struct Reply { pub status: u64, pub kind: str, pub place: str }
+
+pub linear struct Server { priv child: std.sys.IoChild, priv rx: std.bytes.Bytes, priv at: u64, priv over: bool }
+
+/// The program to start: `BLOOD_GIT_HTTPS` when it is a full path, else the one in our own folder.
+pub fn program() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BLOOD_GIT_HTTPS") is .Some(p) && p.starts_with("/") { return if exists(p) { .Some(p.clone()) } else { .None } }
+    let own: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }
+    let parts: Vec<str> = own.split("/")
+    let p: str = "${own[0..own.len() - parts[parts.len() - 1].len()]}git-bit-https"
+    if exists(p) { .Some(p) } else { .None }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+/// Starts talking to `origin`, `https://host` with a port if it has one. The connection is made at once,
+/// before the first question.
+pub fn Server.open(program: str, origin: str) -> Server needs { std.sys.Process } fails { Gone } {
+    let cmd = std.sys.Command { program: program.clone(), args: [origin.clone()], cwd: "", env: .None, stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    try { Server { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?, rx: std.bytes.Bytes.new(), at: 0, over: true } } catch {
+        std.sys.IoError { kind, .. } => fail Gone { why: "$program: ${kind.message()}" },
+    }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Process } {
+    let Server { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+/// Makes sure that `n` unread bytes are there.
+priv fn Server.need(mut s: Server, n: u64) fails { Gone } {
+    if s.at > 0 && s.at == s.rx.len() { s.rx.clear(); s.at = 0 }
+    if s.at > 4_194_304 { s.rx.consume(s.at); s.at = 0 }
+    while s.rx.len() - s.at < n {
+        let got: u64 = s.child.read_stdout_some(mut s.rx) catch { std.sys.IoError { kind, .. } => fail Gone { why: kind.message().clone() } }
+        if got == 0 { fail Gone { why: "the connection's program ended" } }
+    }
+}
+
+priv fn Server.line(mut s: Server) -> str fails { Gone } {
+    let from: u64 = 0
+    loop {
+        s.need(from + 1)?
+        let end: u64 = s.rx.view_of().find_byte(s.at + from, s.rx.len(), '\n')
+        if end < s.rx.len() {
+            let out: str = std.text.from_utf8_lossy(s.rx.view_range(s.at, end)).clone()
+            s.at = end + 1
+            return out
+        }
+        from = s.rx.len() - s.at
+        if from > 100_000 { fail Gone { why: "an answer without an end" } }
+    }
+}
+
+/// Asks for `path`, with `body` when there is one of the type `kind`. What the last answer still had is
+/// expected to be read.
+pub fn Server.ask(mut s: Server, path: str, kind: str, body: [u8]) -> Reply fails { Gone } {
+    let q: std.bytes.Bytes = std.bytes.Bytes.new()
+    if kind.is_empty() { q.push_str("GET $path\n") } else { q.push_str("POST $path $kind ${body.len()}\n"); q.push_bytes(body) }
+    s.child.write_all(q) catch { std.sys.IoError { kind: k, .. } => fail Gone { why: k.message().clone() } }
+    let words: Vec<str> = s.line()?.split("\t")
+    if words.len() != 3 { fail Gone { why: "an answer that makes no sense" } }
+    let status: u64 = std.num.parse_u64(words[0]) ?? 0
+    if status == 0 { fail Gone { why: words[1].clone() } }
+    s.over = false
+    Reply { status, kind: words[1].clone(), place: words[2].clone() }
+}
+
+/// Appends the next piece of the answer to `into`; false at its end, and from then on.
+pub fn Server.more(mut s: Server, mut into: std.bytes.Bytes) -> bool fails { Gone } {
+    if s.over { return false }
+    s.need(4)?
+    let n: u64 = std.bytes.load_u32_be(s.rx, s.at).to_u64()
+    s.at += 4
+    if n == 0 { s.over = true; return false }
+    if n == 0xffff_ffff { fail Gone { why: s.line()? } }
+    s.need(n)?
+    into.push_bytes(s.rx.view_range(s.at, s.at + n))
+    s.at += n
+    true
+}
+
+/// Reads the rest of an answer and forgets it.
+pub fn Server.skip(mut s: Server) fails { Gone } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while s.more(mut b)? { b.clear() }
+}

@@ -11,41 +11,72 @@ priv const STEP: u64 = 8
 priv const BINARY_WINDOW: u64 = 8000
 
 pub struct Query {
-    pub pattern: Vec<u8>
-    pub syntax: Syntax
-    pub ignore_case: bool
-    pub words: bool
-    pub numbers: bool
-    pub names_only: bool
-    pub counts: bool
-    pub before: u64
-    pub after: u64
-    pub revs: Vec<str>
-    pub specs: Vec<lib.Spec>
+    /// What to look for: a line counts when it has one of them.
+    pub patterns: Vec<Vec<u8>> = []
+    pub syntax: Syntax = .Basic
+    /// `-P`: patterns as Perl has them.
+    pub perl: bool = false
+    pub ignore_case: bool = false
+    pub words: bool = false
+    pub numbers: bool = false
+    pub names_only: bool = false
+    /// `-L`: files without a hit.
+    pub without: bool = false
+    pub counts: bool = false
+    pub invert: bool = false
+    pub no_names: bool = false
+    /// `-o`: only what matched, each on a line of its own.
+    pub only: bool = false
+    pub quiet: bool = false
+    pub columns: bool = false
+    pub heading: bool = false
+    pub gaps: bool = false
+    pub skip_binary: bool = false
+    pub text: bool = false
+    pub cached: bool = false
+    pub untracked: bool = false
+    pub nul: bool = false
+    pub full_names: bool = false
+    /// `-m`: hits to show in each file.
+    pub most: u64 = std.u64.MAX
+    pub before: u64 = 0
+    pub after: u64 = 0
+    pub revs: Vec<str> = []
+    pub specs: Vec<lib.Spec> = []
     /// Words after the pattern when there was no `--`: commits, then paths.
-    pub words_left: Vec<str>
+    pub words_left: Vec<str> = []
     /// Paths after `--`, as typed.
-    pub paths: Vec<str>
+    pub paths: Vec<str> = []
     /// The folder names are shown from.
-    pub prefix: str
+    pub prefix: str = ""
+    pub high: bool = true
+    pub paint: lib.Paint
 }
 
-/// The two readings of a [[Pattern]]. `loose` is there only when they differ.
-priv struct Engine { strict: regex.Matcher, loose: Option<regex.Matcher>, ignore_case: bool }
+/// The two readings of a [[Pattern]]. `loose` is there only when they differ. `perl` stands in for both where a pattern looks
+/// around itself or back.
+priv struct Engine { strict: regex.Matcher, loose: Option<regex.Matcher>, perl: Option<regex.PcreMatcher>, ignore_case: bool, words: bool, alone: bool }
 
 /// What one lane found: for each file with output, its number and its part of `out`.
 priv struct Found { out: std.bytes.Bytes, parts: Vec<Part>, bad: bool }
 
 @derive(Copy)
-priv struct Part { file: u64, from: u64, to: u64 }
+priv struct Part { file: u64, from: u64, to: u64, binary: bool = false }
 
-pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query fails { lib.Pass } {
-    let q: Query = Query {
-        pattern: [], syntax: .Basic, ignore_case: false, words: false, numbers: false, names_only: false,
-        counts: false, before: 0, after: 0, revs: [], specs: [], prefix: "", words_left: [], paths: [],
+/// Adds what one `-e`, or the first word, asks for. Each line of it is a pattern.
+priv fn Query.wants(mut q: Query, words: [u8]) {
+    let at: u64 = 0
+    while at <= words.len {
+        let end: u64 = std.bytes.find_byte(words, at, words.len, '\n')
+        q.patterns.push(std.slice.to_vec(words[at..end]))
+        at = end + 1
     }
+}
+
+pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { std.os.Libc } fails { lib.Pass } {
+    let q: Query = Query { paint: lib.Paint.new() }
     let at: u64 = from
-    let has_pattern: bool = false
+    let first: Option<u64> = .None
     let split: bool = false
     while at < args.len() {
         let a: [u8] = args[at].view_of()
@@ -55,25 +86,51 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query fails { lib.Pa
             break
         }
         if a.len < 2 || a[0] != '-' {
-            if !has_pattern {
-                q.pattern = std.slice.to_vec(a)
-                has_pattern = true
-            } else {
-                q.revs.push(lib.text(a)?)
-            }
+            q.revs.push(lib.text(a)?)
+            if first.is_none() { first = .Some(at - 1) }
             continue
         }
-        // git reads no options after the pattern.
-        if has_pattern { fail lib.Pass {} }
+        // git reads no options after the first word.
+        if first.is_some() { fail lib.Pass {} }
         if a[1] == '-' {
             let word: str = lib.text(a)?
-            if word.eq("--line-number") { q.numbers = true }
-            else if word.eq("--ignore-case") { q.ignore_case = true }
-            else if word.eq("--files-with-matches") || word.eq("--name-only") { q.names_only = true }
-            else if word.eq("--fixed-strings") { q.syntax = .Fixed }
-            else if word.eq("--extended-regexp") { q.syntax = .Extended }
-            else if word.eq("--count") { q.counts = true }
-            else { fail lib.Pass {} }
+            let cut: u64 = std.bytes.find_byte(word, 0, word.len(), '=')
+            let name: str = word[2..cut].clone()
+            let value: Option<str> = if cut < word.len() { .Some(word[cut + 1..].clone()) } else { .None }
+            if q.paint.take(word) { continue }
+            for one in ["max-count", "context", "after-context", "before-context", "max-depth", "threads"] {
+                if name == one && value.is_none() { if at >= args.len() { fail lib.Pass {} }; value = .Some(lib.text(args[at])?); at += 1 }
+            }
+            match name {
+                "line-number" => { q.numbers = true },
+                "ignore-case" => { q.ignore_case = true },
+                "files-with-matches" | "name-only" => { q.names_only = true },
+                "files-without-match" => { q.without = true },
+                "fixed-strings" => { q.syntax = .Fixed; q.perl = false },
+                "extended-regexp" => { q.syntax = .Extended; q.perl = false },
+                "basic-regexp" => { q.syntax = .Basic; q.perl = false },
+                "perl-regexp" => { q.perl = true },
+                "word-regexp" => { q.words = true },
+                "invert-match" => { q.invert = true },
+                "only-matching" => { q.only = true },
+                "count" => { q.counts = true },
+                "quiet" => { q.quiet = true },
+                "column" => { q.columns = true },
+                "heading" => { q.heading = true },
+                "break" => { q.gaps = true },
+                "text" => { q.text = true },
+                "cached" => { q.cached = true },
+                "untracked" => { q.untracked = true },
+                "null" => { q.nul = true },
+                "full-name" => { q.full_names = true },
+                "recursive" | "index" | "no-recurse-submodules" | "no-textconv" | "exclude-standard" | "no-ext-grep" | "ext-grep" | "no-column" | "no-heading" | "no-break" => {},
+                "threads" => { let _ = number(value ?? "")? },
+                "max-count" => { q.most = number(value ?? "")? },
+                "context" => { q.before = number(value ?? "")?; q.after = q.before },
+                "after-context" => { q.after = number(value ?? "")? },
+                "before-context" => { q.before = number(value ?? "")? },
+                _ => fail lib.Pass {},
+            }
             continue
         }
         let i: u64 = 1
@@ -81,21 +138,37 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query fails { lib.Pa
             let f: u8 = a[i]
             i += 1
             if f == 'n' { q.numbers = true }
-            else if f == 'i' { q.ignore_case = true }
+            else if f == 'i' || f == 'y' { q.ignore_case = true }
             else if f == 'l' { q.names_only = true }
-            else if f == 'E' { q.syntax = .Extended }
-            else if f == 'F' { q.syntax = .Fixed }
-            else if f == 'G' { q.syntax = .Basic }
+            else if f == 'L' { q.without = true }
+            else if f == 'E' { q.syntax = .Extended; q.perl = false }
+            else if f == 'F' { q.syntax = .Fixed; q.perl = false }
+            else if f == 'G' { q.syntax = .Basic; q.perl = false }
+            else if f == 'P' { q.perl = true }
             else if f == 'w' { q.words = true }
             else if f == 'c' { q.counts = true }
-            else if f == 'H' { }
-            else if f == 'e' {
-                if i < a.len || at >= args.len() { fail lib.Pass {} }
-                q.pattern = std.slice.to_vec(args[at].view_of())
-                has_pattern = true
-                at += 1
+            else if f == 'v' { q.invert = true }
+            else if f == 'o' { q.only = true }
+            else if f == 'q' { q.quiet = true }
+            else if f == 'h' { q.no_names = true }
+            else if f == 'H' { q.no_names = false }
+            else if f == 'I' { q.skip_binary = true }
+            else if f == 'a' { q.text = true }
+            else if f == 'z' { q.nul = true }
+            else if f == 'r' { }
+            else if f == 'e' || f == 'f' {
+                let word: Vec<u8> = if i < a.len { std.slice.to_vec(a[i..]) } else {
+                    if at >= args.len() { fail lib.Pass {} }
+                    at += 1
+                    std.slice.to_vec(args[at - 1].view_of())
+                }
+                i = a.len
+                if f == 'e' { q.wants(word); continue }
+                let .Some(lines) = lib.read_small(lib.text(word)?, 1048576)? else { fail lib.Pass {} }
+                let d: [u8] = lines.view_of()
+                q.wants(if d.len > 0 && d[d.len - 1] == '\n' { d[0..d.len - 1] } else { d })
             }
-            else if f == 'A' || f == 'B' || f == 'C' || (f >= '0' && f <= '9') {
+            else if f == 'A' || f == 'B' || f == 'C' || f == 'm' || (f >= '0' && f <= '9') {
                 let digits: str = ""
                 if f >= '0' && f <= '9' { i -= 1 }
                 if i < a.len {
@@ -107,15 +180,26 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query fails { lib.Pa
                 }
                 if digits.len() > 5 { fail lib.Pass {} }
                 let n: u64 = try { std.num.parse_u64(digits)? } catch { _ => fail lib.Pass {} }
-                if f != 'A' { q.before = n }
-                if f != 'B' { q.after = n }
+                if f == 'm' { q.most = n } else {
+                    if f != 'A' { q.before = n }
+                    if f != 'B' { q.after = n }
+                }
                 i = a.len
             }
             else { fail lib.Pass {} }
         }
     }
+    // Without `-e` the first word is the pattern.
+    if q.patterns.len() == 0 {
+        if q.revs.len() == 0 || (first.is_none() && !split) { fail lib.Pass {} }
+        let word: str = q.revs[0].clone()
+        q.wants(word)
+        let rest: Vec<str> = []
+        for k in 1..q.revs.len() { rest.push(q.revs[k].clone()) }
+        q.revs = move rest
+    }
     // git reads a lone parenthesis as grouping, even as the only pattern.
-    if !has_pattern || std.bytes.eq(q.pattern, b"(") || std.bytes.eq(q.pattern, b")") { fail lib.Pass {} }
+    for one in q.patterns { if std.bytes.eq(one, b"(") || std.bytes.eq(one, b")") { fail lib.Pass {} } }
     if split {
         while at < args.len() {
             q.paths.push(lib.text(args[at])?)
@@ -123,27 +207,74 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query fails { lib.Pa
         }
     }
     if !split { q.words_left = std.mem.take(mut q.revs) }
-    if q.names_only && q.counts { fail lib.Pass {} }
+    if q.cached && (q.untracked || q.revs.len() > 0) || (q.columns && (q.invert || q.only)) { fail lib.Pass {} }
+    // Lines around a hit belong to lines.
+    if q.only || q.names_only || q.without || q.counts || q.quiet { if q.only && (q.before + q.after > 0) { fail lib.Pass {} }; q.before = 0; q.after = 0 }
+    if q.most != std.u64.MAX && q.before + q.after > 0 { fail lib.Pass {} }
     q
 }
 
-pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let pattern: Pattern = translate(q.pattern, q.syntax, q.ignore_case, q.words)?
+/// Turns the patterns into one engine.
+priv fn engine_of(q: Query) -> Engine needs { std.sys.Env } fails { lib.Pass } {
+    let shows: bool = q.only || q.columns || q.paint.on || q.words
+    let alone: bool = lib.is_alone()
+    if q.perl {
+        let whole: str = ""
+        for one in q.patterns {
+            let p: str = lib.text(one)?
+            if p.is_empty() || !std.bytes.is_ascii(p) { fail lib.Pass {} }
+            whole.push(if whole.is_empty() { "(?:" } else { "|(?:" })
+            whole.push(p)
+            whole.push(")")
+        }
+        let start: str = if q.ignore_case { "(?mi)" } else { "(?m)" }
+        let options: regex.CompileOptions = regex.CompileOptions { budget: .Runtime, unicode: false }
+        // Most need no more than the engine that never goes back. What it refuses the other one can.
+        let plain: Option<regex.Matcher> = if whole.contains("\\K") || whole.contains("(?=") || whole.contains("(?!") || whole.contains("(?<") || whole.contains("$") { .None } else { try { .Some(regex.Matcher.compile("$start$whole", options)?) } catch { regex.Refused { .. } => .None } }
+        let perl: Option<regex.PcreMatcher> = if plain.is_some() { .None } else { try { .Some(regex.compile_pcre_with(whole, regex.PcreOptions { case_insensitive: q.ignore_case, multi_line: true })?) } catch { regex.Refused { .. } => fail lib.Pass {} } }
+        let strict: regex.Matcher = move plain ?? try { regex.Matcher.compile("x", options)? } catch { regex.Refused { .. } => fail lib.Pass {} }
+        return Engine { strict: move strict, loose: .None, perl: move perl, ignore_case: q.ignore_case, words: q.words, alone }
+    }
+    let strict: str = ""
+    let loose: str = ""
+    let classes: bool = false
+    let plain: bool = true
+    // A whole word of plain text needs no second look.
+    let easy: bool = q.words && q.patterns.len() == 1 && !q.only && !q.columns && !q.paint.on && for b in q.patterns[0] { if !is_word(b) { break false } } else { true }
+    for one in q.patterns {
+        let p: Pattern = translate(one, q.syntax, false, easy)?
+        if q.ignore_case { for b in one { if b >= 128 { fail lib.Pass {} } } }
+        // The marks at the start are said once, for all.
+        let body_of: u64 = 4
+        if q.patterns.len() > 1 { strict.push(if strict.is_empty() { "(?:" } else { "|(?:" }); loose.push(if loose.is_empty() { "(?:" } else { "|(?:" }) }
+        strict.push(p.strict[body_of..])
+        loose.push(p.loose[body_of..])
+        if q.patterns.len() > 1 { strict.push(")"); loose.push(")") }
+        classes = classes || p.classes
+        plain = plain && p.plain
+    }
+    let start: str = if q.ignore_case { "(?mi)" } else { "(?m)" }
     // Without UTF-8 every byte is a character of its own.
-    let options: regex.CompileOptions = regex.CompileOptions { budget: .Runtime, unicode: pattern.plain || utf8_locale()? }
-    let engine: Engine = try {
+    let options: regex.CompileOptions = regex.CompileOptions { budget: .Runtime, unicode: (plain && !q.ignore_case) || utf8_locale()?, longest: shows && !easy }
+    try {
         Engine {
-            strict: regex.Matcher.compile(pattern.strict, options)?,
-            loose: if pattern.classes { .Some(regex.Matcher.compile(pattern.loose, options)?) } else { .None },
-            ignore_case: q.ignore_case,
+            strict: regex.Matcher.compile("$start$strict", options)?,
+            loose: if classes { .Some(regex.Matcher.compile("$start$loose", options)?) } else { .None },
+            perl: .None, ignore_case: q.ignore_case, words: q.words && !easy, alone,
         }
     } catch { regex.Refused { .. } => fail lib.Pass {} }
-    // For a pattern an empty line matches, git can report a line past the end of the file.
-    if regex.is_match(engine.strict, "") || (engine.loose is .Some(wide) && regex.is_match(wide, "")) { fail lib.Pass {} }
+}
+
+pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_work(start)?
     repo.config.plain()?
-    lib.check_top_attributes(repo)?
-    q.prefix = repo.prefix.clone()
+    q.settle(repo.config)?
+    let engine: Engine = engine_of(q)?
+    // For a pattern an empty line matches, git can report a line past the end of the file.
+    if engine.finds_nothing() && !engine.alone { fail lib.Pass {} }
+    let early: lib.Attributes = lib.Attributes.new(repo, false, false)
+    early.check_top()?
+    if !q.full_names { q.prefix = repo.prefix.clone() }
     let index: std.ReadMap = match lib.map_file("${repo.git_dir}/index")? {
         .Some(map) => map,
         .None => fail lib.Pass {},
@@ -155,8 +286,22 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
     // Without a path to look in, only the current folder is searched.
     let asked: bool = for s in q.specs { if !s.exclude { break true } } else { false }
     if !asked && repo.prefix.len() > 0 { q.specs.push(repo.spec(b".")?) }
+    if q.revs.len() == 0 && q.cached {
+        let files: lib.Files = lib.index_files(index, q.specs)?
+        let ids: Vec<lib.Oid> = [file.id for file in files.list]
+        let store: lib.Store = lib.open_store(repo.common)?
+        let done: Option<u8> = try {
+            let places: Vec<lib.Place> = lib.place_all(mut store, ids)?
+            if places.len() == 0 { lib.ReadSys.leave(1) }
+            .Some(finish(q, repo, files, in_lanes(q, engine, files, places, store.packs, store.dir))?)
+        } catch { lib.Pass {} => .None }
+        if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+        lib.close_store(move store)
+        fail lib.Pass {}
+    }
     if q.revs.len() == 0 {
         let files: lib.Files = lib.index_files(index, q.specs)?
+        if q.untracked { add_untracked(repo, q.specs, mut files)? }
         let none: Vec<lib.Pack> = Vec.new_linear<lib.Pack>()
         let found: Vec<Found> = in_lanes(q, engine, files, [], none, "")
         lib.close_packs(move none)
@@ -176,29 +321,67 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
 }
 
 /// Tells commits from paths among words given without `--`.
-priv fn sort_words(repo: lib.Repo, mut q: Query) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
-    let packed: std.ReadMap = match lib.map_file("${repo.common}/packed-refs")? {
-        .Some(map) => map,
-        .None => std.ReadMap.empty(),
-    }
+priv fn sort_words(repo: lib.Repo, mut q: Query) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
-    let paths: bool = false
-    for word in std.mem.take(mut q.words_left) {
-        if !paths && is_rev(repo, packed, word)? {
-            q.revs.push(word.clone())
-            continue
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<(), lib.Pass> = try {
+        let history: lib.History = lib.open_history(repo)
+        let paths: bool = false
+        for word in std.mem.take(mut q.words_left) {
+            if !paths && lib.sort_word(repo, packed, mut store, mut history, word, false)? {
+                if word.contains("..") || word.starts_with("^") { fail lib.Pass {} }
+                q.revs.push(word.clone())
+                continue
+            }
+            if paths { let _ = lib.sort_word(repo, packed, mut store, mut history, word, true)? }
+            paths = true
+            q.specs.push(repo.spec(word)?)
         }
-        paths = true
-        let spec: lib.Spec = repo.spec(word)?
-        if !repo.has(word) || spec.fixed < spec.text.len() { fail lib.Pass {} }
-        q.specs.push(move spec)
     }
+    lib.close_store(move store)
+    r?
+}
+
+/// Reads the settings that change what `grep` does.
+priv fn Query.settle(mut q: Query, c: lib.Config) needs { std.sys.Env, lib.ReadSys } fails { lib.Pass } {
+    q.paint.settle(c, "grep")?
+    q.high = c.flag("core", .None, "quotepath", true)?
+    for s in c.settings {
+        if s.has_sub || c.section(s).len != 4 || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, 4, "grep") { continue }
+        let key: str = lib.text(lib.lower(c.key(s)))?.clone()
+        if key == "linenumber" { if c.flag("grep", .None, "linenumber", false)? { q.numbers = true } }
+        else if key == "fullname" { if c.flag("grep", .None, "fullname", false)? { q.full_names = true } }
+        else if key == "threads" { }
+        else { fail lib.Pass {} }
+    }
+}
+
+/// Adds the files nobody tracks to those that are, in the order of their names.
+priv fn add_untracked(repo: lib.Repo, specs: Vec<lib.Spec>, mut files: lib.Files) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let index: lib.Index = lib.open_index("${repo.git_dir}/index")?
+    let found: Result<Vec<Vec<u8>>, lib.Pass> = try lib.untracked(repo, index, true)
+    lib.close_index(move index)
+    for name in found? {
+        if !lib.covers(specs, name) { continue }
+        let at: u64 = files.names.len()
+        files.names.push_bytes(name)
+        files.list.push(lib.File { at, to: files.names.len(), id: lib.NO_ID, rev: 0 })
+    }
+    let names: std.bytes.Bytes = files.names.clone()
+    files.list.sort_by { a, b => std.bytes.cmp(names.view_range(a.at, a.to), names.view_range(b.at, b.to)) }
+}
+
+/// Whether nothing at all is something it finds.
+priv fn Engine.finds_nothing(e: Engine) -> bool {
+    if e.perl is .Some(m) { return m.is_match(b"") }
+    regex.is_match(e.strict, "") || (e.loose is .Some(wide) && regex.is_match(wide, ""))
 }
 
 priv fn grep_trees(q: Query, engine: Engine, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let files: lib.Files = lib.Files { names: std.bytes.Bytes.new(), list: [] }
     let n: u64 = 0
-    let history: lib.History = lib.open_history(repo)?
+    let history: lib.History = lib.open_history(repo)
     for rev in q.revs {
         let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, rev)?
         let tree: lib.Object = lib.tree_of(mut store, id)?
@@ -293,75 +476,113 @@ priv fn fill(fd: i32, mut buffer: std.bytes.Bytes) -> Option<u64> needs { std.os
 @derive(Copy)
 priv struct Line { from: u64, to: u64, number: u64 }
 
+/// Where the next match at or after `from` is. A whole word may not touch letters, digits or `_`.
+priv fn Engine.find(e: Engine, m: regex.Matcher, d: [u8], from: u64) -> Option<(u64, u64)> {
+    let at: u64 = from
+    while at <= d.len {
+        let hit: Option<(u64, u64)> = if e.perl is .Some(p) {
+            // It looks at one line at a time, as git gives it to Perl's engine.
+            let out: Option<(u64, u64)> = .None
+            while at < d.len {
+                let start: u64 = at
+                while start > 0 && d[start - 1] != '\n' { start -= 1 }
+                let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+                if p.find_at(d[start..end], at - start) is .Some(span) { out = .Some((start + span.lo, start + span.hi)); break }
+                at = end + 1
+            }
+            out
+        } else if m.find_bytes_at(d, at) is .Some(span) { .Some((span.lo, span.hi)) } else { .None }
+        let .Some((lo, hi)) = hit else { return .None }
+        if lo >= d.len { return .None }
+        if !e.words || ((lo == 0 || !is_word(d[lo - 1])) && (hi >= d.len || !is_word(d[hi])) && hi > lo) { return .Some((lo, hi)) }
+        at = lo + 1
+    }
+    .None
+}
+
 /// The first line at or after `from` that matches, without its number.
-priv fn next_line(m: regex.Matcher, d: [u8], from: u64) -> Option<(u64, u64)> {
+priv fn next_line(e: Engine, m: regex.Matcher, d: [u8], from: u64) -> Option<(u64, u64)> {
     if from >= d.len { return .None }
-    let .Some(span) = m.find_bytes_at(d, from) else { return .None }
-    if span.lo >= d.len { return .None }
-    let start: u64 = span.lo
+    let .Some((lo, _)) = e.find(m, d, from) else { return .None }
+    let start: u64 = lo
     while start > from && d[start - 1] != '\n' { start -= 1 }
-    .Some((start, std.bytes.find_byte(d, span.lo, d.len, '\n')))
+    .Some((start, std.bytes.find_byte(d, lo, d.len, '\n')))
+}
+
+/// The next line that counts: one that matches, or with `-v` one that doesn't.
+priv fn next_hit(q: Query, e: Engine, m: regex.Matcher, d: [u8], from: u64) -> Option<(u64, u64)> {
+    if !q.invert { return next_line(e, m, d, from) }
+    let at: u64 = from
+    let bad: Option<(u64, u64)> = next_line(e, m, d, at)
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if bad is .Some(line) && line.0 == at { at = end + 1; bad = next_line(e, m, d, at); continue }
+        return .Some((at, end))
+    }
+    .None
 }
 
 priv fn search(q: Query, engine: Engine, files: lib.Files, i: u64, d: [u8], mut f: Found) {
-    let first: Option<(u64, u64)> = next_line(engine.strict, d, 0)
+    let wide: bool = false
     if engine.loose is .Some(loose) && !(std.bytes.is_ascii(d) && std.bytes.find_byte(d, 0, d.len, 0) == d.len) {
         // Both readings have to pick the same lines.
         let at: u64 = 0
         while true {
-            let a: Option<(u64, u64)> = next_line(engine.strict, d, at)
-            let u: Option<(u64, u64)> = next_line(loose, d, at)
+            let a: Option<(u64, u64)> = next_line(engine, engine.strict, d, at)
+            let u: Option<(u64, u64)> = next_line(engine, loose, d, at)
             let .Some(line) = a else {
-                if u.is_some() { f.bad = true }
+                if u.is_some() { wide = true }
                 break
             }
             // Next to a broken character libc sees word edges its own way.
-            if !(u is .Some(other) && other.0 == line.0) || !std.bytes.is_valid_utf8(d[line.0..line.1]) {
-                f.bad = true
-                break
-            }
+            if !(u is .Some(other) && other.0 == line.0) || !std.bytes.is_valid_utf8(d[line.0..line.1]) { wide = true; break }
             at = line.1 + 1
         }
-        if f.bad { return }
+        if wide && !engine.alone { f.bad = true; return }
+    }
+    let m: regex.Matcher = if wide && engine.loose is .Some(loose) { loose.clone() } else { engine.strict.clone() }
+    let start: u64 = f.out.len()
+    let nul: u64 = if q.text { d.len } else { std.bytes.find_byte(d, 0, d.len, 0) }
+    let binary: bool = nul < d.len && nul < BINARY_WINDOW
+    if binary && q.skip_binary { if q.without { put_whole(q, files, i, mut f.out); f.parts.push(Part { file: i, from: start, to: f.out.len() }) }; return }
+    let first: Option<(u64, u64)> = if q.most == 0 { .None } else { next_hit(q, engine, m, d, 0) }
+    if q.without {
+        if first.is_none() { put_whole(q, files, i, mut f.out); f.parts.push(Part { file: i, from: start, to: f.out.len() }) }
+        return
     }
     let .Some(line) = first else { return }
-    let name: [u8] = files.name(i)
-    // git quotes unusual names, and two letters fold to characters outside ASCII.
-    if lib.needs_quotes(name, true) || (engine.ignore_case && has_odd_folds(d)) {
+    // Two letters fold to characters outside ASCII.
+    if engine.ignore_case && has_odd_folds(d) && !engine.alone {
         f.bad = true
         return
     }
-    let start: u64 = f.out.len()
-    let nul: u64 = std.bytes.find_byte(d, 0, d.len, 0)
-    if nul < d.len {
-        if nul < BINARY_WINDOW && q.before + q.after > 0 {
-            f.bad = true
-            return
-        }
-        if nul < BINARY_WINDOW && !q.names_only && !q.counts {
-            f.out.push_str("Binary file ")
-            put_name(q, files, i, mut f.out)
-            f.out.push_str(" matches\n")
-            f.parts.push(Part { file: i, from: start, to: f.out.len() })
-            return
-        }
+    if q.quiet { f.parts.push(Part { file: i, from: start, to: start }); return }
+    if binary && !q.names_only && !q.counts {
+        f.out.push_str("Binary file ")
+        q.paint.put("grep.filename", name_of(q, files, i), mut f.out)
+        f.out.push_str(" matches\n")
+        f.parts.push(Part { file: i, from: start, to: f.out.len(), binary: true })
+        return
     }
-    if q.names_only {
-        put_name(q, files, i, mut f.out)
-        f.out.push_byte('\n')
-    } else {
-        put_lines(q, engine.strict, files, i, d, line, mut f.out)
-    }
+    if q.names_only { put_whole(q, files, i, mut f.out) } else { put_lines(q, engine, m, files, i, d, line, mut f.out) }
     f.parts.push(Part { file: i, from: start, to: f.out.len() })
 }
 
-priv fn put_lines(q: Query, m: regex.Matcher, files: lib.Files, i: u64, d: [u8], first: (u64, u64), mut out: std.bytes.Bytes) {
+/// The name of a file that is all there is to say about it.
+priv fn put_whole(q: Query, files: lib.Files, i: u64, mut out: std.bytes.Bytes) {
+    q.paint.put("grep.filename", name_of(q, files, i), mut out)
+    out.push_byte(if q.nul { 0 } else { '\n' })
+}
+
+priv fn put_lines(q: Query, e: Engine, m: regex.Matcher, files: lib.Files, i: u64, d: [u8], first: (u64, u64), mut out: std.bytes.Bytes) {
+    let name: std.bytes.Bytes = name_of(q, files, i)
     let (from, to) = first
     let counted: u64 = 0
     let number: u64 = 1
     let hits: u64 = 0
     let shown: Line = Line { from: 0, to: 0, number: 0 }
     let due: u64 = 0
+    if q.heading && !q.no_names && !q.counts { q.paint.put("grep.filename", name, mut out); out.push_byte(if q.nul { 0 } else { '\n' }) }
     while true {
         hits += 1
         if !q.counts {
@@ -372,7 +593,7 @@ priv fn put_lines(q: Query, m: regex.Matcher, files: lib.Files, i: u64, d: [u8],
             // Finish the lines after the last match, then step back over those before this one.
             while due > 0 && shown.to + 1 < from {
                 shown = after(d, shown)
-                put_line(q, files, i, d, shown, '-', mut out)
+                put_line(q, name, d, shown, '-', .None, mut out)
                 due -= 1
             }
             let line: Line = Line { from, to, number }
@@ -382,27 +603,38 @@ priv fn put_lines(q: Query, m: regex.Matcher, files: lib.Files, i: u64, d: [u8],
                 while start > 0 && d[start - 1] != '\n' { start -= 1 }
                 back = Line { from: start, to: back.from - 1, number: back.number - 1 }
             }
-            if q.before + q.after > 0 && shown.number > 0 && back.number > shown.number + 1 { out.push_str("--\n") }
+            if q.before + q.after > 0 && shown.number > 0 && back.number > shown.number + 1 { q.paint.put("grep.separator", "--", mut out); out.push_byte('\n') }
             while back.number < line.number {
-                put_line(q, files, i, d, back, '-', mut out)
+                put_line(q, name, d, back, '-', .None, mut out)
                 back = after(d, back)
             }
-            put_line(q, files, i, d, line, ':', mut out)
+            if q.only {
+                // An inverted search has no part of a line to show.
+                let at: u64 = from
+                while !q.invert && at < to {
+                    let .Some((lo, hi)) = e.find(m, d[0..to], at) else { break }
+                    if hi > lo { put_line(q, name, d, Line { from: lo, to: hi, number }, ':', .Some((lo, hi)), mut out) }
+                    at = std.num.max(hi, lo + 1)
+                }
+            } else { put_hit(q, e, m, name, d, line, mut out) }
             shown = line
             due = q.after
         }
-        let .Some(next) = next_line(m, d, to + 1) else { break }
+        if hits >= q.most { break }
+        let .Some(next) = next_hit(q, e, m, d, to + 1) else { break }
         from = next.0
         to = next.1
     }
     while due > 0 && shown.to + 1 < d.len && !q.counts {
         shown = after(d, shown)
-        put_line(q, files, i, d, shown, '-', mut out)
+        put_line(q, name, d, shown, '-', .None, mut out)
         due -= 1
     }
     if q.counts {
-        put_name(q, files, i, mut out)
-        out.push_byte(':')
+        if !q.no_names {
+            q.paint.put("grep.filename", name, mut out)
+            if q.nul { out.push_byte(0) } else { q.paint.put("grep.separator", ":", mut out) }
+        }
         out.push_u64(hits)
         out.push_byte('\n')
     }
@@ -413,22 +645,54 @@ priv fn after(d: [u8], line: Line) -> Line {
     Line { from, to: std.bytes.find_byte(d, from, d.len, '\n'), number: line.number + 1 }
 }
 
-priv fn put_name(q: Query, files: lib.Files, i: u64, mut out: std.bytes.Bytes) {
+/// How a file is called in the output, with the commit it is from.
+priv fn name_of(q: Query, files: lib.Files, i: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
     if q.revs.len() > 0 {
         out.push_str(q.revs[files.list[i].rev])
         out.push_byte(':')
     }
-    lib.put_relative(files.name(i), q.prefix, mut out)
+    let near: std.bytes.Bytes = lib.relative(files.name(i), q.prefix)
+    if q.nul { out.push_bytes(near) } else { lib.put_name("", near, q.high, mut out) }
+    out
 }
 
-priv fn put_line(q: Query, files: lib.Files, i: u64, d: [u8], line: Line, mark: u8, mut out: std.bytes.Bytes) {
-    put_name(q, files, i, mut out)
-    out.push_byte(mark)
-    if q.numbers {
-        out.push_u64(line.number)
-        out.push_byte(mark)
+/// A line that counts, with what matched in its colour.
+priv fn put_hit(q: Query, e: Engine, m: regex.Matcher, name: std.bytes.Bytes, d: [u8], line: Line, mut out: std.bytes.Bytes) {
+    let spot: Option<(u64, u64)> = if q.columns || (q.paint.on && !q.invert) { e.find(m, d[0..line.to], line.from) } else { .None }
+    put_line(q, name, d, line, ':', spot, mut out)
+    if !q.paint.on || q.invert { return }
+    // Written plain at first: the parts between the matches have no colour.
+    out.truncate(out.len() - 1 - (line.to - line.from))
+    let at: u64 = line.from
+    let seek: u64 = line.from
+    while seek < line.to {
+        let .Some((lo, hi)) = e.find(m, d[0..line.to], seek) else { break }
+        if hi == lo { seek = lo + 1; continue }
+        out.push_bytes(d[at..lo])
+        q.paint.put("grep.match", d[lo..hi], mut out)
+        at = hi
+        seek = hi
     }
-    out.push_bytes(d[line.from..line.to])
+    out.push_bytes(d[at..line.to])
+    out.push_byte('\n')
+}
+
+priv fn put_line(q: Query, name: std.bytes.Bytes, d: [u8], line: Line, mark: u8, spot: Option<(u64, u64)>, mut out: std.bytes.Bytes) {
+    let sep: [u8; 1] = [mark]
+    if !q.no_names && !q.heading {
+        q.paint.put("grep.filename", name, mut out)
+        if q.nul { out.push_byte(0) } else { q.paint.put("grep.separator", sep, mut out) }
+    }
+    if q.numbers {
+        q.paint.put("grep.linenumber", "${line.number}", mut out)
+        if q.nul { out.push_byte(0) } else { q.paint.put("grep.separator", sep, mut out) }
+    }
+    if q.columns && spot is .Some((lo, _)) {
+        q.paint.put("grep.column", "${lo - line.from + 1}", mut out)
+        if q.nul { out.push_byte(0) } else { q.paint.put("grep.separator", sep, mut out) }
+    }
+    if q.only && q.paint.on { q.paint.put("grep.match", d[line.from..line.to], mut out) } else { out.push_bytes(d[line.from..line.to]) }
     out.push_byte('\n')
 }
 
@@ -447,15 +711,25 @@ priv fn finish(q: Query, repo: lib.Repo, files: lib.Files, found: Vec<Found>) ->
     order.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
     let names: Vec<str> = []
     for (i, _, _) in order { names.push(lib.text(files.name(i))?) }
-    let attributes: lib.Attributes = lib.Attributes.new(repo)
+    let attributes: lib.Attributes = lib.Attributes.new(repo, false, false)
     attributes.check(names)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let again: bool = false
     for (_, lane, k) in order {
-        if out.len() > 0 && q.before + q.after > 0 && !q.names_only && !q.counts { out.push_str("--\n") }
         let part: Part = found[lane].parts[k]
-        out.push_bytes(found[lane].out.view_range(part.from, part.to))
+        // What parts two files: an empty line, or a mark where lines around the hits are shown. Every file with lines has it
+        // before them, and the first line of all is left out: even where that is the word about a binary file.
+        let parted: bool = (q.gaps || q.before + q.after > 0) && !q.names_only && !q.without && !q.counts
+        let from: u64 = part.from
+        if parted {
+            if !again { if part.binary { from = part.to } }
+            else if !part.binary { if q.gaps { out.push_byte('\n') } else { q.paint.put("grep.separator", "--", mut out); out.push_byte('\n') } }
+        }
+        out.push_bytes(found[lane].out.view_range(from, part.to))
+        again = true
     }
     if order.len() == 0 { return 1 }
+    if q.quiet || out.len() == 0 { return 0 }
     lib.write_out(out)?
 }
 
@@ -467,7 +741,9 @@ priv fn utf8_locale() -> bool needs { std.sys.Env } fails { lib.Pass } {
             if value.len() == 0 { continue }
             let v: [u8] = value.view_of()
             if std.bytes.eq(v, b"C") || std.bytes.eq(v, b"POSIX") { return false }
-            if std.bytes.eq(v, b"C.UTF-8") || std.bytes.eq(v, b"C.utf8") { return true }
+            let low: std.bytes.Bytes = lib.lower(v)
+            let n: u64 = low.len()
+            if (n > 6 && std.bytes.eq(low.view_range(n - 6, n), b".utf-8")) || (n > 5 && std.bytes.eq(low.view_range(n - 5, n), b".utf8")) { return true }
             fail lib.Pass {}
         }
     }

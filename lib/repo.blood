@@ -74,6 +74,34 @@ priv fn linked(dir: str, dot: str) -> str needs { std.os.Libc } fails { Pass } {
     if to.starts_with("/") { to } else { "$dir/$to" }
 }
 
+/// The settings of the machine and the user, with those of the environment and `-c`, for a repository that
+/// is about to be made in `git_dir`.
+pub fn user_config(git_dir: str) -> Config needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    let config: Config = system_and_user(git_dir)?
+    Start.none().apply(mut config)?
+    config
+}
+
+priv fn system_and_user(git_dir: str) -> Config needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    // Without a home there are no settings of a user.
+    let user_home: str = if std.os.env_bytes("HOME") is .Some(user) { text(user)? } else { "" }
+    let xdg: Option<str> = match std.os.env_bytes("XDG_CONFIG_HOME") {
+        .Some(value) if value.len() > 0 => .Some(text(value)?),
+        _ => if user_home.len() > 0 { .Some("$user_home/.config") } else { .None },
+    }
+    let config: Config = Config.empty()
+    config.git_dir = git_dir.clone()
+    config.home = user_home.clone()
+    if !env_flag("GIT_CONFIG_NOSYSTEM")? {
+        if std.os.env_bytes("GIT_CONFIG_SYSTEM") is .Some(file) { add_named(mut config, .System, text(file)?)? } else { add_system_config(mut config)? }
+    }
+    if std.os.env_bytes("GIT_CONFIG_GLOBAL") is .Some(file) { add_named(mut config, .Global, text(file)?)? } else {
+        if xdg is .Some(dir) { let _ = config.add_file(.Global, "$dir/git/config")? }
+        if user_home.len() > 0 { let _ = config.add_file(.Global, "$user_home/.gitconfig")? }
+    }
+    config
+}
+
 priv fn checked(root: str, git_dir: str, start: str, me: u32, options: Start) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
     let home: Facts = look(git_dir)
     if !(home.kind is .Dir) || home.uid != me { fail Pass {} }
@@ -98,22 +126,7 @@ priv fn checked(root: str, git_dir: str, start: str, me: u32, options: Start) ->
         let code: i32 = std.os.lstat_bytes_code(special, mut st)
         if code != std.os.ENOENT && code != std.os.ENOTDIR { fail Pass {} }
     }
-    let .Some(user) = std.os.env_bytes("HOME") else { fail Pass {} }
-    let user_home: str = text(user)?
-    let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
-        .Some(value) if value.len() > 0 => text(value)?,
-        _ => "$user_home/.config",
-    }
-    let config: Config = Config.empty()
-    config.git_dir = git_dir.clone()
-    config.home = user_home.clone()
-    if !env_flag("GIT_CONFIG_NOSYSTEM")? {
-        if std.os.env_bytes("GIT_CONFIG_SYSTEM") is .Some(file) { add_named(mut config, .System, text(file)?)? } else { add_system_config(mut config)? }
-    }
-    if std.os.env_bytes("GIT_CONFIG_GLOBAL") is .Some(file) { add_named(mut config, .Global, text(file)?)? } else {
-        let _ = config.add_file(.Global, "$xdg/git/config")?
-        let _ = config.add_file(.Global, "$user_home/.gitconfig")?
-    }
+    let config: Config = system_and_user(git_dir)?
     config.add_file(.Local, "$common/config")?
     if config.flag("extensions", .None, "worktreeconfig", false)? { config.add_file(.Worktree, "$git_dir/config.worktree")? }
     options.apply(mut config)?

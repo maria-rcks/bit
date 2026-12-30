@@ -1,0 +1,244 @@
+/// `git blame`: every line of a file with the commit it comes from.
+namespace read
+
+pub struct BlameQuery {
+    words: Vec<str>
+    path: Option<str>
+    /// From `-L`, from 1: the first line, and the last one or 0 for all.
+    first: u64
+    last: u64
+    /// `-L 3,+2` counts from the first line.
+    counted: bool
+    whole: bool
+    bare: bool
+    mail: bool
+    numbers: bool
+    named: bool
+    root: bool
+    dates: lib.Dates
+    pattern: str
+}
+
+pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { lib.Pass } {
+    let q: BlameQuery = BlameQuery {
+        words: [], path: .None, first: 1, last: 0, counted: false, whole: false, bare: false, mail: false, numbers: false, named: false, root: false, dates: .Iso, pattern: "",
+    }
+    let ranged: bool = false
+    let k: u64 = from
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if a.eq("--") {
+            if k + 1 != args.len() { fail lib.Pass {} }
+            q.path = .Some(lib.text(args[k])?)
+            break
+        }
+        if a.eq("-L") || (a.starts_with("-L") && a.len() > 2) {
+            if ranged { fail lib.Pass {} }
+            ranged = true
+            let range: str = if a.len() > 2 { a[2..].clone() } else {
+                if k >= args.len() { fail lib.Pass {} }
+                k += 1
+                lib.text(args[k - 1])?
+            }
+            let comma: u64 = std.bytes.find_byte(range, 0, range.len(), ',')
+            if comma > 0 { q.first = number(range[0..comma].clone())? }
+            if q.first == 0 { fail lib.Pass {} }
+            if comma + 1 < range.len() {
+                q.counted = range.byte(comma + 1) == '+'
+                q.last = number(range[comma + (if q.counted { 2 } else { 1 })..].clone())?
+                if q.last == 0 || (!q.counted && q.last < q.first) { fail lib.Pass {} }
+            }
+        }
+        else if a.eq("-s") { q.bare = true }
+        else if a.eq("-l") { q.whole = true }
+        else if a.eq("-e") || a.eq("--show-email") { q.mail = true }
+        else if a.eq("-n") || a.eq("--show-number") { q.numbers = true }
+        else if a.eq("-f") || a.eq("--show-name") { q.named = true }
+        else if a.eq("--root") { q.root = true }
+        else if a.starts_with("--date=") { q.dates = lib.parse_dates(a[7..].clone(), mut q.pattern)? }
+        else if a.starts_with("-") || a.len() == 0 { fail lib.Pass {} }
+        else { q.words.push(a) }
+    }
+    if q.words.len() > 2 || (q.words.len() == 0 && q.path.is_none()) { fail lib.Pass {} }
+    q
+}
+
+pub fn blame(move q: BlameQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    repo.config.plain()?
+    repo.config.plain_disk()?
+    for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "blame") { fail lib.Pass {} } }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Option<u8> = try { .Some(print_blame(q, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
+    if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
+    lib.close_store(move store)
+    fail lib.Pass {}
+}
+
+priv fn print_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    store.kept.on = true
+    let history: lib.History = lib.open_history(repo)
+    // A file, or a commit and a file. Git also takes them the other way round.
+    let rev: Option<str> = .None
+    let typed: str = ""
+    if q.path is .Some(p) {
+        if q.words.len() > 1 { fail lib.Pass {} }
+        if q.words.len() == 1 { rev = .Some(q.words[0].clone()) }
+        typed = p.clone()
+    } else {
+        typed = q.words[q.words.len() - 1].clone()
+        if q.words.len() == 2 {
+            rev = .Some(q.words[0].clone())
+            if repo.has(q.words[0]) { fail lib.Pass {} }
+        }
+        if !repo.has(typed) { fail lib.Pass {} }
+    }
+    let spec: lib.Spec = repo.spec(typed)?
+    if spec.exclude || spec.folder || spec.text.len() == 0 || spec.fixed < spec.text.len() { fail lib.Pass {} }
+    let path: str = lib.text(spec.text)?
+    if rev is .Some(word) && !lib.only_names(word) && (word.contains("..") || word.starts_with("^")) { fail lib.Pass {} }
+    let id: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, if rev is .Some(word) { word } else { "HEAD" })?)?
+    let head: u64 = history.load(mut store, id)?
+    let .Some(entry) = lib.path_entry(mut store, history.commits[head].tree, path)? else { fail lib.Pass {} }
+    let old: lib.Object = lib.read_object(mut store, entry.id)?
+    let now: Vec<u8> = old.data
+    let disk: Option<Vec<u8>> = .None
+    if rev.is_none() {
+        // The other sides of a merge are parents of the file on disk too.
+        if lib.named("${repo.git_dir}/MERGE_HEAD") { fail lib.Pass {} }
+        let attributes: lib.Attributes = lib.Attributes.of_content(repo)
+        attributes.check([path.clone()])?
+        let .Some(data) = lib.read_small("${repo.root}/$path", 268435456)? else { fail lib.Pass {} }
+        if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { fail lib.Pass {} }
+        if !std.bytes.eq(data, now) {
+            now = std.bytes.Bytes.into_vec(move data)
+            disk = .Some(now.clone())
+        }
+    }
+    let ends: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < now.len() {
+        at = std.num.min(std.bytes.find_byte(now, at, now.len(), '\n') + 1, now.len())
+        ends.push(at)
+    }
+    let total: u64 = ends.len() - 1
+    // For an empty file git has something to say about any range.
+    if total == 0 { fail lib.Pass {} }
+    let last: u64 = if q.last == 0 { total } else if q.counted { std.num.min(total, q.first + q.last - 1) } else { std.num.min(total, q.last) }
+    // Git has something to say about a range outside of the file.
+    if q.first > total || (!q.counted && q.last > total) { fail lib.Pass {} }
+    let found: lib.Blame = lib.find_blame(mut store, mut history, head, path, disk, q.first - 1, last - q.first + 1)?
+    // Git asks for the attributes of each file it reads, in old commits too.
+    lib.check_raw_attributes(repo)?
+    let attributes: lib.Attributes = lib.Attributes.new(repo, false, false)
+    attributes.check(found.paths)?
+    attributes.check(found.asked)?
+    put_blame(q, repo, mut store, mut history, found, now, ends)?
+}
+
+/// What is shown of one commit.
+priv struct Shown { name: str, wide: u64, time: std.bytes.Bytes, root: bool }
+
+priv fn put_blame(q: BlameQuery, repo: lib.Repo, mut store: lib.Store, mut history: lib.History, found: lib.Blame, file: [u8], ends: Vec<u64>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let time: u64 = now()
+    let look: lib.Look = lib.Look { people: lib.read_mailmap(repo.root)?, dates: q.dates, pattern: q.pattern.clone(), now: time, marks: .None }
+    let shown: Map<u64, Shown> = Map.new()
+    let digits: u64 = 0
+    let named: bool = q.named
+    let wide: u64 = 0
+    // Git gives each form of a date a width of its own, however long the dates are.
+    let long: u64 = match q.dates {
+        .Usual => 30, .Short | .Unix => 10, .Iso | .Strict => 25, .Rfc => 31, .Raw => 16, .Relative => 22,
+        .Pattern => fail lib.Pass {},
+    }
+    let path_wide: u64 = 0
+    let most: u64 = 0
+    store.use_all()
+    store.sure(history.commits[0].id)?
+    for one in found.lines {
+        if !found.paths[one.path].eq(found.paths[0]) { named = true }
+        path_wide = std.num.max(path_wide, found.paths[one.path].len())
+        most = std.num.max(most, one.line + 1)
+        if shown.contains(one.commit) { continue }
+        let s: Shown = Shown { name: "Not Committed Yet", wide: 17, time: std.bytes.Bytes.new(), root: false }
+        if one.commit == lib.ON_DISK {
+            if !is_utc()? { fail lib.Pass {} }
+            if q.mail { s.name = "<not.committed.yet>" }
+            look.put_time(look.now, 0, mut s.time)?
+        } else {
+            let c: lib.Commit = history.whole(mut store, one.commit)?
+            if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
+            let .Some(line) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
+            let (name, mail, time, zone) = look.author(line)?
+            s.name = if q.mail { "<$mail>" } else { name }
+            s.root = c.parents.len() == 0 && !q.root
+            look.put_time(time, zone, mut s.time)?
+            digits = std.num.max(digits, store.short_length(c.id)?)
+        }
+        s.wide = columns_of(s.name)?
+        wide = std.num.max(wide, s.wide)
+        shown.insert(one.commit, move s)
+    }
+    if digits == 0 { digits = store.name_length()? }
+    // One more, so that a `^` before a root commit leaves enough.
+    let size: u64 = if q.whole { 40 } else { std.num.min(40, digits + 1) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file.len + found.lines.len() * 80)
+    let place: u64 = "${q.first + found.lines.len() - 1}".len()
+    let own: u64 = "$most".len()
+    for k in 0..found.lines.len() {
+        let one: lib.Blamed = found.lines[k]
+        let .Some(s) = shown.get_view(one.commit) else { fail lib.Pass {} }
+        let hex: str = if one.commit == lib.ON_DISK { "0000000000000000000000000000000000000000" } else { history.commits[one.commit].id.hex() }
+        if s.root { out.push_byte('^') }
+        out.push_str(hex[0..if s.root { size - 1 } else { size }])
+        if named {
+            let p: str = found.paths[one.path].clone()
+            out.push_byte(' ')
+            out.push_str(p)
+            // By bytes, unlike people's names.
+            for _n in p.len()..path_wide { out.push_byte(' ') }
+        }
+        if q.numbers {
+            out.push_byte(' ')
+            put_right("${one.line + 1}", own, mut out)
+        }
+        if !q.bare {
+            out.push_str(" (")
+            out.push_str(s.name)
+            for _n in s.wide..wide { out.push_byte(' ') }
+            out.push_byte(' ')
+            out.push_bytes(s.time)
+            for _n in s.time.len()..long { out.push_byte(' ') }
+        }
+        out.push_byte(' ')
+        put_right("${q.first + k}", place, mut out)
+        out.push_str(") ")
+        out.push_bytes(file[ends[q.first - 1 + k]..ends[q.first + k]])
+    }
+    if out.byte(out.len() - 1) != '\n' { out.push_byte('\n') }
+    lib.write_out(out)?
+}
+
+priv fn put_right(d: str, width: u64, mut out: std.bytes.Bytes) {
+    for _k in d.len()..width { out.push_byte(' ') }
+    out.push_str(d)
+}
+
+/// Where git 2.47 and the library have other widths, by asking git for all of them, and what git wasn't asked about.
+priv const ODD: [(u32, u32); 44] = [(0x5c8, 0x5c9), (0x600, 0x605), (0x6dd, 0x6dd), (0x70f, 0x70f), (0x890, 0x891), (0x8e2, 0x8e2), (0xb53, 0xb54), (0x1acf, 0x1af0), (0x2028, 0x2029), (0x2065, 0x2065), (0xd7b0, 0xd7fb), (0xfff0, 0xfff8), (0x10ecb, 0x10ecf), (0x10ef0, 0x10efb), (0x110bd, 0x110bd), (0x110cd, 0x110cd), (0x11b60, 0x11b66), (0x11df0, 0x11df0), (0x16d63, 0x16d6a), (0x16ff2, 0x16ff6), (0x187f8, 0x187ff), (0x18cd6, 0x18cda), (0x18d09, 0x18d20), (0x18d80, 0x18df2), (0x18e00, 0x19191), (0x191a0, 0x191d2), (0x1b123, 0x1b128), (0x1b168, 0x1b168), (0x1d127, 0x1d128), (0x1d25b, 0x1d25c), (0x1e6e3, 0x1e6f5), (0x1f1ae, 0x1f1ae), (0x1f1e6, 0x1f1ff), (0x1f6d8, 0x1f6d9), (0x1f7da, 0x1f7da), (0x1fa8a, 0x1fa8e), (0x1fac8, 0x1facd), (0x1fadd, 0x1fadd), (0x1faea, 0x1faef), (0x1faf9, 0x1fafa), (0xe0000, 0xe001f), (0xe0080, 0xe00ff), (0xe01f0, 0xe0fff), (0xe1000, 0x10ffff)]
+
+/// How many columns a name takes on a terminal, a character at a time like git. Raises [[Pass]] where that is open.
+priv fn columns_of(d: str) -> u64 fails { lib.Pass } {
+    let n: u64 = 0
+    for c in d.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code < 160) { fail lib.Pass {} }
+        for (from, to) in ODD { if code >= from && code <= to { fail lib.Pass {} } }
+        n += std.text.char_width(c)
+    }
+    n
+}

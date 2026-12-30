@@ -119,7 +119,6 @@ pub fn parse(fmt: git.ObjectFormat, d: [u8]) -> Index fails { Error } {
     let version: u32 = be32(d, 4)
     if version < 2 || version > 4 { fail Error.Unsupported }
     let end: u64 = d.len - width
-    // The checksum is left to `git fsck`, as git does: hashing would double the time of a read.
     let count: u64 = be32(d, 8).to_u64()
     let least: u64 = 40 + width + 2 + 1
     if count > (end - 12) / least { fail Error.Corrupt { at: 8 } }
@@ -175,7 +174,7 @@ pub fn parse(fmt: git.ObjectFormat, d: [u8]) -> Index fails { Error } {
         let mode: u32 = be32(d, start + 24)
         // Only a split index leaves names out: they live in the shared file.
         if len == 0 { fail Error.Unsupported }
-        if mode == 0o040000u32 { fail Error.Unsupported }
+        if mode != 0o100644u32 && mode != 0o100755u32 && mode != 0o120000u32 && mode != 0o160000u32 { fail Error.Unsupported }
         ix.entries.push(Entry {
             ctime_s: be32(d, start), ctime_ns: be32(d, start + 4), mtime_s: be32(d, start + 8), mtime_ns: be32(d, start + 12),
             dev: be32(d, start + 16), ino: be32(d, start + 20), mode, uid: be32(d, start + 28), gid: be32(d, start + 32),
@@ -331,7 +330,12 @@ priv fn put_varint(mut out: std.bytes.Bytes, value: u64) {
 }
 
 /// Reads the index file; a missing one is an empty index.
-pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, false)? }
+
+/// [[load]] for commands that go by what is noted about each file and write files: a damaged entry leads them astray.
+pub fn load_sure(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, true)? }
+
+priv fn read(fmt: git.ObjectFormat, path: str, sure: bool) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } {
     // Stat first: if the file is replaced in between, the older time only makes us more careful.
     let st: std.sys.CStat = std.sys.zero_stat()
     let missing: bool = try { st = std.os.stat_bytes(path)?; false } catch {
@@ -339,17 +343,49 @@ pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fai
     }
     if missing { return Index.new(fmt) }
     let map: std.ReadMap = std.os.mmap_ro_bytes(path)?
-    let got: Result<Index, Error> = try parse(fmt, map.view_of())
+    let got: Result<Index, Error> = if !sure || is_whole(fmt, map.view_of()) { try parse(fmt, map.view_of()) } else { .Err(Error.Corrupt { at: 0 }) }
     let _ = try std.ReadMap.close(move map)
     match move got {
         .Err(e) => fail e,
         .Ok(ix) => {
+            if sure && !ix.is_apart() { fail Error.Corrupt { at: 0 } }
             let t: std.os.Timespec = std.sys.stat_mtime(st)
             ix.stamp_s = (t.sec & 0xFFFFFFFF).to_u32()
             ix.stamp_ns = t.nsec.to_u32()
             ix
         },
     }
+}
+
+/// Whether no name is a file and a folder at once.
+priv fn Index.is_apart(ix: Index) -> bool {
+    for i in 1..ix.entries.len() {
+        let one: [u8] = ix.path(ix.entries[i - 1])
+        // A way out of the repository is no name for a file.
+        if one[0] == '/' || lib.starts(one, b"../") || std.bytes.find(one, 0, one.len, "/../") < one.len { return false }
+        let k: u64 = i
+        // What begins alike comes next: `a`, `a.b`, `a/b`.
+        while k < ix.entries.len() {
+            let next: [u8] = ix.path(ix.entries[k])
+            if next.len <= one.len || !std.bytes.eq(next[0..one.len], one) || next[one.len] > '/' { break }
+            if next[one.len] == '/' { return false }
+            k += 1
+        }
+    }
+    true
+}
+
+/// Whether the sum at the end is right. git doesn't look, and says "not uptodate" or worse about a damaged entry when it
+/// comes by. Ours would go on with what it reads there, so it is left to git. A file written without a sum has zeros.
+priv fn is_whole(fmt: git.ObjectFormat, d: [u8]) -> bool {
+    // Beyond some ten thousand files it would cost a tenth of a commit's time.
+    if !(fmt is .Sha1) || d.len < 32 || d.len > 1_048_576 { return true }
+    let sum: [u8] = d[d.len - 20..]
+    let none: bool = true
+    for b in sum { if b != 0 { none = false } }
+    if none { return true }
+    let real: [u8; 20] = std.crypto.sha1(d[0..d.len - 20])
+    std.bytes.eq(real, sum)
 }
 
 /// Whether the index at `path` has entries in conflict, without building the index. `None` when only a full
@@ -455,7 +491,7 @@ pub struct Racy { pub odd: Vec<Vec<u8>>, pub same: Vec<Vec<u8>> }
 /// size becomes 0, so every git looks at the content next time. Call before saving. Entries about to
 /// be replaced by `puts`, sorted by path, are left out. Bytes are compared as they are; only the caller
 /// can tell whether a filter or converted line ends make that wrong, so it gets the names.
-pub fn Index.smudge_racy(mut ix: Index, root: str, puts: Vec<Put>) -> Racy needs { std.os.Libc, wlib.ReadSys } {
+pub fn Index.smudge_racy(mut ix: Index, root: str, puts: Vec<Put>) -> Racy needs { std.os.Libc, lib.ReadSys } {
     let seen: Racy = Racy { odd: [], same: [] }
     if ix.stamp_s == 0 { return seen }
     let next: u64 = 0
@@ -526,6 +562,88 @@ pub fn Index.same_facts(ix: Index, e: Entry, st: std.sys.CStat) -> bool {
 /// whole seconds unless it was built with `USE_NSEC`, which no usual build is. Every program that
 /// shares an index has to follow the coarsest rule, or one of them misses a change.
 pub fn Index.doubtful(ix: Index, e: Entry) -> bool { ix.stamp_s != 0 && ix.stamp_s <= e.mtime_s }
+
+/// Takes the entries in conflict that `specs` cover out of the index, and notes their sides in the extension that
+/// `checkout -m` reads, as git does when somebody settles a conflict. Answers their paths.
+pub fn Index.settle(mut ix: Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> fails { lib.Pass } {
+    let torn: Vec<Vec<u8>> = []
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let known: Map<Vec<u8>, [(u32, git.Oid); 3]> = Map.new()
+    let none: (u32, git.Oid) = (0u32, git.Oid.from_sha1([0u8; 20]))
+    for i in 0..ix.entries.len() {
+        let e: Entry = ix.entries[i]
+        if e.stage() == 0 || !lib.covers(specs, ix.path(e)) { continue }
+        gone[i] = true
+        let name: Vec<u8> = ix.path(e).to_vec()
+        if torn.len() == 0 || torn[torn.len() - 1] != name { torn.push(name.clone()) }
+        let sides: [(u32, git.Oid); 3] = known.lookup(name) ?? [none, none, none]
+        sides[e.stage().to_u64() - 1] = (e.mode, e.id)
+        known.insert(name, sides)
+    }
+    if torn.len() == 0 { return torn }
+    let old: Vec<u8> = []
+    let kept: Vec<Extra> = []
+    for x in ix.extras { if std.bytes.eq(x.tag, b"REUC") { old = x.data.clone() } else { kept.push(Extra { tag: x.tag, data: x.data.clone() }) } }
+    // What was noted before stays, unless it is about the same file.
+    let at: u64 = 0
+    while at < old.len() {
+        let end: u64 = std.bytes.find_byte(old, at, old.len(), 0u8)
+        let name: Vec<u8> = old.view_of()[at..end].to_vec()
+        at = end + 1
+        let sides: [(u32, git.Oid); 3] = [none, none, none]
+        for s in 0..3 {
+            let mode: u32 = 0
+            while at < old.len() && old[at] != 0u8 { if old[at] < '0' || old[at] > '7' { fail lib.Pass {} }; mode = mode * 8 + (old[at] - '0').to_u32(); at += 1 }
+            at += 1
+            sides[s] = (mode, none.1)
+        }
+        for s in 0..3 {
+            if sides[s].0 == 0 { continue }
+            if at + 20 > old.len() { fail lib.Pass {} }
+            let raw: [u8; 20] = [0u8; 20]
+            for k in 0..20 { raw[k] = old[at + k] }
+            sides[s] = (sides[s].0, git.Oid.from_sha1(raw))
+            at += 20
+        }
+        if !known.contains(name) { known.insert(name, sides) }
+    }
+    let names: Vec<Vec<u8>> = [n.clone() for n in known.keys_view()]
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    let data: Vec<u8> = []
+    for name in names {
+        let sides: [(u32, git.Oid); 3] = known.lookup(name) ?? [none, none, none]
+        data.push_bytes(name)
+        data.push(0u8)
+        for s in 0..3 { data.push_str(if sides[s].0 == 0 { "0" } else { bit.trees.octal(sides[s].0) }); data.push(0u8) }
+        for s in 0..3 { if sides[s].0 != 0 { let id: lib.Oid = bit.trees.short(sides[s].1)?; data.push_bytes(id.raw) } }
+    }
+    kept.push(Extra { tag: [82u8, 69u8, 85u8, 67u8], data: move data })
+    ix.extras = move kept
+    if !ix.merge(gone, []) { fail lib.Pass {} }
+    torn
+}
+
+/// Takes over what `old` has noted about the files of equal entries.
+pub fn Index.take_facts(mut ix: Index, old: Index) {
+    let k: u64 = 0
+    for i in 0..ix.entries.len() {
+        let e: Entry = ix.entries[i]
+        while k < old.entries.len() && std.bytes.cmp(old.path(old.entries[k]), ix.path(e)) is .Less { k += 1 }
+        if k >= old.entries.len() { return }
+        let was: Entry = old.entries[k]
+        if was.stage() != 0 || was.mode != e.mode || was.id != e.id || !std.bytes.eq(old.path(was), ix.path(e)) { continue }
+        e.ctime_s = was.ctime_s
+        e.ctime_ns = was.ctime_ns
+        e.mtime_s = was.mtime_s
+        e.mtime_ns = was.mtime_ns
+        e.dev = was.dev
+        e.ino = was.ino
+        e.uid = was.uid
+        e.gid = was.gid
+        e.size = was.size
+        ix.entries[i] = e
+    }
+}
 
 /// Takes over facts and flags from `old` for every entry with the same path, mode and object, and its
 /// version and age. `false` when an entry was only announced (`git add -N`), which git treats apart.

@@ -6,16 +6,20 @@ priv const HOPS: u64 = 5
 
 /// `None` when no ref has this full name. Raises [[Pass]] when one does but isn't plain.
 pub fn read_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<Oid> needs { std.os.Libc } fails { Pass } {
+    let .Some(found) = follow_ref(repo, packed, name)? else { return .None }
+    .Some(found.0)
+}
+
+/// [[read_ref]], and the name of the ref that had the answer: another one when `name` stands for it.
+pub fn follow_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<(Oid, str)> needs { std.os.Libc } fails { Pass } {
     let full: str = name.clone()
     for _hop in 0..HOPS {
         let dir: str = if own_to_worktree(full) { repo.git_dir.clone() } else { repo.common.clone() }
         let .Some(data) = read_ref_file("$dir/$full")? else {
             // `packed` may be older than this moment: whoever packs refs writes that file first and removes the
             // loose ones after. So it is read again now, or the answer could be what the ref was before.
-            return if full.eq(name) { packed_now(repo, full)? } else {
-                let .Some(id) = packed_now(repo, full)? else { fail Pass {} }
-                .Some(id)
-            }
+            let .Some(id) = packed_now(repo, full)? else { if full.eq(name) { return .None } else { fail Pass {} } }
+            return .Some((id, full))
         }
         let d: [u8] = data.view_of()
         if d.len > 5 && std.bytes.eq(d[0..5], b"ref: ") {
@@ -28,7 +32,7 @@ pub fn read_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<Oid> needs
         let .Some(id) = ref_id(d[0..40]) else { fail Pass {} }
         // Git calls such a ref broken.
         if id == NO_ID { fail Pass {} }
-        return .Some(id)
+        return .Some((id, full))
     }
     fail Pass {}
 }
@@ -171,17 +175,33 @@ pub fn replaces(packed: std.ReadMap) -> bool fails { Pass } {
     at + 54 <= d.len && std.bytes.eq(d[at + 41..at + 54], b"refs/replace/")
 }
 
+priv fn exists(path: str) -> bool needs { std.os.Libc } { std.os.lstat_code(path, mut std.sys.zero_stat()) == 0 }
+
 /// The ref git would find for a short name without a warning.
-priv fn find_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<Oid> needs { std.os.Libc } fails { Pass } {
+fn find_ref(repo: Repo, packed: std.ReadMap, name: str) -> Option<Oid> needs { std.os.Libc } fails { Pass } {
     let found: Option<Oid> = .None
+    let away: Vec<str> = []
     for full in [name.clone(), "refs/$name", "refs/tags/$name", "refs/heads/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"] {
+        // Which are packed is looked up once for all, after the last of these.
+        if !exists("${if own_to_worktree(full) { repo.git_dir } else { repo.common }}/$full") { away.push(full.clone()); continue }
         if read_ref(repo, packed, full)? is .Some(id) {
             // Two refs for one name make git warn.
             if found.is_some() { fail Pass {} }
             found = .Some(id)
         }
     }
-    found
+    let .Some(now) = map_file("${repo.common}/packed-refs")? else { return found }
+    let r: Result<Option<Oid>, Pass> = try {
+        for full in away {
+            if find_packed(now, full)? is .Some(id) {
+                if found.is_some() { fail Pass {} }
+                found = .Some(id)
+            }
+        }
+        found
+    }
+    unmap(move now)
+    r?
 }
 
 /// The object a name stands for: a full object name, a ref, or an unambiguous short object name.
@@ -222,10 +242,17 @@ pub fn names_commit(repo: Repo, packed: std.ReadMap, word: str) -> bool needs { 
 }
 
 /// `name-12-gabc123`, as `git describe` prints it, is a commit too, by its last part.
-priv fn describes(d: [u8]) -> bool {
+fn describes(d: [u8]) -> bool {
     let i: u64 = d.len
     while i > 0 && std.enc.hex_nibble(d[i - 1]).is_some() { i -= 1 }
     i < d.len && i > 1 && d[i - 1] == 'g' && d[i - 2] == '-'
+}
+
+/// Whether a word is the name of a ref or an object, without steps from there.
+pub fn only_names(word: str) -> bool {
+    let d: [u8] = word
+    for b in d { if b == '~' || b == '^' || b == ':' || b == '{' { return false } }
+    !word.contains("..") && !word.starts_with("-")
 }
 
 /// The name of the tree behind a commit, tag or tree.
@@ -313,4 +340,14 @@ pub fn find_path(mut store: Store, move tree: Object, path: [u8]) -> Entry needs
         from = to + 1
     }
     fail Pass {}
+}
+
+/// Whether git counts a line of a reflog. It skips one that it can't read, and one whose time is second 0 as well.
+pub fn entry_counts(line: [u8]) -> bool {
+    let k: u64 = std.bytes.find_byte(line, 0, line.len, '>') + 2
+    if k >= line.len || line[k - 1] != ' ' || line[k] < '1' || line[k] > '9' { return false }
+    while k < line.len && line[k] >= '0' && line[k] <= '9' { k += 1 }
+    if k + 6 > line.len || line[k] != ' ' || (line[k + 1] != '+' && line[k + 1] != '-') { return false }
+    for b in line[k + 2..k + 6] { if b < '0' || b > '9' { return false } }
+    true
 }

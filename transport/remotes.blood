@@ -10,6 +10,16 @@ pub struct Remote {
     pub filter: Option<std.bytes.Bytes>
     /// Whether the repository's own config has it. `get-url` doesn't know the others.
     pub in_repo: bool
+    /// The refspecs of `fetch`, as written.
+    pub fetch: Vec<std.bytes.Bytes>
+    pub tag_opt: Option<std.bytes.Bytes>
+    pub prune: Option<bool>
+    /// `pruneTags`.
+    pub prune_tags: bool
+    /// It has the objects that are missing here.
+    pub promisor: bool
+    /// A setting only the original follows when it connects.
+    pub odd: bool
 }
 
 /// Where a push goes.
@@ -40,6 +50,20 @@ priv fn rewritten(all: Vec<Rewrite>, url: [u8]) -> Option<std.bytes.Bytes> {
     out
 }
 
+/// `url` as git calls it, by the `insteadOf` settings.
+pub fn address(c: lib.Config, url: [u8]) -> std.bytes.Bytes fails { lib.Pass } {
+    let all: Vec<Rewrite> = []
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len(), "url") || !std.bytes.eq_ignore_ascii_case(c.key(s), 0, c.key(s).len(), "insteadof") { continue }
+        let .Some(value) = c.value(s) else { fail lib.Pass {} }
+        add_rewrite(mut all, c.sub(s), value)
+    }
+    if rewritten(all, url) is .Some(u) { return u }
+    let same: std.bytes.Bytes = std.bytes.Bytes.new()
+    same.push_bytes(url)
+    same
+}
+
 /// A refspec of the shape that clones write. Git refuses some others, and says so itself.
 priv fn plain_refspec(v: [u8]) -> bool {
     let from: u64 = if v.len() > 0 && v[0] == '+' { 1 } else { 0 }
@@ -53,7 +77,7 @@ priv fn plain_refspec(v: [u8]) -> bool {
         if !std.bytes.starts_with(s, "refs/") || s[s.len() - 1] == '/' { return false }
         for i in 0..s.len() {
             let c: u8 = s[i]
-            if c == '*' { stars += 1; if i + 1 != s.len() || s[i - 1] != '/' { return false }; continue }
+            if c == '*' { stars += 1; if s[i - 1] != '/' || (i + 1 != s.len() && s[i + 1] != '/') || std.bytes.find_byte(s, 0, s.len(), '*') != i { return false }; continue }
             let fine: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/' || c == '.'
             if !fine { return false }
             // Dots and slashes have rules of their own.
@@ -85,7 +109,7 @@ pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
         }
         if sub.len() == 0 || sub.view_of()[0] == '/' { fail lib.Pass {} }
         let at: u64 = for i in 0..out.len() { if std.bytes.eq(out[i].name, sub) { break i } } else { out.len() }
-        if at == out.len() { out.push(Remote { name: sub, urls: [], push_urls: [], filter: .None, in_repo: false }) }
+        if at == out.len() { out.push(Remote { name: sub, urls: [], push_urls: [], filter: .None, in_repo: false, fetch: [], tag_opt: .None, prune: .None, prune_tags: false, promisor: false, odd: false }) }
         if s.level is .Local | .Worktree { out[at].in_repo = true }
         if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "url") {
             // An empty one clears the list.
@@ -98,11 +122,17 @@ pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
             out[at].filter = .Some(value)
         } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "fetch") || std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "push") {
             if !plain_refspec(value) { fail lib.Pass {} }
+            if key.len() == 5 { out[at].fetch.push(value) }
         } else {
             for odd in ["mirror", "skipdefaultupdate", "skipfetchall", "prune", "prunetags"] {
                 if !std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { continue }
                 if !std.bytes.eq(value, "true") && !std.bytes.eq(value, "false") { fail lib.Pass {} }
+                if odd == "prune" { out[at].prune = .Some(value.len() == 4) }
+                if odd == "prunetags" { out[at].prune_tags = value.len() == 4 }
             }
+            if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "tagopt") { out[at].tag_opt = .Some(value.clone()) }
+            if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "promisor") { if std.bytes.eq(value, "true") { out[at].promisor = true } else { fail lib.Pass {} } }
+            for odd in ["proxy", "proxyauthmethod", "serveroption"] { if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { out[at].odd = true } }
             for odd in ["receivepack", "uploadpack", "vcs"] { if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { fail lib.Pass {} } }
         }
     }

@@ -1,0 +1,784 @@
+/// `git fetch` from a server that speaks HTTP. What git would do otherwise is found out before the first
+/// change, so the original can still do the whole call.
+namespace bit.fetch
+
+pub struct Ask {
+    words: Vec<str>
+    quiet: bool = false
+    /// `--no-tags` and `--tags`; neither lets tags follow.
+    tags: Option<bool> = .None
+    prune: Option<bool> = .None
+    force: bool = false
+    depth: u64 = 0
+    deeper: bool = false
+    /// `--unshallow`.
+    all: bool = false
+    /// Whether `FETCH_HEAD` is written.
+    note: bool = true
+    clean: bool = true
+    modules: bool = true
+    progress: bool = true
+    every: bool = false
+    filter: str = ""
+    /// What the reflogs say the command was.
+    pub action: str = "fetch"
+}
+
+/// Where to fetch from. `name` is empty for a bare address.
+struct Source { name: str, url: str, plan: transport.refspec.Plan, tags: Option<bool>, prune: bool, filter: str, lazy: bool }
+
+/// Why it went wrong after the point where the original could still do it.
+enum Stop { Pass, Failed { text: str, status: u8 } }
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(parse(args)?)? } } catch { lib.Pass {} => .Original }
+}
+
+pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask { words: [] }
+    let words: Vec<str> = []
+    for a in args.view_of()[1..] { words.push(lib.text(a)?); q.action.push(" ${lib.text(a)?}") }
+    let k: u64 = 0
+    while k < words.len() {
+        let a: str = words[k].clone()
+        k += 1
+        let value: Option<str> = .None
+        for name in ["--depth", "--deepen", "--filter"] {
+            if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break }
+            if a == name { if k >= words.len() { fail lib.Pass {} }; value = .Some(words[k].clone()); k += 1; break }
+        }
+        match a {
+            "-q" | "--quiet" => { q.quiet = true },
+            "-n" | "--no-tags" => { q.tags = .Some(false) },
+            "-t" | "--tags" => { q.tags = .Some(true) },
+            "-p" | "--prune" => { q.prune = .Some(true) },
+            "--no-prune" => { q.prune = .Some(false) },
+            "-f" | "--force" => { q.force = true },
+            "--depth" | "--deepen" => {
+                if q.depth != 0 || q.all { fail lib.Pass {} }
+                q.depth = std.num.parse_u64(value ?? "") catch { _ => fail lib.Pass {} }
+                q.deeper = a == "--deepen"
+                if q.depth == 0 || q.depth >= 2_147_483_647 { fail lib.Pass {} }
+            },
+            "--unshallow" => { if q.depth != 0 { fail lib.Pass {} }; q.all = true },
+            "--filter" => { q.filter = value ?? "" },
+            "--no-write-fetch-head" => { q.note = false },
+            "--write-fetch-head" => { q.note = true },
+            "--no-auto-gc" | "--no-auto-maintenance" => { q.clean = false },
+            "--auto-gc" | "--auto-maintenance" => { q.clean = true },
+            "--no-recurse-submodules" | "--recurse-submodules=no" => { q.modules = false },
+            "--no-progress" => { q.progress = false },
+            "--all" => { q.every = true },
+            "--show-forced-updates" => {},
+            _ => { if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }; q.words.push(a) },
+        }
+    }
+    q
+}
+
+/// Raises `Pass` for settings that change what a fetch does and that aren't handled here.
+fn settings(c: lib.Config) fails { lib.Pass } {
+    for s in c.settings {
+        let section: str = lower(c.section(s))
+        let key: str = lower(c.key(s))
+        let odd: bool = match section {
+            "transfer" | "remotes" | "bundle" | "pack" | "index" | "feature" | "trace2" | "gitproxy" => true,
+            "http" => s.has_sub || !(key == "postbuffer" || key == "lowspeedlimit" || key == "lowspeedtime" || key == "maxrequests" || key == "minsessions"),
+            "protocol" => s.has_sub || key != "version" || !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"2"),
+            "extensions" => key != "partialclone" && key != "worktreeconfig" && key != "noop",
+            "core" => match key { "sharedrepository" | "bigfilethreshold" | "compression" | "loosecompression" | "gitproxy" | "alternaterefscommand" | "alternaterefsprefixes" | "fsyncmethod" | "fsyncobjectfiles" => true, _ => false },
+            "fetch" => match key {
+                "prune" | "parallel" | "all" | "unpacklimit" | "negotiationalgorithm" | "recursesubmodules" => false,
+                "output" => !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"full"),
+                "showforcedupdates" => !c.flag("fetch", .None, key, true)?,
+                "prunetags" | "writecommitgraph" => c.flag("fetch", .None, key, false)?,
+                _ => true,
+            },
+            _ => false,
+        }
+        if odd { fail lib.Pass {} }
+    }
+    bit.settings.objects(c)?
+    let _ = bit.settings.sync_of(c)?
+}
+
+fn lower(d: [u8]) -> str { std.text.from_utf8_lossy(lib.lower(d).view_of()).clone() }
+
+/// The remote that is meant, and what to bring from it.
+fn source(q: Ask, repo: lib.Repo) -> Source needs { std.os.Libc } fails { lib.Pass } {
+    let c: lib.Config = repo.config
+    let all: Vec<transport.remotes.Remote> = transport.remotes.read(c)?
+    let branch: Option<str> = lib.current_branch(repo)?
+    let follows: str = ""
+    if branch is .Some(b) { if c.text("branch", .Some(b.clone()), "remote")? is .Some(r) { follows = lib.text(r)? } }
+    if (q.every || (q.words.is_empty() && c.flag("fetch", .None, "all", false)?)) && (all.len() != 1 || !q.words.is_empty()) { fail lib.Pass {} }
+    let word: str = if !q.words.is_empty() { q.words[0].clone() } else if q.every { std.text.from_utf8_lossy(all[0].name).clone() } else if !follows.is_empty() { follows.clone() } else if all.len() == 1 { std.text.from_utf8_lossy(all[0].name).clone() } else { "origin" }
+    let at: u64 = for i in 0..all.len() { if std.bytes.eq(all[i].name, std.bytes.of_str(word)) { break i } } else { all.len() }
+    let asked: Vec<transport.refspec.Spec> = []
+    let k: u64 = 1
+    while k < q.words.len() {
+        if q.words[k] == "tag" {
+            k += 1
+            if k >= q.words.len() { fail lib.Pass {} }
+            asked.push(transport.refspec.parse("refs/tags/${q.words[k]}:refs/tags/${q.words[k]}")?)
+        } else { asked.push(transport.refspec.parse(q.words[k])?) }
+        k += 1
+    }
+    let out: Source = Source { name: "", url: "", plan: transport.refspec.Plan { asked, usual: [], merges: [], all_tags: false }, tags: q.tags, prune: false, filter: "", lazy: false }
+    if at == all.len() {
+        // An old file can stand for a remote too.
+        if !word.contains("://") { fail lib.Pass {} }
+        out.url = lib.text(transport.remotes.address(c, std.bytes.of_str(word))?)?
+        out.prune = c.flag("fetch", .None, "prune", false)?
+    } else {
+        let r: transport.remotes.Remote = all[at]
+        if r.odd || r.prune_tags { fail lib.Pass {} }
+        out.name = word.clone()
+        out.url = lib.text(r.urls[0])?
+        for f in r.fetch { out.plan.usual.push(transport.refspec.parse(lib.text(f)?)?) }
+        if out.tags.is_none() { if r.tag_opt is .Some(t) { if std.bytes.eq(t, b"--no-tags") { out.tags = .Some(false) } else if std.bytes.eq(t, b"--tags") { out.tags = .Some(true) } } }
+        if r.prune is .Some(p) { out.prune = p } else { out.prune = c.flag("fetch", .None, "prune", false)? }
+        let mine: bool = r.promisor
+        if c.text("extensions", .None, "partialclone")? is .Some(p) { if std.bytes.eq(p, std.bytes.of_str(word)) { mine = true } }
+        if mine {
+            let .Some(f) = r.filter else { fail lib.Pass {} }
+            out.lazy = true
+            out.filter = if q.filter.is_empty() { lib.text(f)? } else { q.filter.clone() }
+        }
+        if branch is .Some(b) && follows == word {
+            for s in c.settings { if c.names(s, "branch", .Some(b.clone()), "merge") { let .Some(v) = c.value(s) else { fail lib.Pass {} }; let m: str = lib.text(v)?; if !lib.plain_name(m) { fail lib.Pass {} }; out.plan.merges.push(m) } }
+        }
+    }
+    if !q.filter.is_empty() && !out.lazy { fail lib.Pass {} }
+    if !out.filter.is_empty() && out.filter != "blob:none" && !out.filter.starts_with("blob:limit=") { fail lib.Pass {} }
+    if q.prune is .Some(p) { out.prune = p }
+    out.plan.all_tags = out.tags == .Some(true)
+    out
+}
+
+/// Raises `Pass` when git would look into submodules too.
+fn modules(q: Ask, repo: lib.Repo) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if !q.modules { return }
+    if repo.config.text("fetch", .None, "recursesubmodules")? is .Some(_) { if !(repo.config.flag("fetch", .None, "recursesubmodules", true) ?? true) { return }; fail lib.Pass {} }
+    if repo.config.find("submodule", .None, "recurse").is_some() || lib.named("${repo.common}/modules") || lib.named("${repo.git_dir}/modules") { fail lib.Pass {} }
+    let ix: lib.Index = lib.open_index("${repo.git_dir}/index")?
+    let one: bool = for i in 0..ix.count() { if ix.entry(i).mode == 0o160000u32 && lib.named("${repo.root}/${std.text.from_utf8_lossy(ix.name(i))}/.git") { break true } } else { false }
+    lib.close_index(move ix)
+    if one { fail lib.Pass {} }
+}
+
+/// Our refs, sorted by name.
+struct Ours { names: Vec<str>, ids: Map<str, lib.Oid>, tips: Vec<lib.Oid>, tags: Vec<lib.Oid> }
+
+fn ours(repo: lib.Repo) -> Ours needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Ours, lib.Pass> = try {
+        let all: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+        let o: Ours = Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }
+        let seen: Set<lib.Oid> = Set.new()
+        if lib.read_ref(repo, packed, "HEAD")? is .Some(id) { let _ = seen.insert(id); o.tips.push(id) }
+        for i in 0..all.list.len() {
+            let name: str = lib.text(all.name(i))?
+            let id: lib.Oid = all.list[i].id
+            o.ids.insert(name.clone(), id)
+            if seen.insert(id) { if name.starts_with("refs/tags/") { o.tags.push(id) } else { o.tips.push(id) } }
+            o.names.push(name)
+        }
+        o
+    }
+    lib.unmap(move packed)
+    r?
+}
+
+/// Everything one fetch works with.
+struct Job {
+    q: Ask
+    from: Source
+    repo: lib.Repo
+    path: str
+    /// The address as git shows it.
+    shown: str
+    ends: Vec<str>
+    /// Where history ended until this fetch.
+    longer: Vec<lib.Oid>
+    who: std.bytes.Bytes
+    pub ours: Ours
+    /// The name column's width, and whether the address was printed.
+    wide: u64
+    said: bool
+    head: str
+    keeper: bit.lock.Keeper
+}
+
+/// Raises `Pass` before anything was changed or said.
+pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
+    if std.os.target() is .MacOs { fail lib.Pass {} }
+    transport.front.check_environment()?
+    transport.reach.direct()?
+    let repo: lib.Repo = bit.env.open_shared()?
+    settings(repo.config)?
+    // The same conditions as for every change of a ref: asked now, while the original can still do it.
+    bit.refs.movable(repo)?
+    let from: Source = source(q, repo)?
+    let at: transport.reach.Place = transport.reach.place(from.url)?
+    modules(q, repo)?
+    let ends: Vec<str> = []
+    if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { if l.len() != 40 { fail lib.Pass {} }; ends.push(l.clone()) } }
+    if q.all && ends.is_empty() { fail lib.Pass {} }
+    if q.depth > 0 || q.all { if lib.named("${repo.common}/shallow.lock") { fail lib.Pass {} } }
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let mine: Ask = q.clone()
+    if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { mine.action = lib.text(v)? }
+    let .Some(program) = transport.server.program() else { fail lib.Pass {} }
+    // The connection is made while we look at what is here.
+    let s: transport.server.Server = transport.server.Server.open(program, at.origin) catch { transport.server.Gone { .. } => fail lib.Pass {} }
+    transport.sys.hold_signals()
+    let j: Job = Job { q: mine, path: at.path.clone(), shown: trimmed(from.url), from, repo, ends, longer: [], who, ours: Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }, wide: 10, said: false, head: "", keeper: bit.lock.Keeper.new() }
+    let done: Result<u8, Stop> = try whole(mut j, program, at, mut s)
+    s.close()
+    transport.sys.release_signals()
+    match done {
+        .Ok(n) => {
+            if q.clean { bit.write.commit.maintain(j.repo, q.quiet) }
+            n
+        },
+        .Err(.Pass) => fail lib.Pass {},
+        .Err(.Failed { text, status }) => { std.sys.Stdio.eprintln(text); status },
+    }
+}
+
+fn whole(mut j: Job, program: str, first: transport.reach.Place, mut s: transport.server.Server) -> u8 needs { Sys } fails { Stop } {
+    let store: lib.Store = lib.open_store(j.repo.common) catch { lib.Pass {} => fail Stop.Pass }
+    let alone: bool = !bit.sys.has_original()
+    let changed: bool = false
+    let trouble: str = ""
+    let status: u8 = 128
+    let done: Result<u8, Stop> = try { .Ok(fetch(mut j, program, first, mut s, mut store, mut changed)?) } catch {
+        lib.Pass {} => { if changed { trouble = "fatal: the repository changed while we were fetching" }; .Err(Stop.Pass) },
+        transport.server.Gone { why } => { trouble = "fatal: unable to access '${j.from.url}/': $why"; .Err(Stop.Pass) },
+        transport.fetch_pack.Odd { why } => { trouble = "fatal: protocol error: $why"; .Err(Stop.Pass) },
+        transport.fetch_pack.Refused { why } => { trouble = "fatal: remote error: $why"; .Err(Stop.Pass) },
+        transport.land.Lost { text } => { trouble = "error: $text"; status = 1; .Err(Stop.Pass) },
+        // Said at once: git would hear the same from the server. It has emptied `FETCH_HEAD` by then.
+        transport.refspec.NoRef { name } => {
+            if j.q.note { try { j.note()? } catch { std.sys.IoError { .. } => {} } }
+            .Err(Stop.Failed { text: "fatal: couldn't find remote ref $name", status: 128 })
+        },
+        std.sys.IoError { path, kind } => { trouble = "fatal: unable to write to '$path': ${kind.message()}"; .Err(Stop.Pass) },
+    }
+    lib.close_store(move store)
+    if !trouble.is_empty() {
+        // The original can say it in its own words. Without one, ours have to do.
+        if alone || changed { fail Stop.Failed { text: trouble, status } }
+        if std.sys.Env.var("BLOOD_GIT_WHY") is .Some(_) { std.sys.Stdio.eprintln("fetch goes to the original: $trouble") }
+    }
+    done?
+}
+
+fn fetch(mut j: Job, program: str, first: transport.reach.Place, mut s: transport.server.Server, mut store: lib.Store, mut changed: bool) -> u8
+    needs { Sys } fails { lib.Pass, transport.server.Gone, transport.fetch_pack.Odd, transport.fetch_pack.Refused, transport.land.Lost, transport.refspec.NoRef, std.sys.IoError }
+{
+    j.ours = ours(j.repo)?
+    let at: transport.reach.Place = transport.reach.Place { origin: first.origin.clone(), path: first.path.clone() }
+    let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at)?
+    if at.path != first.path || at.origin != first.origin { fail lib.Pass {} }
+    let deep: bool = j.q.depth > 0 || j.q.all
+    if (deep || !j.ends.is_empty()) && !o.shallow { fail lib.Pass {} }
+    if !j.from.filter.is_empty() && !o.filter { fail lib.Pass {} }
+    let follow: bool = j.from.tags.is_none() && j.from.plan.follows()
+    let listed: Vec<transport.refspec.Row> = []
+    let peeled: Map<str, str> = Map.new<str, str>()
+    let prefixes: Vec<str> = j.from.plan.prefixes(follow || j.from.plan.all_tags)
+    if !prefixes.is_empty() {
+        let once: Set<str> = Set.new<str>()
+        for r in transport.fetch_pack.list(mut s, at.path, o, prefixes)? {
+            if r.oid == "unborn" { continue }
+            let .Some(id) = lib.Oid.from_hex(r.oid) else { fail lib.Pass {} }
+            if !once.insert(r.name.clone()) || !lib.plain_name(r.name) { fail lib.Pass {} }
+            if !r.peeled.is_empty() { peeled.insert(r.name.clone(), r.peeled.clone()) }
+            listed.push(transport.refspec.Row { name: r.name.clone(), id, to: "", force: false, merge: .Not, old: .None })
+        }
+    }
+    let rows: Vec<transport.refspec.Row> = j.from.plan.rows(listed)?
+    let direct: u64 = rows.len()
+    if j.from.plan.all_tags { j.from.plan.rest(listed, mut rows)? }
+    if follow {
+        let more: Vec<transport.refspec.Row> = tags(listed, peeled, rows, j.ours, mut store)?
+        for t in more { rows.push(t.clone()) }
+    }
+    // Refs asked for by name also move the ones the config ties them to.
+    j.from.plan.also(direct, mut rows)?
+    rows = transport.refspec.unique(rows)?
+    let stale: Vec<str> = if j.from.prune { gone(j.from.plan, rows, j.ours, j.repo)? } else { [] }
+    fits(mut rows, stale, j.ours, j.repo)?
+
+    j.wide = width(rows, j.ours)
+    let summary: u64 = 0
+    if !stale.is_empty() && !j.q.quiet { for n in stale { summary = std.num.max(summary, short(j.repo, mut store, j.ours.ids.lookup(n) ?? lib.NO_ID)?.len()) }; summary = 2 * std.num.max(summary, short(j.repo, mut store, lib.NO_ID)?.len()) + 3 }
+    bring(mut j, mut s, mut store, rows, deep, follow, mut changed)?
+    // Known for all refs before the first one moves: until then the original can still do everything.
+    let plan: Moves = j.weigh(mut store, mut rows)?
+    // The notes too, so that a full disk is met before a ref has moved.
+    if j.q.note { j.list(rows); j.note()? }
+    changed = true
+    for n in stale { j.drop(n, summary) }
+    // git takes it for a failure when there is nothing to fetch with a limit on history.
+    let bad: bool = j.store(rows, plan) || (deep && rows.is_empty())
+    // What came may have tags of its own: those are here now, or are asked for by themselves.
+    if follow && !bad {
+        // The branches have moved by now, so what goes wrong with these is said, and the notes are still written.
+        let trouble: str = ""
+        try {
+            let more: Vec<transport.refspec.Row> = tags(listed, peeled, [], j.ours, mut store)?
+            if !more.is_empty() {
+                bring(mut j, mut s, mut store, more, false, false, mut changed)?
+                let late: Moves = j.weigh(mut store, mut more)?
+                if j.q.note { j.list(more); j.note()? }
+                bad = j.store(more, late)
+            }
+        } catch {
+            lib.Pass {} => { trouble = "the repository changed meanwhile" },
+            transport.server.Gone { why } => { trouble = why },
+            transport.fetch_pack.Odd { why } => { trouble = why },
+            transport.fetch_pack.Refused { why } => { trouble = why },
+            transport.land.Lost { text } => { trouble = text },
+            std.sys.IoError { path, kind } => { trouble = "unable to write to '$path': ${kind.message()}" },
+        }
+        if !trouble.is_empty() { std.sys.Stdio.eprintln("error: cannot fetch the tags that follow: $trouble"); bad = true }
+    }
+    if bad { 1 } else { 0 }
+}
+
+fn Job.note(j: Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${j.repo.git_dir}/FETCH_HEAD"), .Truncate, 0o666)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(j.head))?
+}
+
+/// The address as git writes it: without `.git` and slashes at the end.
+fn trimmed(url: str) -> str {
+    let to: u64 = url.len()
+    while to > 0 && url.byte(to - 1) == '/' { to -= 1 }
+    if to > 5 && url[0..to].ends_with(".git") { to -= 4 }
+    url[0..to].clone()
+}
+
+/// The tags we don't have by name whose object, or what it leads to, is here or on its way.
+fn tags(listed: [transport.refspec.Row], peeled: Map<str, str>, rows: [transport.refspec.Row], mine: Ours, mut store: lib.Store) -> Vec<transport.refspec.Row> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let coming: Set<lib.Oid> = Set.new()
+    for r in rows { let _ = coming.insert(r.id) }
+    let at: Vec<u64> = []
+    let ids: Vec<lib.Oid> = []
+    for i in 0..listed.len() {
+        if !listed[i].name.starts_with("refs/tags/") || mine.ids.contains(listed[i].name) { continue }
+        at.push(i)
+        ids.push(listed[i].id)
+        ids.push(lib.Oid.from_hex(peeled.lookup(listed[i].name) ?? "") ?? listed[i].id)
+    }
+    let out: Vec<transport.refspec.Row> = []
+    if at.is_empty() { return out }
+    let have: Vec<bool> = transport.whole.here(mut store, ids)?
+    for k in 0..at.len() {
+        if !(have[k * 2] || have[k * 2 + 1] || coming.contains(ids[k * 2]) || coming.contains(ids[k * 2 + 1])) { continue }
+        let r: transport.refspec.Row = listed[at[k]]
+        out.push(transport.refspec.Row { name: r.name.clone(), id: r.id, to: r.name.clone(), force: false, merge: .Not, old: .None })
+    }
+    out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.name), std.bytes.of_str(b.name)) }
+    out
+}
+
+/// Our refs that a refspec would store and whose origin the server no longer has.
+fn gone(p: transport.refspec.Plan, rows: [transport.refspec.Row], mine: Ours, repo: lib.Repo) -> Vec<str> needs { std.os.Libc } fails { lib.Pass } {
+    let there: Set<str> = Set.new<str>()
+    for r in rows { let _ = there.insert(r.name.clone()) }
+    let out: Vec<str> = []
+    for n in mine.names {
+        let any: bool = false
+        let live: bool = false
+        for s in (if p.asked.is_empty() { p.usual } else { p.asked }) { if s.source(n) is .Some(f) { any = true; if there.contains(f) { live = true } } }
+        if any && !live && !bit.refs.symbolic("${repo.common}/$n")? { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Notes what our refs hold now. Raises `Pass` when one of ours can't be written the plain way.
+fn fits(mut rows: Vec<transport.refspec.Row>, stale: Vec<str>, mine: Ours, repo: lib.Repo) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let left: Set<str> = Set.new<str>()
+    for n in stale { let _ = left.insert(n.clone()); if !lib.plain_name(n) || n.starts_with("refs/heads/") { fail lib.Pass {} } }
+    let names: Set<str> = Set.new<str>()
+    let list: Vec<str> = []
+    for n in mine.names { if !left.contains(n) { let _ = names.insert(n.clone()); list.push(n.clone()) } }
+    for r in rows { if !r.to.is_empty() { let _ = names.insert(r.to.clone()) } }
+    let here: Option<str> = lib.current_branch(repo)?
+    for k in 0..rows.len() {
+        let r: transport.refspec.Row = rows[k].clone()
+        if r.to.is_empty() { continue }
+        if !r.to.starts_with("refs/") || !lib.plain_name(r.to) || lib.own_to_worktree(r.to) || left.contains(r.to) { fail lib.Pass {} }
+        let old: Option<lib.Oid> = mine.ids.lookup(r.to)
+        rows[k].old = old
+        // Into a branch that is checked out git fetches nothing, not even what is there already.
+        if old == .Some(r.id) && !r.to.ends_with("/HEAD") && !r.to.starts_with("refs/heads/") { continue }
+        if bit.refs.symbolic("${repo.common}/${r.to}")? { fail lib.Pass {} }
+        if r.to.starts_with("refs/heads/") {
+            let b: str = r.to[11..].clone()
+            if here == .Some(b.clone()) || lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply") || lib.named("${repo.git_dir}/BISECT_LOG") || bit.write.checkout.in_use(repo, b)? { fail lib.Pass {} }
+        }
+        if old.is_some() { continue }
+        // A name can't be a folder of others too.
+        for i in 5..r.to.len() { if r.to.byte(i) == '/' && names.contains(r.to[0..i].clone()) { fail lib.Pass {} } }
+        let under: str = "${r.to}/"
+        let lo: u64 = 0
+        let hi: u64 = list.len()
+        while lo < hi { let mid: u64 = (lo + hi) / 2; if std.bytes.cmp(std.bytes.of_str(list[mid]), std.bytes.of_str(under)) is .Less { lo = mid + 1 } else { hi = mid } }
+        if lo < list.len() && list[lo].starts_with(under) { fail lib.Pass {} }
+    }
+}
+
+fn pretty(name: str) -> str {
+    for p in ["refs/heads/", "refs/tags/", "refs/remotes/"] { if name.starts_with(p) { return name[p.len()..].clone() } }
+    name.clone()
+}
+
+/// How wide the column with the server's names is, by git's rule.
+fn width(rows: [transport.refspec.Row], mine: Ours) -> u64 needs { transport.sys.DetachSys, std.sys.Env } {
+    let most: u64 = transport.sys.columns()
+    let out: u64 = 10
+    for r in rows {
+        if r.to.is_empty() || r.name == "HEAD" || mine.ids.lookup(r.to) == .Some(r.id) { continue }
+        let n: u64 = pretty(r.name).len()
+        if 25 + n + pretty(r.to).len() < most && n > out { out = n }
+    }
+    out
+}
+
+fn short(repo: lib.Repo, mut store: lib.Store, id: lib.Oid) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let least: u64 = match bit.write.commit.abbrev(repo)? { .Some(n) => n, .None => store.usual_length()? }
+    id.hex()[0..store.unique_length(id, least)?].clone()
+}
+
+/// Gets the objects of `rows` that aren't here with all they lead to, and stores them.
+fn bring(mut j: Job, mut s: transport.server.Server, mut store: lib.Store, rows: [transport.refspec.Row], deep: bool, tags: bool, mut changed: bool) needs { Sys } fails { lib.Pass, transport.server.Gone, transport.fetch_pack.Odd, transport.fetch_pack.Refused, transport.land.Lost, std.sys.IoError } {
+    let ids: Vec<lib.Oid> = []
+    let seen: Set<lib.Oid> = Set.new()
+    let known: Set<lib.Oid> = Set.new()
+    for t in j.ours.tips { let _ = known.insert(t) }
+    for t in j.ours.tags { let _ = known.insert(t) }
+    let old: Vec<str> = []
+    // git doesn't ask for what a ref of ours has already, unless that is all there is.
+    let same: bool = for r in rows { if r.to.is_empty() || r.old != .Some(r.id) { break false } } else { true }
+    for r in rows {
+        if !same && !r.to.is_empty() && r.old == .Some(r.id) { continue }
+        if deep || !known.contains(r.id) { if seen.insert(r.id) { ids.push(r.id) } }
+        if r.old is .Some(o) && o != r.id && old.len() < 32 && !r.to.starts_with("refs/tags/") { old.push(o.hex()) }
+    }
+    if ids.is_empty() { return }
+    let partial: bool = bit.settings.partial(j.repo.config)?
+    if !deep && transport.whole.all_here(mut store, ids)? && transport.whole.connected(j.repo, mut store, ids, j.ours.tips, partial) { return }
+
+    let want = transport.fetch_pack.Want {
+        oids: [i.hex() for i in ids], depth: if j.q.all && deep { 2_147_483_647 } else if deep { j.q.depth } else { 0 }, deeper: j.q.deeper && deep, filter: j.from.filter.clone(), tags,
+        progress: !j.q.quiet && j.q.progress && lib.ReadSys.isatty(2) != 0, ends: j.ends.clone(), thin: !partial || j.from.filter == "blob:none",
+    }
+    // The server hears of our commits, newest first, until it knows enough.
+    let h: lib.History = lib.open_history(j.repo)
+    let v: transport.haves.Haves = transport.haves.Haves.new()
+    let listed: Set<lib.Oid> = Set.new()
+    // With a limit on history a server that has one of our commits may still lack what leads to it.
+    if !deep { for r in rows { let _ = listed.insert(r.id) } }
+    let tips: Vec<lib.Oid> = j.ours.tips.clone()
+    // Where history is cut short, a tag can lead to commits that no branch reaches any more.
+    if deep || !j.ends.is_empty() || tips.len() < 2 { for t in j.ours.tags { tips.push(lib.peel(mut store, t) catch { lib.Pass {} => continue }) } }
+    v.start(mut store, mut h, tips, listed)
+    let common: Vec<str> = []
+    // So it is told each time of the tips that both of us have, and first of all of ours.
+    if deep {
+        for i in ids { if known.contains(i) && common.len() < 512 { common.push(i.hex()) } }
+        for t in tips { if old.len() < 512 { old.push(t.hex()) } }
+    }
+    let size: u64 = 64
+    let vain: u64 = 0
+    let batch: Vec<str> = old.clone()
+    let said: Vec<lib.Oid> = []
+    let turn: transport.fetch_pack.Turn = loop {
+        let done: bool = vain > 256 && !common.is_empty()
+        while !done && batch.len() < size { if v.next(mut store, mut h)? is .Some(id) { batch.push(id.hex()) } else { done = true } }
+        for b in batch { if lib.Oid.from_hex(b) is .Some(id) { said.push(id) } }
+        let t: transport.fetch_pack.Turn = transport.fetch_pack.ask(mut s, j.path, want, common, batch, done)?
+        if t.ready { break t }
+        vain = if t.known.is_empty() { vain + batch.len() } else { 0 }
+        for k in t.known { if lib.Oid.from_hex(k) is .Some(id) { common.push(k.clone()); v.known(h, h.load(mut store, id)?) } }
+        batch = []
+        size = if size < 16_384 { size * 2 } else { size + size / 10 }
+    }
+
+    let dir: str = "${j.repo.common}/objects/pack"
+    std.sys.Fs.make_dir_all(dir)?
+    let temp: str = "$dir/tmp_pack_${bit.sys.pid()}"
+    // Open for all of it: read-only for others, and we add to a thin pack.
+    let fd: std.os.Fd = std.os.open_bytes(temp, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o444u32) catch { std.os.Errno { code } => fail std.sys.io_of(code, temp) }
+    let cut: transport.fetch_pack.Cut = transport.fetch_pack.Cut { new: [], gone: [] }
+    let got: Result<transport.receive.Receiver, transport.land.Lost> = try {
+        let r: transport.receive.Receiver = transport.fetch_pack.take(mut s, mut turn, want, !j.from.filter.is_empty(), fd, mut cut)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(r)
+    } catch {
+        transport.server.Gone { why } => .Err(transport.land.Lost { text: "the server broke off: $why" }),
+        transport.fetch_pack.Odd { why } => .Err(transport.land.Lost { text: "protocol error: $why" }),
+        transport.fetch_pack.Refused { why } => .Err(transport.land.Lost { text: "remote error: $why" }),
+        transport.receive.Bad { at, why } => .Err(transport.land.Lost { text: "the server sent $why (at byte $at of the pack)" }),
+        std.sys.IoError { kind, .. } => .Err(transport.land.Lost { text: "cannot write the pack: ${kind.message()}" }),
+    }
+    let kept: bool = false
+    let r: Result<(), transport.land.Lost> = try { keep(mut j, move got, fd, temp, dir, want, cut, said, partial, mut v, mut h, mut store, mut kept, mut changed)?; .Ok(()) } catch {
+        transport.land.Lost { text } => .Err(transport.land.Lost { text }),
+        lib.Pass {} => .Err(transport.land.Lost { text: "the repository changed while we were fetching" }),
+        std.sys.IoError { kind, path } => .Err(transport.land.Lost { text: "cannot write to '$path': ${kind.message()}" }),
+    }
+    std.sys.Fs.close(move fd)?
+    if !kept { for end in ["", ".idx", ".rev", ".promisor"] { try { if std.sys.Fs.exists("$temp$end")? { std.sys.Fs.remove("$temp$end")? } } catch { std.sys.IoError { .. } => {} } } }
+    r?
+    // The new objects weren't there when it was opened.
+    let again: lib.Store = lib.open_store(j.repo.common)?
+    lib.close_store(std.mem.replace(mut store, move again))
+}
+
+fn raw_id(d: [u8], at: u64) -> lib.Oid fails { lib.Pass } { lib.Oid.at(d, at)? }
+
+/// Checks that with the pack at `temp` nothing is missing, and stores it.
+fn keep(mut j: Job, move got: Result<transport.receive.Receiver, transport.land.Lost>, fd: std.os.Fd, temp: str, dir: str, want: transport.fetch_pack.Want, cut: transport.fetch_pack.Cut, said: Vec<lib.Oid>, partial: bool, mut v: transport.haves.Haves, mut h: lib.History, mut store: lib.Store, mut kept: bool, mut changed: bool)
+    needs { Sys } fails { lib.Pass, transport.land.Lost, std.sys.IoError }
+{
+    let r: transport.receive.Receiver = (move got)?
+    transport.land.complete(fd, temp, want.progress, mut r, mut store)?
+    let lost: transport.land.Lost = transport.land.Lost { text: "${j.from.url} did not send all necessary objects" }
+    // What the pack leads to and doesn't have must be ours already, and whole.
+    let out: Vec<lib.Oid> = []
+    let raw: Vec<u8> = r.missing()
+    for i in 0..raw.len() / 20 { out.push(raw_id(raw, i * 20)?) }
+    for o in want.oids { let .Some(id) = lib.Oid.from_hex(o) else { fail lost }; if r.names.find(id.raw).is_none() { out.push(id) } }
+    for g in cut.gone {
+        let .Some(id) = lib.Oid.from_hex(g) else { fail lost }
+        if r.names.find(id.raw).is_some() { continue }
+        for p in lib.stored_commit(mut store, id)?.parents { if r.names.find(p.raw).is_none() { out.push(p) } }
+    }
+    if !out.is_empty() {
+        if partial {
+            // The server leaves out files it takes for ours, because a commit of ours has them. Here they may
+            // be on the promisor's side, and then they are as good as here.
+            let have: Vec<bool> = transport.whole.here(mut store, out)?
+            let away: Set<lib.Oid> = Set.new()
+            let rest: Vec<lib.Oid> = []
+            for i in 0..out.len() { if have[i] { rest.push(out[i]) } else { let _ = away.insert(out[i]) } }
+            if away.len() > 0 && !transport.whole.named(mut store, said, away)? { fail lost }
+            out = rest
+        } else if !transport.whole.all_here(mut store, out)? { fail lost }
+        let commits: Vec<lib.Oid> = []
+        let trees: Vec<lib.Oid> = []
+        let files: Vec<lib.Oid> = []
+        let kinds: Vec<lib.Type> = lib.kinds_of(mut store, out)?
+        for i in 0..out.len() { match kinds[i] { .Commit => commits.push(out[i]), .Tree => trees.push(out[i]), .Blob => files.push(out[i]), .Tag => { if !transport.whole.connected(j.repo, mut store, [out[i]], j.ours.tips, partial) { fail lost } } } }
+        if !transport.whole.contents(mut store, trees, files, partial)? { fail lost }
+        if !v.reach(mut store, mut h, commits) && !transport.whole.connected(j.repo, mut store, commits, j.ours.tips, partial) { fail lost }
+    }
+    if transport.sys.stopping() { fail transport.land.Lost { text: "stopped" } }
+    let limit: u64 = 100
+    if j.repo.config.text("fetch", .None, "unpacklimit")? is .Some(n) { limit = std.num.parse_u64(lib.text(n)?) catch { _ => fail lib.Pass {} }; if limit == 0 { fail lib.Pass {} } }
+    if j.from.lazy || r.count >= limit {
+        let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
+        let note: Option<str> = .None
+        if j.from.lazy { let t: str = ""; for o in want.oids { t.push("$o\n") }; note = .Some(t) }
+        kept = true
+        transport.land.place(temp, dir, sum, note)?
+    } else { transport.land.scatter(temp, "${j.repo.common}/objects", r.count, r, mut store)? }
+    if !cut.new.is_empty() || !cut.gone.is_empty() {
+        j.end(cut)?
+        // The original can set the same limit again, but not go deeper by the same number.
+        if j.q.deeper || j.q.all { changed = true }
+    }
+}
+
+/// Writes down where history ends from now on.
+fn Job.end(mut j: Job, cut: transport.fetch_pack.Cut) needs { Sys } fails { lib.Pass, std.sys.IoError } {
+    let path: str = "${j.repo.common}/shallow"
+    let done: Set<str> = Set.new<str>()
+    for e in cut.gone { let _ = done.insert(e.clone()) }
+    let list: Vec<str> = []
+    for e in j.ends { if done.insert(e.clone()) { list.push(e.clone()) } }
+    for e in cut.new { if done.insert(e.clone()) { list.push(e.clone()) } }
+    list.sort()
+    let text: str = ""
+    for e in list { text.push("$e\n") }
+    let l: bit.lock.Lock = j.keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    // Someone else may have changed it since we read it.
+    let now: str = ""
+    let read: Result<(), lib.Pass> = try { if lib.read_small(path, 16_777_216)? is .Some(d) { now = lib.text(d)? } }
+    let was: str = ""
+    for e in j.ends { was.push("$e\n") }
+    if read is .Err(_) || now != was { j.keeper.abandon(move l); fail lib.Pass {} }
+    if list.is_empty() {
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(path)? }
+        j.keeper.abandon(move l)
+        r?
+    } else {
+        let wrote: Result<(), bit.lock.Error> = try { l.write(text)?; l.flush()? }
+        if wrote is .Err(_) { j.keeper.abandon(move l); fail lib.Pass {} }
+        j.keeper.commit(move l, false) catch { _ => fail lib.Pass {} }
+    }
+    j.ends = list
+    for g in cut.gone { if lib.Oid.from_hex(g) is .Some(id) { j.longer.push(id) } }
+}
+
+/// One line of what git says about a ref.
+fn Job.say(mut j: Job, sign: str, summary: str, wide: u64, from: str, to: str, note: str) needs { std.sys.Stdio } {
+    if j.q.quiet { return }
+    let out: str = if j.said { "" } else { "From ${j.shown}\n" }
+    j.said = true
+    out.push(" $sign $summary")
+    for _i in summary.len()..std.num.max(wide, summary.len()) { out.push(" ") }
+    let name: str = pretty(from)
+    out.push(" $name")
+    for _i in name.len()..std.num.max(j.wide, name.len()) { out.push(" ") }
+    out.push(" -> ${pretty(to)}")
+    if !note.is_empty() { out.push("  ($note)") }
+    std.sys.Stdio.eprintln(out)
+}
+
+/// Changes a ref, or deletes it, and says why when that fails.
+fn Job.change(mut j: Job, name: str, new: Option<lib.Oid>, old: Option<lib.Oid>, message: str) -> bool needs { Sys } {
+    let c: bit.refs.Change = bit.refs.Change { name: name.clone(), new, old, message: [] }
+    c.message.push_bytes(std.bytes.of_str("${j.q.action}: $message"))
+    let what: str = if new.is_none() { "could not delete reference $name: " } else { "" }
+    // git too waits a tenth of a second for a lock.
+    for n in 0..6 {
+        let text: str = try { bit.refs.apply(j.repo, mut j.keeper, c, j.who)?; return true } catch {
+            bit.refs.Broken { text: t } => { std.sys.Stdio.eprintln("error: $what$t"); return false },
+            lib.Pass {} => match reason(j.repo, name, old) { .Some((why, held)) => { if held && n < 5 { "" } else { why } }, .None => "" },
+        }
+        if !text.is_empty() { std.sys.Stdio.eprintln("error: ${what}cannot lock ref '$name': $text"); return false }
+        std.time.sleep(std.time.millis(20))
+    }
+    std.sys.Stdio.eprintln("error: ${what}cannot lock ref '$name'")
+    false
+}
+
+/// Why a ref can't be changed now, in git's words, and whether that is a lock, which may go away. None when
+/// nothing is in the way any more.
+fn reason(repo: lib.Repo, name: str, old: Option<lib.Oid>) -> Option<(str, bool)> needs { Sys } {
+    let path: str = "${repo.common}/$name"
+    if lib.named("$path.lock") { return .Some((bit.lock.Error.text(bit.lock.Error.Held { path }), true)) }
+    let .Some(was) = old else { return .None }
+    let now: Option<lib.Oid> = try {
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let r: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, packed, name)
+        lib.unmap(move packed)
+        r?
+    } catch { lib.Pass {} => .None }
+    if now is .Some(id) { if id == was { .None } else { .Some(("is at ${id.hex()} but expected ${was.hex()}", false)) } } else { .Some(("unable to resolve reference '$name'", false)) }
+}
+
+/// Deletes a ref whose origin is gone.
+fn Job.drop(mut j: Job, name: str, wide: u64) needs { Sys } {
+    if !j.change(name, .None, .None, "prune") { return }
+    j.say("-", "[deleted]", wide, "(none)", name, "")
+    if j.q.quiet { return }
+    for n in j.ours.names {
+        if !n.ends_with("/HEAD") { continue }
+        let to: Option<std.bytes.Bytes> = lib.read_small("${j.repo.common}/$n", 8192) catch { lib.Pass {} => .None }
+        if to is .Some(d) { if std.bytes.eq(d, std.bytes.of_str("ref: $name\n")) { std.sys.Stdio.eprintln("   ($n has become dangling)") } }
+    }
+}
+
+/// What happens to one of our refs, found out before the first is changed.
+struct Move { sign: str, summary: str, note: str, message: str, write: bool, old: Option<lib.Oid> }
+
+fn kind_of(name: str) -> str { if name.starts_with("refs/heads/") { "branch" } else if name.starts_with("refs/tags/") { "tag" } else if name.starts_with("refs/remotes/") { "remote-tracking branch" } else { "" } }
+
+/// Adds what `FETCH_HEAD` says about `rows`: first what is to be merged.
+fn Job.list(mut j: Job, rows: Vec<transport.refspec.Row>) {
+    for pass in [transport.refspec.Merge.Now, transport.refspec.Merge.Not] {
+        for r in rows {
+            if r.merge != pass { continue }
+            let kind: str = kind_of(r.name)
+            let what: str = if r.name == "HEAD" { "" } else if kind.is_empty() { "'${r.name}' of " } else { "$kind '${pretty(r.name)}' of " }
+            j.head.push("${r.id.hex()}\t${if pass == .Now { "" } else { "not-for-merge" }}\t$what${j.shown}\n")
+        }
+    }
+}
+
+/// The same for all refs of one go, and the width of the first column.
+struct Moves { all: Vec<Move>, wide: u64 }
+
+/// Works out what happens to each ref, and changes nothing.
+fn Job.weigh(j: Job, mut store: lib.Store, mut rows: Vec<transport.refspec.Row>) -> Moves needs { Sys } fails { lib.Pass } {
+    let h: lib.History = lib.open_history(j.repo)
+    // git goes on without the parents of these until it ends, and calls branches rejected or forced for it.
+    for g in j.longer { h.cut(g)? }
+    let wide: u64 = 0
+    if !j.q.quiet {
+        let n: u64 = short(j.repo, mut store, lib.NO_ID)?.len()
+        for r in rows { n = std.num.max(n, short(j.repo, mut store, r.id)?.len()) }
+        wide = 2 * n + 3
+    }
+    // git doesn't merge what isn't a commit.
+    if j.q.note {
+        let ids: Vec<lib.Oid> = [r.id for r in rows]
+        let kinds: Vec<lib.Type> = lib.kinds_of(mut store, ids)?
+        for i in 0..rows.len() {
+            let fine: bool = match kinds[i] { .Commit => true, .Tag => (try { let _ = lib.peel_to_commit(mut store, rows[i].id)?; true } catch { lib.Pass {} => false }), _ => false }
+            if !fine { rows[i].merge = .Not }
+        }
+    }
+    let all: Vec<Move> = []
+    for r in rows { all.push(judge(j, mut store, mut h, r)?) }
+    Moves { all, wide }
+}
+
+/// Writes the refs. Answers whether one was refused or couldn't be written.
+fn Job.store(mut j: Job, rows: Vec<transport.refspec.Row>, plan: Moves) -> bool needs { Sys } {
+    let wide: u64 = plan.wide
+    let bad: bool = false
+    for pass in [transport.refspec.Merge.Now, transport.refspec.Merge.Not, transport.refspec.Merge.Silent] {
+        for i in 0..rows.len() {
+            let r: transport.refspec.Row = rows[i]
+            if r.merge != pass { continue }
+            let kind: str = kind_of(r.name)
+            if r.to.is_empty() { if j.q.note { j.say("*", if kind.is_empty() { "branch" } else { kind }, wide, r.name, "FETCH_HEAD", "") }; continue }
+            let m: Move = plan.all[i]
+            if m.sign.is_empty() { continue }
+            if !m.write { bad = true; j.say(m.sign, m.summary, wide, r.name, r.to, m.note); continue }
+            if j.change(r.to, .Some(r.id), m.old, m.message) { j.ours.ids.insert(r.to.clone(), r.id); j.say(m.sign, m.summary, wide, r.name, r.to, m.note) } else { bad = true; j.say("!", m.summary, wide, r.name, r.to, "unable to update local ref") }
+        }
+    }
+    bad
+}
+
+fn judge(j: Job, mut store: lib.Store, mut h: lib.History, r: transport.refspec.Row) -> Move needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let force: bool = r.force || j.q.force
+    let m: Move = Move { sign: "", summary: "", note: "", message: "", write: true, old: .None }
+    if r.to.is_empty() || r.old == .Some(r.id) { return m }
+    if r.to.starts_with("refs/heads/") && !(lib.read_object(mut store, r.id)?.kind is .Commit) { fail lib.Pass {} }
+    if r.old is .Some(_) && r.to.starts_with("refs/tags/") {
+        if force { m.sign = "t"; m.summary = "[tag update]"; m.message = "updating tag" } else { m.sign = "!"; m.summary = "[rejected]"; m.note = "would clobber existing tag"; m.write = false }
+        return m
+    }
+    if r.old is .Some(old) {
+        let ends: Option<(lib.Oid, lib.Oid)> = try { .Some((lib.peel_to_commit(mut store, old)?, lib.peel_to_commit(mut store, r.id)?)) } catch { lib.Pass {} => .None }
+        if ends is .Some((a, b)) {
+            m.old = .Some(old)
+            let straight: bool = lib.leads_to(mut store, mut h, b, a)?
+            if !straight && !force { m.sign = "!"; m.summary = "[rejected]"; m.note = "non-fast-forward"; m.write = false; return m }
+            m.sign = if straight { " " } else { "+" }
+            m.message = if straight { "fast-forward" } else { "forced-update" }
+            if !straight { m.note = "forced update" }
+            if !j.q.quiet { m.summary = "${short(j.repo, mut store, a)?}${if straight { ".." } else { "..." }}${short(j.repo, mut store, r.id)?}" }
+            return m
+        }
+    }
+    m.sign = "*"
+    let (what, message): (str, str) = if r.name.starts_with("refs/tags/") { ("[new tag]", "storing tag") } else if r.name.starts_with("refs/heads/") { ("[new branch]", "storing head") } else { ("[new ref]", "storing ref") }
+    m.summary = what
+    m.message = message
+    m
+}

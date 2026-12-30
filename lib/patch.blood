@@ -4,7 +4,6 @@ namespace lib
 @derive(Copy, Eq)
 pub enum Format { Patch, Stat, ShortStat, NumStat, Names, NamesAndStatus, Raw, Summary, Check }
 
-@derive(Copy)
 pub struct PatchStyle {
     pub format: Format
     pub context: u64 = 3
@@ -19,8 +18,19 @@ pub struct PatchStyle {
     pub digits: u64 = 0
     /// Whole object names in patches.
     pub full: bool = false
-    /// No `a/` and `b/` before names.
-    pub bare: bool = false
+    /// What stands before names in a patch.
+    pub before: str = "a/"
+    pub after: str = "b/"
+    /// `--stat` shows new, gone and executable files too.
+    pub kinds: bool = false
+    /// The widest name in `--stat`, and how many files it lists; 0 for no limit.
+    pub most_name: u64 = 0
+    pub most_files: u64 = 0
+    pub paint: Paint = Paint.new()
+    /// `--minimal`: the smallest difference, however long it takes to find.
+    pub minimal: bool = false
+    /// Whether indentation decides where a change begins that fits in several places.
+    pub nice: bool = true
     /// Binary files as patches, which only git makes.
     pub binary: bool = false
     pub blank: Blank = .Counts
@@ -36,12 +46,121 @@ pub enum Blank { Counts, Ignored, AmountIgnored, EndIgnored }
 priv struct Pair { old: Vec<u8>, new: Vec<u8>, bad: bool }
 
 /// What one change adds to the output: its text for a patch, or its counts.
-priv struct Piece { text: std.bytes.Bytes, added: u64, removed: u64, binary: bool, bad: bool }
+priv struct Piece { text: std.bytes.Bytes, added: u64, removed: u64, binary: bool, bad: bool, eof: u64 = 0xFFFFFFFF }
 
 priv struct Source { places: Vec<Place>, old: Vec<u64>, new: Vec<u64>, links: Vec<u64>, bases: Vec<(u64, Vec<u8>)> }
 
-/// Prints `c` to `out`. Reads and compares the files on a few threads.
+/// The contents of many groups of changes, compared at once: one list of pieces for each group and each format.
+pub struct Cooked { groups: Vec<Vec<(Format, Vec<Piece>)>> }
+
+pub fn Cooked.none() -> Cooked { Cooked { groups: [] } }
+
+/// Compares the files of all `groups` on several cores, for each format in `formats` that needs their contents.
+pub fn cook_changes(mut store: Store, groups: Vec<Changes>, style: PatchStyle, formats: Vec<Format>) -> Cooked needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let sources: Vec<Source> = []
+    let work: Vec<(u64, u64)> = []
+    for g in 0..groups.len() {
+        sources.push(find_contents(mut store, groups[g])?)
+        for i in 0..groups[g].list.len() { work.push((g, i)) }
+    }
+    // Versions of one file are built on each other, so a core takes several of them in a row.
+    let order: Vec<u64> = [k for k in 0..work.len()]
+    order.sort_by { a, b => std.bytes.cmp(groups[work[a].0].name(work[a].1), groups[work[b].0].name(work[b].1)) }
+    let runs_: Vec<(u64, u64)> = []
+    for k in 0..order.len() {
+        let last: u64 = runs_.len()
+        let same: bool = k > 0 && std.bytes.eq(groups[work[order[k]].0].name(work[order[k]].1), groups[work[order[k - 1]].0].name(work[order[k - 1]].1))
+        if same && runs_[last - 1].1 - runs_[last - 1].0 < IN_A_ROW { runs_[last - 1] = (runs_[last - 1].0, k + 1) } else { runs_.push((k, k + 1)) }
+    }
+    let cooked: Cooked = Cooked.none()
+    for _g in groups { cooked.groups.push([]) }
+    for format in formats {
+        let one: PatchStyle = PatchStyle { format, ..style.clone() }
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let lanes: Vec<u64> = [n for n in 0u64..std.num.min(8u64, std.num.min(runs_.len(), work.len() / 8 + 1))]
+        let made: Vec<Vec<(u64, Piece)>> = std.tasks.par_map(lanes) { _ => make_next(store.packs, store.dir, sources, groups, work, order, runs_, one, next) }
+        let slots: Vec<Option<Piece>> = [.None for _w in work]
+        for lane in move made { for (at, piece) in move lane { slots[at] = .Some(move piece) } }
+        slots.reverse()
+        for g in 0..groups.len() {
+            let pieces: Vec<Piece> = []
+            for _i in 0..groups[g].list.len() {
+                let slot: Option<Piece> = slots.pop() ?? .None
+                let .Some(piece) = slot else { fail Pass {} }
+                pieces.push(move piece)
+            }
+            cooked.groups[g].push((format, move pieces))
+        }
+    }
+    cooked
+}
+
+priv fn make_next(packs: Vec<Pack>, dir: str, sources: Vec<Source>, groups: Vec<Changes>, work: Vec<(u64, u64)>, order: Vec<u64>, runs_: Vec<(u64, u64)>, style: PatchStyle, next: std.sync.Atomic<u64>) -> Vec<(u64, Piece)> needs { std.os.Libc } {
+    let kept: Kept = Kept.new(SHELF)
+    let room: DiffRoom = DiffRoom.new()
+    let pair: Pair = Pair { old: [], new: [], bad: false }
+    let out: Vec<(u64, Piece)> = []
+    while true {
+        let turn: u64 = next.fetch_add(1, .Relaxed)
+        if turn >= runs_.len() { return out }
+        for k in runs_[turn].0..runs_[turn].1 {
+            let (g, i): (u64, u64) = work[order[k]]
+            let e: Changed = groups[g].list[i]
+            let s: Source = sources[g]
+            pair.bad = try {
+                load_kept(packs, dir, s, s.old[i], e.old, groups[g].old_name(i), mut kept, mut pair.old)?
+                load_kept(packs, dir, s, s.new[i], e.new, groups[g].name(i), mut kept, mut pair.new)?
+                false
+            } catch { Pass {} => true }
+            out.push((order[k], make_piece(groups[g], i, pair, style, mut room)))
+        }
+    }
+    out
+}
+
+/// Most versions of one file that a core takes at once.
+priv const IN_A_ROW: u64 = 12
+
+/// [[load]] into `out`, remembering what the object is built on.
+priv fn load_kept(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut kept: Kept, mut out: Vec<u8>) needs { std.os.Libc } fails { Pass } {
+    if v.mode != 0 && !v.on_disk && source.places[k].pack != LOOSE && hold_at(packs[source.places[k].pack], source.places[k], mut kept)? is .Some(held) {
+        if !held.is_blob() { fail Pass {} }
+        out.clear()
+        out.push_bytes(kept.view(held))
+        return
+    }
+    out = load(packs, dir, source, k, v, name, mut kept.scratch)?
+}
+
+/// Takes what was made for one group and format.
+priv fn Cooked.take(mut k: Cooked, group: u64, format: Format) -> Option<Vec<Piece>> {
+    if group >= k.groups.len() { return .None }
+    for n in 0..k.groups[group].len() {
+        if k.groups[group][n].0 == format { return .Some(std.mem.take(mut k.groups[group][n].1)) }
+    }
+    .None
+}
+
+/// Prints `c` to `out`.
 pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std.bytes.Bytes) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let none: Cooked = Cooked.none()
+    put_cooked(mut store, c, style, mut out, mut none, 0)?
+}
+
+/// [[put_changes]] with what `cooked` has made as its `group`. Without that it compares the files on a few threads.
+pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.bytes.Bytes, mut cooked: Cooked, group: u64) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    // A file that became a link, or the other way round, goes and comes in a patch.
+    if style.format == .Patch && c.turned() {
+        let parts: Changes = Changes.new()
+        for i in 0..c.list.len() {
+            let e: Changed = c.list[i]
+            if !e.is_turned() { parts.take_over(c, i); continue }
+            parts.add(c.old_name(i), e.old, NOTHING)
+            parts.add(c.name(i), NOTHING, e.new)
+        }
+        let none: Cooked = Cooked.none()
+        return put_cooked(mut store, parts, style, mut out, mut none, 0)?
+    }
     match style.format {
         .Names => {
             for i in 0..c.list.len() { put_path(c.name(i), style, '\n', mut out) }
@@ -52,7 +171,7 @@ pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std
             return
         }
         .Raw => {
-            let usual: u64 = if style.digits == 0 { store.likely_length()? } else { style.digits }
+            let usual: u64 = if style.digits == 0 { store.name_length()? } else { style.digits }
             for i in 0..c.list.len() {
                 let e: Changed = c.list[i]
                 out.push_byte(':')
@@ -76,10 +195,9 @@ pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std
         _ => {}
     }
     if c.list.len() == 0 { return }
-    let source: Source = find_contents(mut store, c)?
     let digits: Vec<(u64, u64)> = []
     if style.format == .Patch {
-        let usual: u64 = if style.full { 40 } else if style.digits == 0 || style.digits == WHOLE { store.likely_length()? } else { style.digits }
+        let usual: u64 = if style.full { 40 } else if style.digits == 0 || style.digits == WHOLE { store.name_length()? } else { style.digits }
         for i in 0..c.list.len() {
             let e: Changed = c.list[i]
             if usual >= 40 {
@@ -91,10 +209,11 @@ pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std
             digits.push((old, if e.new.on_disk { usual } else { store.unique_length(e.new.id, usual)? }))
         }
     }
-    store.settle_length()?
     let pieces: Vec<Piece> = []
+    let early: Option<Vec<Piece>> = cooked.take(group, style.format)
+    let source: Source = if early.is_none() { find_contents(mut store, c)? } else { Source { places: [], old: [], new: [], links: [], bases: [] } }
     let parts: Vec<(u64, u64)> = runs(c.list.len(), 8)
-    if parts.len() == 1 { pieces = make_pieces(store.packs, store.dir, source, c, parts[0], style) } else {
+    if early is .Some(_) { pieces = move early ?? [] } else if parts.len() == 1 { pieces = make_pieces(store.packs, store.dir, source, c, parts[0], style) } else {
         let made: Vec<Vec<Piece>> = std.tasks.par_map_dynamic(parts, 1) { part => make_pieces(store.packs, store.dir, source, c, part, style) }
         for some in move made { for piece in move some { pieces.push(move piece) } }
     }
@@ -119,8 +238,7 @@ pub fn put_changes(mut store: Store, c: Changes, style: PatchStyle, mut out: std
                 } else { put_path(c.name(i), style, '\n', mut out) }
             }
         }
-        // Finding something to complain about raised [[Pass]] above.
-        .Check => {}
+        .Check => { for piece in pieces { out.push_bytes(piece.text) } }
         _ => put_stat(c, pieces, style, mut out)?,
     }
 }
@@ -260,10 +378,11 @@ priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Lib
 
 priv fn make_pieces(packs: Vec<Pack>, dir: str, source: Source, c: Changes, part: (u64, u64), style: PatchStyle) -> Vec<Piece> needs { std.os.Libc } {
     let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let room: DiffRoom = DiffRoom.new()
     let out: Vec<Piece> = []
     for i in part.0..part.1 {
         let pair: Pair = load_pair(packs, dir, source, c, i, mut scratch)
-        out.push(make_piece(c, i, pair, style))
+        out.push(make_piece(c, i, pair, style, mut room))
     }
     out
 }
@@ -305,26 +424,19 @@ priv fn is_binary(d: [u8]) -> bool {
     std.bytes.find_byte(d, 0, n, 0) < n
 }
 
-priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle) -> Piece {
+priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: DiffRoom) -> Piece {
     let e: Changed = c.list[i]
     let piece: Piece = Piece { text: std.bytes.Bytes.new(), added: 0, removed: 0, binary: false, bad: pair.bad }
-    // A file that became a link or the other way round is shown as two changes.
-    if e.old.mode != 0 && e.new.mode != 0 && (e.old.mode ^ e.new.mode) & 0xF000 != 0 { piece.bad = true }
     if piece.bad { return piece }
     let a: [u8] = pair.old.view_of()
     let b: [u8] = pair.new.view_of()
     let same: bool = std.bytes.eq(a, b)
     if style.format == .Check {
-        // Git looks only at new lines. Which ones it takes for new is its own affair: a new file without any
-        // faulty line, and without an empty one at its end, gives it nothing to say.
-        if !same && !is_binary(b) {
-            let at: u64 = 0
-            while at < b.len {
-                let end: u64 = std.num.min(std.bytes.find_byte(b, at, b.len, '\n') + 1, b.len)
-                if has_fault(b[at..end]) || (end == b.len && is_empty_line(b[at..end])) { piece.bad = true }
-                at = end
-            }
-        }
+        if same || is_binary(b) { return piece }
+        let cut: u64 = if style.context == 0 { equal_end(a, b) } else { 0 }
+        let diff: Diff = room.diff(a[0..a.len - cut], b[0..b.len - cut], false, false)
+        put_faults(diff, c.name(i), a, b, style, mut piece.text)
+        room.take_back(move diff)
         return piece
     }
     if is_binary(a) || is_binary(b) {
@@ -347,33 +459,167 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle) -> Piece {
     let cut: u64 = if style.context == 0 && style.blank == .Counts { equal_end(a, b) } else { 0 }
     let x: [u8] = a[0..a.len - cut]
     let y: [u8] = b[0..b.len - cut]
-    let diff: Diff = if style.blank == .Counts { diff_lines(x, y, false) } else { diff_blank(x, y, style.blank) }
-    if style.format == .Patch { put_hunks(diff, x, y, style.context, mut piece.text) }
+    let diff: Diff = if style.blank == .Counts { room.diff(x, y, style.minimal, style.nice) } else { diff_blank(x, y, style.blank) }
+    if style.format == .Patch {
+        put_hunks(diff, x, y, style.context, e.language, mut piece.text)
+        if style.paint.on { piece.text = painted(piece.text, eof_blank(a, b), blank_tail(a), style.paint) }
+    }
     for change in diff.changes {
         piece.added += change.new_count
         piece.removed += change.old_count
     }
+    room.take_back(move diff)
     piece
 }
 
-/// Whether `--check` could complain about a new line. It has more to say than this decides, so git says it.
-priv fn has_fault(line: [u8]) -> bool {
-    let end: u64 = line.len
-    if end > 0 && line[end - 1] == '\n' { end -= 1 }
-    if end == 0 { return false }
-    if line[end - 1] <= ' ' { return true }
-    if end >= 7 && (line[0] == '<' || line[0] == '>' || line[0] == '=' || line[0] == '|') && std.bytes.count_byte(line[0..7], line[0]) == 7 { return true }
-    let space: bool = false
-    for b in line[0..end] {
-        if b == '\t' && space { return true }
-        if b == ' ' { space = true } else if b != '\t' { return false }
-    }
-    false
+/// What git takes for white space here: no form feed and no vertical tab.
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// Where the empty lines at the end of `b` begin, when it has more of them than `a`: the number of the first, or nowhere.
+priv fn eof_blank(a: [u8], b: [u8]) -> u64 {
+    let old: u64 = blank_tail(a).0
+    let (new, lines): (u64, u64) = blank_tail(b)
+    if new <= old { std.u64.MAX } else { lines - new + 1 }
 }
 
-priv fn is_empty_line(line: [u8]) -> bool {
-    for b in line { if b > ' ' { return false } }
-    true
+/// How many lines at the end have nothing but spaces, and how many lines there are.
+priv fn blank_tail(d: [u8]) -> (u64, u64) {
+    let lines: u64 = std.bytes.count_byte(d, '\n') + (if d.len > 0 && d[d.len - 1] != '\n' { 1 } else { 0 })
+    let n: u64 = 0
+    let end: u64 = d.len
+    while end > 0 {
+        let from: u64 = end - 1
+        while from > 0 && d[from - 1] != '\n' { from -= 1 }
+        // The very first line doesn't count when it has one letter or none.
+        if from == 0 && end <= 2 { break }
+        for b in d[from..end] { if !is_gap(b) { return (n, lines) } }
+        n += 1
+        end = from
+    }
+    (n, lines)
+}
+
+/// What is wrong with the spaces of a line: spaces at its end from `tail` on, and a space before a tab at its start.
+priv fn faults_of(line: [u8]) -> (u64, bool) {
+    let tail: u64 = line.len
+    while tail > 0 && is_gap(line[tail - 1]) { tail -= 1 }
+    let mixed: bool = false
+    let space: bool = false
+    for b in line[0..tail] { if b == '\t' { if space { mixed = true } } else if b == ' ' { space = true } else { break } }
+    (tail, mixed)
+}
+
+/// Whether a line is one of those a merge leaves in a file with conflicts.
+priv fn is_marker(line: [u8]) -> bool {
+    if line.len < 7 || !(line[0] == '<' || line[0] == '>' || line[0] == '=' || line[0] == '|') { return false }
+    for b in line[0..7] { if b != line[0] { return false } }
+    line.len == 7 || is_gap(line[7])
+}
+
+/// `--check`: what is wrong with the new lines.
+priv fn put_faults(diff: Diff, name: [u8], a: [u8], b: [u8], style: PatchStyle, mut out: std.bytes.Bytes) {
+    // Where each line begins.
+    let at: u64 = 0
+    let line: u64 = 0
+    let shown: std.bytes.Bytes = std.bytes.Bytes.new()
+    shown.push_bytes(name)
+    let eof: u64 = eof_blank(a, b)
+    for change in diff.changes {
+        while line < change.new { at = std.bytes.find_byte(b, at, b.len, '\n') + 1; line += 1 }
+        for k in 0..change.new_count {
+            let end: u64 = std.bytes.find_byte(b, at, b.len, '\n')
+            let text: [u8] = b[at..end]
+            at = end + 1
+            line += 1
+            let where_: str = ":$line: "
+            if is_marker(text) { out.push_bytes(shown); out.push_str("${where_}leftover conflict marker\n") }
+            let (tail, mixed): (u64, bool) = faults_of(text)
+            if tail == text.len && !mixed { continue }
+            out.push_bytes(shown)
+            out.push_str(where_)
+            if tail < text.len { out.push_str("trailing whitespace") }
+            if mixed { out.push_str(if tail < text.len { ", space before tab in indent" } else { "space before tab in indent" }) }
+            out.push_str(".\n")
+            if style.paint.on { put_added(text, false, style.paint, mut out) } else { out.push_byte('+'); out.push_bytes(text) }
+            out.push_byte('\n')
+            let _ = k
+        }
+    }
+    if eof != std.u64.MAX { out.push_bytes(shown); out.push_str(":$eof: new blank line at EOF.\n") }
+}
+
+/// A new line with its faults marked.
+priv fn put_added(line: [u8], empty_end: bool, p: Paint, mut out: std.bytes.Bytes) {
+    if empty_end {
+        let end: u64 = if line.len > 0 && line[line.len - 1] == '\r' { line.len - 1 } else { line.len }
+        out.push_str(p.start("diff.whitespace"))
+        out.push_byte('+')
+        out.push_bytes(line[0..end])
+        out.push_str("\x1b[m")
+        if end < line.len { out.push_byte('\r') }
+        return
+    }
+    p.put("diff.new", "+", mut out)
+    let (tail, mixed): (u64, bool) = faults_of(line)
+    let at: u64 = 0
+    if mixed || tail > 0 {
+        // Spaces before a tab are marked, other tabs and spaces before the first letter get no colour once there is a tab.
+        let last: u64 = 0
+        for k in 0..tail { if line[k] == '\t' { last = k + 1 } else if line[k] != ' ' { break } }
+        while at < last {
+            let from: u64 = at
+            while at < last && line[at] == ' ' { at += 1 }
+            if at > from { out.push_str(p.start("diff.whitespace")); out.push_bytes(line[from..at]); out.push_str("\x1b[m") }
+            while at < last && line[at] == '\t' { out.push_byte('\t'); at += 1 }
+        }
+    }
+    if tail > at { p.put("diff.new", line[at..tail], mut out) }
+    if tail < line.len { out.push_str(p.start("diff.whitespace")); out.push_bytes(line[std.num.max(tail, at)..]); out.push_str("\x1b[m") }
+}
+
+/// The hunks of one file in colours. `eof` is the number of the first of the new empty lines at its end, and `was` tells of those
+/// the old file had: a new one counts only where the old ones began, or after that.
+priv fn painted(d: [u8], eof: u64, was: (u64, u64), p: Paint) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len * 3 / 2)
+    let at: u64 = 0
+    let line: u64 = 0
+    // The next line of the old file, and where its empty end begins.
+    let old: u64 = 0
+    let begin: u64 = was.1 - was.0 + 1
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let text: [u8] = d[at..end]
+        at = end + 1
+        let sign: u8 = if text.len > 0 { text[0] } else { ' ' }
+        if sign == '@' {
+            let close: u64 = std.bytes.find(text, 2, text.len, "@@") + 2
+            p.put("diff.frag", text[0..close], mut out)
+            if close < text.len {
+                p.put("diff.context", " ", mut out)
+                p.put("diff.func", text[close + 1..], mut out)
+            }
+            let plus: u64 = std.bytes.find_byte(text, 0, text.len, '+') + 1
+            old = 0
+            let minus: u64 = std.bytes.find_byte(text, 0, text.len, '-') + 1
+            while minus < text.len && text[minus] >= '0' && text[minus] <= '9' { old = old * 10 + (text[minus] - '0').to_u64(); minus += 1 }
+            line = 0
+            while plus < text.len && text[plus] >= '0' && text[plus] <= '9' { line = line * 10 + (text[plus] - '0').to_u64(); plus += 1 }
+        }
+        else if sign == '+' {
+            put_added(text[1..], line >= eof && old >= begin, p, mut out)
+            line += 1
+        }
+        else {
+            // A carriage return at the end stays outside of the colour.
+            let end: u64 = if text.len > 0 && text[text.len - 1] == '\r' { text.len - 1 } else { text.len }
+            p.put(if sign == '-' { "diff.old" } else { "diff.context" }, text[0..end], mut out)
+            if end < text.len { out.push_byte('\r') }
+            if sign == ' ' { line += 1 }
+            if sign != '\\' { old += 1 }
+        }
+        out.push_byte('\n')
+    }
+    out
 }
 
 /// How much of the equal ends git skips: whole blocks of 1024, back to the end of a line.
@@ -395,10 +641,11 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     let before: [u8] = c.old_name(i)
     let shows: bool = e.old.mode != e.new.mode
     if !shows && e.score == 0 && !piece.binary && piece.text.len() == 0 { return }
+    let from: u64 = out.len()
     out.push_str("diff --git ")
-    put_name(if style.bare { "" } else { "a/" }, before, style.high, mut out)
+    put_name(style.before, before, style.high, mut out)
     out.push_byte(' ')
-    put_name(if style.bare { "" } else { "b/" }, name, style.high, mut out)
+    put_name(style.after, name, style.high, mut out)
     out.push_byte('\n')
     if e.old.mode == 0 {
         out.push_str("new file mode ")
@@ -442,30 +689,76 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     }
     if piece.binary {
         out.push_str("Binary files ")
-        if e.old.mode == 0 { out.push_str("/dev/null") } else { put_name(if style.bare { "" } else { "a/" }, before, style.high, mut out) }
+        if e.old.mode == 0 { out.push_str("/dev/null") } else { put_name(style.before, before, style.high, mut out) }
         out.push_str(" and ")
-        if e.new.mode == 0 { out.push_str("/dev/null") } else { put_name(if style.bare { "" } else { "b/" }, name, style.high, mut out) }
+        if e.new.mode == 0 { out.push_str("/dev/null") } else { put_name(style.after, name, style.high, mut out) }
         out.push_str(" differ\n")
+        if style.paint.on {
+            // The last line of these is no part of the heading.
+            let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+            whole.push_bytes(out.view_range(from, out.len()))
+            let last: u64 = whole.len() - 1
+            while last > 0 && whole.byte(last - 1) != '\n' { last -= 1 }
+            out.truncate(from)
+            put_meta(whole.view_range(0, last), style.paint, mut out)
+            out.push_bytes(whole.view_range(last, whole.len()))
+        }
         return
     }
-    if piece.text.len() == 0 { return }
+    if piece.text.len() == 0 { if style.paint.on { repaint(from, style.paint, mut out) }; return }
     out.push_str("--- ")
     if e.old.mode == 0 { out.push_str("/dev/null\n") } else {
-        put_name(if style.bare { "" } else { "a/" }, before, style.high, mut out)
+        put_name(style.before, before, style.high, mut out)
         out.push_str(line_end(before))
     }
     out.push_str("+++ ")
     if e.new.mode == 0 { out.push_str("/dev/null\n") } else {
-        put_name(if style.bare { "" } else { "b/" }, name, style.high, mut out)
+        put_name(style.after, name, style.high, mut out)
         out.push_str(line_end(name))
     }
+    if style.paint.on { repaint(from, style.paint, mut out) }
     out.push_bytes(piece.text)
+}
+
+/// Puts the lines from `from` on into the colour of headings.
+priv fn repaint(from: u64, p: Paint, mut out: std.bytes.Bytes) {
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    plain.push_bytes(out.view_range(from, out.len()))
+    out.truncate(from)
+    put_meta(plain, p, mut out)
+}
+
+priv fn put_meta(d: [u8], p: Paint, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        // The tab that ends a name with a space in it has no colour.
+        let tab: bool = end > at && d[end - 1] == '\t'
+        p.put("diff.meta", d[at..if tab { end - 1 } else { end }], mut out)
+        out.push_str(if tab { "\t\n" } else { "\n" })
+        at = end + 1
+    }
 }
 
 /// A tab after a name with a space keeps `patch` from cutting it there.
 priv fn line_end(name: [u8]) -> str { if std.bytes.find_byte(name, 0, name.len, ' ') < name.len { "\t\n" } else { "\n" } }
 
 priv fn width_of(n: u64) -> u64 { "$n".len() }
+
+priv fn is_run(mode: u32) -> bool { mode & 0xF000 == 0x8000 && mode & 0o111 != 0 }
+
+priv fn is_link(mode: u32) -> bool { mode & 0xF000 == 0xA000 }
+
+/// What `--compact-summary` puts behind a name.
+priv fn kind_note(e: Changed) -> str {
+    if e.old.mode == 0 { return if is_link(e.new.mode) { " (new +l)" } else if is_run(e.new.mode) { " (new +x)" } else { " (new)" } }
+    if e.new.mode == 0 { return " (gone)" }
+    if is_link(e.old.mode) && !is_link(e.new.mode) { return " (mode -l)" }
+    if !is_link(e.old.mode) && is_link(e.new.mode) { return " (mode +l)" }
+    if is_run(e.new.mode) && !is_run(e.old.mode) { return " (mode +x)" }
+    if is_run(e.old.mode) && !is_run(e.new.mode) { return " (mode -x)" }
+    ""
+}
 
 /// Shares `n` of `most` changes out over `width` columns, never less than one.
 priv fn scale(n: u64, width: u64, most: u64) -> u64 {
@@ -485,7 +778,15 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
         if skips(c.list[i], pieces[i]) { continue }
         shown.push(i)
         let name: std.bytes.Bytes = std.bytes.Bytes.new()
-        if c.list[i].score > 0 { put_rename(c.old_name(i), c.name(i), style.high, mut name) } else { put_name("", c.name(i), style.high, mut name) }
+        if !std.bytes.eq(c.old_name(i), c.name(i)) { put_rename(c.old_name(i), c.name(i), style.high, mut name) } else { put_name("", c.name(i), style.high, mut name) }
+        if style.kinds { name.push_str(kind_note(c.list[i])) }
+        // The counts below are of all files, and the widths of those that are listed.
+        if style.most_files > 0 && shown.len() > style.most_files {
+            added += if pieces[i].binary { 0 } else { pieces[i].added }
+            removed += if pieces[i].binary { 0 } else { pieces[i].removed }
+            names.push(move name)
+            continue
+        }
         // Wide characters would need their widths.
         if !std.bytes.is_ascii(name) { fail Pass {} }
         longest = std.num.max(longest, name.len())
@@ -503,13 +804,14 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
         number = std.num.max(number, width_of(most))
         let width: u64 = std.num.max(style.width, 22 + number)
         let graph: u64 = if most + 4 > binary { most } else { binary - 4 }
-        let name_width: u64 = longest
+        let name_width: u64 = if style.most_name > 0 { std.num.min(style.most_name, longest) } else { longest }
         if name_width + number + 6 + graph > width {
             let share: u64 = width * 3 / 8
             if graph + number + 6 > share { graph = if share > number + 12 { share - number - 6 } else { 6 } }
             if name_width > width - number - 6 - graph { name_width = width - number - 6 - graph } else { graph = width - number - 6 - name_width }
         }
         for k in 0..shown.len() {
+            if style.most_files > 0 && k == style.most_files { out.push_str(" ...\n"); break }
             let piece: Piece = pieces[shown[k]]
             let name: [u8] = names[k].view_of()
             let room: u64 = name_width
@@ -527,7 +829,13 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
             if piece.binary {
                 for _p in 3..number { out.push_byte(' ') }
                 out.push_str("Bin")
-                if piece.added != 0 || piece.removed != 0 { out.push_str(" ${piece.removed} -> ${piece.added} bytes") }
+                if piece.added != 0 || piece.removed != 0 {
+                    out.push_byte(' ')
+                    if style.paint.on { style.paint.put("diff.old", "${piece.removed}", mut out) } else { out.push_u64(piece.removed) }
+                    out.push_str(" -> ")
+                    if style.paint.on { style.paint.put("diff.new", "${piece.added}", mut out) } else { out.push_u64(piece.added) }
+                    out.push_str(" bytes")
+                }
                 out.push_byte('\n')
                 continue
             }
@@ -546,8 +854,8 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
                     plus = total - minus
                 }
             }
-            for _p in 0..plus { out.push_byte('+') }
-            for _p in 0..minus { out.push_byte('-') }
+            if plus > 0 { out.push_str(style.paint.start("diff.new")); for _p in 0..plus { out.push_byte('+') }; out.push_str(style.paint.stop()) }
+            if minus > 0 { out.push_str(style.paint.start("diff.old")); for _p in 0..minus { out.push_byte('-') }; out.push_str(style.paint.stop()) }
             out.push_byte('\n')
         }
     }
@@ -560,4 +868,25 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
     if added > 0 || removed == 0 { out.push_str(if added == 1 { ", 1 insertion(+)" } else { ", $added insertions(+)" }) }
     if removed > 0 || added == 0 { out.push_str(if removed == 1 { ", 1 deletion(-)" } else { ", $removed deletions(-)" }) }
     out.push_byte('\n')
+}
+
+/// Whether a file became a link, or the other way round.
+pub fn Changed.is_turned(e: Changed) -> bool { e.old.mode != 0 && e.new.mode != 0 && (e.old.mode ^ e.new.mode) & 0xF000 != 0 }
+
+fn Changes.turned(c: Changes) -> bool {
+    for e in c.list { if e.is_turned() { return true } }
+    false
+}
+
+/// Adds change `i` of another list as it is.
+fn Changes.take_over(mut c: Changes, other: Changes, i: u64) {
+    c.add(other.name(i), other.list[i].old, other.list[i].new)
+    let n: u64 = c.list.len() - 1
+    c.list[n].score = other.list[i].score
+    c.list[n].language = other.list[i].language
+    if other.list[i].score == 0 { return }
+    let old_at: u64 = c.names.len()
+    c.names.push_bytes(other.old_name(i))
+    c.list[n].old_at = old_at
+    c.list[n].old_to = c.names.len()
 }

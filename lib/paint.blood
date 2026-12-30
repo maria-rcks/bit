@@ -1,0 +1,125 @@
+/// Colours for terminals: which ones, by git-config(1), and whether there are any at all.
+namespace lib
+
+/// `always` and `never` come from the command line. Without them a setting decides, and then whether anybody looks.
+pub struct Paint { pub on: bool, asked: Option<bool>, set: Map<str, str> }
+
+pub fn Paint.new() -> Paint { Paint { on: false, asked: .None, set: Map.new() } }
+
+/// The usual colours, by the name of their setting without `color.`.
+priv const USUAL: [(str, str); 38] = [
+    ("diff.meta", "bold"), ("diff.frag", "cyan"), ("diff.old", "red"), ("diff.new", "green"), ("diff.commit", "yellow"), ("diff.whitespace", "normal red"),
+    ("diff.context", ""), ("diff.func", ""), ("diff.oldmoved", "bold magenta"), ("diff.newmoved", "bold cyan"),
+    ("decorate.branch", "bold green"), ("decorate.remotebranch", "bold red"), ("decorate.tag", "bold yellow"), ("decorate.stash", "bold magenta"), ("decorate.head", "bold cyan"), ("decorate.grafted", "bold blue"),
+    ("status.added", "green"), ("status.updated", "green"), ("status.changed", "red"), ("status.untracked", "red"), ("status.unmerged", "red"), ("status.nobranch", "red"), ("status.localbranch", "green"), ("status.remotebranch", "red"), ("status.header", ""), ("status.branch", ""),
+    ("branch.current", "green"), ("branch.local", ""), ("branch.remote", "red"), ("branch.upstream", "blue"), ("branch.worktree", "cyan"), ("branch.plain", ""),
+    ("grep.filename", "magenta"), ("grep.linenumber", "green"), ("grep.column", "green"), ("grep.function", ""), ("grep.separator", "cyan"), ("grep.match", "bold red"),
+]
+
+/// Takes `--color` and its like, or answers `false` when it is none of them.
+pub fn Paint.take(mut p: Paint, a: str) -> bool {
+    if a == "--color" || a == "--color=always" { p.asked = .Some(true) }
+    else if a == "--no-color" || a == "--color=never" { p.asked = .Some(false) }
+    else if a == "--color=auto" { p.asked = .None }
+    else { return false }
+    true
+}
+
+/// Reads the settings of `kind`: `diff`, `status`, `branch` or `grep`. Whether there are colours is settled then.
+pub fn Paint.settle(mut p: Paint, c: Config, kind: str) needs { std.sys.Env, ReadSys } fails { Pass } {
+    let how: str = ""
+    for key in ["ui", kind.clone()] { if c.find("color", .None, key).is_some() { how = text(lower(c.text("color", .None, key)? ?? of_text("true")))?.clone() } }
+    for word in ["true", "yes", "on", "1", "auto", ""] { if how == word { how = "auto" } }
+    p.on = match p.asked {
+        .Some(yes) => yes,
+        .None => if how == "always" { true } else if how == "auto" { watched() } else if how == "never" || how == "false" || how == "no" || how == "off" || how == "0" { false } else { fail Pass {} },
+    }
+    if !p.on { return }
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len, "color") || c.section(s).len != 5 { continue }
+        let .Some(v) = c.value(s) else { fail Pass {} }
+        let name: str = "${text(lower(c.sub(s)))?}.${text(lower(c.key(s)))?}"
+        if name == "diff.plain" { name = "diff.context" }
+        p.set.insert(name, colour(text(v)?)?)
+    }
+}
+
+fn of_text(s: str) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(s); b }
+
+/// Whether the output goes to a terminal that shows colours.
+fn watched() -> bool needs { std.sys.Env, ReadSys } {
+    if ReadSys.isatty(1) == 0 { return false }
+    if std.sys.Env.var("TERM") is .Some(t) { t != "dumb" } else { false }
+}
+
+priv const NAMES: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+priv const WAYS: [(str, u64); 7] = [("bold", 1), ("dim", 2), ("italic", 3), ("ul", 4), ("blink", 5), ("reverse", 7), ("strike", 9)]
+
+/// The bytes that switch to a colour as settings name it. Raises [[Pass]] for a name git doesn't know.
+pub fn colour(words: str) -> str fails { Pass } {
+    let ways: Vec<u64> = []
+    let hues: Vec<str> = []
+    let reset: bool = false
+    for raw in words.split(" ") {
+        let w: str = text(lower(raw))?.clone()
+        if w.is_empty() { continue }
+        if w == "reset" { reset = true; continue }
+        let way: Option<u64> = for (name, n) in WAYS {
+            if w == name { break .Some(n) }
+            if w == "no$name" || w == "no-$name" { break .Some(if n == 1 { 22 } else { n + 20 }) }
+        } else { .None }
+        if way is .Some(n) { if !ways.contains(n) { ways.push(n) }; continue }
+        // The first is for the letters, the second for what is behind them.
+        if hues.len() == 2 { fail Pass {} }
+        hues.push(hue(w, hues.len() == 1)?)
+    }
+    ways.sort()
+    let parts: Vec<str> = ["$n" for n in ways]
+    for h in hues { if !h.is_empty() { parts.push(h.clone()) } }
+    if parts.is_empty() && !reset { return "" }
+    let out: str = "\x1b["
+    for k in 0..parts.len() { if k > 0 { out.push(";") }; out.push(parts[k]) }
+    out.push("m")
+    out
+}
+
+priv fn hue(w: str, behind: bool) -> str fails { Pass } {
+    let first: u64 = if behind { 40 } else { 30 }
+    if w == "normal" || w == "-1" { return "" }
+    if w == "default" { return "${first + 9}" }
+    for k in 0..8u64 {
+        if w == NAMES[k] { return "${first + k}" }
+        if w == "bright${NAMES[k]}" { return "${first + 60 + k}" }
+    }
+    if w.len() == 7 && w.starts_with("#") {
+        let n: Vec<u64> = []
+        for k in 0..3u64 {
+            let .Some(a) = std.enc.hex_nibble(w.byte(1 + k * 2)) else { fail Pass {} }
+            let .Some(b) = std.enc.hex_nibble(w.byte(2 + k * 2)) else { fail Pass {} }
+            n.push((a * 16 + b).to_u64())
+        }
+        return "${first + 8};2;${n[0]};${n[1]};${n[2]}"
+    }
+    let n: u64 = try { std.num.parse_u64(w)? } catch { _ => fail Pass {} }
+    if n < 8 { "${first + n}" } else if n < 16 { "${first + 52 + n}" } else if n < 256 { "${first + 8};5;$n" } else { fail Pass {} }
+}
+
+/// The bytes that switch to the colour of `name`. Nothing without colours, or for one that is as usual.
+pub fn Paint.start(p: Paint, name: str) -> str {
+    if !p.on { return "" }
+    if p.set.lookup(name) is .Some(own) { return own }
+    for (one, words) in USUAL { if one == name { return colour(words) catch { Pass {} => "" } } }
+    ""
+}
+
+/// The bytes that end every colour.
+pub fn Paint.stop(p: Paint) -> str { if p.on { "\x1b[m" } else { "" } }
+
+/// Writes `words` in a colour. Without colours, or in none, there is nothing around them.
+pub fn Paint.put(p: Paint, name: str, words: [u8], mut out: std.bytes.Bytes) {
+    let start: str = p.start(name)
+    out.push_str(start)
+    out.push_bytes(words)
+    // Git ends one even where none began.
+    if p.on { out.push_str("\x1b[m") }
+}

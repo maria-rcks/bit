@@ -13,6 +13,8 @@ pub enum List {
     Setting { name: str }
     Head { short: bool }
     Branch
+    Branches { query: BranchQuery }
+    Tags { patterns: Vec<str> }
 }
 
 @derive(Copy)
@@ -26,8 +28,9 @@ pub fn parse_list(words: Vec<str>) -> Option<List> fails { lib.Pass } {
     let n: u64 = rest.len()
     if name.eq("branch") {
         if n == 1 && rest[0].eq("--show-current") { return .Some(.Branch) }
-        fail lib.Pass {}
+        return .Some(.Branches { query: parse_branches(rest)? })
     }
+    if name.eq("tag") { return .Some(.Tags { patterns: parse_tags(rest)? }) }
     if name.eq("symbolic-ref") {
         if n == 1 && rest[0].eq("HEAD") { return .Some(.Head { short: false }) }
         if n == 2 && rest[0].eq("--short") && rest[1].eq("HEAD") { return .Some(.Head { short: true }) }
@@ -154,7 +157,7 @@ pub fn list(what: List, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc
 }
 
 priv fn look_up(what: List, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let history: lib.History = lib.open_history(repo)?
+    let history: lib.History = lib.open_history(repo)
     match what {
         .Tree { style, rev, paths } => {
             let id: lib.Oid = rev_or_path(repo, packed, mut store, mut history, rev)?
@@ -181,6 +184,8 @@ priv fn look_up(what: List, repo: lib.Repo, packed: std.ReadMap, mut store: lib.
             else if kind.eq("-p") || kind.eq(name) { out.push_bytes(object.data) }
             else { fail lib.Pass {} }
         }
+        .Branches { query } => put_branches(query, repo, packed, mut store, mut out)?,
+        .Tags { patterns } => put_tags(repo, packed, patterns, mut out)?,
         .Refs { format, most, patterns } => put_refs(repo, packed, mut store, format, most, patterns, mut out)?,
         _ => fail lib.Pass {},
     }
@@ -271,7 +276,7 @@ priv fn files(repo: lib.Repo, stage: bool, unknown: bool, nul: bool, paths: Vec<
 priv fn put_files(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, stage: bool, unknown: bool, nul: bool, mut out: std.bytes.Bytes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if unknown {
         // In a folder git doesn't know, what is ignored counts differently.
-        if repo.prefix.len() > 0 && !lib.has_tracked(index, repo.prefix) { fail lib.Pass {} }
+        if repo.prefix.len() > 0 && !lib.has_tracked(index.rows, index.bytes(), repo.prefix) { fail lib.Pass {} }
         for name in lib.untracked_in(repo, index, true, repo.prefix)? { put_shown(name, repo.prefix, nul, mut out) }
         return
     }
@@ -279,18 +284,18 @@ priv fn put_files(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, stage:
     let asked: bool = for s in specs { if !s.exclude { break true } } else { false }
     // Git leaves everything out when an excluded path is shorter than what the others have in common.
     if asked || repo.prefix.len() > 0 { for s in specs { if s.exclude { fail lib.Pass {} } } }
-    for i in 0..index.entries.len() {
+    for i in 0..index.count() {
         let name: [u8] = index.name(i)
-        let e: lib.IndexEntry = index.entries[i]
+        let e: lib.IndexEntry = index.entry(i)
         // A submodule's name can be typed with a slash.
         if specs.len() > 0 && e.mode & 0xF000 == 0xE000 && lib.enters(specs, name) { fail lib.Pass {} }
         if !(if asked { lib.covers(specs, name) } else { lib.starts(name, repo.prefix) && lib.covers(specs, name) }) { continue }
         if stage {
-            lib.put_mode(e.mode.to_u32(), mut out)
+            lib.put_mode(e.mode, mut out)
             out.push_byte(' ')
             lib.put_hex(e.id, mut out)
             out.push_byte(' ')
-            out.push_byte('0' + e.stage.to_u8())
+            out.push_byte('0' + e.stage)
             out.push_byte('\t')
         }
         put_shown(name, repo.prefix, nul, mut out)

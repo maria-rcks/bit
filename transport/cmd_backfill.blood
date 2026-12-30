@@ -1,0 +1,215 @@
+/// `git backfill`, which git has since 2.49: in a clone with `--filter=blob:none` it fetches the files of many
+/// commits at once, where `show` or `log -p` would ask the server for each of them.
+///
+///     git backfill [--min-batch-size=N] [-N] [--all] [REVISION | A..B]...
+///
+/// Without a revision it is all of `HEAD`'s history. The commits just before a range are taken along, because a
+/// diff of the oldest one needs their files.
+namespace bit.fetch
+
+struct Fill { batch: u64 = 50_000, most: u64 = std.u64.MAX, all: bool = false, shown: Vec<str>, hidden: Vec<str>, quiet: bool = false }
+
+pub fn backfill(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: fill(parse_fill(args)?)? } } catch { lib.Pass {} => .Original }
+}
+
+fn parse_fill(args: Vec<std.bytes.Bytes>) -> Fill fails { lib.Pass } {
+    let q: Fill = Fill { shown: [], hidden: [] }
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        let count: str = if a.starts_with("--max-count=") { a[12..].clone() } else if a == "-n" && k < args.len() { k += 1; lib.text(args[k - 1])? } else if a.len() > 1 && a.byte(0) == '-' && a.byte(1) >= '0' && a.byte(1) <= '9' { a[1..].clone() } else { "" }
+        if !count.is_empty() { q.most = std.num.parse_u64(count) catch { _ => fail lib.Pass {} }; continue }
+        if a.starts_with("--min-batch-size=") { q.batch = std.num.max<u64>(1, std.num.parse_u64(a[17..]) catch { _ => fail lib.Pass {} }); continue }
+        if a == "--all" { q.all = true; continue }
+        if a == "--no-sparse" || a == "--include-edges" { continue }
+        if a.starts_with("-") || a.is_empty() || a.contains("...") { fail lib.Pass {} }
+        if a.starts_with("^") { q.hidden.push(a[1..].clone()); continue }
+        let dots: u64 = std.bytes.find(a, 0, a.len(), "..")
+        if dots == a.len() { q.shown.push(a); continue }
+        q.hidden.push(if dots == 0 { "HEAD" } else { a[0..dots].clone() })
+        q.shown.push(if dots + 2 == a.len() { "HEAD" } else { a[dots + 2..].clone() })
+    }
+    if q.shown.is_empty() && !q.all { q.shown.push("HEAD") }
+    q
+}
+
+fn fill(q: Fill) -> u8 needs { Sys } fails { lib.Pass } {
+    if std.os.target() is .MacOs { fail lib.Pass {} }
+    transport.front.check_environment()?
+    transport.reach.direct()?
+    let repo: lib.Repo = bit.env.open_shared()?
+    settings(repo.config)?
+    if repo.config.find("core", .None, "sparsecheckout").is_some() { if repo.config.flag("core", .None, "sparsecheckout", false)? { fail lib.Pass {} } }
+    // Nothing can be missing in a clone that has all.
+    if !bit.settings.partial(repo.config)? { return 0 }
+    let from: Source = promisor(repo)?
+    let at: transport.reach.Place = transport.reach.place(from.url)?
+    let ends: Vec<str> = []
+    if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { ends.push(l.clone()) } }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<Vec<lib.Oid>, lib.Pass> = try wanting(q, repo, mut store)
+    lib.close_store(move store)
+    let ids: Vec<lib.Oid> = r?
+    if ids.is_empty() { return 0 }
+
+    let .Some(program) = transport.server.program() else { fail lib.Pass {} }
+    let s: transport.server.Server = transport.server.Server.open(program, at.origin) catch { transport.server.Gone { .. } => fail lib.Pass {} }
+    transport.sys.hold_signals()
+    let any: bool = false
+    let done: Result<(), str> = try { request(q, repo, from, program, at, ends, ids, mut s, mut any)?; .Ok(()) } catch {
+        lib.Pass {} => .Err("the server isn't one we can ask"),
+        transport.server.Gone { why } => .Err("unable to access '${from.url}/': $why"),
+        transport.fetch_pack.Odd { why } => .Err("protocol error: $why"),
+        transport.fetch_pack.Refused { why } => .Err("remote error: $why"),
+        transport.receive.Bad { at: n, why } => .Err("the server sent $why (at byte $n of the pack)"),
+        transport.land.Lost { text } => .Err(text),
+        std.sys.IoError { path, kind } => .Err("unable to write to '$path': ${kind.message()}"),
+    }
+    s.close()
+    transport.sys.release_signals()
+    if done is .Err(why) {
+        if !any && bit.sys.original_git().is_some() { if std.sys.Env.var("BLOOD_GIT_WHY") is .Some(_) { std.sys.Stdio.eprintln("backfill goes to the original: $why") } }
+        std.sys.Stdio.eprintln("fatal: $why")
+        return 128
+    }
+    0
+}
+
+/// Fetches the files of `to` that `from` doesn't have and that aren't here, so that a switch between the two finds
+/// them. Without `from` it is all of `to`. False when that didn't work: then git asks for them itself.
+pub fn supply(repo: lib.Repo, from: Option<lib.Oid>, to: lib.Oid, quiet: bool) -> bool needs { Sys } {
+    try {
+        if !bit.settings.partial(repo.config)? { return true }
+        let store: lib.Store = lib.open_store(repo.common)?
+        let r: Result<Vec<lib.Oid>, lib.Pass> = try between(mut store, from, to)
+        lib.close_store(move store)
+        let ids: Vec<lib.Oid> = r?
+        if ids.is_empty() { return true }
+        let source: Source = promisor(repo)?
+        let at: transport.reach.Place = transport.reach.place(source.url)?
+        let .Some(program) = transport.server.program() else { fail lib.Pass {} }
+        let ends: Vec<str> = []
+        if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { ends.push(l.clone()) } }
+        let s: transport.server.Server = transport.server.Server.open(program, at.origin)?
+        let any: bool = false
+        let done: bool = try { request(Fill { shown: [], hidden: [], quiet }, repo, source, program, at, ends, ids, mut s, mut any)?; true } catch { _ => false }
+        s.close()
+        done
+    } catch { lib.Pass {} => false, transport.server.Gone { .. } => false }
+}
+
+/// The files of the tree of commit `to` that commit `from` doesn't have and that aren't here.
+fn between(mut store: lib.Store, from: Option<lib.Oid>, to: lib.Oid) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let seen: Set<lib.Oid> = Set.new()
+    let files: Vec<lib.Oid> = []
+    if from is .Some(f) { let t: lib.Oid = lib.peel_to_tree(mut store, f)?; collect(mut store, t, mut seen, mut files)?; files.clear() }
+    let t: lib.Oid = lib.peel_to_tree(mut store, to)?
+    collect(mut store, t, mut seen, mut files)?
+    let here: Vec<bool> = transport.whole.here(mut store, files)?
+    [files[i] for i in 0..files.len() if !here[i]]
+}
+
+/// Adds the files under a tree that weren't seen before.
+fn collect(mut store: lib.Store, root: lib.Oid, mut seen: Set<lib.Oid>, mut files: Vec<lib.Oid>) needs { std.os.Libc } fails { lib.Pass } {
+    let stack: Vec<lib.Oid> = [root]
+    while stack.len() > 0 {
+        let t: lib.Oid = stack.pop() catch { _ => return }
+        if !seen.insert(t) { continue }
+        let o: lib.Object = lib.read_object(mut store, t)?
+        let at: u64 = 0
+        while lib.next_entry(o.data, mut at)? is .Some(e) {
+            let form: u32 = e.mode & 0o170000u32
+            if form == 0o040000u32 { stack.push(e.id) } else if form != 0o160000u32 && seen.insert(e.id) { files.push(e.id) }
+        }
+    }
+}
+
+/// The remote that has what is missing: the one that `extensions.partialClone` names, or else the first.
+fn promisor(repo: lib.Repo) -> Source needs { std.os.Libc } fails { lib.Pass } {
+    let named: str = if repo.config.text("extensions", .None, "partialclone")? is .Some(v) { lib.text(v)? } else { "" }
+    for r in transport.remotes.read(repo.config)? {
+        let name: str = lib.text(r.name)?
+        if r.odd || !(if named.is_empty() { r.promisor } else { name == named }) { continue }
+        return Source { name, url: lib.text(r.urls[0])?, plan: transport.refspec.Plan { asked: [], usual: [], merges: [], all_tags: false }, tags: .Some(false), prune: false, filter: "blob:none", lazy: true }
+    }
+    fail lib.Pass {}
+}
+
+/// The files of the commits asked for that aren't here, those of the newest commits first.
+fn wanting(q: Fill, repo: lib.Repo, mut store: lib.Store) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let h: lib.History = lib.open_history(repo)
+    let w: lib.Walk = lib.Walk.new()
+    for n in q.hidden { let c: lib.Oid = bit.names.one(repo, mut store, n)?; w.start(mut store, mut h, c, true)? }
+    for n in q.shown { let c: lib.Oid = bit.names.one(repo, mut store, n)?; w.start(mut store, mut h, c, false)? }
+    if q.all { for t in ours(repo)?.tips { let c: lib.Oid = lib.peel_to_commit(mut store, t) catch { lib.Pass {} => continue }; w.start(mut store, mut h, c, false)? } }
+    let trees: Vec<lib.Oid> = []
+    let edges: Vec<lib.Oid> = []
+    let n: u64 = 0
+    while n < q.most {
+        let .Some(i) = w.step(mut store, mut h)? else { break }
+        n += 1
+        trees.push(h.commits[i].tree)
+        // Where history is cut short there is no parent to compare with.
+        for p in h.commits[i].parents.clone() { edges.push(p) }
+    }
+    for p in edges { trees.push(h.commits[h.load(mut store, p)?].tree) }
+    let seen: Set<lib.Oid> = Set.new()
+    let files: Vec<lib.Oid> = []
+    for root in trees { collect(mut store, root, mut seen, mut files)? }
+    let here: Vec<bool> = transport.whole.here(mut store, files)?
+    [files[i] for i in 0..files.len() if !here[i]]
+}
+
+/// Fetches `ids`, `q.batch` at a time, and stores each lot as a pack of the promisor's.
+fn request(q: Fill, repo: lib.Repo, from: Source, program: str, first: transport.reach.Place, ends: Vec<str>, ids: Vec<lib.Oid>, mut s: transport.server.Server, mut any: bool)
+    needs { Sys } fails { lib.Pass, transport.server.Gone, transport.fetch_pack.Odd, transport.fetch_pack.Refused, transport.receive.Bad, transport.land.Lost, std.sys.IoError }
+{
+    let at: transport.reach.Place = transport.reach.Place { origin: first.origin.clone(), path: first.path.clone() }
+    let o: transport.fetch_pack.Offer = transport.reach.greet(mut s, program, mut at)?
+    if !o.filter || (!ends.is_empty() && !o.shallow) { fail lib.Pass {} }
+    let shown: bool = !q.quiet && lib.ReadSys.isatty(2) != 0
+    let dir: str = "${repo.common}/objects/pack"
+    let n: u64 = 0
+    let lot: u64 = 0
+    while n < ids.len() {
+        let to: u64 = std.num.min<u64>(n + q.batch, ids.len())
+        let want = transport.fetch_pack.Want { oids: [i.hex() for i in ids.view_of()[n..to]], filter: from.filter.clone(), progress: shown, ends: ends.clone() }
+        let turn: transport.fetch_pack.Turn = transport.fetch_pack.ask(mut s, at.path, want, [], [], true)?
+        let temp: str = "$dir/tmp_pack_${bit.sys.pid()}_$lot"
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o444)?
+        let got: Result<(), str> = try { one_lot(want, dir, temp, fd, mut s, mut turn)?; .Ok(()) } catch {
+            transport.server.Gone { why } => .Err("the server broke off: $why"),
+            transport.fetch_pack.Odd { why } => .Err("protocol error: $why"),
+            transport.fetch_pack.Refused { why } => .Err("remote error: $why"),
+            transport.receive.Bad { at: b, why } => .Err("the server sent $why (at byte $b of the pack)"),
+            transport.land.Lost { text } => .Err(text),
+            std.sys.IoError { path, kind } => .Err("cannot write to '$path': ${kind.message()}"),
+        }
+        std.sys.Fs.close(move fd)?
+        if got is .Err(why) {
+            for end in ["", ".idx", ".rev", ".promisor"] { try { if std.sys.Fs.exists("$temp$end")? { std.sys.Fs.remove("$temp$end")? } } catch { std.sys.IoError { .. } => {} } }
+            fail transport.land.Lost { text: why }
+        }
+        any = true
+        n = to
+        lot += 1
+        if transport.sys.stopping() { return }
+    }
+}
+
+fn one_lot(want: transport.fetch_pack.Want, dir: str, temp: str, fd: std.os.Fd, mut s: transport.server.Server, mut turn: transport.fetch_pack.Turn)
+    needs { Sys } fails { transport.server.Gone, transport.fetch_pack.Odd, transport.fetch_pack.Refused, transport.receive.Bad, transport.land.Lost, std.sys.IoError }
+{
+    let cut: transport.fetch_pack.Cut = transport.fetch_pack.Cut { new: [], gone: [] }
+    let r: transport.receive.Receiver = transport.fetch_pack.take(mut s, mut turn, want, true, fd, mut cut)?
+    std.sys.Fs.sync(fd, .Stable)?
+    transport.land.resolve(temp, want.progress, mut r)?
+    for o in want.oids {
+        let id: lib.Oid = lib.Oid.from_hex(o) ?? lib.NO_ID
+        if r.names.find(id.raw).is_none() { fail transport.land.Lost { text: "the server did not send $o" } }
+    }
+    let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
+    transport.land.place(temp, dir, sum, .Some(""))?
+}

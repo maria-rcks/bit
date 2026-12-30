@@ -1,0 +1,186 @@
+/// The encryption layer: `awslc.blood` in curl's terms, and the only file that knows which TLS library is
+/// used. The rest of burl uses `Trust`, `Secure`, `Step` and `Io`.
+///
+/// Every function works on a non-blocking socket and never waits. `Secure` owns the socket from
+/// `start` on.
+namespace burl
+
+pub linear struct Secure { priv s: awslc.Sealed }
+
+/// Where a handshake stands. While it waits, the socket has to become readable, or writable too
+/// with `write`. `Failed` covers certificates and servers that offer only old ciphers: the call sent
+/// nothing on this connection yet, so the original decides and words it.
+pub enum Step { Done { h2: bool }, Wait { write: bool }, Failed { why: str } }
+
+/// What one read or write did. `Broken` is a stream cut or spoilt without a proper end, with the
+/// original's words for it, or none where those aren't known.
+pub enum Io { Moved { n: u64 }, Wait { write: bool }, Ended, Broken { text: Option<str> } }
+
+/// The certificates the original trusts.
+pub struct Trust { priv context: awslc.Context }
+
+priv struct Setting { section: str, key: str, value: str }
+
+/// The original's OpenSSL follows this file, which can ask for newer versions, longer keys or fewer
+/// ciphers. One that says nothing about any of that is fine, and so is none at all. With anything else,
+/// or in a form not known here, the original has to do the call.
+priv fn check_settings(path: str) needs { std.sys.Fs } fails { Original } {
+    let raw = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut raw)? } catch {
+        std.sys.IoError { kind, .. } => { if kind is .NotFound { return }; fail Original { why: "$path can't be read" } },
+    }
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => fail Original { why: "$path isn't text" } }
+    let all: Vec<Setting> = []
+    let section = "default"
+    for line in text.split("\n") {
+        let parts = line.split("#")
+        let l = parts[0].trim().clone()
+        if l.len() == 0 { continue }
+        // Files included, lines continued and names of other sections are beyond this.
+        if l.starts_with(".") || l.ends_with("\\") { fail Original { why: "settings for OpenSSL" } }
+        if l.starts_with("[") {
+            if !l.ends_with("]") { fail Original { why: "settings for OpenSSL" } }
+            section = l[1..l.len() - 1].trim().clone()
+            continue
+        }
+        let b: [u8] = l
+        let at = b.find_byte(0, b.len(), '=')
+        if at == b.len() { fail Original { why: "settings for OpenSSL" } }
+        if l[0..at].contains("::") { fail Original { why: "settings for OpenSSL" } }
+        all.push(Setting { section: section.clone(), key: l[0..at].trim().clone(), value: l[at + 1..].trim().clone() })
+    }
+    for s in all {
+        if s.section != "default" { continue }
+        if s.key == "curl" { fail Original { why: "settings for OpenSSL" } }
+        if s.key == "openssl_conf" { check_start(all, plain_name(s.value)?)? }
+    }
+}
+
+/// What OpenSSL does at its start may only be to name its default provider.
+priv fn check_start(all: Vec<Setting>, start: str) fails { Original } {
+    for s in all {
+        if s.section != start { continue }
+        if s.key != "providers" { fail Original { why: "settings for OpenSSL" } }
+        let list = plain_name(s.value)?
+        for p in all {
+            if p.section != list { continue }
+            if p.key != "default" { fail Original { why: "settings for OpenSSL" } }
+            let own = plain_name(p.value)?
+            for d in all { if d.section == own && (d.key != "activate" || d.value != "1") { fail Original { why: "settings for OpenSSL" } } }
+        }
+    }
+}
+
+/// The name of a section, written without quotes and variables.
+priv fn plain_name(v: str) -> str fails { Original } {
+    let b: [u8] = v
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { fail Original { why: "settings for OpenSSL" } } }
+    v.clone()
+}
+
+/// They come from the folder the original reads, which holds them by name, so that only the one that is
+/// needed is opened.
+pub fn Trust.load(offer_h2: bool) -> Trust needs { std.sys.Fs, awslc.Native } fails { Original } {
+    for path in ["/usr/lib/ssl/openssl.cnf", "/etc/ssl/openssl.cnf", "/etc/pki/tls/openssl.cnf"] { check_settings(path)? }
+    let protocols: Vec<str> = if offer_h2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+    let .Some(context) = awslc.open_context(.Folder { path: "/etc/ssl/certs" }, protocols) else { fail Original { why: "TLS didn't start" } }
+    Trust { context }
+}
+
+/// Prepares a client for `host`, a name or an address; nothing is sent before the first `step`.
+pub fn Secure.start(trust: Trust, host: str, move fd: std.os.Fd) -> Secure needs { std.sys.Net, awslc.Native } fails { Original } {
+    let made = awslc.seal(trust.context, host, move fd)
+    // The connection keeps what it needs of the context.
+    trust.context.close()
+    let .Some(s) = move made else { fail Original { why: "TLS has no connection to give" } }
+    Secure { s }
+}
+
+/// Takes the handshake as far as it goes. After `Failed` only `close` is left.
+pub fn Secure.step(mut c: Secure) -> Step needs { std.sys.Net, awslc.Native } {
+    match c.s.shake() {
+        .Moved { .. } => .Done { h2: c.s.protocol() == .Some("h2") },
+        .Blocked => .Wait { write: c.s.wants_write() },
+        .Cut | .Ended => .Failed { why: "tls: cut off" },
+        .Failed { why, .. } => .Failed { why: "tls: $why" },
+    }
+}
+
+/// The socket, to set how it reports.
+pub fn Secure.socket(c: Secure) -> std.os.BorrowedFd from { c } { c.s.socket() }
+
+/// Asks `poll`, which already knows the socket, to report when it can be read or written.
+pub fn Secure.watch(c: Secure, mut poll: std.sys.Poller, token: std.sys.Token, want: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut poll, c.s.socket(), token, want)?
+}
+
+/// What OpenSSL says when the server breaks off with an alert or sends what can't be decrypted, by the
+/// name the library here has for it. Only what is worded the same in every 3.x.
+priv const SAID: [(str, str); 9] = [
+    ("DECRYPTION_FAILED_OR_BAD_RECORD_MAC", "0A000119:SSL routines::decryption failed or bad record mac"),
+    ("TLSV1_CERTIFICATE_REQUIRED", "0A00045C:SSL routines::tlsv13 alert certificate required"),
+    ("TLSV1_ALERT_CERTIFICATE_REQUIRED", "0A00045C:SSL routines::tlsv13 alert certificate required"),
+    ("TLSV1_ALERT_UNKNOWN_CA", "0A000418:SSL routines::tlsv1 alert unknown ca"),
+    ("TLSV1_ALERT_ACCESS_DENIED", "0A000419:SSL routines::tlsv1 alert access denied"),
+    ("TLSV1_ALERT_DECODE_ERROR", "0A00041A:SSL routines::tlsv1 alert decode error"),
+    ("TLSV1_ALERT_DECRYPT_ERROR", "0A00041B:SSL routines::tlsv1 alert decrypt error"),
+    ("TLSV1_ALERT_INTERNAL_ERROR", "0A000438:SSL routines::tlsv1 alert internal error"),
+    ("TLSV1_ALERT_USER_CANCELLED", "0A000442:SSL routines::tlsv1 alert user cancelled"),
+]
+
+/// The version of the OpenSSL that the original uses, which its messages name.
+priv fn openssl_version() -> Option<str> needs { std.sys.Fs } {
+    for path in ["/usr/lib/x86_64-linux-gnu/libcrypto.so.3", "/usr/lib64/libcrypto.so.3", "/usr/lib/libcrypto.so.3"] {
+        let raw = std.bytes.Bytes.new()
+        let ok = try { std.sys.Fs.read_into(path, mut raw)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { continue }
+        let b = raw.view_of()
+        let mark: [u8] = "OpenSSL 3."
+        for at in 0..b.len() {
+            if b[at] != 'O' || at + 40 > b.len() || b[at..at + mark.len()] != mark { continue }
+            let from = at + 8
+            let end = b.find_byte(from, b.len(), ' ')
+            // Behind the version stands its date.
+            if end - from <= 8 && b[end + 1] >= '0' && b[end + 1] <= '9' { return .Some(std.text.from_utf8_lossy(b[from..end])) }
+        }
+    }
+    .None
+}
+
+/// The original's words, `OpenSSL SSL_read: ..., errno 0`; none where they aren't known.
+priv fn words_for(code: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(version) = openssl_version() else { return .None }
+    .Some("OpenSSL SSL_read: OpenSSL/$version: error:$code, errno 0")
+}
+
+/// Appends decrypted bytes to `into`.
+pub fn Secure.read(mut c: Secure, mut into: std.bytes.Bytes) -> Io needs { std.sys.Net, std.sys.Fs, awslc.Native } {
+    match c.s.read(mut into, 16_384) {
+        .Moved { n } => .Moved { n },
+        .Blocked => .Wait { write: c.s.wants_write() },
+        .Ended => .Ended,
+        .Cut => .Broken { text: words_for("0A000126:SSL routines::unexpected eof while reading") },
+        .Failed { why, .. } => {
+            if why == "the connection broke" { return .Broken { text: .Some("Recv failure: Connection reset by peer") } }
+            // OpenSSL lets its cipher speak here, but only in TLS 1.2.
+            if why == "DECRYPTION_FAILED_OR_BAD_RECORD_MAC" && c.s.older() { return .Broken { text: words_for("1C800066:Provider routines::cipher operation failed") } }
+            for (name, code) in SAID { if name == why { return .Broken { text: words_for(code) } } }
+            .Broken { text: .None }
+        },
+    }
+}
+
+/// Takes `data`, as much as goes at once.
+pub fn Secure.write(mut c: Secure, data: [u8]) -> Io needs { std.sys.Net, awslc.Native } {
+    match c.s.write(data) {
+        .Moved { n } => .Moved { n },
+        .Blocked => .Wait { write: true },
+        _ => .Broken { text: .None },
+    }
+}
+
+/// Says goodbye if that is possible at once, and closes the socket.
+pub fn Secure.close(move c: Secure) needs { std.sys.Net, awslc.Native } {
+    let Secure { s, .. } = move c
+    s.close()
+}
