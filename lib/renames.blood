@@ -5,6 +5,8 @@ namespace lib
 pub const FULL_SCORE: u64 = 60000
 
 priv const LEAST: u64 = 30000
+/// What counts as a rename when nobody says how alike the files have to be.
+pub const USUAL_SCORE: u64 = LEAST
 /// Files with the same last part of their name have to be this alike to be paired early.
 priv const LEAST_SAME_NAME: u64 = 45000
 /// Git doesn't compare everything with everything beyond this many squared.
@@ -23,7 +25,7 @@ priv struct Candidate { score: u64, same_name: bool, from: u64, used: bool }
 /// file only.
 /// `far` has the sizes of files that are known to be nothing like it. Those aren't read, but they still count: git
 /// remembers a few candidates in fixed places, and of two equal ones the place decides.
-pub fn find_renames(mut store: Store, mut c: Changes, lone: bool = false, far: Map<Oid, u64> = Map.new()) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+pub fn find_renames(mut store: Store, mut c: Changes, lone: bool = false, far: Map<Oid, u64> = Map.new(), least: u64 = LEAST) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let gone: Vec<u64> = []
     let come: Vec<u64> = []
     for i in 0..c.list.len() {
@@ -48,13 +50,14 @@ pub fn find_renames(mut store: Store, mut c: Changes, lone: bool = false, far: M
     for g in gone { if !used.contains(g) { left.push(g) } }
     let open: Vec<u64> = []
     for n in come { if !from.contains(n) { open.push(n) } }
-    if left.len() > 0 && open.len() > 0 {
+    // Only equal ones, when that is what was asked for.
+    if left.len() > 0 && open.len() > 0 && least < FULL_SCORE {
         let wanted: Vec<u64> = []
         for g in left { wanted.push(g) }
         for n in open { wanted.push(n) }
         let pieces: Vec<Pieces> = cut_all(mut store, c, wanted, far)?
-        by_base_name(c, left, open, pieces, lone, mut from, mut used)?
-        by_content(c, left, open, pieces, mut from, mut used)?
+        by_base_name(c, left, open, pieces, lone, least, mut from, mut used)?
+        by_content(c, left, open, pieces, least, mut from, mut used)?
     }
     let list: Vec<Changed> = []
     for i in 0..c.list.len() {
@@ -213,7 +216,9 @@ priv fn likeness(c: Changes, g: u64, n: u64, a: Pieces, b: Pieces, least: u64) -
 }
 
 /// Pairs files whose last part of the name is the same and occurs once on either side.
-priv fn by_base_name(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pieces>, lone: bool, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) fails { Pass } {
+priv fn by_base_name(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pieces>, lone: bool, least: u64, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) fails { Pass } {
+    // One name in both takes more likeness: half of what is missing.
+    let same_name: u64 = least + (FULL_SCORE - least) / 2
     // The place in `left` or `open`, or the largest number when the name occurs more than once.
     let sources: Map<Vec<u8>, u64> = Map.new()
     let targets: Map<Vec<u8>, u64> = Map.new()
@@ -233,8 +238,8 @@ priv fn by_base_name(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pie
         // Git then guesses from where other files of the folder went. For one file alone there are no others.
         if lone && sources.lookup(base) == .Some(std.u64.MAX) { continue }
         if target == std.u64.MAX || sources.lookup(base) == .Some(std.u64.MAX) { fail Pass {} }
-        let score: u64 = likeness(c, left[k], open[target], pieces[k], pieces[left.len() + target], LEAST_SAME_NAME)
-        if score < LEAST_SAME_NAME { continue }
+        let score: u64 = likeness(c, left[k], open[target], pieces[k], pieces[left.len() + target], same_name)
+        if score < same_name { continue }
         from.insert(open[target], (left[k], score))
         used.insert(left[k])
     }
@@ -249,7 +254,7 @@ priv fn compare_candidates(a: Candidate, b: Candidate) -> std.Ordering {
 }
 
 /// Compares every file still open with every one still left and takes the best pairs first.
-priv fn by_content(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pieces>, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) needs { std.tasks.Tasks } fails { Pass } {
+priv fn by_content(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Pieces>, least: u64, mut from: Map<u64, (u64, u64)>, mut used: Set<u64>) needs { std.tasks.Tasks } fails { Pass } {
     let sources: Vec<u64> = []
     for k in 0..left.len() { if !used.contains(left[k]) { sources.push(k) } }
     let targets: Vec<u64> = []
@@ -261,7 +266,7 @@ priv fn by_content(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Piece
         let kept: [Candidate; 4] = [Candidate { score: 0, same_name: false, from: 0, used: false }; 4]
         for k in sources {
             let next: Candidate = Candidate {
-                score: likeness(c, left[k], open[t], pieces[k], pieces[left.len() + t], LEAST),
+                score: likeness(c, left[k], open[t], pieces[k], pieces[left.len() + t], least),
                 same_name: std.bytes.eq(base_name(c.old_name(left[k])), base_name(c.name(open[t]))),
                 from: left[k], used: true,
             }
@@ -278,7 +283,7 @@ priv fn by_content(c: Changes, left: Vec<u64>, open: Vec<u64>, pieces: Vec<Piece
     // The order of equals matters, so this has to be a stable sort.
     all.sort_by { a, b => compare_candidates(a.1, b.1) }
     for (n, one) in all {
-        if !one.used || one.score < LEAST { break }
+        if !one.used || one.score < least { break }
         if from.contains(n) || used.contains(one.from) { continue }
         from.insert(n, (one.from, one.score))
         used.insert(one.from)

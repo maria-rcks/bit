@@ -114,7 +114,7 @@ def command(r, ids, refs):
     if a[0] != "rev-list":
         a += r.choice([[], ["--oneline"], ["--oneline"], ["--format=%h %s"], ["--format=%H%n%an <%ae> %ad%n%cn %cI %ci %cs %ct"], ["--pretty=format:%h|%p|%t|%s"], ["--format=%B"], ["--format=%b%x00"], ["--format="], ["--pretty=fuller"], ["--pretty=short"], ["--pretty=full"], ["--pretty=oneline"], ["--abbrev-commit"], ["--format=%P %T%%"]])
         a += r.choice([[], [], [], ["--stat"], ["--name-only"], ["-p"], ["-s"], ["--name-status"], ["--numstat"], ["--shortstat"], ["-U1"]])
-        a += r.choice([[]] * 6 + [["--reverse"], ["--first-parent"], ["--no-merges"], ["--merges"], ["--skip=2"]])
+        a += r.choice([[]] * 6 + [["--reverse"], ["--first-parent"], ["--no-merges"], ["--merges"], ["--skip=2"], ["--max-parents=0"], ["--min-parents=2"]])
         if r.random() < .3: a += r.choice([["--raw"], ["--summary"], ["--stat", "-p"], ["--raw", "-p"], ["--shortstat", "-p"], ["--numstat", "--summary"], ["-z"], ["-z", "--name-only"], ["-z", "--raw"], ["-w"], ["--no-renames"], ["--full-index"], ["--diff-filter=" + r.choice(["A", "D", "M", "R", "AM", "a", "d", "AD"])]])
         if r.random() < .3: a += r.choice([["--decorate"], ["--decorate=full"], ["--format=%h%d"], ["--format=%h %D"], ["--date=short"], ["--date=iso", "--format=%h %ad %cd"], ["--date=" + r.choice(["unix", "raw", "relative", "rfc", "iso-strict", "default", "format:%Y/%m/%d %H:%M"]), "--format=%h %ad"], ["--format=%ar %cr %aD"], ["--format=%C(auto)%h%Creset %C(yellow)%s%C(reset)"]])
         if a[0] == "log" and r.random() < .3: a += [f"-S{r.randrange(6)}"] if r.random() < .5 else ["-S", r.choice(["1\n2", "3", "00", "nope"])]
