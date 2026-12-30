@@ -1,0 +1,74 @@
+/// `git symbolic-ref [-m MSG] NAME REF` and `-d NAME`. One that only asks is answered by `read/small.blood`.
+namespace bit.write.symbolic_ref
+
+/// Whether the words after the name change something.
+pub fn changes(args: Vec<std.bytes.Bytes>, from: u64) -> bool {
+    let words: u64 = 0
+    for k in from..args.len() {
+        if args[k].len() == 0 || args[k].byte(0) != '-' { words += 1; continue }
+        for one in ["-d", "--delete", "-m"] { if std.bytes.eq(args[k], std.bytes.of_str(one)) { return true } }
+    }
+    words > 1
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+{
+    try { answer(args)? } catch { lib.Pass {} => .Original }
+}
+
+priv fn refuse(text: str, status: u8) -> bit.Outcome needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); .Done { status } }
+
+priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    let words: Vec<str> = []
+    let gone: bool = false
+    let message: Vec<u8> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a: str = lib.text(args[i])?
+        match a {
+            "-d" | "--delete" => { gone = true },
+            "-q" | "--quiet" | "--short" | "--recurse" | "--no-recurse" => {},
+            "-m" => {
+                i += 1
+                if i >= args.len() { fail lib.Pass {} }
+                message = args[i].view_of().to_vec()
+                if message.len() == 0 { return refuse("fatal: Refusing to perform update with empty message", 128) }
+            },
+            _ => {
+                if a.starts_with("-") { fail lib.Pass {} }
+                words.push(a)
+            },
+        }
+        i += 1
+    }
+    if words.len() != (if gone { 1 } else { 2 }) { fail lib.Pass {} }
+    let name: str = words[0].clone()
+    let repo: lib.Repo = bit.env.open_bare()?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    if gone {
+        if !lib.plain_name(name) || bit.refs.target(repo, name)?.is_none() {
+            // What is broken can still be there.
+            if lib.plain_name(name) && name.starts_with("refs/") && lib.read_small("${repo.common}/$name", 8192)? is .Some(d) { if lib.ref_id(std.bytes.of_str(lib.text(d)?.trim())).is_none() { fail lib.Pass {} } }
+            return refuse("fatal: Cannot delete $name, not a symbolic ref", 128)
+        }
+        if name == "HEAD" { return refuse("fatal: deleting 'HEAD' is not allowed", 128) }
+        if !name.starts_with("refs/") { fail lib.Pass {} }
+        let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+        return try { bit.refs.apply(repo, mut keeper, bit.refs.Change { name, new: .None, itself: true }, who)?; bit.Outcome.Done { status: 0 } } catch {
+            bit.refs.Broken { text } => refuse("error: $text", 1),
+            lib.Pass {} => fail lib.Pass {},
+        }
+    }
+    let to: str = words[1].clone()
+    if name == "HEAD" && !to.starts_with("refs/") { return refuse("fatal: Refusing to point HEAD outside of refs/", 128) }
+    if !lib.plain_name(to) { return if to.starts_with("refs/") { refuse("fatal: Refusing to set '$name' to invalid ref '$to'", 128) } else { fail lib.Pass {} } }
+    if name != "HEAD" && !name.starts_with("refs/") { fail lib.Pass {} }
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    try { bit.refs.point(repo, mut keeper, name, to, message, who)?; bit.Outcome.Done { status: 0 } } catch {
+        bit.refs.Broken { text } => refuse("error: $text", 1),
+        lib.Pass {} => fail lib.Pass {},
+    }
+}
