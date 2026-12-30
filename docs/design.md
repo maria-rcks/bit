@@ -65,7 +65,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `remote` | `add`, `rename`, `remove`, `set-url`, `set-head`, `set-branches`, `prune`, `update` |
 | `init` | an ordinary or a bare repository |
 | `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
-| `tag` | making or deleting one name: `NAME [START]`, `-f`, `-d`, `-a -m` |
+| `tag` | making, moving and deleting tags, with `-a`, `-m`, `-F`, `-e`, `--trailer`, `--cleanup` or an editor. No signing, `-v` or `--create-reflog` |
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
 | `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
 | `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`, `list`, `show`, `clear`. Paths, `-k`, `-a`, `-p`, `--staged`, `show -u`, and `--index` where something was staged go to git |

@@ -1,0 +1,218 @@
+/// `git tag` where it makes, moves or deletes tags, by git-tag(1). Lists are in `read/`.
+namespace bit.write.tag
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+struct Ask {
+    delete: bool = false
+    force: bool = false
+    annotate: bool = false
+    edit: bool = false
+    message: Option<std.bytes.Bytes> = .None
+    file: str = ""
+    cleanup: str = "strip"
+    trailers: Vec<str> = []
+    words: Vec<str> = []
+}
+
+/// Whether a call changes something. `from` is where its own words begin.
+pub fn changes(args: Vec<std.bytes.Bytes>, from: u64) -> bool {
+    let (named, acts): (bool, bool) = (false, false)
+    for k in from..args.len() {
+        let a: str = args[k].to_str() ?? ""
+        if !a.starts_with("-") || a == "-" { named = true; continue }
+        for one in ["-l", "--list", "-i", "--ignore-case", "-v", "--verify"] { if a == one { return false } }
+        for one in ["-n", "--contains", "--no-contains", "--with", "--without", "--merged", "--no-merged", "--points-at", "--sort", "--format", "--column", "--no-column", "--color"] { if a.starts_with(one) { return false } }
+        if a == "--" { continue }
+        acts = true
+    }
+    named || acts
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_bare()?
+        bit.commits.check(repo)?
+        // git refuses to start with values here that it can't read.
+        let _ = repo.config.flag("core", .None, "quotepath", true)?
+        if repo.config.flag("tag", .None, "gpgsign", false)? || (q.annotate && repo.config.flag("tag", .None, "forcesignannotated", false)?) { fail lib.Pass {} }
+        for key in ["commentchar", "commentstring"] { if q.annotate && repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+        let refused: Option<Stop> = .None
+        let done: Option<u8> = .None
+        try { done = .Some(if q.delete { delete(q, repo, packed, mut store)? } else { make(q, repo, packed, mut store)? }) } catch { Stop { text, status } => { refused = .Some(Stop { text, status }) }, lib.Pass {} => {} }
+        lib.close_store(move store)
+        lib.unmap(move packed)
+        if refused is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+        .Done { status: done ?? { fail lib.Pass {} } }
+    } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if split || !a.starts_with("-") || a == "-" { q.words.push(a); continue }
+        if a == "--" { split = true; continue }
+        let value: Option<std.bytes.Bytes> = .None
+        for name in ["--message", "--file", "--cleanup", "--trailer"] {
+            if a == name { if k >= args.len() { fail lib.Pass {} }; value = .Some(args[k].clone()); k += 1; break }
+            if a.starts_with("$name=") { let v: std.bytes.Bytes = std.bytes.Bytes.new(); v.push_bytes(args[k - 1].view_range(name.len() + 1, args[k - 1].len())); value = .Some(v); a = name.clone(); break }
+        }
+        if a.starts_with("--") {
+            match a {
+                "--delete" => { q.delete = true }, "--force" => { q.force = true }, "--annotate" => { q.annotate = true }, "--edit" => { q.edit = true }, "--no-sign" => {},
+                "--message" => { say(mut q, value ?? std.bytes.Bytes.new())? },
+                "--file" => { q.file = lib.text(value ?? std.bytes.Bytes.new())?; q.annotate = true },
+                "--cleanup" => { q.cleanup = lib.text(value ?? std.bytes.Bytes.new())? },
+                "--trailer" => { q.trailers.push(lib.text(value ?? std.bytes.Bytes.new())?); q.annotate = true },
+                _ => fail lib.Pass {},
+            }
+            continue
+        }
+        let i: u64 = 1
+        while i < a.len() {
+            let c: u8 = a.byte(i)
+            i += 1
+            match c {
+                'd' => { q.delete = true }, 'f' => { q.force = true }, 'a' => { q.annotate = true }, 'e' => { q.edit = true },
+                'm' | 'F' => {
+                    let v: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if i < a.len() { v.push_str(a[i..]) } else { if k >= args.len() { fail lib.Pass {} }; v.push_bytes(args[k]); k += 1 }
+                    if c == 'm' { say(mut q, v)? } else { q.file = lib.text(v)?; q.annotate = true }
+                    i = a.len()
+                },
+                _ => fail lib.Pass {},
+            }
+        }
+    }
+    if !q.delete && q.words.is_empty() { fail lib.Pass {} }
+    if q.delete && (q.annotate || q.force) { fail lib.Pass {} }
+    if !q.delete && q.words.len() > 2 { fail fatal("too many arguments") }
+    if q.message.is_some() && !q.file.is_empty() { fail fatal("options '-F' and '-m' cannot be used together") }
+    match q.cleanup { "strip" | "whitespace" | "verbatim" => {}, _ => fail fatal("Invalid cleanup mode ${q.cleanup}") }
+    q
+}
+
+/// One more `-m`: a paragraph of its own.
+fn say(mut q: Ask, text: [u8]) fails { lib.Pass } {
+    let all: std.bytes.Bytes = match q.message { .Some(m) => m.clone(), .None => std.bytes.Bytes.new() }
+    if q.message.is_some() { all.push_str("\n\n") }
+    all.push_bytes(text)
+    q.message = .Some(all)
+    q.annotate = true
+}
+
+fn is_name(name: str) -> bool { !name.starts_with("-") && lib.plain_name("refs/tags/$name") }
+
+fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    let bad: bool = false
+    let gone: Vec<(str, lib.Oid)> = []
+    for name in q.words {
+        let found: Option<lib.Oid> = if is_name(name) { if bit.refs.symbolic("${repo.common}/refs/tags/$name")? || bit.refs.linked("${repo.common}/refs/tags/$name") { fail lib.Pass {} }; lib.read_ref(repo, packed, "refs/tags/$name")? } else { .None }
+        if found is .Some(id) { gone.push((name.clone(), id)) } else { std.sys.Stdio.eprintln("error: tag '$name' not found."); bad = true }
+    }
+    let least: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let out: str = ""
+    for (name, id) in gone {
+        let short: str = id.hex()[0..store.unique_length(id, least)?].clone()
+        let c: bit.refs.Change = bit.refs.Change { name: "refs/tags/$name", new: .None, old: .Some(id), itself: true }
+        let why: str = try { bit.refs.apply(repo, mut keeper, c, who)?; "" } catch { bit.refs.Broken { text } => text, lib.Pass {} => bit.refs.trouble(repo, c) }
+        if why.is_empty() { out.push("Deleted tag '$name' (was $short)\n") } else { std.sys.Stdio.eprintln("error: could not delete reference refs/tags/$name: $why"); bad = true }
+    }
+    if !out.is_empty() { let _ = bit.sys.say(out) }
+    if bad { 1 } else { 0 }
+}
+
+fn make(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let name: str = q.words[0].clone()
+    let start: str = if q.words.len() > 1 { q.words[1].clone() } else { "HEAD" }
+    let who: std.bytes.Bytes = if q.annotate { bit.ident.identity(repo.config, "committer")? } else { bit.ident.logged(repo.config)? }
+    // Two refs of that name: git warns about it.
+    if lib.replaces(packed)? || bit.names.doubtful(repo, start)? || (start == "HEAD" && lib.read_ref(repo, packed, "refs/tags/HEAD")?.is_some()) { fail lib.Pass {} }
+    let h: lib.History = lib.open_history(repo)
+    let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut h, start)?.id } catch { lib.NoName { .. } => fail fatal("Failed to resolve '$start' as a valid ref."), _ => ? }
+    if !is_name(name) { fail fatal("'$name' is not a valid tag name.") }
+    let full: str = "refs/tags/$name"
+    if bit.refs.symbolic("${repo.common}/$full")? || bit.refs.linked("${repo.common}/$full") { fail lib.Pass {} }
+    // Its words in a reflog, which tags don't have by default, are git's.
+    if lib.named("${repo.common}/logs/$full") { fail lib.Pass {} }
+    if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) { if v.len() == 6 { fail lib.Pass {} } }
+    let old: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
+    if old.is_some() && !q.force { fail fatal("tag '$name' already exists") }
+    let short: str = if old is .Some(was) { was.hex()[0..store.unique_length(was, bit.write.commit.abbrev(repo)? ?? store.usual_length()?)?].clone() } else { "" }
+    // It has to be there.
+    let kind: lib.Type = lib.read_object(mut store, id)?.kind
+    let new: lib.Oid = if q.annotate { annotated(q, repo, mut store, id, kind, name, start, who, old)? } else { id }
+    let c: bit.refs.Change = bit.refs.Change { name: full, new: .Some(new), old: .Some(old ?? bit.refs.ZERO), itself: true }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    try { bit.refs.apply(repo, mut keeper, c, who)? } catch {
+        bit.refs.Broken { text } => { left_behind(q, repo, mut store, new); fail fatal(text) },
+        lib.Pass {} => { left_behind(q, repo, mut store, new); fail fatal(bit.refs.trouble(repo, c)) },
+    }
+    if old is .Some(was) { if was != new { let _ = bit.sys.say("Updated tag '$name' (was $short)\n") } }
+    0
+}
+
+/// A tag that couldn't be put in place: its message isn't lost.
+fn left_behind(q: Ask, repo: lib.Repo, mut store: lib.Store, id: lib.Oid) needs { std.os.Libc, std.sys.Stdio } {
+    if !q.annotate { return }
+    let read: Option<lib.Object> = try lib.read_object(mut store, id)
+    let .Some(o) = read else { return }
+    let at: u64 = std.num.min(std.bytes.find(o.data, 0, o.data.len(), b"\n\n") + 2, o.data.len())
+    if (try bit.sys.write_file("${repo.git_dir}/TAG_EDITMSG", o.data.view_of()[at..].to_vec())).is_err() { return }
+    std.sys.Stdio.eprintln("The tag message has been left in ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/TAG_EDITMSG")
+}
+
+/// Stores the tag's own object.
+fn annotated(q: Ask, repo: lib.Repo, mut store: lib.Store, id: lib.Oid, kind: lib.Type, name: str, start: str, who: [u8], old: Option<lib.Oid>) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    let word: str = match kind { .Commit => "commit", .Tree => "tree", .Blob => "blob", .Tag => "tag" }
+    if kind is .Tag && repo.config.flag("advice", .None, "nestedtag", true)? {
+        std.sys.Stdio.eprintln("hint: You have created a nested tag. The object referred to by your new tag is\nhint: already a tag. If you meant to tag the object that it points to, use:\nhint:\nhint: \tgit tag -f $name $start^{}\nhint: Disable this message with \"git config advice.nestedTag false\"")
+    }
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let given: bool = q.message.is_some() || !q.file.is_empty()
+    if q.message is .Some(m) { text.push_bytes(m) }
+    if q.file == "-" { text = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail fatal("cannot read '-'") } }
+    else if !q.file.is_empty() { std.os.read_file_bytes(q.file, mut text) catch { std.os.Errno { code } => { if code != std.os.ENOENT { fail lib.Pass {} }; fail fatal("could not open or read '${q.file}': No such file or directory") } } }
+    for t in q.trailers { if text.len() > 0 && text.byte(text.len() - 1) != '\n' { text.push_byte('\n') }; if !bit.trailers.put(mut text, t) { fail fatal("unable to pass trailers to --trailers") } }
+    let edits: bool = !given || q.edit
+    if edits {
+        let file: str = "${repo.git_dir}/TAG_EDITMSG"
+        if text.len() > 0 && text.byte(text.len() - 1) != '\n' { text.push_byte('\n') }
+        // A tag that is replaced lends its message.
+        if !given { if old is .Some(was) { let o: lib.Object = lib.read_object(mut store, was)?; if o.kind is .Tag { let d: [u8] = o.data; let at: u64 = std.bytes.find(d, 0, d.len, b"\n\n"); if std.num.min(at + 2, d.len) < d.len { text.push_bytes(d[at + 2..]) } } } }
+        if !given { text.push_str(if q.cleanup == "strip" { "\n#\n# Write a message for tag:\n#   $name\n# Lines starting with '#' will be ignored.\n" } else { "\n#\n# Write a message for tag:\n#   $name\n# Lines starting with '#' will be kept; you may remove them yourself if you want to.\n" }) }
+        bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail fatal("could not create file '$file'") }
+        if !bit.write.edit.open(repo.config, file, if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }, repo.prefix, who, false)? { fail Stop { text: "Please supply the message using either -m or -F option.", status: 1 } }
+        text = std.bytes.Bytes.new()
+        std.os.read_file_bytes(file, mut text) catch { std.os.Errno { .. } => fail fatal("could not read '$file'") }
+    }
+    if q.cleanup == "strip" { text = bit.messages.tidy(bit.write.edit.uncommented(text)) } else if q.cleanup == "whitespace" { text = bit.messages.tidy(text) }
+    if edits && text.len() == 0 { fail fatal("no tag message?") }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str("object ${id.hex()}\ntype $word\ntag $name\ntagger ")
+    body.push_bytes(who)
+    body.push_str("\n\n")
+    body.push_bytes(text)
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let made: lib.Oid = bit.trees.short(w.put_shared(mut store, .Tag, body) catch { _ => fail fatal("unable to write tag file") })?
+    if edits { std.os.unlink_bytes_quiet("${repo.git_dir}/TAG_EDITMSG") }
+    made
+}
