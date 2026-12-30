@@ -126,13 +126,6 @@ pub fn status(mut q: StatusQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSy
     if q.form == 'l' || q.form == 's' { paint.settle(repo.config, "status")? }
     let attributes: lib.Attributes = lib.Attributes.of_content(repo)
     attributes.check_top()?
-    if q.form == 'l' {
-        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "advice") { fail lib.Pass {} } }
-        // Something in progress adds a paragraph.
-        for file in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
-            if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} }
-        }
-    }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
@@ -189,7 +182,13 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     } else {
         head = .Some(lib.resolve(repo, packed, mut store, "HEAD")?)
     }
-    if head is .Some(id) && long && branch.is_none() { 
+    let merging: bool = long && lib.named("${repo.git_dir}/MERGE_HEAD")
+    let busy: lib.Underway = if long { lib.underway(repo, mut store, false, false, head, merging)? } else { lib.Underway { head: "", onto: "", text: "", picking: false } }
+    if long && branch.is_none() && !busy.head.is_empty() {
+        paint.put("status.nobranch", busy.head, mut out)
+        out.push_str("${busy.onto}\n")
+    }
+    else if head is .Some(id) && long && branch.is_none() {
         let place: str = lib.detached_name(repo, packed, mut store, id)?
         let cut: u64 = std.bytes.find_byte(place, 0, place.len(), ' ') + 1
         paint.put("status.nobranch", "HEAD detached ${place[0..cut]}", mut out)
@@ -217,8 +216,6 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     }
     lib.check_missing_attributes(index)?
     attributes.check(disk.looked)?
-    // With a conflict, git's status can keep silent about a file missing on disk that its diff lists. Only it knows when.
-    if index.rows.unmerged && !lib.is_alone() { for e in disk.list { if e.new.mode == 0 { fail lib.Pass {} } } }
     let rows: Vec<Row> = []
     for i in 0..staged.list.len() {
         let e: lib.Changed = staged.list[i]
@@ -242,7 +239,12 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     if long {
         // Git has other words for a conflict before the first commit.
         if head.is_none() && (index.rows.unmerged || lib.named("${repo.git_dir}/MERGE_HEAD")) { fail lib.Pass {} }
-        put_long(q, paint, rows, unknown, dull, from, head.is_none(), lib.named("${repo.git_dir}/MERGE_HEAD"), mut out)
+        let clashes: bool = for row in rows { if row.clash != 0 { break true } } else { false }
+        let dirty: bool = for row in rows { if row.disk != ' ' { break true } } else { false }
+        // What is under way says something else once it is settled.
+        if !busy.text.is_empty() { busy = lib.underway(repo, mut store, clashes, dirty, head, merging)? }
+        put_long(q, paint, rows, unknown, dull, from, head.is_none(), merging, busy, mut out)
+        if !repo.config.flag("advice", .None, "statushints", true)? { drop_hints(mut out) }
         if stashed > 0 { out.push_str(if stashed == 1 { "Your stash currently has 1 entry\n" } else { "Your stash currently has $stashed entries\n" }) }
         if q.verbose && staged.list.len() > 0 {
             let shape: Shape = Shape.new(true)
@@ -471,11 +473,12 @@ priv fn put_branch(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: std
 
 priv fn plural(n: u64) -> str { if n == 1 { "commit" } else { "commits" } }
 
-priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<Vec<u8>>, dull: Vec<Vec<u8>>, prefix: str, unborn: bool, merging: bool, mut out: std.bytes.Bytes) {
+priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<Vec<u8>>, dull: Vec<Vec<u8>>, prefix: str, unborn: bool, merging: bool, busy: lib.Underway, mut out: std.bytes.Bytes) {
     let clashes: Vec<u64> = [k for k in 0..rows.len() if rows[k].clash != 0]
     if merging {
         out.push_str(if clashes.len() > 0 { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
     }
+    out.push_str(busy.text)
     let staged: bool = false
     let changed: bool = false
     let deleted: bool = false
@@ -488,7 +491,7 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
     // A merge without conflicts can be committed even if it changes nothing.
     let ready: bool = staged || (merging && clashes.len() == 0)
     if staged {
-        out.push_str(if merging { "Changes to be committed:\n" } else if unborn { "Changes to be committed:\n  (use \"git rm --cached <file>...\" to unstage)\n" } else { "Changes to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n" })
+        out.push_str(if merging || busy.picking { "Changes to be committed:\n" } else if unborn { "Changes to be committed:\n  (use \"git rm --cached <file>...\" to unstage)\n" } else { "Changes to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n" })
         for row in rows {
             if row.staged == ' ' || row.clash != 0 { continue }
             let line: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -504,7 +507,7 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
         }
         out.push_byte('\n')
     }
-    if clashes.len() > 0 { put_clashes(paint, rows, clashes, prefix, merging, mut out) }
+    if clashes.len() > 0 { put_clashes(paint, rows, clashes, prefix, merging || busy.picking, mut out) }
     if changed {
         out.push_str("Changes not staged for commit:\n  (use \"git add")
         if deleted { out.push_str("/rm") }
@@ -536,6 +539,21 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
     else if unborn { out.push_str("nothing to commit (create/copy files and use \"git add\" to track)\n") }
     else if q.untracked == '-' { out.push_str("nothing to commit (use -u to show untracked files)\n") }
     else { out.push_str("nothing to commit, working tree clean\n") }
+}
+
+/// `advice.statusHints=false`: everything in brackets goes. Names of files stand behind a tab, so no line of theirs looks like that.
+priv fn drop_hints(mut out: std.bytes.Bytes) {
+    let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < out.len() {
+        let end: u64 = std.num.min(std.bytes.find_byte(out, at, out.len(), '\n') + 1, out.len())
+        let line: [u8] = out.view_range(at, end)
+        at = end
+        if lib.starts(line, b"  (") { continue }
+        let cut: u64 = if lib.starts(line, b"no changes added") || lib.starts(line, b"nothing ") || lib.starts(line, b"Untracked files not listed") { std.bytes.find(line, 0, line.len, " (") } else { line.len }
+        if cut < line.len { kept.push_bytes(line[0..cut]); kept.push_byte('\n') } else { kept.push_bytes(line) }
+    }
+    out = kept
 }
 
 priv fn put_names(paint: lib.Paint, names: Vec<Vec<u8>>, prefix: str, mut out: std.bytes.Bytes) {

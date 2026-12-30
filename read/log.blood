@@ -36,6 +36,8 @@ pub struct LogQuery {
     late: Vec<(u64, str)>
     /// `-m`: a merge is compared with each parent. `1` for the first parent only, `c` for all at once, `d` for what is usual.
     merge_diffs: u8 = 'd'
+    /// `-c` or `--cc` was typed, which asks for patches too.
+    joined: bool = false
     /// `--no-walk` keeps the order that was typed.
     unsorted: bool = false
     /// `--boundary` and `--left-right` print where a commit stands.
@@ -102,8 +104,10 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         }
         else if q.seek.take(a, next, mut both)? { }
         else if q.paint.take(a) { }
-        else if a.eq("-m") || a.eq("--diff-merges=separate") || a.eq("--diff-merges=m") || a.eq("--diff-merges=on") { q.merge_diffs = 'm' }
+        else if a.eq("-m") || a.eq("--diff-merges=separate") || a.eq("--diff-merges=m") || a.eq("--diff-merges=on") { if q.joined { fail lib.Pass {} }; q.merge_diffs = 'm' }
         else if a.eq("--diff-merges=first-parent") || a.eq("--diff-merges=1") { q.merge_diffs = '1' }
+        else if a.eq("-c") || a.eq("--diff-merges=combined") || a.eq("--diff-merges=c") { if q.merge_diffs == 'm' { fail lib.Pass {} }; q.merge_diffs = 'C'; q.joined = true }
+        else if a.eq("--cc") || a.eq("--diff-merges=dense-combined") || a.eq("--diff-merges=cc") { if q.merge_diffs == 'm' { fail lib.Pass {} }; q.merge_diffs = 'c'; q.joined = true }
         else if a.eq("--diff-merges=off") || a.eq("--diff-merges=none") || a.eq("--no-diff-merges") { q.merge_diffs = '-' }
         else if kind == .RevList {
             if a.eq("--count") { q.count = true }
@@ -135,7 +139,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.eq("--check") || a.eq("--exit-code") || a.starts_with("--abbrev=") || a.eq("--no-abbrev") || !q.shape.take(a)? { fail lib.Pass {} }
         if both { k += 1 }
     }
-    q.shape.finish(kind == .Show)?
+    q.shape.finish(kind == .Show || q.joined)?
     if q.shape.back || q.shape.within.is_some() || q.shape.check || q.shape.quiet { fail lib.Pass {} }
     // Merges then show what they changed for their first parent.
     if q.first_parent && q.merge_diffs == 'd' { q.merge_diffs = '1' }
@@ -515,6 +519,8 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         let (left, right): (u64, u64) = lib.ahead_behind(mut store, mut history, a, b)?
         return lib.write_out("$left\t$right\n")?
     }
+    // git then keeps merges that it would leave out otherwise.
+    if q.merge_diffs == 'm' && (q.paths.len() > 0 || walk.specs.len() > 0) { fail lib.Pass {} }
     let finds: bool = q.seek.any() || q.shape.filter.len() > 0
     // The trees of commits side by side, and files changed again and again, are built on each other.
     if finds || q.paths.len() > 0 || (q.shape.any() && q.kind == .Log && q.most > 1) { store.kept.on = true }
@@ -625,7 +631,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         let merge: bool = c.parents.len() > 1
         // How a merge is compared: with each parent, with the first, with all at once, or not at all.
         let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else { q.merge_diffs }
-        for side in 0..(if way == 'm' { c.parents.len() } else { 1 }) {
+        for side in 0..(if way == 'm' && q.shape.any() { c.parents.len() } else { 1 }) {
             let changes: lib.Changes = lib.Changes.new()
             let ready: bool = !merge && n >= batch.from && n < batch.from + batch.changes.len()
             if way == 'm' || (merge && way == '1') {
@@ -646,7 +652,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             if q.ends && !blank { out.push_byte(stop) }
             if merge && way == '-' || !q.shape.any() && !merge { continue }
             let counts_only: bool = (q.shape.stat || q.shape.numbers || q.shape.short) && !(q.shape.patch || q.shape.raw || q.shape.summary)
-            if merge && way == 'c' {
+            if merge && (way == 'c' || way == 'C') {
                 // Whatever it prints, git compares a merge with each of its parents and looks for renames.
                 let trees: Vec<lib.Oid> = []
                 for id in c.parents {
@@ -656,24 +662,39 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 let quiet: lib.Attributes = lib.Attributes.of_complaints(repo)
                 quiet.check(lib.compared_names(mut store, trees, c.tree)?)?
                 if !q.shape.any() { continue }
-                attributes.check(lib.merged_names(mut store, trees, c.tree)?)?
-                // `show` compares a merge with all its parents at once. Only when it counts lines, the first one is enough.
-                if !counts_only {
-                    if q.shape.quiet || q.shape.check || q.shape.style.nul || q.shape.stat || q.shape.numbers || q.shape.short || q.shape.summary || walk.specs.len() > 0 || (q.layout == .Custom && !q.ends) { fail lib.Pass {} }
-                    let silent: bool = if q.shape.patch && !q.shape.raw { lib.merge_is_plain(mut store, trees, c.tree)? } else { lib.merged_names(mut store, trees, c.tree)?.len() == 0 }
-                    if !silent { fail lib.Pass {} }
-                    if !blank { out.push_byte('\n') }
-                    continue
+                if q.shape.quiet || q.shape.check || q.shape.filter.len() > 0 || q.shape.back { fail lib.Pass {} }
+                let list: Vec<lib.Many> = lib.many_of(mut store, trees, c.tree, walk.specs, q.shape.renames)?
+                let names: Vec<str> = []
+                for m in list { names.push(lib.text(m.name)?.clone()) }
+                attributes.check(names)?
+                if !blank { out.push_byte(stop) }
+                // What is counted is counted against the first parent.
+                let from: u64 = out.len()
+                if q.shape.stat || q.shape.numbers || q.shape.short || q.shape.summary {
+                    changes = changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)?
+                    if q.shape.needs_attributes(changes) { changes.ask(mut attributes)? }
+                    let counted: Shape = q.shape.clone()
+                    counted.raw = false
+                    counted.patch = false
+                    counted.names = false
+                    counted.status = false
+                    let none: lib.Cooked = lib.Cooked.none()
+                    counted.put(mut store, changes, mut out, mut none, 0)?
                 }
+                for (asked, format) in [(q.shape.names, lib.Format.Names), (q.shape.status, lib.Format.NamesAndStatus), (q.shape.raw, lib.Format.Raw)] {
+                    if asked { lib.put_many(mut store, list, lib.PatchStyle { format, ..q.shape.style.clone() }, way == 'c', mut out)? }
+                }
+                if q.shape.patch {
+                    if !list.is_empty() && (q.shape.raw || q.shape.numbers || q.shape.stat || q.shape.short || q.shape.summary || out.len() > from) { out.push_byte('\n') }
+                    lib.put_many(mut store, list, lib.PatchStyle { format: .Patch, ..q.shape.style.clone() }, way == 'c', mut out)?
+                }
+                continue
             }
             if !q.shape.any() { continue }
-            if ready { changes = std.mem.replace(mut batch.changes[n - batch.from], lib.Changes.new()) } else if !merge || way == 'c' { changes = changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)? }
-            // A merge has the empty line even without anything after it.
-            let bare: bool = merge && way == 'c'
-            if bare && !blank { out.push_byte(stop) }
+            if ready { changes = std.mem.replace(mut batch.changes[n - batch.from], lib.Changes.new()) } else if !merge { changes = changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)? }
             if changes.list.len() == 0 { continue }
             if !ready && q.shape.needs_attributes(changes) { changes.ask(mut attributes)? }
-            if !bare && q.layout != .Oneline && !blank { out.push_str(if q.shape.patch && q.shape.stat { "---\n" } else { "\n" }) }
+            if q.layout != .Oneline && !blank { out.push_str(if q.shape.patch && q.shape.stat { "---\n" } else { "\n" }) }
             q.shape.put(mut store, changes, mut out, mut batch.cooked, if ready { n - batch.from } else { std.u64.MAX })?
         }
     }

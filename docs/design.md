@@ -31,11 +31,11 @@ One program. It answers a command itself or hands the whole call to the git that
 
 | Command | Answered | Handed over |
 |---|---|---|
-| `show` | commits, tags, folders and files, several at once; merges with `-m` or `--first-parent`, or when they show nothing of their own | merges with conflicts resolved by hand (`-c`, `--cc`), `--word-diff` |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check` | conflicts, whole folders with `--no-index`, `--word-diff`, `-W`, `--patience`, `--histogram`, `--dirstat`, `-S`, `-G`, binary patches |
+| `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `-W`, `--patience`, `--histogram`, `--dirstat`, `-S`, `-G`, binary patches |
 | `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `--grep`, `--author`, `--since`, `--decorate` | `--graph`, `--follow`, `-g`, `-G`, `-L`, `--topo-order`, `--left-right` but for counting |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
-| `status` | every format, `--ignored`, path patterns, `-v` | something in progress other than a merge in the long format, submodules that are checked out |
+| `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point` | `--octopus`, `:/TEXT`, `^{/TEXT}`, bare repositories |
 | `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `config --get`, `symbolic-ref HEAD`, `branch`, `tag` | common forms; branch lists with `-a`, `-r`, `-v`, `-vv` | `ls-files -m`, `cat-file --batch`, `--sort`, `--contains` |
 | `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |

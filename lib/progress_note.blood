@@ -1,0 +1,108 @@
+/// What is under way in a repository, as the long form of `status` tells it: a rebase, a pick, a revert, patches from mail, a bisection.
+namespace lib
+
+/// `head` stands in place of `HEAD detached`, with the commit in `onto`. `picking` leaves out how to unstage.
+pub struct Underway { pub head: str, pub onto: str, pub text: str, pub picking: bool }
+
+priv fn line_of(path: str) -> str needs { std.os.Libc } fails { Pass } { if read_small(path, 65536)? is .Some(d) { text(d)?.trim().clone() } else { "" } }
+
+priv fn short_of(mut store: Store, hex: str) -> str needs { std.os.Libc } fails { Pass } {
+    let .Some(id) = Oid.from_hex(hex) else { return hex.clone() }
+    hex[0..store.short_length(id)?].clone()
+}
+
+/// A branch without its prefix, or a commit in short.
+priv fn place_of(mut store: Store, path: str) -> str needs { std.os.Libc } fails { Pass } {
+    let s: str = line_of(path)?
+    if s.starts_with("refs/heads/") { return s[11..].clone() }
+    if s.starts_with("refs/") { return s }
+    if s == "detached HEAD" { return "" }
+    short_of(mut store, s)?
+}
+
+/// The steps in one of the lists of a rebase, with commits in short.
+priv fn steps_of(mut store: Store, path: str) -> Vec<str> needs { std.os.Libc } fails { Pass } {
+    let out: Vec<str> = []
+    let .Some(d) = read_small(path, 16_777_216)? else { return out }
+    for l in text(d)?.lines() {
+        let line: str = l.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words: Vec<str> = line.split(" ")
+        if words.len() > 1 && words[1].len() == 40 && Oid.from_hex(words[1]).is_some() && words[0] != "exec" && words[0] != "x" {
+            let at: u64 = words[0].len() + 1
+            line = "${words[0]} ${short_of(mut store, words[1])?}${line[at + 40..]}"
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// `clashes`: files in conflict; `dirty`: files that differ from the index.
+pub fn underway(repo: Repo, mut store: Store, clashes: bool, dirty: bool, head: Option<Oid>, merging: bool) -> Underway needs { std.os.Libc, StatSys } fails { Pass } {
+    let u: Underway = Underway { head: "", onto: "", text: "", picking: false }
+    let g: str = repo.git_dir.clone()
+    let apply: bool = named("$g/rebase-apply")
+    let mail: bool = apply && named("$g/rebase-apply/applying")
+    let rebase: bool = (apply && !mail) || named("$g/rebase-merge")
+    if mail && !merging {
+        let empty: bool = if read_small("$g/rebase-apply/patch", 268_435_456)? is .Some(d) { d.len() == 0 } else { false }
+        u.text.push("You are in the middle of an am session.\n")
+        if empty { u.text.push("The current patch is empty.\n") } else { u.text.push("  (fix conflicts and then run \"git am --continue\")\n") }
+        u.text.push("  (use \"git am --skip\" to skip this patch)\n")
+        if empty { u.text.push("  (use \"git am --allow-empty\" to record this patch as an empty commit)\n") }
+        u.text.push("  (use \"git am --abort\" to restore the original branch)\n\n")
+    } else if rebase {
+        let dir: str = if apply { "$g/rebase-apply" } else { "$g/rebase-merge" }
+        let steps: bool = !apply && named("$dir/interactive")
+        u.onto = place_of(mut store, "$dir/onto")?
+        u.head = if steps { "interactive rebase in progress; onto " } else { "rebase in progress; onto " }
+        if steps {
+            let done: Vec<str> = steps_of(mut store, "$dir/done")?
+            let left: Vec<str> = steps_of(mut store, "$dir/git-rebase-todo")?
+            if done.is_empty() { u.text.push("No commands done.\n") } else {
+                u.text.push(if done.len() == 1 { "Last command done (1 command done):\n" } else { "Last commands done (${done.len()} commands done):\n" })
+                for k in (if done.len() > 2 { done.len() - 2 } else { 0 })..done.len() { u.text.push("   ${done[k]}\n") }
+                if done.len() > 2 { u.text.push("  (see more in file ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { g.clone() }}/rebase-merge/done)\n") }
+            }
+            if left.is_empty() { u.text.push("No commands remaining.\n") } else {
+                u.text.push(if left.len() == 1 { "Next command to do (1 remaining command):\n" } else { "Next commands to do (${left.len()} remaining commands):\n" })
+                for k in 0..std.num.min(left.len(), 2) { u.text.push("   ${left[k]}\n") }
+                u.text.push("  (use \"git rebase --edit-todo\" to view and edit)\n")
+            }
+        }
+        let branch: str = place_of(mut store, "$dir/head-name")?
+        let what: str = if branch.is_empty() { "." } else { " branch '$branch' on '${u.onto}'." }
+        if clashes {
+            u.text.push("You are currently rebasing$what\n  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" to skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)\n\n")
+        } else if apply || named("$g/MERGE_MSG") {
+            u.text.push("You are currently rebasing$what\n  (all conflicts fixed: run \"git rebase --continue\")\n\n")
+        } else {
+            // Whether the commit being edited has been taken apart.
+            let amend: str = line_of("$dir/amend")?
+            let first: str = line_of("$dir/orig-head")?
+            let split: bool = dirty && !amend.is_empty() && (if amend == first { head is .Some(h) && h.hex() != amend } else { line_of("$g/ORIG_HEAD")? != first })
+            if split { u.text.push("You are currently splitting a commit while rebasing$what\n  (Once your working directory is clean, run \"git rebase --continue\")\n\n") }
+            else { u.text.push("You are currently editing a commit while rebasing$what\n  (use \"git commit --amend\" to amend the current commit)\n  (use \"git rebase --continue\" once you are satisfied with your changes)\n\n") }
+        }
+    } else if !merging {
+        for (word, file, doing, wording) in [("pick", "CHERRY_PICK_HEAD", "cherry-picking", "cherry-pick"), ("revert", "REVERT_HEAD", "reverting", "revert")] {
+            let id: str = line_of("$g/$file")?
+            // Between two commits only the list tells.
+            if id.is_empty() {
+                let left: Vec<str> = steps_of(mut store, "$g/sequencer/todo")?
+                if left.is_empty() || !(left[0].starts_with("$word ") || (word == "pick" && left[0].starts_with("p "))) { continue }
+            }
+            if word == "pick" { u.picking = !id.is_empty() }
+            u.text.push(if id.is_empty() { if word == "pick" { "Cherry-pick currently in progress.\n" } else { "Revert currently in progress.\n" } } else { "You are currently $doing commit ${short_of(mut store, id)?}.\n" })
+            u.text.push(if clashes { "  (fix conflicts and run \"git $wording --continue\")\n" } else if id.is_empty() { "  (run \"git $wording --continue\" to continue)\n" } else { "  (all conflicts fixed: run \"git $wording --continue\")\n" })
+            u.text.push("  (use \"git $wording --skip\" to skip this patch)\n  (use \"git $wording --abort\" to cancel the $wording operation)\n\n")
+            break
+        }
+    }
+    if named("$g/BISECT_LOG") {
+        let from: str = place_of(mut store, "$g/BISECT_START")?
+        u.text.push(if from.is_empty() { "You are currently bisecting.\n" } else { "You are currently bisecting, started from branch '$from'.\n" })
+        u.text.push("  (use \"git bisect reset\" to get back to the original branch)\n\n")
+    }
+    u
+}

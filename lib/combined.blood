@@ -1,0 +1,363 @@
+/// A file beside several older versions of it at once, by "combined diff format" in git-diff(1): what a merge has that differs from
+/// all of its parents, and what a conflict has left in the working tree.
+namespace lib
+
+/// One such file. `was` has a version for each parent, [[NOTHING]] where there is none. `from` tells the name it had there, if
+/// another one.
+pub struct Many { pub name: Vec<u8>, pub now: Version, pub was: Vec<Version>, pub renamed: Vec<bool> }
+
+/// A line that the new version doesn't have, and which of the older ones do.
+priv struct Lost { from: u64, line: u64, mask: u64 }
+
+/// Every file that differs from what each of `parents` has.
+pub fn many_of(mut store: Store, parents: Vec<Oid>, tree: Oid, specs: Vec<Spec>, renames: bool) -> Vec<Many> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let out: Vec<Many> = []
+    if parents.len() > 60 { fail Pass {} }
+    for p in parents { if p == tree { return out } }
+    gather(mut store, [.Some(p) for p in parents], .Some(tree), b"", specs, mut out)?
+    // One that a parent lacks may have had another name there.
+    if !renames { return out }
+    for k in 0..parents.len() {
+        let any: bool = for m in out { if (m.now.mode == 0) != (m.was[k].mode == 0) { break true } } else { false }
+        if !any { continue }
+        let c: Changes = Changes.new()
+        compare_trees(mut store, .Some(parents[k]), .Some(tree), b"", specs, mut c)?
+        find_renames(mut store, mut c)?
+        let known: Map<Vec<u8>, Version> = Map.new()
+        let left: Set<Vec<u8>> = Set.new()
+        for i in 0..c.list.len() { if c.list[i].score > 0 { known.insert(std.slice.to_vec(c.name(i)), c.list[i].old); let _ = left.insert(std.slice.to_vec(c.old_name(i))) } }
+        // What only has another name now isn't gone.
+        out.retain { m => m.now.mode != 0 || !left.contains(m.name) }
+        for i in 0..out.len() {
+            if out[i].now.mode == 0 || out[i].was[k].mode != 0 { continue }
+            if known.lookup(out[i].name) is .Some(v) { out[i].was[k] = v; out[i].renamed[k] = true }
+        }
+    }
+    out
+}
+
+priv struct Slot { name: Vec<u8>, folder: bool, now: Option<Entry>, was: Vec<Option<Entry>> }
+
+priv fn slot_for(mut slots: Vec<Slot>, mut at: Map<Vec<u8>, u64>, name: [u8], folder: bool, parents: u64) -> u64 {
+    let key: Vec<u8> = std.slice.to_vec(name)
+    if folder { key.push('/') }
+    if at.lookup(key) is .Some(i) { return i }
+    at.insert(key, slots.len())
+    let was: Vec<Option<Entry>> = []
+    for _k in 0..parents { was.push(.None) }
+    slots.push(Slot { name: std.slice.to_vec(name), folder, now: .None, was })
+    slots.len() - 1
+}
+
+priv fn same_or_none(a: Option<Entry>, b: Option<Entry>) -> bool { if a.is_none() && b.is_none() { true } else { same_entry(a, b) } }
+
+priv fn gather(mut store: Store, parents: Vec<Option<Oid>>, tree: Option<Oid>, folder: [u8], specs: Vec<Spec>, mut out: Vec<Many>) needs { std.os.Libc } fails { Pass } {
+    check_depth(folder)?
+    let slots: Vec<Slot> = []
+    let at: Map<Vec<u8>, u64> = Map.new()
+    for k in 0..parents.len() + 1 {
+        let d: Vec<u8> = load_tree(mut store, if k == parents.len() { tree } else { parents[k] })?
+        let i: u64 = 0
+        while next_entry(d, mut i)? is .Some(e) {
+            let s: u64 = slot_for(mut slots, mut at, d.view_of()[e.from..e.to], e.mode == 0x4000, parents.len())
+            if k == parents.len() { slots[s].now = .Some(e) } else { slots[s].was[k] = .Some(e) }
+        }
+    }
+    slots.sort_by { a, b => order(a.name, a.folder, b.name, b.folder) }
+    for s in slots {
+        let equal: bool = for w in s.was { if same_or_none(w, s.now) { break true } } else { false }
+        if equal { continue }
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        name.push_bytes(folder)
+        name.push_bytes(s.name)
+        if s.folder {
+            name.push_byte('/')
+            if enters(specs, name.view_range(0, name.len() - 1)) { gather(mut store, [if w is .Some(e) { .Some(e.id) } else { .None } for w in s.was], if s.now is .Some(e) { .Some(e.id) } else { .None }, name, specs, mut out)? }
+            continue
+        }
+        if !covers(specs, name) { continue }
+        let was: Vec<Version> = []
+        let renamed: Vec<bool> = []
+        for w in s.was { was.push(side_of(w)); renamed.push(false) }
+        out.push(Many { name: std.slice.to_vec(name), now: side_of(s.now), was, renamed })
+    }
+}
+
+priv fn side_of(e: Option<Entry>) -> Version { if e is .Some(x) { Version { mode: x.mode, id: x.id, on_disk: false } } else { NOTHING } }
+
+/// The letter for each parent: `MM`, `AM`.
+priv fn letters(m: Many) -> str {
+    let out: str = ""
+    for k in 0..m.was.len() { out.push(if m.renamed[k] { "R" } else if m.now.mode == 0 { "D" } else if m.was[k].mode == 0 { "A" } else if (m.was[k].mode ^ m.now.mode) & 0xF000 != 0 { "T" } else { "M" }) }
+    out
+}
+
+/// Prints the files in one of the short forms, or as a patch. `dense` is `--cc`: a place where the merge took one side as it was isn't
+/// shown.
+pub fn put_many(mut store: Store, list: Vec<Many>, style: PatchStyle, dense: bool, mut out: std.bytes.Bytes) needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    for m in list {
+        match style.format {
+            .Names => put_path(m.name, style, '\n', mut out),
+            .NamesAndStatus => { out.push_str(letters(m)); out.push_byte(if style.nul { 0 } else { '\t' }); put_path(m.name, style, '\n', mut out) }
+            .Raw => {
+                for _w in m.was { out.push_byte(':') }
+                for w in m.was { put_mode(w.mode, mut out); out.push_byte(' ') }
+                put_mode(m.now.mode, mut out)
+                let usual: u64 = if style.digits == 0 { store.name_length()? } else { std.num.min(style.digits, 40) }
+                for v in m.was { out.push_byte(' '); out.push_str(shown_id(mut store, v, usual)?) }
+                out.push_byte(' ')
+                out.push_str(shown_id(mut store, m.now, usual)?)
+                out.push_byte(' ')
+                out.push_str(letters(m))
+                out.push_byte(if style.nul { 0 } else { '\t' })
+                put_path(m.name, style, '\n', mut out)
+            }
+            .Patch => put_combined(mut store, m, style, dense, mut out)?,
+            _ => fail Pass {},
+        }
+    }
+}
+
+priv fn shown_id(mut store: Store, v: Version, usual: u64) -> str needs { std.os.Libc } fails { Pass } {
+    let id: Oid = if v.on_disk { NO_ID } else { v.id }
+    id.hex()[0..if usual >= 40 || id == NO_ID { std.num.min(usual, 40) } else { store.unique_length(id, usual)? }].clone()
+}
+
+priv fn content_of(mut store: Store, v: Version, name: [u8]) -> Vec<u8> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    if v.mode == 0 { return [] }
+    if v.mode == 0xE000 {
+        if v.on_disk { fail Pass {} }
+        return std.slice.to_vec(std.bytes.of_str("Subproject commit ${v.id.hex()}\n"))
+    }
+    if v.on_disk {
+        if v.mode & 0xF000 == 0xA000 { fail Pass {} }
+        let .Some(d) = read_small(text(name)?, 268435456)? else { fail Pass {} }
+        return std.slice.to_vec(d.view_of())
+    }
+    read_object(mut store, v.id)?.data
+}
+
+/// Adds the lines one parent has lost at a place to those of the parents before it. Equal ones, in the same order, become one.
+priv fn weave(mut old: Vec<Lost>, new: Vec<Lost>, lines: Vec<Vec<u8>>, starts: Vec<Vec<u64>>) {
+    if old.is_empty() { for n in new { old.push(Lost { from: n.from, line: n.line, mask: n.mask }) }; return }
+    let (a, b): (u64, u64) = (old.len(), new.len())
+    let same: Vec<bool> = Vec.filled(a * b, false)
+    for i in 0..a { for j in 0..b { same[i * b + j] = std.bytes.eq(line_at(lines, starts, old[i]), line_at(lines, starts, new[j])) } }
+    // The longest common part, from the front.
+    let best: Vec<u64> = Vec.filled((a + 1) * (b + 1), 0u64)
+    for i in 1..a + 1 { for j in 1..b + 1 {
+        best[i * (b + 1) + j] = if same[(i - 1) * b + j - 1] { best[(i - 1) * (b + 1) + j - 1] + 1 } else { std.num.max(best[(i - 1) * (b + 1) + j], best[i * (b + 1) + j - 1]) }
+    } }
+    let turned: Vec<Lost> = []
+    let (i, j): (u64, u64) = (a, b)
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && same[(i - 1) * b + j - 1] {
+            turned.push(Lost { from: old[i - 1].from, line: old[i - 1].line, mask: old[i - 1].mask | new[j - 1].mask })
+            i -= 1
+            j -= 1
+        } else if j > 0 && (i == 0 || best[i * (b + 1) + j - 1] >= best[(i - 1) * (b + 1) + j]) {
+            turned.push(Lost { from: new[j - 1].from, line: new[j - 1].line, mask: new[j - 1].mask })
+            j -= 1
+        } else {
+            turned.push(Lost { from: old[i - 1].from, line: old[i - 1].line, mask: old[i - 1].mask })
+            i -= 1
+        }
+    }
+    turned.reverse()
+    old = turned
+}
+
+/// Without its end: whether a file ends in a newline makes no line another one here.
+priv fn line_at(lines: Vec<Vec<u8>>, starts: Vec<Vec<u64>>, l: Lost) -> [u8] from { lines } {
+    let d: [u8] = lines[l.from].view_of()[starts[l.from][l.line]..starts[l.from][l.line + 1]]
+    if d.len > 0 && d[d.len - 1] == '\n' { d[0..d.len - 1] } else { d }
+}
+
+priv fn put_combined(mut store: Store, m: Many, style: PatchStyle, dense: bool, mut out: std.bytes.Bytes) needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    if style.blank != .Counts || style.minimal { fail Pass {} }
+    let parents: u64 = m.was.len()
+    let now: Vec<u8> = content_of(mut store, m.now, m.name)?
+    let olds: Vec<Vec<u8>> = []
+    for w in m.was { olds.push(content_of(mut store, w, m.name)?) }
+    let binary: bool = is_binary(now)
+    for o in olds { if is_binary(o) { binary = true } }
+    let modes: bool = false
+    for w in m.was { if w.mode != m.now.mode { modes = true } }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shows: bool = false
+    // Of a file that is gone from the working tree there is nothing to show but that.
+    if !binary && !(m.now.mode == 0 && m.now.on_disk) { shows = put_places(now, olds, style, dense, mut body) }
+    if !binary && !shows && !modes && !m.now.on_disk { return }
+
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_str(if dense { "diff --cc " } else { "diff --combined " })
+    put_name("", m.name, style.high, mut head)
+    head.push_str("\nindex ")
+    let usual: u64 = if style.full { 40 } else if style.digits == 0 || style.digits == WHOLE { store.name_length()? } else { style.digits }
+    for k in 0..parents { if k > 0 { head.push_byte(',') }; head.push_str(shown_id(mut store, m.was[k], usual)?) }
+    head.push_str("..")
+    head.push_str(shown_id(mut store, m.now, usual)?)
+    head.push_byte('\n')
+    let fresh: bool = for w in m.was { if w.mode != 0 { break false } } else { true }
+    let gone: bool = m.now.mode == 0
+    if modes {
+        if fresh { head.push_str("new file mode "); put_mode(m.now.mode, mut head) } else {
+            head.push_str(if gone { "deleted file mode " } else { "mode " })
+            for k in 0..parents { if k > 0 { head.push_byte(',') }; put_mode(m.was[k].mode, mut head) }
+            if !gone { head.push_str(".."); put_mode(m.now.mode, mut head) }
+        }
+        head.push_byte('\n')
+    }
+    if !binary {
+        head.push_str("--- ")
+        if fresh { head.push_str("/dev/null") } else { put_name(style.before, m.name, style.high, mut head) }
+        head.push_str("\n+++ ")
+        if gone { head.push_str("/dev/null") } else { put_name(style.after, m.name, style.high, mut head) }
+        head.push_byte('\n')
+    }
+    if style.paint.on {
+        // git forgets where the colour of this line begins.
+        let line: u64 = std.bytes.find(head, 0, head.len(), "\nmode ")
+        let from: u64 = if line < head.len() { line + 1 } else { 0 }
+        put_meta(head.view_range(0, from), style.paint, mut out)
+        let rest: u64 = from
+        if from > 0 {
+            rest = std.bytes.find_byte(head, from, head.len(), '\n') + 1
+            out.push_bytes(head.view_range(from, rest - 1))
+            out.push_str(style.paint.stop())
+            out.push_byte('\n')
+        }
+        put_meta(head.view_range(rest, head.len()), style.paint, mut out)
+    } else { out.push_bytes(head) }
+    if binary { out.push_str("Binary files differ\n") }
+    out.push_bytes(body)
+}
+
+/// The changed places of one file. Answers whether there are any to show.
+priv fn put_places(now: Vec<u8>, olds: Vec<Vec<u8>>, style: PatchStyle, dense: bool, mut out: std.bytes.Bytes) -> bool {
+    let parents: u64 = olds.len()
+    let starts: Vec<Vec<u64>> = []
+    for o in olds { starts.push(line_starts(o)) }
+    let ours: Vec<u64> = line_starts(now)
+    let count: u64 = ours.len() - 1
+    // Which parents lack each line, and what was lost before it.
+    let flags: Vec<u64> = Vec.filled(count + 1, 0u64)
+    let lost: Vec<Vec<Lost>> = []
+    for _k in 0..count + 1 { lost.push([]) }
+    for p in 0..parents {
+        let bit: u64 = 1u64 << p
+        let room: DiffRoom = DiffRoom.new()
+        let d: Diff = room.diff(olds[p], now, style.minimal, style.nice)
+        for c in d.changes {
+            for k in c.new..c.new + c.new_count { flags[k] = flags[k] | bit }
+            if c.old_count > 0 {
+                let more: Vec<Lost> = [Lost { from: p, line: l, mask: bit } for l in c.old..c.old + c.old_count]
+                weave(mut lost[c.new], more, olds, starts)
+            }
+        }
+    }
+    let marked: Vec<bool> = [flags[k] != 0 || !lost[k].is_empty() for k in 0..count + 1]
+    let context: u64 = style.context
+    if dense {
+        let k: u64 = 0
+        while k <= count {
+            if !marked[k] { k += 1; continue }
+            // Changes with fewer lines between them than are shown around them are judged as one.
+            // Where lines are only gone, the line after them is already between.
+            let last: u64 = k
+            let next: u64 = k + 1
+            while next <= count && next < (if flags[last] != 0 { last + 1 + std.num.max<u64>(context, 1) } else { last + std.num.max<u64>(context, 2) }) { if marked[next] { last = next }; next += 1 }
+            let end: u64 = last + 1
+            let all: u64 = (1u64 << parents) - 1
+            let one: u64 = 0
+            let plain: bool = true
+            for i in k..end {
+                if flags[i] != 0 { if one == 0 { one = flags[i] }; if flags[i] != one { plain = false } }
+                for l in lost[i] { if one == 0 { one = l.mask }; if l.mask != one { plain = false } }
+            }
+            if plain && one != all { for i in k..end { marked[i] = false } }
+            k = end
+        }
+    }
+    // What is around each change.
+    let shown: Vec<bool> = Vec.filled(count + 1, false)
+    let silent: Vec<bool> = Vec.filled(count + 1, false)
+    let any: bool = false
+    for k in 0..count + 1 {
+        if !marked[k] { continue }
+        any = true
+        // Where lines are only gone, the first line after them is one of those around it already.
+        let after: u64 = if flags[k] == 0 && context > 0 { k + context - 1 } else { k + context }
+        let first: u64 = if k > context { k - context } else { 0 }
+        // Lines that went right before what is around a change, and that nobody asked about, are counted and not shown.
+        for i in first..k { if !shown[i] && !marked[i] { silent[i] = true } }
+        for i in first..std.num.min(after, count) + 1 { shown[i] = true }
+    }
+    if !any { return false }
+    let at: Vec<u64> = Vec.filled(parents, 0u64)
+    let k: u64 = 0
+    let title: Vec<u8> = []
+    while k <= count {
+        if !shown[k] {
+            for l in lost[k] { for p in 0..parents { if l.mask >> p & 1 != 0 { at[p] += 1 } } }
+            for p in 0..parents { if k < count && flags[k] >> p & 1 == 0 { at[p] += 1 } }
+            if k < count {
+                let line: [u8] = now.view_of()[ours[k]..ours[k + 1]]
+                if line.len > 0 && (is_letter(line[0]) || line[0] == '_' || line[0] == '$') { title = std.slice.to_vec(line) }
+            }
+            k += 1
+            continue
+        }
+        let end: u64 = k
+        while end <= count && shown[end] { end += 1 }
+        put_place(now, ours, olds, starts, flags, lost, silent, k, end, mut at, title, style, mut out)
+        title = []
+        k = end
+    }
+    true
+}
+
+/// One place, with its heading. `at` counts the lines of each parent up to here.
+priv fn put_place(now: Vec<u8>, ours: Vec<u64>, olds: Vec<Vec<u8>>, starts: Vec<Vec<u64>>, flags: Vec<u64>, lost: Vec<Vec<Lost>>, silent: Vec<bool>, from: u64, end: u64, mut at: Vec<u64>, title: Vec<u8>, style: PatchStyle, mut out: std.bytes.Bytes) {
+    let parents: u64 = olds.len()
+    let count: u64 = ours.len() - 1
+    let before: Vec<u64> = at.clone()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for k in from..end {
+        for l in lost[k] {
+            let mark: str = ""
+            for p in 0..parents { if l.mask >> p & 1 != 0 { at[p] += 1; mark.push("-") } else { mark.push(" ") } }
+            if !silent[k] { put_marked(mark, line_at(olds, starts, l), "diff.old", style.paint, mut body) }
+        }
+        if k == count { continue }
+        let mark: str = ""
+        for p in 0..parents { if flags[k] >> p & 1 != 0 { mark.push("+") } else { mark.push(" "); at[p] += 1 } }
+        put_marked(mark, now.view_of()[ours[k]..ours[k + 1]], if flags[k] != 0 { "diff.new" } else { "diff.context" }, style.paint, mut body)
+    }
+    let signs: str = "@"
+    for _p in 0..parents { signs.push("@") }
+    let head: str = signs.clone()
+    for p in 0..parents { let n: u64 = at[p] - before[p]; head.push(" -${before[p] + 1},$n") }
+    let lines: u64 = std.num.min(end, count) - from
+    head.push(" +${from + 1},$lines $signs")
+    style.paint.put("diff.frag", std.bytes.of_str(head), mut out)
+    // git leaves out the last character of the title.
+    let stop: u64 = 0
+    for i in 0..std.num.min(title.len(), 40) { if title[i] == '\n' { break }; if !is_space(title[i]) { stop = i } }
+    if stop > 0 {
+        out.push_byte(' ')
+        out.push_str(style.paint.stop())
+        style.paint.put("diff.func", title.view_of()[0..stop], mut out)
+    }
+    out.push_byte('\n')
+    out.push_bytes(body)
+}
+
+priv fn put_marked(mark: str, line: [u8], colour: str, p: Paint, mut out: std.bytes.Bytes) {
+    let end: u64 = if line.len > 0 && line[line.len - 1] == '\n' { line.len - 1 } else { line.len }
+    let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+    whole.push_str(mark)
+    whole.push_bytes(line[0..end])
+    if p.on { p.put(colour, whole, mut out) } else { out.push_bytes(whole) }
+    out.push_byte('\n')
+}

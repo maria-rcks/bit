@@ -220,7 +220,7 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
     for piece in pieces { if piece.bad { fail Pass {} } }
     match style.format {
         .Patch => {
-            for i in 0..pieces.len() { put_header(mut store, c, i, pieces[i], digits[i], style, mut out)? }
+            for i in 0..pieces.len() { if c.list[i].clash { out.push_str("* Unmerged path "); out.push_bytes(c.name(i)); out.push_byte('\n'); continue }; put_header(mut store, c, i, pieces[i], digits[i], style, mut out)? }
         }
         .NumStat => {
             for i in 0..pieces.len() {
@@ -244,14 +244,14 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
 }
 
 /// A name and what ends it: a NUL, or `after`.
-priv fn put_path(name: [u8], style: PatchStyle, after: u8, mut out: std.bytes.Bytes) {
+fn put_path(name: [u8], style: PatchStyle, after: u8, mut out: std.bytes.Bytes) {
     if style.nul { out.push_bytes(name) } else { put_name("", name, style.high, mut out) }
     out.push_byte(if style.nul { 0 } else { after })
 }
 
 /// The letter git gives a change.
 pub fn Changed.letter(e: Changed) -> u8 {
-    if e.score > 0 { 'R' } else if e.old.mode == 0 { 'A' } else if e.new.mode == 0 { 'D' } else if (e.old.mode ^ e.new.mode) & 0xF000 != 0 { 'T' } else { 'M' }
+    if e.clash { 'U' } else if e.score > 0 { 'R' } else if e.old.mode == 0 { 'A' } else if e.new.mode == 0 { 'D' } else if (e.old.mode ^ e.new.mode) & 0xF000 != 0 { 'T' } else { 'M' }
 }
 
 priv fn put_status(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.Bytes) {
@@ -271,6 +271,7 @@ priv fn put_status(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.Byt
 /// Files that came, went, moved or changed their mode, as `--summary` shows them.
 priv fn put_summary(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.Bytes) {
     let e: Changed = c.list[i]
+    if e.clash { return }
     if e.old.mode == 0 || e.new.mode == 0 {
         out.push_str(if e.old.mode == 0 { " create mode " } else { " delete mode " })
         put_mode(if e.old.mode == 0 { e.new.mode } else { e.old.mode }, mut out)
@@ -321,7 +322,7 @@ pub fn Changes.only(mut c: Changes, filter: str) {
 
 /// A file whose content turned out equal and whose mode is the same has nothing to show.
 priv fn skips(e: Changed, piece: Piece) -> bool {
-    e.score == 0 && e.old.mode == e.new.mode && !piece.binary && piece.added == 0 && piece.removed == 0
+    !e.clash && e.score == 0 && e.old.mode == e.new.mode && !piece.binary && piece.added == 0 && piece.removed == 0
 }
 
 priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
@@ -419,7 +420,7 @@ priv fn load(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, nam
     object.data
 }
 
-priv fn is_binary(d: [u8]) -> bool {
+fn is_binary(d: [u8]) -> bool {
     let n: u64 = std.num.min(d.len, 8000)
     std.bytes.find_byte(d, 0, n, 0) < n
 }
@@ -736,7 +737,7 @@ priv fn repaint(from: u64, p: Paint, mut out: std.bytes.Bytes) {
     put_meta(plain, p, mut out)
 }
 
-priv fn put_meta(d: [u8], p: Paint, mut out: std.bytes.Bytes) {
+fn put_meta(d: [u8], p: Paint, mut out: std.bytes.Bytes) {
     let at: u64 = 0
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
@@ -782,6 +783,7 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
     let number: u64 = 0
     let added: u64 = 0
     let removed: u64 = 0
+    let clashes: u64 = 0
     for i in 0..pieces.len() {
         if skips(c.list[i], pieces[i]) { continue }
         shown.push(i)
@@ -796,6 +798,7 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
             continue
         }
         // Wide characters would need their widths.
+        if c.list[i].clash { clashes += 1 }
         if !std.bytes.is_ascii(name) { fail Pass {} }
         longest = std.num.max(longest, name.len())
         names.push(move name)
@@ -834,6 +837,7 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
             out.push_bytes(name)
             for _p in name.len..std.num.max(room, name.len) { out.push_byte(' ') }
             out.push_str(" | ")
+            if c.list[shown[k]].clash { out.push_str("Unmerged\n"); continue }
             if piece.binary {
                 for _p in 3..number { out.push_byte(' ') }
                 out.push_str("Bin")
@@ -867,7 +871,7 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
             out.push_byte('\n')
         }
     }
-    let files: u64 = shown.len()
+    let files: u64 = shown.len() - clashes
     if files == 0 {
         if style.blank == .Counts && (style.format == .ShortStat || pieces.len() > 0) { out.push_str(" 0 files changed\n") }
         return

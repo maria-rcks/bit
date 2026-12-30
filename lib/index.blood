@@ -39,6 +39,8 @@ pub struct Rows {
 
 pub linear struct Index {
     map: std.ReadMap
+    /// Bytes made here, which count in place of the file's.
+    own: std.bytes.Bytes
     pub rows: Rows
     pub mtime: u64
     pub mtime_ns: u64
@@ -54,7 +56,7 @@ pub fn open_index(path: str) -> Index needs { std.os.Libc, ReadSys, StatSys } fa
     match read {
         .Ok(rows) => {
             if there { rows.mtime = when.sec.to_u64() }
-            Index { map, rows, mtime: if there { when.sec.to_u64() } else { 0 }, mtime_ns: if there { when.nsec.to_u64() } else { 0 } }
+            Index { map, own: std.bytes.Bytes.new(), rows, mtime: if there { when.sec.to_u64() } else { 0 }, mtime_ns: if there { when.nsec.to_u64() } else { 0 } }
         }
         .Err(_) => {
             unmap(move map)
@@ -64,8 +66,59 @@ pub fn open_index(path: str) -> Index needs { std.os.Libc, ReadSys, StatSys } fa
 }
 
 pub fn close_index(move index: Index) {
-    let Index { map, rows: _, mtime: _, mtime_ns: _ } = index
+    let Index { map, own: _, rows: _, mtime: _, mtime_ns: _ } = index
     unmap(move map)
+}
+
+/// A file in conflict: what the base, our side and theirs have.
+pub struct Clash { pub name: Vec<u8>, pub sides: Vec<Option<IndexEntry>> }
+
+pub fn Index.clashes(index: Index) -> Vec<Clash> {
+    let out: Vec<Clash> = []
+    for i in 0..index.count() {
+        let e: IndexEntry = index.entry(i)
+        if e.stage == 0 { continue }
+        if out.is_empty() || !std.bytes.eq(out[out.len() - 1].name, index.name(i)) { out.push(Clash { name: std.slice.to_vec(index.name(i)), sides: [.None, .None, .None] }) }
+        out[out.len() - 1].sides[e.stage.to_u64() - 1] = .Some(e)
+    }
+    out
+}
+
+/// The same index without conflicts: of each file in one the first side of `sides` that is there counts, or it is left out.
+pub fn Index.settled(index: Index, sides: Vec<u8>) -> Index fails { Pass } {
+    let d: [u8] = index.bytes()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("DIRC")
+    out.push_u32_be(3u32)
+    let picked: Vec<u64> = []
+    let i: u64 = 0
+    while i < index.count() {
+        if index.entry(i).stage == 0 { picked.push(i); i += 1; continue }
+        let end: u64 = i
+        while end < index.count() && std.bytes.eq(index.name(end), index.name(i)) { end += 1 }
+        let found: Option<u64> = .None
+        for s in sides { for k in i..end { if found.is_none() && index.entry(k).stage == s { found = .Some(k) } } }
+        if found is .Some(k) { picked.push(k) }
+        i = end
+    }
+    out.push_u32_be(picked.len().to_u32())
+    for k in picked {
+        let row: u64 = index.rows.starts[k].to_u64()
+        let start: u64 = out.len()
+        let name: [u8] = index.name(k)
+        let more: bool = d[row + 60] & 0x40 != 0
+        out.push_bytes(d[row..row + 60])
+        let length: u64 = std.num.min(name.len, 0xFFF)
+        out.push_byte((d[row + 60] & 0xC0) | (length >> 8).to_u8())
+        out.push_byte((length & 0xFF).to_u8())
+        if more { out.push_bytes(d[row + 62..row + 64]) }
+        out.push_bytes(name)
+        for _p in 0..8 - (out.len() - start) % 8 { out.push_byte(0) }
+    }
+    for _k in 0..20 { out.push_byte(0) }
+    let rows: Rows = parse_index(out)?
+    rows.mtime = index.rows.mtime
+    Index { map: std.ReadMap.empty(), own: out, rows, mtime: index.mtime, mtime_ns: index.mtime_ns }
 }
 
 /// Reads index bytes, which end in their SHA-1. Fuzz this one.
@@ -199,12 +252,12 @@ pub fn Rows.same_facts(rows: Rows, d: [u8], e: IndexEntry, st: std.sys.CStat) ->
         && std.sys.stat_size(st).to_u64() & mask == rows.fact(d, e, 36)
 }
 
-pub fn Index.bytes(index: Index) -> [u8] from { index } { index.map.view_of() }
+pub fn Index.bytes(index: Index) -> [u8] from { index } { if index.own.len() > 0 { index.own.view_of() } else { index.map.view_of() } }
 pub fn Index.count(index: Index) -> u64 { index.rows.count() }
-pub fn Index.name(index: Index, i: u64) -> [u8] from { index } { index.rows.name(index.map.view_of(), i) }
-pub fn Index.entry(index: Index, i: u64) -> IndexEntry { index.rows.entry(index.map.view_of(), i) }
-pub fn Index.search(index: Index, path: [u8]) -> (u64, bool) { index.rows.search(index.map.view_of(), path) }
-pub fn Index.unchanged(index: Index, e: IndexEntry, st: std.sys.CStat) -> bool { index.rows.unchanged(index.map.view_of(), e, st) }
+pub fn Index.name(index: Index, i: u64) -> [u8] from { index } { index.rows.name(index.bytes(), i) }
+pub fn Index.entry(index: Index, i: u64) -> IndexEntry { index.rows.entry(index.bytes(), i) }
+pub fn Index.search(index: Index, path: [u8]) -> (u64, bool) { index.rows.search(index.bytes(), path) }
+pub fn Index.unchanged(index: Index, e: IndexEntry, st: std.sys.CStat) -> bool { index.rows.unchanged(index.bytes(), e, st) }
 
 /// Turns `path` into the next name of version 4: how many bytes to cut off its end, then what follows
 /// instead, up to a NUL. Answers where the next entry starts.
@@ -240,7 +293,7 @@ pub fn Index.extension(index: Index, name: [u8]) -> Option<(u64, u64)> {
 pub fn Index.folders(index: Index) -> Map<Vec<u8>, (u64, Oid)> fails { Pass } {
     let out: Map<Vec<u8>, (u64, Oid)> = Map.new()
     let .Some((from, to)) = index.extension(b"TREE") else { return out }
-    let d: [u8] = index.map.view_of()[from..to]
+    let d: [u8] = index.bytes()[from..to]
     let at: u64 = 0
     // The folders being read, each with how many of its own are still to come.
     let open: Vec<(u64, u64)> = []
@@ -285,7 +338,7 @@ priv fn digits(d: [u8]) -> u64 fails { Pass } {
 /// The tree the whole index was last known to equal, from the `TREE` extension.
 pub fn Index.root_tree(index: Index) -> Option<Oid> fails { Pass } {
     let .Some((from, to)) = index.extension(b"TREE") else { return .None }
-    let d: [u8] = index.map.view_of()[from..to]
+    let d: [u8] = index.bytes()[from..to]
     // An empty path, then the number of entries, or -1 when something changed since.
     if d.len < 4 || d[0] != 0 { fail Pass {} }
     let end: u64 = std.bytes.find_byte(d, 0, d.len, '\n')

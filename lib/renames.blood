@@ -29,9 +29,15 @@ pub fn find_renames(mut store: Store, mut c: Changes, lone: bool = false, far: M
     for i in 0..c.list.len() {
         let e: Changed = c.list[i]
         if e.old.mode == 0 { come.push(i) } else if e.new.mode == 0 { gone.push(i) }
-        if e.new.on_disk && e.old.mode == 0 { fail Pass {} }
     }
     if gone.len() == 0 || come.len() == 0 { return }
+    // A file on disk has no name for its content yet.
+    for n in come {
+        if !c.list[n].new.on_disk { continue }
+        if c.list[n].new.mode & 0xF000 != 0x8000 { fail Pass {} }
+        let .Some(d) = read_small(text(c.name(n))?, 268435456)? else { fail Pass {} }
+        c.list[n].new.id = hash_blob(d)
+    }
     // For each change: the deleted file it came from and the score.
     let from: Map<u64, (u64, u64)> = Map.new()
     let used: Set<u64> = Set.new()
@@ -114,12 +120,19 @@ priv fn cut_all(mut store: Store, c: Changes, all_wanted: Vec<u64>, far: Map<Oid
     for i in all_wanted { if !far.contains(if c.list[i].old.mode == 0 { c.list[i].new.id } else { c.list[i].old.id }) { wanted.push(i) } }
     let ids: Vec<Oid> = []
     for i in wanted { ids.push(if c.list[i].old.mode == 0 { c.list[i].new.id } else { c.list[i].old.id }) }
-    let places: Vec<Place> = place_all(mut store, ids)?
+    let away: Vec<bool> = [c.list[i].old.mode == 0 && c.list[i].new.on_disk for i in wanted]
+    let kept: Vec<Oid> = [ids[k] for k in 0..ids.len() if !away[k]]
+    let found: Vec<Place> = place_all(mut store, kept)?
+    let places: Vec<Place> = []
+    let next: u64 = 0
+    for k in 0..ids.len() { if away[k] { places.push(Place { pack: LOOSE, offset: 0 }) } else { places.push(found[next]); next += 1 } }
+    let names: Vec<Option<str>> = []
+    for k in 0..ids.len() { names.push(if away[k] { .Some(text(c.name(wanted[k]))?.clone()) } else { .None }) }
     let all: Vec<Pieces> = []
     // Few files are cut before threads have started.
     let parts: Vec<(u64, u64)> = if wanted.len() < 32 { [(0, wanted.len())] } else { runs(wanted.len(), 8) }
-    if parts.len() == 1 { all = cut_some(store.packs, store.dir, ids, places, parts[0]) } else {
-        let made: Vec<Vec<Pieces>> = std.tasks.par_map_dynamic(parts, 1) { part => cut_some(store.packs, store.dir, ids, places, part) }
+    if parts.len() == 1 { all = cut_some(store.packs, store.dir, ids, places, names, parts[0]) } else {
+        let made: Vec<Vec<Pieces>> = std.tasks.par_map_dynamic(parts, 1) { part => cut_some(store.packs, store.dir, ids, places, names, part) }
         for some in move made { for one in move some { all.push(move one) } }
     }
     for p in all { if p.bad { fail Pass {} } }
@@ -133,12 +146,12 @@ priv fn cut_all(mut store: Store, c: Changes, all_wanted: Vec<u64>, far: Map<Oid
     out
 }
 
-priv fn cut_some(packs: Vec<Pack>, dir: str, ids: Vec<Oid>, places: Vec<Place>, part: (u64, u64)) -> Vec<Pieces> needs { std.os.Libc } {
+priv fn cut_some(packs: Vec<Pack>, dir: str, ids: Vec<Oid>, places: Vec<Place>, names: Vec<Option<str>>, part: (u64, u64)) -> Vec<Pieces> needs { std.os.Libc } {
     let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
     let out: Vec<Pieces> = []
     for k in part.0..part.1 {
         out.push(try {
-            let object: Object = if places[k].pack == LOOSE { loose_object(dir, ids[k], mut scratch)? } else { unpack_with(packs[places[k].pack], places[k].offset, mut scratch)? }
+            let object: Object = if names[k] is .Some(file) { let .Some(d) = read_small(file, 268435456)? else { fail Pass {} }; Object { kind: .Blob, data: std.slice.to_vec(d.view_of()) } } else if places[k].pack == LOOSE { loose_object(dir, ids[k], mut scratch)? } else { unpack_with(packs[places[k].pack], places[k].offset, mut scratch)? }
             cut(object.data)
         } catch { Pass {} => Pieces { counts: [], size: 0, bad: true } })
     }
