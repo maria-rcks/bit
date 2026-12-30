@@ -1,0 +1,156 @@
+/// `git check-ignore`: which rule, if any, ignores a path.
+namespace read
+
+/// A rule with the place it comes from.
+priv struct Source { file: str, line: u64, text: Vec<u8>, rules: lib.Rules }
+
+priv struct IgnoreAsk { wordy: bool = false, quiet: bool = false, all: bool = false, nul: bool = false, stdin: bool = false, tracked: bool = true, high: bool = true }
+
+fn check_ignore(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let q: IgnoreAsk = IgnoreAsk {}
+    let paths: Vec<str> = []
+    let split: bool = false
+    for w in words.view_of()[1..] {
+        if split || !w.starts_with("-") { paths.push(w.clone()); continue }
+        match w {
+            "--" => { split = true }, "-v" | "--verbose" => { q.wordy = true }, "-q" | "--quiet" => { q.quiet = true }, "-n" | "--non-matching" => { q.all = true },
+            "-z" => { q.nul = true }, "--stdin" => { q.stdin = true }, "--no-index" => { q.tracked = false }, "--index" => { q.tracked = true }, _ => fail lib.Pass {},
+        }
+    }
+    if repo.no_files() { tell("fatal: this operation must be run in a work tree"); return 128 }
+    if repo.outside { fail lib.Pass {} }
+    if repo.config.flag("core", .None, "ignorecase", false)? { fail lib.Pass {} }
+    let wrong: str = if q.stdin && !paths.is_empty() { "cannot specify pathnames with --stdin" } else if !q.stdin && q.nul { "-z only makes sense with --stdin" } else if !q.stdin && paths.is_empty() { "no path specified" }
+        else if q.quiet && paths.len() > 1 { "--quiet is only valid with a single pathname" } else if q.quiet && q.wordy { "cannot have both --quiet and --verbose" } else if q.all && !q.wordy { "--non-matching is only valid with --verbose" } else { "" }
+    if !wrong.is_empty() { tell("fatal: $wrong"); return 128 }
+    // Then git names its own rules by the folder it was told.
+    if q.wordy && std.os.env_bytes("GIT_DIR").is_some() { fail lib.Pass {} }
+    q.high = repo.config.flag("core", .None, "quotepath", true)?
+    // From the weakest to the strongest: the user's, the repository's own. Those of folders come with the paths.
+    let shared: Vec<Source> = []
+    let own: str = "${repo.common}/info/exclude"
+    for file in [lib.users_rules(repo)?, own] {
+        // Git names it as seen from the top.
+        if !file.is_empty() { sources(file, if file == "${repo.root}/.git/info/exclude" { ".git/info/exclude" } else { file.clone() }, b"", mut shared)? }
+    }
+    let kept: Map<str, Vec<Source>> = Map.new()
+    let index: lib.Index = lib.open_index(repo.index)?
+    let any: bool = false
+    let status: u8 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: Result<(), lib.Pass> = try {
+        if !q.stdin { for p in paths { if q.judge(repo, index, std.slice.to_vec(std.bytes.of_str(p)), shared, mut kept, mut out, mut status)? { any = true }; if status != 0 { break } } } else {
+            let feed: Feed = Feed.new(if q.nul { 0 } else { '\n' })
+            while status == 0 {
+                if !feed.ready() && out.len() > 0 { status = flush(mut out); if status != 0 { break } }
+                let .Some(line) = feed.next() else { break }
+                if !q.nul && line.len() > 0 && line[0] == '"' {
+                    let .Some(name) = lib.unquoted(line) else { let _ = flush(mut out); tell("fatal: line is badly quoted"); status = 128; break }
+                    line = name
+                }
+                // Nobody can take over once a line is read.
+                let one: Result<bool, lib.Pass> = try q.judge(repo, index, line, shared, mut kept, mut out, mut status)
+                match one { .Ok(yes) => { if yes { any = true } }, .Err(_) => { let _ = flush(mut out); tell("fatal: '${std.text.from_utf8_lossy(line)}' is a path this git can't judge yet"); status = 128 } }
+            }
+        }
+    }
+    lib.close_index(move index)
+    r?
+    let wrote: u8 = flush(mut out)
+    if status != 0 { status } else if wrote != 0 { wrote } else if any { 0 } else { 1 }
+}
+
+/// Puts the rules of a file, each by itself, at the end of `all`.
+priv fn sources(file: str, shown: str, base: [u8], mut all: Vec<Source>) needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(data) = lib.read_small(file, 16777216)? else { return }
+    let d: [u8] = data.view_of()
+    if std.bytes.find_byte(d, 0, d.len, 0) < d.len { fail lib.Pass {} }
+    let at: u64 = if lib.starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let n: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let line: [u8] = d[at..end]
+        at = end + 1
+        n += 1
+        if line.len == 0 || line[0] == '#' { continue }
+        let rules: lib.Rules = lib.parse_rules(line, base)
+        if line[line.len - 1] == '\r' { line = line[0..line.len - 1] }
+        line = line[0..lib.solid_end(line)]
+        all.push(Source { file: shown.clone(), line: n, text: std.slice.to_vec(line), rules })
+    }
+}
+
+/// The last rule that says something about a path.
+priv fn deciding(all: Vec<Source>, path: [u8], folder: bool) -> Option<(u64, bool)> {
+    let k: u64 = all.len()
+    while k > 0 { k -= 1; if all[k].rules.judge(path, folder, false) is .Some(verdict) { return .Some((k, verdict)) } }
+    .None
+}
+
+/// Prints what there is to say about one path, and answers whether that counts as found.
+priv fn IgnoreAsk.judge(q: IgnoreAsk, repo: lib.Repo, index: lib.Index, typed: Vec<u8>, shared: Vec<Source>, mut kept: Map<str, Vec<Source>>, mut out: std.bytes.Bytes, mut status: u8) -> bool needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    if typed.is_empty() || typed[0] == ':' || lib.is_pattern(lib.text(typed)?) { fail lib.Pass {} }
+    let whole: Vec<u8> = repo.path(typed)?
+    let full: Vec<u8> = whole.clone()
+    while full.len() > 0 && full[full.len() - 1] == '/' { full.truncate(full.len() - 1) }
+    let hit: Option<Source> = .None
+    let (at, known): (u64, bool) = index.search(full)
+    let below: Vec<u8> = full.clone()
+    below.push('/')
+    // What is tracked isn't ignored, whatever the rules say.
+    let tracked: bool = q.tracked && (if full.len() == 0 { index.count() > 0 } else { (known && whole.len() == full.len()) || lib.has_tracked(index.rows, index.bytes(), below) })
+    if known && index.entry(at).mode & 0xF000 == 0xE000 { fail lib.Pass {} }
+    // Nor does git say anything about what is in a submodule.
+    for k in 1..full.len() { if full[k] == '/' { let (i, there): (u64, bool) = index.search(full.view_of()[0..k]); if there && index.entry(i).mode & 0xF000 == 0xE000 { fail lib.Pass {} } } }
+    if !tracked {
+        // Each folder on the way first. One that is ignored takes all in it along. Behind a slash at the end comes one more
+        // name, an empty one.
+        let ends: Vec<u64> = [k for k in 1..full.len() if full[k] == '/']
+        if full.len() > 0 { ends.push(full.len()) }
+        if whole.len() != full.len() || full.len() == 0 { ends.push(whole.len()) }
+        for turn in 0..ends.len() {
+            let end: u64 = ends[turn]
+            let part: [u8] = whole.view_of()[0..end]
+            let last: bool = turn + 1 == ends.len()
+            let name: str = lib.text(part)?
+            let place: lib.Kind = lib.look(name).kind
+            if !last && !(place is .Missing) {
+                if !lib.is_plain(name) || lib.named("$name/.git") { fail lib.Pass {} }
+            }
+            let folder: bool = !last || (place is .Dir && !name.is_empty() && lib.is_plain(name))
+            // The rules of its folder, then of those above, then the shared ones.
+            let from: u64 = end
+            let found: Option<Source> = .None
+            let ignored: bool = false
+            loop {
+                while from > 0 && part[from - 1] != '/' { from -= 1 }
+                let base: str = lib.text(part[0..from])?
+                if !kept.contains(base) {
+                    let list: Vec<Source> = []
+                    sources("$base.gitignore", "$base.gitignore", base, mut list)?
+                    kept.insert(base.clone(), list)
+                }
+                if kept.get_view(base) is .Some(list) { if deciding(list, part, folder) is .Some((k, verdict)) { found = .Some(list[k].clone()); ignored = verdict; break } }
+                if from == 0 { break }
+                from -= 1
+            }
+            if found.is_none() { if deciding(shared, part, folder) is .Some((k, verdict)) { found = .Some(shared[k].clone()); ignored = verdict } }
+            if last || ignored { hit = found }
+            if ignored { break }
+        }
+    }
+    let kept_out: bool = hit is .Some(s) && s.text.len() > 0 && s.text[0] == '!'
+    if kept_out && !q.wordy { hit = .None }
+    if !q.quiet && (hit.is_some() || q.all) {
+        if q.wordy {
+            let stop: u8 = if q.nul { 0 } else { ':' }
+            if hit is .Some(s) {
+                if q.nul { out.push_str(s.file) } else { lib.put_name("", s.file, q.high, mut out) }
+                out.push_byte(stop); out.push_u64(s.line); out.push_byte(stop); out.push_bytes(s.text)
+            } else { out.push_byte(stop); out.push_byte(stop) }
+            out.push_byte(if q.nul { 0 } else { '\t' })
+        }
+        if q.nul { out.push_bytes(typed); out.push_byte(0) } else { lib.put_name("", typed, q.high, mut out); out.push_byte('\n') }
+    }
+    hit.is_some()
+}

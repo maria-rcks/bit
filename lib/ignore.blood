@@ -137,6 +137,22 @@ priv struct Rule { text: Vec<u8>, negated: bool, folder: bool, base_only: bool, 
 /// The rules of one file, for paths below `base`, which is empty or ends in a slash.
 pub struct Rules { base: Vec<u8>, list: Vec<Rule> }
 
+/// Where a line of rules ends: spaces count only after a backslash.
+pub fn solid_end(line: [u8]) -> u64 {
+    let solid: u64 = 0
+    let i: u64 = 0
+    while i < line.len {
+        if line[i] == '\\' {
+            i += 2
+            solid = std.num.min(i, line.len)
+        } else {
+            i += 1
+            if line[i - 1] != ' ' { solid = i }
+        }
+    }
+    solid
+}
+
 pub fn parse_rules(d: [u8], base: [u8]) -> Rules {
     let rules: Rules = Rules { base: std.slice.to_vec(base), list: [] }
     let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
@@ -144,21 +160,9 @@ pub fn parse_rules(d: [u8], base: [u8]) -> Rules {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
         let line: [u8] = d[at..end]
         at = end + 1
-        if line.len > 0 && line[line.len - 1] == '\r' { line = line[0..line.len - 1] }
         if line.len == 0 || line[0] == '#' { continue }
-        // Spaces at the end count only after a backslash.
-        let solid: u64 = 0
-        let i: u64 = 0
-        while i < line.len {
-            if line[i] == '\\' {
-                i += 2
-                solid = std.num.min(i, line.len)
-            } else {
-                i += 1
-                if line[i - 1] != ' ' { solid = i }
-            }
-        }
-        line = line[0..solid]
+        if line[line.len - 1] == '\r' { line = line[0..line.len - 1] }
+        line = line[0..solid_end(line)]
         let negated: bool = line.len > 0 && line[0] == '!'
         if negated { line = line[1..] }
         let folder: bool = line.len > 0 && line[line.len - 1] == '/'
@@ -186,7 +190,7 @@ priv fn matches(p: [u8], s: [u8], base_only: bool, fold: bool) -> bool {
 /// What the rules say about `path`: `true` to ignore it, `false` to keep it, `None` for nothing.
 pub fn Rules.judge(r: Rules, path: [u8], folder: bool, fold: bool) -> Option<bool> {
     let base: u64 = r.base.len()
-    if path.len <= base { return .None }
+    if path.len < base { return .None }
     let below: [u8] = path[base..]
     let last: u64 = below.len
     while last > 0 && below[last - 1] != '/' { last -= 1 }
@@ -194,6 +198,8 @@ pub fn Rules.judge(r: Rules, path: [u8], folder: bool, fold: bool) -> Option<boo
     while i > 0 {
         i -= 1
         if r.list[i].folder && !folder { continue }
+        // The top folder has no name for a path to match.
+        if path.len == 0 && !r.list[i].base_only { continue }
         let rule: [u8] = r.list[i].text.view_of()
         let subject: [u8] = if r.list[i].base_only { below[last..] } else { below }
         let hit: bool = if r.list[i].wild { matches(rule, subject, r.list[i].base_only, fold) }
@@ -249,18 +255,25 @@ pub fn untracked_all(repo: Repo, index: Index) -> Vec<Vec<u8>> needs { std.sys.E
     hunt.go(index.rows, index.bytes())?
 }
 
-/// The rules that count everywhere: the user's and the repository's own.
-priv fn new_scan(repo: Repo, every: bool) -> Scan needs { std.sys.Env, std.os.Libc } fails { Pass } {
-    let scan: Scan = Scan { levels: [], shared: [], fold: repo.config.flag("core", .None, "ignorecase", false)?, every }
-    // Git then also takes names in the index that differ only in case for the same.
-    if scan.fold { fail Pass {} }
-    if repo.config.find("core", .None, "excludesfile").is_some() { fail Pass {} }
+/// The file with the user's own rules: `core.excludesFile`, or else the usual one. Empty for none.
+pub fn users_rules(repo: Repo) -> str needs { std.sys.Env } fails { Pass } {
     let user: str = text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
     let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
         .Some(value) if value.len() > 0 => text(value)?,
         _ => "$user/.config",
     }
-    for file in ["$xdg/git/ignore", "${repo.common}/info/exclude"] {
+    if repo.config.find("core", .None, "excludesfile").is_none() { return "$xdg/git/ignore" }
+    let set: str = text(repo.config.text("core", .None, "excludesfile")? ?? { fail Pass {} })?
+    if set.starts_with("~/") && !user.is_empty() { "$user/${set[2..]}" } else if set.is_empty() || set.starts_with("/") { set } else { fail Pass {} }
+}
+
+/// The rules that count everywhere: the user's and the repository's own.
+priv fn new_scan(repo: Repo, every: bool) -> Scan needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    let scan: Scan = Scan { levels: [], shared: [], fold: repo.config.flag("core", .None, "ignorecase", false)?, every }
+    // Git then also takes names in the index that differ only in case for the same.
+    if scan.fold { fail Pass {} }
+    for file in [users_rules(repo)?, "${repo.common}/info/exclude"] {
+        if file.is_empty() { continue }
         if read_small(file, 16777216)? is .Some(data) { check_nul(data)?; scan.shared.push(parse_rules(data, b"")) }
     }
     scan

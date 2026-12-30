@@ -1,10 +1,10 @@
-/// Small commands for programs: `show-ref`, `symbolic-ref` when it only asks, `count-objects`, `var`, `check-ref-format`.
+/// Small commands for programs: `show-ref`, `symbolic-ref` when it only asks, `count-objects`, `var`, `check-ref-format`. Others are in files of their own.
 namespace read
 
 bundle Small = { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 
 /// The commands of this part. `words[0]` is the name.
-pub fn is_small(name: str) -> bool { for one in ["show-ref", "symbolic-ref", "count-objects", "var", "check-ref-format", "describe", "name-rev", "cat-file", "ls-tree", "diff-tree", "diff-index", "diff-files"] { if name == one { return true } }; false }
+pub fn is_small(name: str) -> bool { for one in ["show-ref", "symbolic-ref", "count-objects", "var", "check-ref-format", "describe", "name-rev", "cat-file", "ls-tree", "diff-tree", "diff-index", "diff-files", "check-ignore"] { if name == one { return true } }; false }
 
 pub fn small(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
     if words[0] == "check-ref-format" { return check_format(words, start)? }
@@ -18,9 +18,35 @@ pub fn small(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Stdio, Sma
         "cat-file" => cat_file(repo, words)?,
         "diff-tree" | "diff-index" | "diff-files" => compare_plain(repo, words)?,
         "ls-tree" => ls_tree(repo, words)?,
+        "check-ignore" => check_ignore(repo, words)?,
         "name-rev" => name_rev(repo, words)?,
         _ => show_ref(repo, words)?,
     }
+}
+
+/// Lines from the standard input, as they come.
+struct Feed { room: std.bytes.Bytes, from: u64, open: bool, stop: u8 }
+
+fn Feed.new(stop: u8) -> Feed { Feed { room: std.bytes.Bytes.new(), from: 0, open: true, stop } }
+
+/// Whether the next line is here, or there will be none.
+fn Feed.ready(f: Feed) -> bool { !f.open || std.bytes.find_byte(f.room, f.from, f.room.len(), f.stop) < f.room.len() }
+
+fn Feed.next(mut f: Feed) -> Option<Vec<u8>> needs { std.os.Libc } {
+    while !f.ready() {
+        let left: std.bytes.Bytes = std.bytes.Bytes.new()
+        left.push_bytes(f.room.view_of()[f.from..])
+        f.room = left
+        f.from = 0
+        let block: Vec<u8> = Vec.filled(65536, 0u8)
+        let got: i64 = loop { try { break std.os.Libc.read(0i32, mut block.slice_mut(0, 65536))? } catch { std.os.Errno { code } => if code != std.os.EINTR { break 0i64 } } }
+        if got <= 0 { f.open = false } else { f.room.push_bytes(block.view_of()[0..got.to_u64()]) }
+    }
+    if f.from >= f.room.len() { return .None }
+    let end: u64 = std.bytes.find_byte(f.room, f.from, f.room.len(), f.stop)
+    let line: Vec<u8> = std.slice.to_vec(f.room.view_of()[f.from..end])
+    f.from = std.num.min(end + 1, f.room.len())
+    .Some(line)
 }
 
 priv fn say_all(out: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { lib.Pass } { if out.len() == 0 { 0 } else { lib.write_out(out)? } }

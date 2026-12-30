@@ -21,6 +21,7 @@ def make(r, d):
     def g(*a): return subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x", *a], cwd=d, env={**ENV, "HOME": d + "/.home"}, capture_output=True)
     g("init", "-q", "-b", "main"); os.makedirs(d + "/.home/.config/git"); open(d + "/.git/info/exclude", "a").write("/.home\n" + r.choice(["", "*.o\n", "tmp1\n"]))
     if r.random() < .3: open(d + "/.home/.config/git/ignore", "w").write(r.choice(RULES) + "\n")
+    if r.random() < .2: open(d + "/.home/own", "w").write(r.choice(RULES) + "\n"); g("config", "--global", "core.excludesFile", r.choice(["~/own", d + "/.home/own", "~/none"]))
     if r.random() < .5: rules(d, r)
     for _ in range(r.randrange(1, 25)): write(d, path(r), r)
     if r.random() < .3: os.symlink(r.choice(["src", "nope", "a"]), d + "/early")
@@ -69,8 +70,9 @@ def worker(seed):
             chosen = r.sample(names, min(2, len(names))) or ["."]
             for a in (["--short"], [], ["-sb"], ["--porcelain"], ["-uno"], ["-s", "-uall"], ["-sb", "-uno"],
                       ["--porcelain", "-z", "-b"], ["--porcelain", "--", *chosen], ["-sz", "-uall", "--", "."],
-                      ["--porcelain=v1", "-z", "--", os.path.dirname(chosen[0]) or "."], ["-s", "-uno", "--", chosen[0]]):
-                a = ["status", *a]; w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
+                      ["--porcelain=v1", "-z", "--", os.path.dirname(chosen[0]) or "."], ["-s", "-uno", "--", chosen[0]],
+                      *[["check-ignore", *r.choice([[], ["-v"], ["-v", "-n"], ["--no-index"], ["--no-index", "-v"]]), *[r.choice([path(r), path(r) + "/", *chosen, "../" + path(r), "."]) for _ in range(r.choice([1, 2, 4]))]] for _ in range(4)]):
+                a = a if a and a[0] == "check-ignore" else ["status", *a]; w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["lines"] += g.stdout.count(b"\n")
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):

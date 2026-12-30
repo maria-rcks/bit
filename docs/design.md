@@ -43,11 +43,12 @@ One program. It answers a command itself or hands the whole call to the git that
 | `ls-tree`, `cat-file` | every option but these; `--batch`, `--batch-check` and `--batch-command` answer line by line | `cat-file --textconv`, `--filters`, `--follow-symlinks` |
 | `diff-tree`, `diff-index`, `diff-files` | two trees or a commit, `-r`, `-t`, `--root`, with the options for changes below | `--stdin`, merges, files in conflict |
 | `describe`, `name-rev` | every option but these | `describe` of a file, `name-rev --stdin` |
-| `show-ref`, `symbolic-ref`, `count-objects`, `var`, `check-ref-format` | everything that only asks | `symbolic-ref` that writes, `var -l` |
+| `show-ref`, `symbolic-ref`, `count-objects`, `var`, `check-ref-format` | every option | `var -l` |
 | `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
-| `shortlog`, `check-ignore`, `check-attr` | | all |
+| `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
+| `shortlog`, `check-attr` | | all |
 
 Options for changes: `-p`, `-U`, `--stat` with all its numbers, `--compact-summary`, `--shortstat`, `--numstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-s`, `-z`, `--full-index`, `--abbrev`, prefixes, `-M`, `--no-renames`, `--diff-filter`, `-w`, `-b`, `--ignore-space-at-eol`, `--minimal`, `--color`.
 
