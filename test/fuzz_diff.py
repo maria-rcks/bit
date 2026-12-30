@@ -98,6 +98,9 @@ def worker(seed):
                 a = command(r); w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["diffs"] += g.stdout.count(b"diff --git"); c["hunks"] += g.stdout.count(b"\n@@ "); c["renames"] += g.stdout.count(b"\nrename to ")
+                if r.random() < .15:
+                    how = r.choice([[], ["--stable"], ["--unstable"], ["--verbatim"]]); one, two = (subprocess.run([x_, "patch-id", *how], cwd=w, env=y_, input=g.stdout, capture_output=True) for x_, y_ in (("git", e), (BIT, n))); c["patch-id"] += 1
+                    if (one.returncode, one.stdout, one.stderr) != (two.returncode, two.stdout, two.stderr): c["WRONG"] += 1; bad.append((seed, a, how, one, two)[:5] + (0, [], []))
                 if (g.returncode, plain(g.stdout), g.stderr) != (j.returncode, plain(j.stdout), j.stderr):
                     c["WRONG"] += 1
                     if len(bad) < 4:

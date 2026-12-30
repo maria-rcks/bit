@@ -38,7 +38,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     try { .Done { status: answer(parse(args)?)? } } catch { lib.Pass {} => .Original }
 }
 
-fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { std.sys.Env } fails { lib.Pass } {
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } fails { lib.Pass } {
     let q: Ask = Ask { url: "", folder: "" }
     let words: Vec<str> = []
     for a in args.view_of()[1..] { words.push(lib.text(a)?) }
@@ -80,7 +80,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { std.sys.Env } fails { lib.Pa
     if free.is_empty() { fail lib.Pass {} }
     while free.len() == 2 && free[1].len() > 1 && free[1].ends_with("/") { free[1] = free[1][0..free[1].len() - 1].clone() }
     q.url = free[0].clone()
-    q.folder = if free.len() == 2 { free[1].clone() } else { own_name(q.url, q.bare)? }
+    q.folder = if free.len() == 2 { free[1].clone() } else { own_name(if q.url.ends_with(".bundle") && lib.is_plain(q.url) { q.url[0..q.url.len() - 7].clone() } else { q.url.clone() }, q.bare)? }
     q
 }
 
@@ -144,16 +144,19 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     let url: str = lib.text(transport.remotes.address(c, std.bytes.of_str(q.url))?)?.clone()
     // A folder is written down with its whole path.
     let source: Option<str> = .None
+    let bundle: Option<str> = .None
     if transport.address.read(url)? is .Folder { path } {
         let full: str = if path.starts_with("/") { path.clone() } else { "$here/$path" }
-        let .Some(dir) = transport.address.repository(std.path.normalize(full)) else {
+        bundle = transport.bundle.file_at(full)?
+        let place: Option<str> = if bundle.is_some() { Option.Some("") } else { transport.address.repository(std.path.normalize(full)) }
+        let .Some(dir) = place else {
             if (lib.look(full).kind is .Missing) { std.sys.Stdio.eprintln("fatal: repository '${q.url}' does not exist"); return 128 }
             fail lib.Pass {}
         }
         if !url.starts_with("file://") {
             mine.url = if q.url == url { full } else { q.url.clone() }
             url = full
-            if q.link {
+            if q.link && bundle.is_none() {
                 source = .Some(dir)
                 if q.depth > 0 { mine.notes.push("--depth"); mine.single = .Some(q.single ?? true); mine.depth = 0 }
                 if q.lazy { mine.notes.push("--filter"); mine.lazy = false }
@@ -161,7 +164,8 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
         }
     }
     if q.forced && source.is_none() { mine.notes.push("--local") }
-    let to: transport.reach.Place = transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))?
+    if bundle.is_some() && (q.depth > 0 || q.lazy || q.link && q.forced) { fail lib.Pass {} }
+    let to: transport.reach.Place = if bundle.is_some() { transport.reach.Place { origin: "", path: "", url: url.clone(), start: [""] } } else { transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))? }
     let program: str = transport.reach.helper(to, c)?
     let there: bool = try { std.sys.Fs.exists(top)? } catch { std.sys.IoError { .. } => fail lib.Pass {} }
     if there {
@@ -170,9 +174,15 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     }
     let who: std.bytes.Bytes = bit.ident.logged(c)?
     let sync: bool = bit.settings.sync_of(c)?.refs
+    let spare: str = ""
+    if bundle is .Some(f) {
+        spare = transport.bundle.empty_place() catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("fatal: could not create '$path': ${kind.message()}"); return 128 } }
+        to = lent_by(spare, f, url) catch { transport.bundle.Odd { text } => { let _ = try std.sys.Fs.remove_tree(spare); if !q.quiet { say("Cloning into '${q.folder}'...\n") }; std.sys.Stdio.eprintln("$text\nfatal: remote transport reported error"); return 128 }, lib.Pass {} => { let _ = try std.sys.Fs.remove_tree(spare); fail lib.Pass {} } }
+    }
     let s: transport.server.Server = transport.reach.open(program, to, c) catch { transport.server.Gone { why } => { if alone { std.sys.Stdio.eprintln("fatal: $why"); return 128 }; fail lib.Pass {} }, _ => ? }
     let done: Result<Made, Stop> = try whole(mine, c, to, program, source, top, there, who, sync, mut s)
     s.close()
+    if !spare.is_empty() { transport.bundle.lent(); let _ = try std.sys.Fs.remove_tree(spare) }
     // A signal that came meanwhile ends us here, with nothing left behind.
     transport.sys.release_signals()
     match done {
@@ -186,6 +196,12 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
             if !m.full || !q.checkout || q.bare { 0 } else { fill(top, q.lazy, q.quiet) }
         },
     }
+}
+
+fn lent_by(spare: str, file: str, url: str) -> transport.reach.Place needs { Sys } fails { lib.Pass, transport.bundle.Odd } {
+    let repo: lib.Repo = lib.open_git_dir(spare)?
+    transport.bundle.take_in(repo, file)?
+    transport.bundle.lend(repo, file, url)?
 }
 
 /// How a clone turned out: whether there is something to check out, and the commit where `HEAD` isn't on a branch.
@@ -225,6 +241,13 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
         head = r.target.clone()
         if r.oid == "unborn" { unborn = true } else if head.is_empty() { away = r.oid.clone() }
     }
+    let silent: bool = false
+    // A bundle may not say what `HEAD` is. Then it is the usual first branch, if there is one.
+    if !names.contains("HEAD") && !unborn {
+        let own: Option<std.bytes.Bytes> = c.text("init", .None, "defaultbranch") catch { lib.Pass {} => fail Stop.Pass }
+        let usual: str = "refs/heads/${if own is .Some(b) { std.text.from_utf8_lossy(b).clone() } else { "master" }}"
+        if names.contains(usual) { head = usual; silent = true }
+    }
     if !head.is_empty() && !head.starts_with("refs/heads/") { fail Stop.Pass }
     let loose: str = away.clone()
     // A server whose `HEAD` isn't on a branch doesn't tell, and git takes one that is at the same commit: the usual first branch
@@ -236,6 +259,7 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
         for g in guess { let fits: bool = for r in refs { if r.name == g && r.oid == away { break true } } else { false }; if fits { head = g.clone(); away = ""; break } }
     }
     let branch: str = head.clone()
+    if silent { head = "" }
     let pin: str = ""
     if !q.branch.is_empty() {
         away = ""

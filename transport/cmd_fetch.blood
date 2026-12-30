@@ -290,6 +290,8 @@ fn ours(repo: lib.Repo) -> Ours needs { std.os.Libc, lib.StatSys } fails { lib.P
 /// Everything one fetch works with.
 struct Job {
     q: Ask
+    /// The bundle that everything comes from, instead of a server.
+    file: Option<str>
     from: Source
     repo: lib.Repo
     path: str
@@ -317,7 +319,9 @@ pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     // The same conditions as for every change of a ref: asked now, while the original can still do it.
     bit.refs.movable(repo)?
     let from: Source = source(q, repo)?
-    let at: transport.reach.Place = transport.reach.place_for(from.url, "git-upload-pack", .Some(repo.config.clone()))?
+    let file: Option<str> = transport.bundle.file_at(from.url)?
+    let at: transport.reach.Place = if file is .Some(_) { transport.reach.Place { origin: "", path: repo.common.clone(), url: from.url.clone(), start: [""] } } else { transport.reach.place_for(from.url, "git-upload-pack", .Some(repo.config.clone()))? }
+    if file.is_some() && (q.depth > 0 || q.all) { fail lib.Pass {} }
     modules(q, repo)?
     let ends: Vec<str> = []
     if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { if l.len() != 40 { fail lib.Pass {} }; ends.push(l.clone()) } }
@@ -327,10 +331,12 @@ pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     let mine: Ask = q.clone()
     if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { mine.action = lib.text(v)? }
     let program: str = transport.reach.helper(at, repo.config)?
+    if file is .Some(f) { at = transport.bundle.lend(repo, f, from.url)? }
     // The connection is made while we look at what is here.
     let s: transport.server.Server = transport.reach.open(program, at, repo.config) catch { transport.server.Gone { why } => { std.sys.Stdio.eprintln("fatal: $why"); return 128 }, _ => ? }
+    transport.bundle.lent()
     transport.sys.hold_signals()
-    let j: Job = Job { q: mine, path: at.path.clone(), shown: transport.address.shown(trimmed(from.url)), from, repo, ends, longer: [], who, ours: Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }, wide: 10, said: false, head: "", keeper: bit.lock.Keeper.new() }
+    let j: Job = Job { q: mine, file, path: at.path.clone(), shown: transport.address.shown(trimmed(from.url)), from, repo, ends, longer: [], who, ours: Ours { names: [], ids: Map.new<str, lib.Oid>(), tips: [], tags: [] }, wide: 10, said: false, head: "", keeper: bit.lock.Keeper.new() }
     let done: Result<u8, Stop> = try whole(mut j, program, at, mut s)
     s.close()
     transport.sys.release_signals()
@@ -575,6 +581,15 @@ fn bring(mut j: Job, mut s: transport.server.Server, mut store: lib.Store, rows:
     if ids.is_empty() { return }
     let partial: bool = bit.settings.partial(j.repo.config)?
     if !deep && transport.whole.all_here(mut store, ids)? && transport.whole.connected(j.repo, mut store, ids, j.ours.tips, partial) { return }
+    if j.file is .Some(f) {
+        // All that is in a bundle comes at once.
+        if deep || partial { fail lib.Pass {} }
+        transport.bundle.take_in(j.repo, f) catch { transport.bundle.Odd { text } => fail transport.land.Lost { text: if text.starts_with("error: ") || text.starts_with("fatal: ") { text[7..].clone() } else { text } }, _ => ? }
+        let more: lib.Store = lib.open_store(j.repo.common)?
+        lib.close_store(std.mem.replace(mut store, move more))
+        if !transport.whole.all_here(mut store, ids)? { fail transport.land.Lost { text: "the bundle does not have all necessary objects" } }
+        return
+    }
 
     let want = transport.fetch_pack.Want {
         oids: [i.hex() for i in ids], depth: if j.q.all && deep { 2_147_483_647 } else if deep { j.q.depth } else { 0 }, deeper: j.q.deeper && deep, filter: j.from.filter.clone(), tags,

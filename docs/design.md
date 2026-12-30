@@ -48,6 +48,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
+| `patch-id` | `--stable`, `--unstable`, `--verbatim` | |
 | `shortlog` | `-s`, `-n`, `-e`, `-c`, `-w`, `--group` by a person or a format, `--format`, everything that picks commits, and a log to read | `--group=trailer:` |
 | `check-attr` | | all |
 
@@ -72,6 +73,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `merge-tree` | the merge as a tree, with `--merge-base`, `-X ours`, `-X theirs`, `--name-only`, `--[no-]messages`, `-z`, `--stdin` and `--allow-unrelated-histories`, also in a bare repository. The old form with three trees goes to git |
 | `update-index` | `--cacheinfo`, `--index-info`, `--stdin`, files by name with `--add`, `--remove`, `--replace` and `--force-remove`, `--chmod`, `--refresh`, `--[no-]assume-unchanged`, `--[no-]skip-worktree`. An index in which nothing changes is left alone; git writes it again |
 | `archive` | tar files byte for byte like git's, of a commit or tree, of the folder one is in and of paths, with `--prefix`, `-o`, `-v`, `export-ignore` and `tar.umask`. `.tar.gz` too, compressed in bit's own way. `zip`, `export-subst`, `--remote`, `--add-file` and `--mtime` go to git |
+| `bundle` | `create` from names, ranges, `--not`, `--all`, `--branches`, `--tags` and `--remotes`, `verify`, `list-heads`, `unbundle`. `fetch`, `pull`, `clone` and `ls-remote` read them too. Limits like `--since` and shallow or partial repositories go to git |
 | `clean` | `-f`, `-d`, `-x`, `-X`, `-n`, `-q`, `-e` with plain patterns, and paths. No `-i` |
 | `remote` | `add`, `rename`, `remove`, `set-url`, `set-head`, `set-branches`, `prune`, `update` |
 | `init` | an ordinary or a bare repository |

@@ -1,0 +1,378 @@
+/// `git bundle`: refs and all they lead to in one file, by gitformat-bundle(5). Unpacking one goes the way of a push: nothing
+/// joins the repository before it is complete and what it builds on is here.
+namespace transport.bundle
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.SignalSys }
+
+struct Stop { text: str, status: u8 }
+
+/// What stands before the pack. `from` is where that starts.
+pub struct Head { pub needs_: Vec<(lib.Oid, str)>, pub refs: Vec<(lib.Oid, str)>, pub version: u64, pub from: u64 }
+
+/// A bundle that isn't one, or can't be opened: git's words for it.
+pub struct Odd { pub text: str }
+
+pub fn command(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    if args.len() < 2 { return .Original }
+    try {
+        let q: Ask = parse(args)?
+        .Done { status: match q.how { "create" => create(q)?, "verify" => verify(q)?, "list-heads" => list(q)?, _ => unbundle(q)? } }
+    } catch {
+        lib.Pass {} => .Original,
+        Odd { text } => { std.sys.Stdio.eprintln(text); .Done { status: 1 } },
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+    }
+}
+
+struct Ask { how: str = "", quiet: bool = false, version: u64 = 2, file: str = "", words: Vec<str> = [] }
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask { how: lib.text(args[1])?.clone() }
+    if !(for h in ["create", "verify", "list-heads", "unbundle"] { if q.how == h { break true } } else { false }) { fail lib.Pass {} }
+    let k: u64 = 2
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if !q.file.is_empty() || !a.starts_with("-") || a == "-" { if q.file.is_empty() { q.file = a } else { q.words.push(a) }; continue }
+        match a {
+            "-q" | "--quiet" => { q.quiet = true }, "--no-quiet" => { q.quiet = false },
+            "--version=2" if q.how == "create" => {}, "--version=3" if q.how == "create" => { q.version = 3 },
+            _ => fail lib.Pass {},
+        }
+    }
+    if q.file.is_empty() || (q.quiet && (q.how == "list-heads" || q.how == "unbundle")) || (q.how == "verify" && !q.words.is_empty()) { fail lib.Pass {} }
+    q
+}
+
+// Writing one
+
+/// One name on the command line, and what it stands for.
+struct Tip { name: str, id: lib.Oid, hidden: bool }
+
+priv fn create(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let repo: lib.Repo = bit.env.open_bare()?
+    if bit.settings.partial(repo.config)? || lib.named("${repo.common}/shallow") { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Result<u8, Stop>, lib.Pass> = try {
+        let store: lib.Store = lib.open_store(repo.common)?
+        let made: Result<Result<u8, Stop>, lib.Pass> = try { .Ok(.Ok(make(repo, packed, mut store, q)?)) } catch { Stop { text, status } => .Ok(.Err(Stop { text, status })), lib.Pass {} => .Err(lib.Pass {}) }
+        lib.close_store(move store)
+        made?
+    }
+    lib.unmap(move packed)
+    match r? { .Ok(status) => status, .Err(s) => fail Stop { text: s.text.clone(), status: s.status } }
+}
+
+priv fn make(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let h: lib.History = lib.open_history(repo)
+    let tips: Vec<Tip> = tips_of(repo, packed, mut store, mut h, q.words)?
+    // The commits, in the order git shows them, and the first ones left out.
+    let w: lib.Walk = lib.Walk.new()
+    let wants: Vec<lib.Oid> = []
+    let known: Vec<lib.Oid> = []
+    for t in tips {
+        let to: lib.Oid = lib.peel(mut store, t.id)?
+        let o: lib.Object = lib.read_object(mut store, to)?
+        if !(o.kind is .Commit) { fail lib.Pass {} }
+        if t.hidden { known.push(to) } else { wants.push(t.id) }
+    }
+    for t in tips { let to: lib.Oid = lib.peel(mut store, t.id)?; w.start(mut store, mut h, to, t.hidden)? }
+    let list: Vec<u64> = w.whole(mut store, mut h)?
+    let sent: Set<lib.Oid> = Set.new()
+    for i in list { let _ = sent.insert(h.commits[i].id) }
+    let edge: Vec<lib.Oid> = []
+    let seen: Set<lib.Oid> = Set.new()
+    for i in list { for p in h.commits[i].parents { if !sent.contains(p) && seen.insert(p) { edge.push(p) } } }
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_str(if q.version == 3 { "# v3 git bundle\n@object-format=sha1\n" } else { "# v2 git bundle\n" })
+    // The last one found comes first.
+    let k: u64 = edge.len()
+    while k > 0 { k -= 1; let c: lib.Commit = lib.read_commit(mut store, edge[k])?; head.push_str("-${edge[k].hex()} ${bit.write.pick.subject(c)?}\n") }
+    let some: bool = false
+    let done: Set<str> = Set.new()
+    let hidden: Set<lib.Oid> = Set.new()
+    for t in tips { if t.hidden { let _ = hidden.insert(t.id) } }
+    for t in tips {
+        if t.hidden || !done.insert(t.name.clone()) { continue }
+        if hidden.contains(t.id) || (lib.peel(mut store, t.id)? == t.id && !sent.contains(t.id)) { continue }
+        // Only what has the name of a ref is listed.
+        if t.name.contains("@{") || t.name == "@" { fail lib.Pass {} }
+        let .Some(full) = lib.whole_name(repo, packed, t.name)? else { continue }
+        if t.name != full && t.name != "HEAD" && (full.ends_with("/HEAD") || bit.names.doubtful(repo, t.name)?) { fail lib.Pass {} }
+        head.push_str("${t.id.hex()} $full\n")
+        some = true
+    }
+    if !some { fail Stop { text: "fatal: Refusing to create empty bundle.", status: 128 } }
+    head.push_byte('\n')
+    let .Some(load) = transport.collect.Load.new(true, "") else { fail lib.Pass {} }
+    // The first walk left its marks on what it has seen.
+    let again: lib.History = lib.open_history(repo)
+    transport.collect.between(mut load, mut store, mut again, wants, known)?
+    for id in sent.items() { if !load.has(id) { fail Stop { text: "error: the bundle would lack ${id.hex()}", status: 128 } } }
+    let m: transport.pack_out.Maker = transport.pack_out.Maker.new(move load)
+    if q.file == "-" {
+        if !transport.lines.send(head) { return 141 }
+        while true {
+            let next: Result<Option<std.bytes.Bytes>, lib.Pass> = try m.next(mut store)
+            let .Ok(piece) = next else { fail Stop { text: "error: an object of the bundle can't be read", status: 128 } }
+            if piece is .Some(p) { if !transport.lines.send(p) { return 141 } } else { break }
+        }
+        return 0
+    }
+    let path: str = if q.file.starts_with("/") { q.file.clone() } else { "${lib.cwd()?}/${q.file}" }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail Stop { text: "fatal: ${e.text()}", status: 128 } }
+    let wrote: Result<(), Stop> = try {
+        l.write(head) catch { e => fail Stop { text: "fatal: ${e.text()}", status: 128 } }
+        while true {
+            let next: Option<std.bytes.Bytes> = m.next(mut store) catch { lib.Pass {} => fail Stop { text: "error: an object of the bundle can't be read", status: 128 } }
+            let .Some(p) = next else { break }
+            l.write(p) catch { e => fail Stop { text: "fatal: ${e.text()}", status: 128 } }
+        }
+    }
+    if wrote is .Err(s) { keeper.abandon(move l); fail Stop { text: s.text.clone(), status: s.status } }
+    keeper.commit(move l, true) catch { e => fail Stop { text: "fatal: cannot create '${q.file}': ${e.text()}", status: 128 } }
+    0
+}
+
+/// What the words after the file name mean: names, `A..B`, `^A`, `--not`, `--all`, `--branches`, `--tags` and `--remotes`.
+priv fn tips_of(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, words: Vec<str>) -> Vec<Tip> needs { Sys } fails { lib.Pass, Stop } {
+    let out: Vec<Tip> = []
+    let not: bool = false
+    for w in words {
+        let all: str = match w { "--all" => "refs/", "--branches" => "refs/heads/", "--tags" => "refs/tags/", "--remotes" => "refs/remotes/", _ => "" }
+        if !all.is_empty() {
+            let refs: lib.Refs = lib.list_refs(repo, packed, all)?
+            for i in 0..refs.list.len() { out.push(Tip { name: lib.text(refs.name(i))?.clone(), id: refs.list[i].id, hidden: not }) }
+            if w == "--all" { if lib.read_ref(repo, packed, "HEAD")? is .Some(id) { out.push(Tip { name: "HEAD", id, hidden: not }) } }
+            continue
+        }
+        if w == "--not" { not = !not; continue }
+        if w.starts_with("-") || w.contains("...") || w.is_empty() { fail lib.Pass {} }
+        let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
+        let parts: Vec<(str, bool)> = if dots < w.len() { [(w[0..dots].clone(), !not), (w[dots + 2..].clone(), not)] } else if w.starts_with("^") { [(w[1..].clone(), !not)] } else { [(w.clone(), not)] }
+        for (part, hidden) in parts {
+            let name: str = if part.is_empty() { "HEAD" } else { part.clone() }
+            if !name.starts_with("@") && bit.names.doubtful(repo, name)? { fail lib.Pass {} }
+            let id: lib.Oid = lib.name_rev(repo, packed, mut store, mut h, name)?.id catch {
+                lib.NoName { .. } => fail Stop { text: "fatal: ambiguous argument '$w': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", status: 128 },
+                _ => ?,
+            }
+            out.push(Tip { name, id, hidden })
+        }
+    }
+    out
+}
+
+// Reading one
+
+/// Reads what stands before the pack. `name` is what git calls the file.
+pub fn read_head(d: [u8], name: str) -> Head fails { lib.Pass, Odd } {
+    let h: Head = Head { needs_: [], refs: [], version: 2, from: 0 }
+    let at: u64 = std.bytes.find_byte(d, 0, std.num.min(d.len, 64), '\n') + 1
+    if lib.starts(d, b"# v3 git bundle\n") { h.version = 3 } else if !lib.starts(d, b"# v2 git bundle\n") { fail Odd { text: "error: '$name' does not look like a v2 or v3 bundle file" } }
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end >= d.len { fail lib.Pass {} }
+        let l: [u8] = d[at..end]
+        at = end + 1
+        if l.len == 0 { h.from = at; return h }
+        if l[0] == '@' {
+            // A filter, or another kind of names.
+            if h.version != 3 || !std.bytes.eq(l, b"@object-format=sha1") { fail lib.Pass {} }
+            continue
+        }
+        let line: str = lib.text(l)?.clone()
+        let need: bool = line.starts_with("-")
+        if need { line = line[1..].clone() }
+        if line.len() < 40 { fail lib.Pass {} }
+        let .Some(id) = lib.Oid.from_hex(line[0..40]) else { fail lib.Pass {} }
+        if line.len() > 40 && line.byte(40) != ' ' { fail lib.Pass {} }
+        let rest: str = if line.len() > 41 { line[41..].clone() } else { "" }
+        if need { h.needs_.push((id, rest)) } else { if rest.is_empty() { fail lib.Pass {} }; h.refs.push((id, rest)) }
+    }
+    fail lib.Pass {}
+}
+
+priv fn open(file: str) -> std.bytes.Bytes needs { std.sys.Stdio, std.os.Libc } fails { lib.Pass, Odd } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if file == "-" { return std.sys.Stdio.read_all_bytes(1u64 << 32) catch { std.sys.IoError { .. } => fail Odd { text: "error: could not open '<stdin>'" } } }
+    std.os.read_file_bytes(file, mut raw) catch { std.os.Errno { .. } => fail Odd { text: "error: could not open '$file'" } }
+    raw
+}
+
+priv fn called(q: Ask) -> str { if q.file == "-" { "<stdin>" } else { q.file.clone() } }
+
+priv fn put_refs(h: Head, only: Vec<str>, mut out: std.bytes.Bytes) { for (id, name) in h.refs { if only.is_empty() || only.contains(name) { out.push_str("${id.hex()} $name\n") } } }
+
+priv fn list(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Odd } {
+    let h: Head = read_head(open(q.file)?, called(q))?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_refs(h, q.words, mut out)
+    if transport.lines.send(out) { 0 } else { 141 }
+}
+
+/// Raises [[Odd]] when something the bundle builds on isn't here, or not with all it leads to.
+pub fn check_needs(repo: lib.Repo, mut store: lib.Store, h: Head) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Odd } {
+    if h.needs_.is_empty() { return }
+    let ids: Vec<lib.Oid> = [id for (id, _) in h.needs_]
+    let here: Vec<bool> = transport.whole.here(mut store, ids)?
+    let lost: str = ""
+    for i in 0..ids.len() { if !here[i] { lost.push("\nerror: ${ids[i].hex()} ") } }
+    if !lost.is_empty() { fail Odd { text: "error: Repository lacks these prerequisite commits:$lost" } }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let refs: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
+    lib.unmap(move packed)
+    let tips: Vec<lib.Oid> = [r.id for r in refs?.list]
+    if !transport.whole.connected(repo, mut store, ids, tips, false) { fail Odd { text: "error: some prerequisite commits exist in the object store, but are not connected to the repository's history" } }
+}
+
+priv fn verify(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Odd } {
+    if !lib.in_repository()? { fail Odd { text: "error: need a repository to verify a bundle" } }
+    let raw: std.bytes.Bytes = open(q.file)?
+    let h: Head = read_head(raw, called(q))?
+    let repo: lib.Repo = bit.env.open_bare()?
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<Option<str>, lib.Pass> = try { check_needs(repo, mut store, h)?; .Ok(.None) } catch { Odd { text } => .Ok(.Some(text)), lib.Pass {} => .Err(lib.Pass {}) }
+    lib.close_store(move store)
+    if r? is .Some(text) { fail Odd { text: text.clone() } }
+    if !q.quiet {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(if h.refs.len() == 1 { "The bundle contains this ref:\n" } else { "The bundle contains these ${h.refs.len()} refs:\n" })
+        put_refs(h, [], mut out)
+        if h.needs_.is_empty() { out.push_str("The bundle records a complete history.\n") } else {
+            out.push_str(if h.needs_.len() == 1 { "The bundle requires this ref:\n" } else { "The bundle requires these ${h.needs_.len()} refs:\n" })
+            for (id, _) in h.needs_ { out.push_str("${id.hex()} \n") }
+        }
+        out.push_str("The bundle uses this hash algorithm: sha1\n")
+        if !transport.lines.send(out) { return 141 }
+    }
+    std.sys.Stdio.eprintln("${called(q)} is okay")
+    0
+}
+
+priv fn unbundle(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Odd } {
+    if !lib.in_repository()? { fail lib.Pass {} }
+    let raw: std.bytes.Bytes = open(q.file)?
+    let h: Head = read_head(raw, called(q))?
+    let repo: lib.Repo = bit.env.open_bare()?
+    bit.settings.objects(repo.config)?
+    if bit.settings.partial(repo.config)? || lib.named("${repo.common}/shallow") { fail lib.Pass {} }
+    for section in ["transfer", "fetch", "receive"] { if repo.config.find(section, .None, "fsckobjects").is_some() { fail lib.Pass {} } }
+    unpack(repo, h, raw.view_of()[h.from..])?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_refs(h, q.words, mut out)
+    if transport.lines.send(out) { 0 } else { 141 }
+}
+
+// Fetching from one
+
+/// The path of a bundle, when that is what an address names.
+pub fn file_at(url: str) -> Option<str> needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    if url.starts_with("file://") { return .None }
+    let .Folder { path } = transport.address.read(url)? else { return .None }
+    if !(lib.look(path).kind is .File) { return .None }
+    let start: Vec<u8> = Vec.filled(16, 0u8)
+    let n: u64 = try {
+        let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?
+        let got: Result<u64, std.os.Errno> = try fd.read(mut start.slice_mut(0, 16))
+        std.os.close_quiet(move fd)
+        got?
+    } catch { std.os.Errno { .. } => return .None }
+    if n == 16 && (lib.starts(start, b"# v2 git bundle\n") || lib.starts(start, b"# v3 git bundle\n")) { .Some(path) } else { .None }
+}
+
+/// The refs in it, the last one first, as git goes through them.
+pub fn refs_in(file: str, starts: Vec<str>) -> Vec<transport.fetch_pack.Ref> needs { std.sys.Stdio, std.os.Libc } fails { lib.Pass, Odd } {
+    let h: Head = read_head(open(file)?, file)?
+    let out: Vec<transport.fetch_pack.Ref> = []
+    let k: u64 = h.refs.len()
+    while k > 0 {
+        k -= 1
+        let name: str = h.refs[k].1.clone()
+        if starts.is_empty() || for s in starts { if name.starts_with(s) { break true } } else { false } { out.push(transport.fetch_pack.Ref { name, oid: h.refs[k].0.hex(), peeled: "", target: "" }) }
+    }
+    out
+}
+
+/// Takes the objects of a bundle in.
+pub fn take_in(repo: lib.Repo, file: str) needs { Sys } fails { lib.Pass, Odd } {
+    let raw: std.bytes.Bytes = open(file)?
+    let h: Head = read_head(raw, file)?
+    unpack(repo, h, raw.view_of()[h.from..])?
+}
+
+/// How to start a server of our own that names the refs of a bundle. [[lent]] when that has been started.
+pub fn lend(repo: lib.Repo, file: str, url: str) -> transport.reach.Place needs { Sys, std.sys.Process } fails { lib.Pass } {
+    if bit.settings.partial(repo.config)? || lib.named("${repo.common}/shallow") { fail lib.Pass {} }
+    for section in ["transfer", "fetch"] { if repo.config.find(section, .None, "fsckobjects").is_some() { fail lib.Pass {} } }
+    let own: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    let full: str = if file.starts_with("/") { file.clone() } else { "${lib.cwd()?}/$file" }
+    let _ = lib.ReadSys.setenv(lib.c_path("BIT_BUNDLE"), lib.c_path(full), 1)
+    transport.reach.Place { origin: "", path: repo.common.clone(), url: url.clone(), start: [own, "upload-pack", repo.common.clone()] }
+}
+
+pub fn lent() needs { bit.sys.ProcSys } { let _ = bit.sys.ProcSys.unsetenv(lib.c_path("BIT_BUNDLE")) }
+
+/// A repository for as long as a clone takes, with nothing in it.
+pub fn empty_place() -> str needs { std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let dir: str = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/git-bundle-${bit.sys.pid()}"
+    try {
+        // Somebody else's folder of that name isn't ours to use.
+        std.os.mkdir(dir, 0o700u32)?
+        for f in ["objects", "objects/pack", "refs", "refs/heads"] { std.os.mkdir("$dir/$f", 0o700u32)? }
+        bit.sys.write_file("$dir/HEAD", std.bytes.of_str("ref: refs/heads/.invalid\n"))?
+        bit.sys.write_file("$dir/config", std.bytes.of_str("[core]\n\trepositoryformatversion = 0\n\tbare = true\n"))?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir) }
+    dir
+}
+
+/// Takes the objects of a bundle in, or nothing at all.
+pub fn unpack(repo: lib.Repo, h: Head, pack: [u8]) needs { Sys } fails { lib.Pass, Odd } {
+    let dir: str = "${repo.common}/objects/pack"
+    let temp: str = "$dir/tmp_pack_${bit.sys.pid()}"
+    let store: lib.Store = lib.open_store(repo.common)?
+    let kept: bool = false
+    let r: Result<(), Odd> = try { check_needs(repo, mut store, h)?; keep(repo, h, pack, dir, temp, mut store, mut kept)?; .Ok(()) } catch {
+        Odd { text } => .Err(Odd { text }),
+        lib.Pass {} => .Err(Odd { text: "error: the bundle does not have all necessary objects" }),
+        transport.receive.Bad { at, why } => .Err(Odd { text: "fatal: $why (at byte $at of the pack)\nerror: index-pack died" }),
+        transport.land.Lost { text } => .Err(Odd { text: "fatal: $text\nerror: index-pack died" }),
+        std.sys.IoError { kind, .. } => .Err(Odd { text: "fatal: cannot write the pack: ${kind.message()}\nerror: index-pack died" }),
+    }
+    lib.close_store(move store)
+    if !kept { for end in ["", ".idx", ".rev"] { std.os.unlink_bytes_quiet("$temp$end") } }
+    r?
+}
+
+priv fn keep(repo: lib.Repo, h: Head, pack: [u8], dir: str, temp: str, mut store: lib.Store, mut kept: bool) needs { Sys } fails { lib.Pass, Odd, transport.receive.Bad, transport.land.Lost, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let r: transport.receive.Receiver = transport.receive.Receiver.new(transport.receive.Rules { ends: transport.receive.Names.new(), lazy: false })
+    r.thin = true
+    let fd: std.os.Fd = std.os.open_bytes(temp, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o444u32) catch { std.os.Errno { code } => fail Odd { text: "fatal: unable to create '$temp': ${std.sys.io_of(code, "").kind.message()}\nerror: index-pack died" } }
+    let got: Result<(), transport.land.Lost> = try {
+        let at: u64 = 0
+        while at < pack.len { let n: u64 = std.num.min(1_048_576, pack.len - at); r.feed(pack[at..at + n])?; at += n }
+        r.finish()?
+        std.sys.Fs.write_all(fd, pack)?
+        std.sys.Fs.sync(fd, .Stable)?
+        transport.land.complete(fd, temp, false, mut r, mut store)?
+        .Ok(())
+    } catch {
+        transport.receive.Bad { at, why } => .Err(transport.land.Lost { text: if why == "a pack cut short" { "early EOF" } else { "$why (at byte $at of the pack)" } }),
+        transport.land.Lost { text } => .Err(transport.land.Lost { text }),
+        std.sys.IoError { kind, .. } => .Err(transport.land.Lost { text: "cannot write the pack: ${kind.message()}" }),
+    }
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => {} }
+    got?
+    // What the pack leads to and doesn't have must be ours already.
+    let out: Vec<lib.Oid> = []
+    let raw: Vec<u8> = r.missing()
+    for k in 0..raw.len() / 20 { out.push(lib.Oid.at(raw, k * 20)?) }
+    for (id, _) in h.refs { if r.names.find(id.raw).is_none() { out.push(id) } }
+    if !out.is_empty() && !transport.whole.all_here(mut store, out)? { fail Odd { text: "error: the bundle does not have all necessary objects" } }
+    if r.count == 0 { return }
+    let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
+    kept = true
+    transport.land.place(temp, dir, sum, .None)?
+}

@@ -51,7 +51,13 @@ def case(k):
         if r.random() < .06: w.g('checkout', '-q', *r.choice([['--detach'], ['-B', 'side'], ['one']]), cwd=c, ok=True)
         if r.random() < .05: git('pack-refs', '--all', cwd=c)
         if r.random() < .03: git('reflog', 'expire', '--expire=now', '--all', cwd=c)
-        a = form(w, url); got = []; t = '%d +0100' % w.clock; sub = r.random() < .1 and os.path.isdir(c + '/b')
+        a = form(w, url); y = r.random()
+        # From an address, and from a bundle that either of the two made.
+        if y < .06: a = [w.srv] + r.choice([[], ['main'], ['--no-rebase']])
+        elif y < .2:
+            b = f'{d}/{k}.{step}.bundle'; run(r.choice([G, O]), 'bundle', 'create', '-q', b, *r.choice([['--all'], ['main'], ['--all', '^main~2'], ['main~1..main', '--tags'], ['HEAD', 'main'], ['HEAD'], ['--branches']]), cwd=w.srv)
+            if os.path.exists(b): a = [b] + r.choice([[], ['main'], ['main'], ['--rebase', 'main'], ['+refs/heads/*:refs/remotes/b/*'], ['--ff-only', 'main']])
+        got = []; t = '%d +0100' % w.clock; sub = r.random() < .1 and os.path.isdir(c + '/b')
         for n, exe in (('r', G), ('o', O)):
             at = f'{d}/{k}{n}/w'; os.makedirs(os.path.dirname(at), exist_ok=True); os.path.exists(at) and os.rename(at, at + str(step)); subprocess.run(['cp', '-a', c, at], check=True); p = run(exe, 'pull', *a, cwd=at + ('/b' if sub else ''), HANDOFF=f'{d}/{k}.{step}{n}', GIT_COMMITTER_DATE=t, GIT_AUTHOR_DATE=t); got.append((p.returncode, p.stdout, p.stderr, snap(at)))
         x, y = got
