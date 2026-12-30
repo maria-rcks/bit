@@ -44,7 +44,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `diff-tree`, `diff-index`, `diff-files` | two trees or a commit, `-r`, `-t`, `--root`, with the options for changes below | `--stdin`, merges, files in conflict |
 | `describe`, `name-rev` | every option but these | `describe` of a file, `name-rev --stdin` |
 | `show-ref`, `symbolic-ref`, `count-objects`, `var`, `check-ref-format` | every option | `var -l` |
-| `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |
+| `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date`, `--incremental` for committed files | `-w`, `--porcelain` |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
