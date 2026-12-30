@@ -5,7 +5,7 @@ namespace bit.write.stash
 
 enum Deed { Push, Pop, Apply, Drop, Clear }
 
-struct Ask { deed: Deed, quiet: bool = false, untracked: bool = false, message: Vec<u8> = [], which: u64 = 0, name: str = "refs/stash@{0}", index: bool = false, given: bool = false }
+struct Ask { deed: Deed, quiet: bool = false, untracked: bool = false, message: Vec<u8> = [], which: u64 = 0, name: str = "refs/stash@{0}", index: bool = false, given: bool = false, aside: bool = false }
 
 /// One stash: the commit it stands on, what was staged, and what was untracked. All are trees but `id`.
 struct Kept { id: lib.Oid, base: lib.Oid, staged: lib.Oid, work: lib.Oid, untracked: Option<lib.Oid> }
@@ -25,7 +25,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
         if repo.config.find("merge", .None, "renormalize").is_some() || lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
         if bit.refs.linked("${repo.common}/refs/stash") || lib.named("${repo.common}/refs/stash.lock") { fail lib.Pass {} }
         let store: lib.Store = lib.open_store(repo.common)?
-        let done: Result<u8, lib.Pass> = try { if no_entry(q, repo)? is .Some(status) { status } else { match q.deed { .Push => push(q, repo, mut store)?, .Clear => clear(repo)?, .Drop => { let k: Kept = kept(repo, mut store, q.which)?; drop(repo, q, k.id)? }, _ => apply(q, repo, mut store)? } } }
+        let done: Result<u8, lib.Pass> = try { if no_entry(q, repo)? is .Some(status) { status } else { match q.deed { .Push => { let made: Vec<lib.Oid> = []; push(q, repo, mut store, mut made)? }, .Clear => clear(repo)?, .Drop => { let k: Kept = kept(repo, mut store, q.which)?; drop(repo, q, k.id)? }, _ => apply(q, repo, mut store)? } } }
         lib.close_store(move store)
         done?
     }
@@ -110,7 +110,7 @@ priv fn person(repo: lib.Repo, role: str) -> std.bytes.Bytes needs { std.sys.Env
     bit.ident.compose(b"git stash", b"git@stash", std.os.env_bytes("GIT_${upper}_DATE") ?? std.bytes.Bytes.new())?
 }
 
-priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
+priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid>) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let path: str = bit.env.index_of(repo)?
@@ -201,6 +201,8 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
     let title: std.bytes.Bytes = std.bytes.Bytes.new()
     if q.message.len() > 0 { title.push_str("On $branch: "); title.push_bytes(q.message) } else { title.push_str("WIP on "); title.push_bytes(on) }
     let id: lib.Oid = record(mut store, mut w, work, parents, author, who, b"", title, false)?
+    made.push(id)
+    if q.aside { return 0 }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     try { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "refs/stash", new: .Some(id), message: title.view_of().to_vec(), start_log: true }, who)? } catch {
         bit.refs.Broken { .. } => { std.sys.Stdio.eprintln("Cannot save the current status"); return 1 },
@@ -217,6 +219,17 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
         if left is .Ok(l) { if l.entries.len() + l.invalid.len() == 0 { let _ = bit.sys.say("Refusing to remove current working directory\n") } }
     }
     match bit.write.checkout.run(.Reset, bit.sys.words(["reset", "--hard", "-q"])) { .Done { status } => if status == 0 { 0 } else { 1 }, .Original => if bit.write.worktree.beside(["reset", "--hard", "-q", "--no-recurse-submodules"]) == 0 { 0 } else { 1 } }
+}
+
+/// The commit a stash of everything would be, in no list and with the files as they were.
+pub fn aside(repo: lib.Repo) -> lib.Oid needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let made: Vec<lib.Oid> = []
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u8, lib.Pass> = try push(Ask { deed: .Push, quiet: true, message: std.bytes.of_str("autostash"), aside: true }, repo, mut store, mut made)
+    lib.close_store(move store)
+    let _ = r?
+    if made.is_empty() { fail lib.Pass {} }
+    made[0]
 }
 
 /// Stores one of the commits.

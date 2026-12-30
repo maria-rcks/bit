@@ -48,8 +48,12 @@ priv struct Work {
     mask: u8, seen: Vec<Vec<Seen>>, removed: Vec<Map<Vec<u8>, u8>>, open: Vec<bool>, later: Vec<lib.Ordered>, waiting: Vec<Later>
     alive: Set<Vec<u8>>, extra: Set<Vec<u8>>
     /// How many merges this one is a part of, and the index to ask for attributes when it isn't the merged one.
-    depth: u64, rules: Option<bit.index.Index>
+    depth: u64, rules: Option<bit.index.Index>, moving: Moving = .Ask
 }
+
+/// Whether new files follow a folder the other side moved: never, with a conflict to look at, or just so.
+@derive(Copy)
+priv enum Moving { Stay, Ask, Go }
 
 /// What an inner merge would say, nobody hears.
 priv fn Work.say(mut k: Work, path: [u8], text: str) { if k.depth == 0 { k.words.push((path.to_vec(), text.clone())) } }
@@ -92,7 +96,7 @@ priv fn style_of(repo: lib.Repo) -> lib.MergeStyle fails { lib.Pass } { bit.writ
 priv fn merge_in(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, old: lib.Oid, ours: lib.Oid, theirs: lib.Oid, move names: Names, depth: u64, move rules: Option<bit.index.Index>) -> Merged
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
-    for key in ["directoryrenames", "renamelimit", "verbosity"] { if repo.config.find("merge", .None, key).is_some() { fail lib.Pass {} } }
+    for key in ["renamelimit", "verbosity"] { if repo.config.find("merge", .None, key).is_some() { fail lib.Pass {} } }
     // Another sign for comments, and a log even for AUTO_MERGE.
     for key in ["commentchar", "commentstring"] { if repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
     if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) { if std.bytes.eq(v, b"always") { fail lib.Pass {} } }
@@ -100,6 +104,9 @@ priv fn merge_in(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer
     let k: Work = Work {
         infos: [], at: Map.new(), folders: Map.new(), shut: Set.new(), words: [], names: move names, mask: 0, seen: [[], [], []], removed: [Map.new(), Map.new(), Map.new()],
         open: [true, true, true], later: [lib.Ordered.new(), lib.Ordered.new(), lib.Ordered.new()], waiting: [], alive: Set.new(), extra: Set.new(), depth, rules: move rules,
+    }
+    if repo.config.text("merge", .None, "directoryrenames")? is .Some(v) {
+        k.moving = if std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "conflict") { .Ask } else if repo.config.flag("merge", .None, "directoryrenames", false)? { .Go } else { .Stay }
     }
     let path: std.bytes.Bytes = std.bytes.Bytes.new()
     walk(mut store, [Version { mode: FOLDER, id: old }, Version { mode: FOLDER, id: ours }, Version { mode: FOLDER, id: theirs }], mut path, mut k, 0)?
@@ -347,7 +354,7 @@ priv fn find(mut store: lib.Store, ix: bit.index.Index, mut k: Work) -> Vec<Pair
             let m: lib.Moves = lib.renames_for_merge(mut store, c, gone.len(), [s.want for s in gone], mut k.removed[side])?
             for (g, n) in m.pairs { from.insert(come[n - gone.len()].info, gone[g].info) }
             // Files don't follow their folders in an inner merge.
-            for i in 0..if k.depth == 0 { m.travels.from.len() } else { 0 } {
+            for i in 0..if k.depth == 0 && !(k.moving is .Stay) { m.travels.from.len() } else { 0 } {
                 let (most, tie, best): (u64, bool, u64) = (0, false, 0)
                 for n in 0..m.travels.to[i].keys.len() { let v: u64 = m.travels.to[i].values[n]; if v > most { most = v; tie = false; best = n } else if v == most { tie = true } }
                 if most == 0 { continue }
@@ -427,7 +434,7 @@ priv fn landing(ix: bit.index.Index, mut k: Work, path: Vec<u8>, side: u64, went
     .None
 }
 
-/// Moves a new file along with its folder, which is always a conflict to look at. Answers its new place.
+/// Moves a new file along with its folder, which is a conflict to look at unless the settings say otherwise. Answers its new place.
 priv fn relocate(ix: bit.index.Index, mut k: Work, i: u64, from: Option<u64>, new: Vec<u8>, side: u64) -> u64 fails { lib.Pass } {
     let old: Vec<u8> = k.infos[i].path.clone()
     let bit: u8 = k.infos[i].files
@@ -458,9 +465,10 @@ priv fn relocate(ix: bit.index.Index, mut k: Work, i: u64, from: Option<u64>, ne
         k.infos[i].path = new.clone()
         k.at.insert(new.clone(), i)
     }
-    k.infos[to].torn = true
+    k.infos[to].torn = !(k.moving is .Go)
     let (was, now): (str, str) = (lib.text(old)?, lib.text(new)?)
     let what: str = if from is .Some(f) { "${lib.text(k.infos[f].path)?} renamed to $was in ${k.side(side)}," } else { "$was added in ${k.side(side)}" }
+    if k.moving is .Go { k.say(new, "Path updated: $what inside a directory that was renamed in ${k.side(3 - side)}; moving it to $now."); return to }
     k.say(new, "CONFLICT (file location): $what inside a directory that was renamed in ${k.side(3 - side)}, suggesting it should perhaps be moved to $now.")
     to
 }
@@ -628,14 +636,14 @@ priv fn content(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer,
         if k.depth > 0 { return (old, false) }
         return match k.names.favor { .Ours => (Version { mode: out.mode, id: ours.id }, true), .Theirs => (out, true), _ => (Version { mode: out.mode, id: ours.id }, false) }
     }
-    if k.rules is .Some(at_hand) { plain_rules(repo, at_hand, path)? } else { plain_rules(repo, ix, path)? }
+    let rule: Rule = if k.rules is .Some(at_hand) { rule_for(repo, at_hand, path)? } else { rule_for(repo, ix, path)? }
     let name: str = lib.text(path)?
     let alike: bool = names[0] == names[1] && names[1] == names[2]
     let (label_old, label_ours, label_theirs): (str, str, str) = if alike { (k.names.old.clone(), k.names.ours.clone(), k.names.theirs.clone()) } else { ("${k.names.old}:${lib.text(names[0])?}", "${k.names.ours}:${lib.text(names[1])?}", "${k.names.theirs}:${lib.text(names[2])?}") }
     let a: Vec<u8> = if (old.mode & 0o170000u32) != 0o100000u32 { [] } else { blob(mut store, old.id)? }
     let b: Vec<u8> = blob(mut store, ours.id)?
     let c: Vec<u8> = blob(mut store, theirs.id)?
-    if binary(a) || binary(b) || binary(c) {
+    if rule.how is .Whole || binary(a) || binary(b) || binary(c) {
         // An inner merge leaves them as they were.
         if k.depth > 0 { out.id = if kind(old) == 0o100000u32 { old.id } else { bit.trees.short(w.put_shared(mut store, .Blob, b"") catch { _ => fail lib.Pass {} })? }; return (out, clean) }
         match k.names.favor {
@@ -644,7 +652,7 @@ priv fn content(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer,
             _ => { k.say(path, "warning: Cannot merge binary files: $name ($label_ours vs. $label_theirs)"); clean = false; out.id = ours.id },
         }
     } else {
-        let way: lib.MergeWay = lib.MergeWay { style: k.names.style, favor: k.names.favor, marker: 7 + more + 2 * k.depth, ours: .Some(std.bytes.of_str(label_ours)), old: .Some(std.bytes.of_str(label_old)), theirs: .Some(std.bytes.of_str(label_theirs)) }
+        let way: lib.MergeWay = lib.MergeWay { style: k.names.style, favor: if rule.how is .Union { .Union } else { k.names.favor }, marker: rule.marker + more + 2 * k.depth, ours: .Some(std.bytes.of_str(label_ours)), old: .Some(std.bytes.of_str(label_old)), theirs: .Some(std.bytes.of_str(label_theirs)) }
         let (text, conflicts): (Vec<u8>, u64) = lib.merge_lines(a, b, c, way)
         if conflicts > 0 { clean = false }
         out.id = bit.trees.short(w.put_shared(mut store, .Blob, text) catch { _ => fail lib.Pass {} })?
@@ -661,17 +669,67 @@ priv fn blob(mut store: lib.Store, id: lib.Oid) -> Vec<u8> needs { std.os.Libc }
 
 priv fn binary(d: [u8]) -> bool { let n: u64 = std.num.min(d.len, 8000); std.bytes.find_byte(d, 0, n, 0u8) < n }
 
-/// Raises `Pass` when an attributes file that can speak for `path` says anything about merging.
-priv fn plain_rules(repo: lib.Repo, ix: bit.index.Index, path: [u8]) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    for f in bit.outgoing.shared_files(repo)? { if lib.read_small(f, 1048576)? is .Some(d) { if speaks(d) { fail lib.Pass {} } } }
+/// How the attributes want one file merged: line by line, with both sides where they clash, or not at all.
+@derive(Copy)
+priv enum How { Lines, Union, Whole }
+
+priv struct Rule { how: How, marker: u64 }
+
+/// What the attributes files say about merging `path`: those for every folder, then those from the top down, then
+/// `info/attributes`. Raises `Pass` for drivers of one's own.
+priv fn rule_for(repo: lib.Repo, ix: bit.index.Index, path: [u8]) -> Rule needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let r: Rule = Rule { how: .Lines, marker: 7 }
+    let files: Vec<str> = bit.outgoing.shared_files(repo)?
+    let last: u64 = files.len() - 1
+    for i in 0..last { if lib.read_small(files[i], 1048576)? is .Some(d) { hear(repo, d, b"", path, mut r)? } }
     let end: u64 = 0
     loop {
         let f: Vec<u8> = path[0..end].to_vec()
         f.push_str(".gitattributes")
-        if lib.read_small(lib.text(f)?, 1048576)? is .Some(d) { if speaks(d) { fail lib.Pass {} } } else if ix.at(f).is_some() { fail lib.Pass {} }
+        if lib.read_small(lib.text(f)?, 1048576)? is .Some(d) { hear(repo, d, path[0..end], path, mut r)? } else if ix.at(f).is_some() { fail lib.Pass {} }
         end = std.bytes.find_byte(path, end, path.len, '/')
-        if end == path.len { return }
+        if end == path.len { break }
         end += 1
+    }
+    if lib.read_small(files[last], 1048576)? is .Some(d) { hear(repo, d, b"", path, mut r)? }
+    r
+}
+
+/// Takes in what one attributes file says about `path`.
+priv fn hear(repo: lib.Repo, d: [u8], base: [u8], path: [u8], mut r: Rule) fails { lib.Pass } {
+    if !speaks(d) { return }
+    lib.check_lines(d)?
+    let at: u64 = if lib.starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        while l.len > 0 && lib.is_space(l[0]) { l = l[1..] }
+        if l.len == 0 || l[0] == '#' { continue }
+        if l[0] == '"' || l[0] == '!' || lib.starts(l, b"[attr]") || repo.config.find("merge", .None, "default").is_some() { fail lib.Pass {} }
+        let k: u64 = 0
+        while k < l.len && !lib.is_space(l[k]) { k += 1 }
+        if !(lib.parse_rules(l[0..k], base).judge(path, false, false) is .Some(true)) { continue }
+        while k < l.len {
+            while k < l.len && lib.is_space(l[k]) { k += 1 }
+            let from: u64 = k
+            while k < l.len && !lib.is_space(l[k]) { k += 1 }
+            let word: [u8] = l[from..k]
+            if std.bytes.eq(word, b"merge") || std.bytes.eq(word, b"!merge") || std.bytes.eq(word, b"merge=text") { r.how = .Lines }
+            else if std.bytes.eq(word, b"-merge") || std.bytes.eq(word, b"binary") || std.bytes.eq(word, b"merge=binary") { r.how = .Whole }
+            else if std.bytes.eq(word, b"merge=union") { r.how = .Union }
+            else if std.bytes.eq(word, b"!conflict-marker-size") || std.bytes.eq(word, b"-conflict-marker-size") || std.bytes.eq(word, b"conflict-marker-size") { r.marker = 7 }
+            else if lib.starts(word, b"conflict-marker-size=") {
+                r.marker = std.num.parse_u64(lib.text(word[21..])?) catch { _ => fail lib.Pass {} }
+                if r.marker == 0 || r.marker > 10000 { fail lib.Pass {} }
+            }
+            else if lib.starts(word, b"merge=") {
+                // A name nobody described means the usual way.
+                for s in repo.config.settings { if lib.starts(lib.lower(repo.config.key(s)), b"driver") { fail lib.Pass {} } }
+                r.how = .Lines
+            }
+            else if std.bytes.eq(word, b"-binary") || std.bytes.eq(word, b"!binary") { fail lib.Pass {} }
+        }
     }
 }
 

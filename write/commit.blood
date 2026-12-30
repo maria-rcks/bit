@@ -630,7 +630,8 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
         }
         let date: str = ""
         if q.dated { let p: lib.Person = lib.person(author)?; let d: std.bytes.Bytes = std.bytes.Bytes.new(); lib.put_date(p.time, p.zone, mut d)?; date = lib.text(d)?.clone() }
-        message.push_bytes(bit.write.edit.template(bit.write.edit.status(repo, elsewhere, against, [], false)?, who(author), who(committer), date, q.empty_message, q.cleanup != "strip"))
+        let now: std.bytes.Bytes = bit.write.edit.status(repo, elsewhere, against, [], false)?
+        message.push_bytes(bit.write.edit.template(if q.amend && !changes { unchanged(now) } else { now }, who(author), who(committer), date, q.empty_message, q.cleanup != "strip"))
         if q.verbose { message.push_bytes(bit.write.edit.below(bit.write.edit.changes(repo, elsewhere, against)?)) }
     }
     bit.sys.write_file(file, message.view_of().to_vec()) catch { std.os.Errno { .. } => fail fatal("could not open '$short'") }
@@ -693,11 +694,14 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     note.push_str("$action: ")
     note.push_bytes(first)
     let c: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(base.head ?? bit.refs.ZERO), message: note.into_vec() }
-    try { bit.refs.apply(repo, mut keeper, c, committer)?; bit.write.checkout.forget_all(repo); .Ok(id) } catch {
+    try { bit.refs.apply(repo, mut keeper, c, committer)?; bit.write.checkout.forget_all(repo); if recalls(repo)? { let _ = try bit.sys.write_file("${repo.git_dir}/MERGE_RR", []) }; .Ok(id) } catch {
         bit.refs.Broken { text } => { std.sys.Stdio.eprintln("fatal: $text"); .Err(128) },
         lib.Pass {} => if ran { fail Stop { text: "fatal: ${bit.refs.trouble(repo, c)}", status: 128 } } else { fail lib.Pass {} },
     }
 }
+
+/// Whether git remembers how conflicts were settled here. A commit leaves it an empty list of those that are open.
+priv fn recalls(repo: lib.Repo) -> bool needs { std.os.Libc, lib.StatSys } fails { lib.Pass } { repo.config.flag("rerere", .None, "enabled", lib.named("${repo.common}/rr-cache"))? }
 
 /// How `status` ends for an amendment that leaves nothing.
 priv fn unchanged(d: [u8]) -> std.bytes.Bytes {
@@ -808,7 +812,7 @@ priv fn check_headers(c: lib.Commit) fails { lib.Pass } {
 }
 
 /// The author of a commit, with the date it has there.
-priv fn author_in(c: lib.Commit) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
+pub fn author_in(c: lib.Commit) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
     let .Some(line) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
     let p: lib.Person = lib.person(line)?
     let date: std.bytes.Bytes = std.bytes.Bytes.new()

@@ -26,15 +26,15 @@ bit looks for the original git in the usual folders and on `PATH`, or at the abs
 Before it writes or prints anything, bit decides whether it covers a call. If not, the process becomes the original, with the same arguments.
 
 - **Reading:** `status`, `diff`, `log`, `show`, `grep`, `blame`, `rev-parse`, `rev-list`, `merge-base`, `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `config --get`, `remote -v`, and lists of branches and tags
-- **Writing:** `add`, `commit`, `switch`, `checkout`, `merge`, `stash`, `restore`, `reset`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`
+- **Writing:** `add`, `commit`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick`, `revert`, `stash`, `restore`, `reset`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`
 - **Servers:** `clone`, `fetch`, `pull`, `push` and `ls-remote`, over HTTP with or without a login, through `ssh`, and with folders
 - **Clean-up:** `gc` and `maintenance run`, also for partial clones and many worktrees
 
 ## What still goes to git
 
 - proxies, `git://` and signed pushes
-- `rebase`, `cherry-pick`, `revert`, `bisect`
-- `describe`, `reflog`, `shortlog`, `log --graph`
+- `bisect`, `rebase -r`
+- `describe`, `shortlog`, `log --graph`
 - signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable
 - rare options of the commands above
 

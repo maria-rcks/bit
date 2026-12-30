@@ -2,6 +2,8 @@
 After the merge everything git leaves has to be the same: files with their markers and modes, every stage of the
 index, MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE, ORIG_HEAD, refs, reflogs, the merge commit, words, exit status.
 Then both go on, with --abort, --continue or a commit, and are compared again.
+`walk` does the same with cherry-pick, revert and rebase, with up to four steps after a stop and what they keep in
+.git/sequencer and .git/rebase-merge. Only the help below a list to edit is in our own words.
 SPOIL=NAME puts an altered git in our place. The test has to find each of them, or it proves nothing."""
 import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='mb-', dir='/dev/shm')
@@ -58,9 +60,9 @@ def edit(r, g, k):
                 q = f'{g}/{r.choice(NAMES + ["new", "moved/x", "lib2", "e"])}'
                 if not os.path.lexists(q): os.makedirs(os.path.dirname(q), exist_ok=True); os.rename(p, q)
         except OSError: pass
-def case(seed):
-    r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); git('init', '-q', '-b', 'main')
-    save = lambda t: (git('add', '-A'), git('commit', '-qm', t, '--allow-empty'))
+def grow(r, m, git):
+    """Two branches, `main` and `far`, that both went on from the same commit."""
+    git('init', '-q', '-b', 'main'); save = lambda t: (git('add', '-A'), git('commit', '-qm', t, '--allow-empty'))
     if r.random() < .12: open(m + '/.gitattributes', 'w').write(r.choice(['* text=auto eol=lf\n', '*.bat text eol=crlf\n', 'a merge=union\n', 'a -merge\n', 'a filter=no\n', 'b* conflict-marker-size=9\n']))
     for f in r.sample(NAMES[:9] + NAMES[12:], r.randint(4, 12)): os.makedirs(os.path.dirname(f'{m}/{f}'), exist_ok=True); open(f'{m}/{f}', 'wb').write(content(r))
     save('base')
@@ -74,6 +76,45 @@ def case(seed):
     git('tag', '-am', 'x', 'note', 'far'); git('branch', 'other', 'far~1')
     # A clone made shallow later: the commits beyond are still there, but git no longer knows of them.
     if r.random() < .3: open(m + '/.git/shallow', 'wb').write(b''.join(sorted({git('rev-parse', x)[1] for x in r.sample(['main', 'main~1', 'far', 'far~1', 'main~2', 'far~2'], r.choice([1, 1, 2])) if not git('rev-parse', '-q', '--verify', x)[0]})))
+def state(g):
+    """What a stopped cherry-pick, revert or rebase leaves, without the help git writes into a list and the diff that is only there to look at."""
+    out = {}
+    for f in ('sequencer', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD'):
+        for q in [f'{g}/.git/{f}'] if os.path.isfile(f'{g}/.git/{f}') else [f'{p}/{x}' for p, _, fs in os.walk(f'{g}/.git/{f}') for x in fs]:
+            b = open(q, 'rb').read(); out[q[len(g):]] = b'' if q.endswith('/patch') else b''.join(l for l in b.splitlines(True) if l[:1] != b'#').strip() if 'todo' in q else b
+    return out
+# What an editor makes of the list of commits.
+LISTS = ['true', 'sed -i 2s/^pick/squash/', 'sed -i 2s/^pick/fixup/', 'sed -i -e 2s/^pick/fixup/ -e 3s/^pick/squash/', 'sed -i 1s/^pick/edit/', 'sed -i 1s/^pick/drop/', "sed -i '1{h;d};2{G}'", 'sed -i 2s/^pick/reword/', "sed -i '1a exec test ! -e nofile'", "sed -i '1a exec false'", "sed -i '1a break'", 'sed -i 1d', 'sed -i 1s/^pick/fixup/', 'false', "sed -i 1s/^pick/nonsense/", "sed -i '1,/^$/d'"]
+def walk(seed):
+    r = random.Random(f'walk {seed}'); w = f'{d}/w{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); grow(r, m, git); os.path.exists(m + '/.git/shallow') and os.unlink(m + '/.git/shallow')
+    if r.random() < .1: git('config', *r.choice([('rebase.autoSquash', 'true'), ('rebase.autoStash', 'true'), ('rebase.missingCommitsCheck', 'warn'), ('rebase.missingCommitsCheck', 'error'), ('rebase.abbreviateCommands', 'true'), ('advice.mergeConflict', 'false'), ('commit.cleanup', 'verbatim'), ('rebase.stat', 'true')]))
+    for step in range(3):
+        git('checkout', '-qf', r.choice(['main', 'main', 'far'])); git('clean', '-fdqx'); there = git('symbolic-ref', '--short', 'HEAD')[1].decode().strip(); other = {'main': 'far', 'far': 'main'}[there]
+        for k in range(r.choice([0, 0, 1, 2])): edit(r, m, 1); git('add', '-A'); git('commit', '-q', '--allow-empty', '-m', r.choice([f'more {k}', f'more {k}\n\nwith a body\n\nSigned-off-by: b <b@c>', 'fixup! more 0', 'squash! more 0\n\nwords']))
+        if r.random() < .15: git('checkout', '-q', '--detach')
+        if r.random() < .2: edit(r, m, 1); r.random() < .3 and git('add', '-A')
+        kind = r.choice(['cherry-pick', 'revert', 'rebase', 'rebase']); e = {'GIT_SEQUENCE_EDITOR': 'true', 'GIT_EDITOR': r.choice(['true'] * 6 + ['sed -i 1s/$/!/', 'false', "sed -i '1i new'"])}
+        if kind == 'cherry-pick': a = r.choice([[]] * 6 + [['-x'], ['-s'], ['-n'], ['-e'], ['-m', '1'], ['--ff'], ['--allow-empty'], ['-X', 'ours'], ['-X', 'theirs'], ['--keep-redundant-commits'], ['--empty=drop'], ['-x', '-s']]) + r.choice([[other], [other], [f'{other}~1'], [f'{other}~1', other], [f'{other}~2..{other}'], [f'HEAD..{other}'], ['note'], ['HEAD'], [other, 'HEAD~1']])
+        elif kind == 'revert': a = r.choice([[]] * 6 + [['--no-edit'], ['-n'], ['-s'], ['-m', '1'], ['-X', 'ours'], ['--reference']]) + r.choice([['HEAD'], ['HEAD'], ['HEAD~1'], ['HEAD~2..HEAD'], ['HEAD', 'HEAD~1'], [other]])
+        else:
+            a = r.choice([[]] * 6 + [['-i']] * 6 + [['-q'], ['-f'], ['--autostash'], ['--autosquash'], ['-i', '--autosquash'], ['-X', 'ours'], ['-X', 'theirs'], ['--empty=keep'], ['--empty=drop'], ['--no-ff'], ['-x', 'true'], ['-x', 'test ! -e a'], ['--keep-base'], ['-i', '--autostash'], ['--reapply-cherry-picks'], ['--fork-point']]) + r.choice([[other]] * 5 + [['HEAD~2'], ['HEAD~1'], ['other'], ['--onto', other, 'HEAD~1'], ['--onto', 'other', 'HEAD~2'], [other, there], ['note']])
+            if '-i' in a: e['GIT_SEQUENCE_EDITOR'] = r.choice(LISTS)
+        after = [(r.choice([[], ['add', '-A'], ['add', '-A'], ['add', '-A'], ['checkout', '-q', 'HEAD', '--', '.']]), r.choice([[kind, '--continue']] * 5 + [[kind, '--skip']] * 2 + [[kind, '--abort']] * 2 + [[kind, '--quit'], ['commit', '-qm', 'by hand'], ['commit', '--amend', '--no-edit'], ['commit', '--no-edit'], ['status'], ['reset', '-q', '--hard'], [kind, other]])) for _ in range(4)]
+        got = []
+        for exe, k in ((R, 'r'), (O, 'o')):
+            t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); run(R, 'update-index', '-q', '--refresh', cwd=t); hand = {**e, 'HANDOFF': w + '/hand'}; open(w + '/hand', 'w').close()
+            look = lambda: {**shape(t), **state(t)}
+            all = [([kind, *a], run(exe, kind, *a, cwd=t, env=hand), look())]
+            for how, then in after:
+                if not any(os.path.exists(f'{t}/.git/{f}') for f in ('sequencer', 'rebase-merge', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')): break
+                how and run(R, *how, cwd=t); all.append(([*how, 'then', *then], run(exe, *then, cwd=t, env=hand), look()))
+            got.append(all)
+        n[kind] += len(got[0]); n[kind + ' given away'] += sum(l.split()[:1] == [kind] for l in open(w + '/hand'))
+        for k, (x, y) in enumerate(zip(*got)):
+            if x != y: bad.append(f'DIFF walk {seed} step {step} {e} {[" ".join(z[0]) for z in got[0][:k + 1]]}: ' + (f'said {x[1]} / {y[1]} | ' if x[1] != y[1] else '') + str([(q, x[2].get(q), y[2].get(q)) for q in {**x[2], **y[2]} if x[2].get(q) != y[2].get(q)][:3])[:900]); break
+    shutil.rmtree(w); return n, bad
+def case(seed):
+    r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); grow(r, m, git)
     for step in range(3):
         git('checkout', '-qf', 'main'); git('clean', '-fdqx')
         if r.random() < .25: edit(r, m, 1); r.random() < .2 and git('add', '-A')
@@ -109,6 +150,9 @@ def moved(n):
 if __name__ == '__main__':
     with cf.ProcessPoolExecutor(16) as pool: got = list(pool.map(case, range(int(sys.argv[1]) if sys.argv[1:] else 300)))
     # What depends on the second in which a file was written comes once and not twice more.
+    with cf.ProcessPoolExecutor(16) as pool: gone = list(pool.map(walk, range(int(sys.argv[1]) if sys.argv[1:] else 300)))
+    steps = sum((n for n, _ in gone), collections.Counter()); odds = [b for _, x in gone for b in x]; often = {k for k in {int(b.split()[2]) for b in odds} if walk(k)[1] and walk(k)[1]}; odds = [b for b in odds if int(b.split()[2]) in often]
+    print('\n'.join(sorted(odds, key=len)[:int(os.environ.get('SHOW', 6))])); print('walked:', dict(steps), len(odds), 'differences')
     far = [b for n in (60, 204, 205, 206, 500) for b in moved(n)]
     seeds = sorted({int(b.split()[2]) for _, x in got for b in x}); ticks = [k for k in seeds if not case(k)[1] or not case(k)[1]]; bad = [b for _, x in got for b in x if int(b.split()[2]) not in ticks]; t = sum((n for n, _ in got), collections.Counter())
     bad += far

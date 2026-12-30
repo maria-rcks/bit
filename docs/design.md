@@ -68,11 +68,17 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `tag` | making, moving and deleting tags, with `-a`, `-m`, `-F`, `-e`, `--trailer`, `--cleanup` or an editor. No signing, `-v` or `--create-reflog` |
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
 | `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
+| `cherry-pick`, `revert` | commits and ranges, `-n`, `-x`, `-s`, `-e`, `-m`, `-X`, `--ff`, `--allow-empty`, `--empty`, and `--continue`, `--skip`, `--abort`, `--quit`. No signing or `--cleanup` |
+| `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
 | `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`, `list`, `show`, `clear`. Paths, `-k`, `-a`, `-p`, `--staged`, `show -u`, and `--index` where something was staged go to git |
 | `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`, sparse checkouts or settings of single worktrees |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
 
-Submodules, filters, line ends that need converting, rebases, `cherry-pick`, `revert`, SHA-256 and reftable go to the original.
+Submodules, filters, line ends that need converting, SHA-256 and reftable go to the original.
+
+A rebase, a cherry-pick or a revert that stops keeps the same notes in `.git` as git does, so either of the two can go on with what the other began. Work that `--autostash` puts away has its name on the disk before the first file changes. The help below a list to edit is in our own words.
+
+`merge`, `conflict-marker-size` and `binary` in attributes files count in every merge. Drivers of one's own are for the original.
 
 ### Servers
 

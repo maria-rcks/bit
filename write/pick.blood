@@ -1,0 +1,566 @@
+/// `git cherry-pick` and `git revert`, by their manual pages, with the files in `.git/sequencer` that let another
+/// git go on where this one stopped, and the other way round.
+///
+/// Each step is a merge: of the change a commit made, or of its opposite, with what is here. Files come first,
+/// then the commit, then `HEAD`, and only then the list of what is left.
+namespace bit.write.pick
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+
+pub struct Stop { pub text: str, pub status: u8 }
+
+fn error(text: str) -> Stop { Stop { text: "error: $text", status: 128 } }
+
+@derive(Copy, Eq)
+enum Act { Start, Continue, Skip, Abort, Quit }
+
+struct Ask {
+    back: bool
+    act: Act = .Start
+    commit: bool = true
+    edit: Option<bool> = .None
+    sign_off: bool = false
+    origin: bool = false
+    forward: bool = false
+    /// `--allow-empty`, and `--keep-redundant-commits` or `--empty=keep`.
+    empty: bool = false
+    redundant: bool = false
+    /// `--empty=drop`.
+    drop: bool = false
+    blank: bool = false
+    main: u64 = 0
+    favor: lib.MergeFavor = .None
+    words: Vec<str> = []
+}
+
+fn Ask.name(q: Ask) -> str { if q.back { "revert" } else { "cherry-pick" } }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let back: bool = std.bytes.eq(args[0], b"revert")
+    try { .Done { status: answer(args, back)? } } catch {
+        Stop { text, status } => {
+            std.sys.Stdio.eprintln(text)
+            if text.starts_with("error: ") && status == 128 { std.sys.Stdio.eprintln("fatal: ${if back { "revert" } else { "cherry-pick" }} failed") }
+            .Done { status }
+        },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>, back: bool) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask { back }
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if !a.starts_with("-") || a == "-" { q.words.push(a); continue }
+        match a {
+            "--continue" => { q.act = .Continue }, "--skip" => { q.act = .Skip }, "--abort" => { q.act = .Abort }, "--quit" => { q.act = .Quit },
+            "-n" | "--no-commit" => { q.commit = false }, "--commit" => { q.commit = true },
+            "-e" | "--edit" => { q.edit = .Some(true) }, "--no-edit" => { q.edit = .Some(false) },
+            "-s" | "--signoff" => { q.sign_off = true },
+            "-x" if !back => { q.origin = true }, "--ff" if !back => { q.forward = true },
+            "--allow-empty" if !back => { q.empty = true }, "--allow-empty-message" if !back => { q.blank = true },
+            "--keep-redundant-commits" | "--empty=keep" if !back => { q.redundant = true; q.empty = true }, "--empty=drop" if !back => { q.drop = true }, "--empty=stop" if !back => {},
+            "--strategy=ort" | "--strategy=recursive" | "--no-gpg-sign" | "--no-rerere-autoupdate" => {},
+            "-m" | "--mainline" => { if k >= args.len() { fail lib.Pass {} }; q.main = std.num.parse_u64(lib.text(args[k])?) catch { _ => fail lib.Pass {} }; k += 1 },
+            "-X" | "--strategy-option" => { if k >= args.len() { fail lib.Pass {} }; favor(mut q, lib.text(args[k])?)?; k += 1 },
+            _ => {
+                if a.starts_with("-X") { favor(mut q, a[2..].clone())? } else if a.starts_with("--strategy-option=") { favor(mut q, a[18..].clone())? }
+                else if a.starts_with("-m") && !a.starts_with("--") { q.main = std.num.parse_u64(a[2..]) catch { _ => fail lib.Pass {} } }
+                else if a.starts_with("--mainline=") { q.main = std.num.parse_u64(a[11..]) catch { _ => fail lib.Pass {} } } else { fail lib.Pass {} }
+            },
+        }
+    }
+    if q.act == .Start && q.words.is_empty() { fail lib.Pass {} }
+    if q.act != .Start && (!q.words.is_empty() || args.len() != 2) { fail lib.Pass {} }
+    if q.forward && (!q.commit || q.sign_off || q.origin || q.edit == .Some(true)) { fail lib.Pass {} }
+    q
+}
+
+fn favor(mut q: Ask, word: str) fails { lib.Pass } { match word { "ours" => { q.favor = .Ours }, "theirs" => { q.favor = .Theirs }, _ => fail lib.Pass {} } }
+
+/// Raises `Pass` where a commit or a merge would take more than this.
+pub fn check(repo: lib.Repo) needs { Sys } fails { lib.Pass } {
+    bit.write.checkout.able(repo)?
+    bit.commits.check(repo)?
+    if repo.config.flag("commit", .None, "gpgsign", false)? || repo.config.flag("rerere", .None, "enabled", false)? || lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
+    if repo.config.find("diff", .None, "algorithm").is_some() || repo.config.find("merge", .None, "renormalize").is_some() || repo.config.find("commit", .None, "cleanup").is_some() { fail lib.Pass {} }
+    for key in ["commentchar", "commentstring"] { if repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+    if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) { if std.bytes.eq(v, b"always") { fail lib.Pass {} } }
+    for hook in ["prepare-commit-msg", "reference-transaction"] { if bit.env.has_hook(repo, hook)? { fail lib.Pass {} } }
+}
+
+fn answer(args: Vec<std.bytes.Bytes>, back: bool) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = parse(args, back)?
+    let repo: lib.Repo = bit.env.open_shared()?
+    check(repo)?
+    // Everything below counts from the top.
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    match q.act { .Continue => return go_on(q, repo)?, .Skip => return skip(q, repo)?, .Abort => return abort(q, repo)?, .Quit => { bit.write.checkout.forget_all(repo); drop_list(repo); return 0 }, .Start => {} }
+    let ids: Vec<lib.Oid> = chosen(q, repo)?
+    if ids.is_empty() { fail Stop { text: "error: empty commit set passed", status: 128 } }
+    let doing: Option<str> = under_way(repo)?
+    let listed: bool = ids.len() > 1 || ranged(q)
+    if listed {
+        if doing is .Some(what) { fail error("$what is already in progress\nhint: try \"git $what (--continue | ${if lib.named("${repo.git_dir}/${if what == "revert" { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }}") { "--skip | " } else { "" }}--abort | --quit)\"") }
+        // Written down before the first step: from here on it can be taken up again.
+        let head: lib.Oid = head_of(repo)?
+        // One without a list in it is left from a start that was ended by force.
+        std.os.mkdir_bytes("${repo.git_dir}/sequencer", 0o777u32) catch { std.os.Errno { .. } => if !lib.named("${repo.git_dir}/sequencer") { fail error("could not create sequencer directory '${repo.git_dir}/sequencer'") } }
+        put(repo, "head", "${head.hex()}\n")?
+        put(repo, "abort-safety", "${head.hex()}\n")?
+        put_options(q, repo)?
+    }
+    let list: Vec<(lib.Oid, bool)> = [(id, q.back) for id in ids]
+    work(q, repo, list, listed, [])?
+}
+
+/// Which sequence is in the middle, by what its list begins with.
+fn under_way(repo: lib.Repo) -> Option<str> needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("${repo.git_dir}/sequencer/todo", 67108864)? else { return .None }
+    .Some(if lib.starts(d, b"revert ") { "revert" } else { "cherry-pick" })
+}
+
+fn put(repo: lib.Repo, file: str, text: str) needs { std.os.Libc } fails { Stop } {
+    let path: str = "${repo.git_dir}/sequencer/$file"
+    // A new file in the old one's place, so that nobody ever reads half of it.
+    let r: Result<(), std.os.Errno> = try { bit.sys.write_file("$path.new", std.bytes.of_str(text))?; std.os.rename_bytes("$path.new", path)? }
+    if r is .Err(e) { fail error("could not write to '$path': ${std.sys.io_of(e.code, "").kind.message()}") }
+}
+
+fn put_options(q: Ask, repo: lib.Repo) needs { std.os.Libc } fails { Stop } {
+    let out: str = ""
+    if !q.commit { out.push("\tno-commit = true\n") }
+    if q.edit is .Some(e) { out.push("\tedit = $e\n") }
+    if q.empty { out.push("\tallow-empty = true\n") }
+    if q.blank { out.push("\tallow-empty-message = true\n") }
+    if q.drop { out.push("\tdrop-redundant-commits = true\n") }
+    if q.redundant { out.push("\tkeep-redundant-commits = true\n") }
+    if q.sign_off { out.push("\tsignoff = true\n") }
+    if q.origin { out.push("\trecord-origin = true\n") }
+    if q.forward { out.push("\tallow-ff = true\n") }
+    if q.main > 0 { out.push("\tmainline = ${q.main}\n") }
+    if q.favor != .None { out.push("\tstrategy-option = ${if q.favor == .Ours { "ours" } else { "theirs" }}\n") }
+    if !out.is_empty() { put(repo, "opts", "[options]\n$out")? }
+}
+
+fn read_options(mut q: Ask, repo: lib.Repo) needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("${repo.git_dir}/sequencer/opts", 65536)? else { return }
+    let c: lib.Config = lib.Config.empty()
+    c.add_plain(.Local, "opts", move d)?
+    for s in c.settings {
+        let key: str = lib.text(lib.lower(c.key(s)))?.clone()
+        let on: bool = std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"true")
+        match key {
+            "no-commit" => { q.commit = !on }, "edit" => { q.edit = .Some(on) }, "allow-empty" => { q.empty = on }, "allow-empty-message" => { q.blank = on },
+            "keep-redundant-commits" => { q.redundant = on }, "drop-redundant-commits" => { q.drop = on }, "signoff" => { q.sign_off = on }, "record-origin" => { q.origin = on }, "allow-ff" => { q.forward = on },
+            "mainline" => { q.main = std.num.parse_u64(lib.text(c.value(s) ?? std.bytes.Bytes.new())?) catch { _ => fail lib.Pass {} } },
+            "strategy-option" => { favor(mut q, lib.text(c.value(s) ?? std.bytes.Bytes.new())?.clone())? },
+            _ => fail lib.Pass {},
+        }
+    }
+}
+
+/// Removes the list of what is left.
+fn drop_list(repo: lib.Repo) needs { std.os.Libc } {
+    for file in ["todo", "opts", "head", "abort-safety"] { std.os.unlink_bytes_quiet("${repo.git_dir}/sequencer/$file") }
+    let _ = try std.os.rmdir_bytes("${repo.git_dir}/sequencer")
+}
+
+pub fn head_of(repo: lib.Repo) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<lib.Oid>, lib.Pass> = try { if lib.replaces(packed)? { fail lib.Pass {} }; lib.read_ref(repo, packed, "HEAD")? }
+    lib.unmap(move packed)
+    r? ?? { fail lib.Pass {} }
+}
+
+fn ranged(q: Ask) -> bool { for w in q.words { if w.contains("..") || w.starts_with("^") || w.ends_with("^@") || w.ends_with("^!") { break true } } else { false } }
+
+/// The commits that were asked for: single ones as typed, and ranges the oldest first, or the newest for `revert`.
+fn chosen(q: Ask, repo: lib.Repo) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass, Stop } {
+    if ranged(q) {
+        let words: Vec<str> = ["rev-list"]
+        if !q.back { words.push("--reverse") }
+        for w in q.words { words.push(w.clone()) }
+        let out: Vec<lib.Oid> = []
+        let all: str = ask(words) catch { Stop { text, status } => { let e: u64 = std.bytes.find_byte(text, 27, text.len(), '\''); if text.starts_with("fatal: ambiguous argument '") && e < text.len() { fail Stop { text: "fatal: bad revision '${text[27..e]}'", status } }; fail Stop { text, status } }, _ => ? }
+        for l in all.lines() { out.push(lib.Oid.from_hex(l) ?? { fail lib.Pass {} }) }
+        return out
+    }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+    let bad: str = ""
+    let r: Result<Vec<lib.Oid>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let out: Vec<lib.Oid> = []
+        for w in q.words {
+            let n: Option<lib.Oid> = if w == "-" { fail lib.Pass {} } else { try { .Some(lib.name_rev(repo, packed, mut store, mut h, w)?.id) } catch { lib.NoName { .. } => .None, _ => ? } }
+            let .Some(id) = n else { bad = w.clone(); break }
+            out.push(lib.peel_to_commit(mut store, id)?)
+        }
+        out
+    }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    let out: Vec<lib.Oid> = r?
+    if !bad.is_empty() { fail Stop { text: "fatal: bad revision '$bad'", status: 128 } }
+    out
+}
+
+/// Asks ourselves something that another command answers.
+pub fn ask(words: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { lib.Pass, Stop } {
+    let done: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        let all: Vec<str> = [std.sys.Process.self_path()?]
+        for w in words { all.push(w.clone()) }
+        let o: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([std.sys.RawCommand.new(bit.sys.words(all))], 1)?
+        o[0].clone()
+    }
+    let .Ok(o) = done else { fail lib.Pass {} }
+    if !(o.status is .Code { code: 0 }) { fail Stop { text: std.text.from_utf8_lossy(o.stderr).trim_end().clone(), status: 128 } }
+    lib.text(o.stdout)?.clone()
+}
+
+/// Whether another command of ours works out. Nobody hears what it says.
+pub fn silently(words: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let done: Result<bool, std.sys.IoError> = try {
+        let all: Vec<str> = [std.sys.Process.self_path()?]
+        for w in words { all.push(w.clone()) }
+        let o: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([std.sys.RawCommand.new(bit.sys.words(all))], 1)?
+        o[0].status is .Code { code: 0 }
+    }
+    done is .Ok(true)
+}
+
+/// What one step came to.
+@derive(Copy, Eq)
+enum End { Fine, Dropped, Stopped }
+
+/// Takes the steps one after the other, the list on disk always one ahead of them. `past` is the list as it was found.
+fn work(q: Ask, repo: lib.Repo, list: Vec<(lib.Oid, bool)>, listed: bool, past: Vec<(lib.Oid, bool)>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    for k in 0..list.len() {
+        if listed {
+            put_todo(repo, [list[i] for i in k..list.len()])?
+            put(repo, "abort-safety", "${head_of(repo)?.hex()}\n")?
+        }
+        let one: Ask = q.clone()
+        one.back = list[k].1
+        let end: End = step(one, repo, list[k].0) catch {
+            Stop { text, status } => fail Stop { text, status },
+            // Nothing of this step has been done. The first can still be left to the original, and later ones with
+            // the list as it is after a stop: what is done, then what is left.
+            lib.Pass {} => {
+                if k == 0 && past.is_empty() { if listed { drop_list(repo) }; fail lib.Pass {} }
+                put_todo(repo, if k == 0 { past } else { [list[i] for i in k - 1..list.len()] })?
+                if bit.sys.original_git().is_some() { return bit.pull.original([q.name(), "--continue"]) }
+                fail error("cannot apply ${list[k].0.hex()}: something about it isn't supported yet.\nWhat came before it is done: 'git ${q.name()} --abort' takes that back.")
+            },
+        }
+        // One by itself may come in the middle of a list that waits: going back afterwards has to know where it ended.
+        if !listed && lib.named("${repo.git_dir}/sequencer") { put(repo, "abort-safety", "${head_of(repo)?.hex()}\n")? }
+        if end == .Stopped { return 1 }
+    }
+    if listed { drop_list(repo) }
+    0
+}
+
+fn put_todo(repo: lib.Repo, list: Vec<(lib.Oid, bool)>) needs { Sys } fails { lib.Pass, Stop } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<str, lib.Pass> = try {
+        let out: str = ""
+        let least: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?
+        for (id, back) in list { out.push("${if back { "revert" } else { "pick" }} ${id.hex()[0..store.unique_length(id, least)?]} ${subject(lib.read_commit(mut store, id)?)?}\n") }
+        out
+    }
+    lib.close_store(move store)
+    put(repo, "todo", r?)?
+}
+
+pub fn short_of(repo: lib.Repo, id: lib.Oid) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u64, lib.Pass> = try { let least: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?; store.unique_length(id, least)? }
+    lib.close_store(move store)
+    id.hex()[0..r?].clone()
+}
+
+pub fn subject(c: lib.Commit) -> str fails { lib.Pass } {
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = lib.put_subject(bit.messages.body_of(lib.message_of(c)), 0, mut s)
+    lib.text(s)?.clone()
+}
+
+/// What a step merges, and what it is called.
+pub struct Change { pub old: lib.Oid, pub new: lib.Oid, pub names: bit.ort.Names, pub short: str, pub title: str }
+
+/// The change a commit made, or its opposite. `main` is the parent of a merge that counts.
+pub fn change_of(repo: lib.Repo, mut store: lib.Store, c: lib.Commit, back: bool, main: u64) -> Change needs { std.os.Libc } fails { lib.Pass, Stop } {
+    if c.parents.len() > 1 && main == 0 { fail error("commit ${c.id.hex()} is a merge but no -m option was given.") }
+    if main > std.num.max(c.parents.len(), 1) { fail error("commit ${c.id.hex()} does not have parent $main") }
+    let before: lib.Oid = if c.parents.is_empty() { bit.ort.EMPTY } else { lib.read_commit(mut store, c.parents[if main > 0 { main - 1 } else { 0 }])?.tree }
+    let least: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?
+    let short: str = c.id.hex()[0..store.unique_length(c.id, least)?].clone()
+    let title: str = subject(c)?
+    let label: str = "$short ($title)"
+    let names: bit.ort.Names = if back { bit.ort.Names { theirs: "parent of $label", old: label } } else { bit.ort.Names { theirs: label, old: "parent of $label" } }
+    if c.parents.is_empty() { if back { names.theirs = "(empty tree)" } else { names.old = "(empty tree)" } }
+    if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
+    if back { Change { old: c.tree, new: before, names, short, title } } else { Change { old: before, new: c.tree, names, short, title } }
+}
+
+/// Git's words when what is here isn't as it was committed. `None` when it is.
+fn untidy(repo: lib.Repo, ix: bit.index.Index, tree: lib.Oid, name: str) -> Option<Stop> fails { lib.Pass } {
+    for e in ix.entries {
+        if e.stage() != 0 {
+            let advice: str = if repo.config.flag("advice", .None, "resolveconflict", true)? { "\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit." } else { "" }
+            return .Some(error("${if name == "revert" { "Reverting" } else { "Cherry-picking" }} is not possible because you have unmerged files.$advice"))
+        }
+    }
+    if bit.trees.short(bit.trees.plan(ix).root)? == tree { return .None }
+    .Some(error("your local changes would be overwritten by $name.\nhint: commit your changes or stash them to proceed."))
+}
+
+fn step(q: Ask, repo: lib.Repo, id: lib.Oid) -> End needs { Sys } fails { lib.Pass, Stop } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let refused: Option<Stop> = .None
+    let end: Option<End> = .None
+    let begun: bool = false
+    try { end = .Some(take(q, repo, id, mut store, mut begun)?) } catch { Stop { text, status } => { refused = .Some(Stop { text, status }) }, lib.Pass {} => {} }
+    lib.close_store(move store)
+    if refused is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+    if end.is_none() && begun { fail Stop { text: "fatal: ${q.name()} couldn't be finished; its files are in place", status: 128 } }
+    end ?? { fail lib.Pass {} }
+}
+
+/// The message of the new commit, before anybody edits it.
+fn message_for(q: Ask, c: lib.Commit, title: str, who: [u8]) -> std.bytes.Bytes fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if q.back {
+        if title.starts_with("Revert \"") && !title.starts_with("Revert \"Revert \"") && title.ends_with("\"") { out.push_str("Reapply ${title[7..]}") } else { out.push_str("Revert \"$title\"") }
+        out.push_str("\n\nThis reverts commit ${c.id.hex()}")
+        if c.parents.len() > 1 { out.push_str(", reversing\nchanges made to ${c.parents[q.main - 1].hex()}") }
+        out.push_str(".\n")
+    } else {
+        if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
+        out.push_bytes(bit.messages.body_of(lib.message_of(c)))
+        if q.origin { bit.trailers.origin(mut out, c.id.hex()) }
+    }
+    if q.sign_off { bit.trailers.sign(mut out, who) }
+    out
+}
+
+/// `begun` is set once files have changed.
+fn take(q: Ask, repo: lib.Repo, id: lib.Oid, mut store: lib.Store, mut begun: bool) -> End needs { Sys } fails { lib.Pass, Stop } {
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let head: lib.Oid = head_of(repo)?
+    let mine: lib.Oid = lib.read_commit(mut store, head)?.tree
+    let c: lib.Commit = lib.read_commit(mut store, id)?
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    for e in ix.entries { if e.ext != 0 { fail lib.Pass {} } }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let ours: lib.Oid = mine
+    if q.commit { if untidy(repo, ix, mine, q.name())? is .Some(s) { fail s } } else {
+        // Without a commit it goes on top of whatever is staged.
+        if untidy(repo, ix, mine, q.name())? is .Some(s) {
+            if s.text.contains("unmerged") { fail lib.Pass {} }
+            ours = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
+        }
+    }
+    let ch: Change = change_of(repo, mut store, c, q.back, q.main)?
+    let text: std.bytes.Bytes = message_for(q, c, ch.title, committer(who))?
+    let author: std.bytes.Bytes = if q.back { bit.ident.identity(repo.config, "author")? } else { bit.write.commit.author_in(c)? }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    if q.forward && c.parents.len() == 1 && c.parents[0] == head {
+        if bit.write.checkout.bring(repo, mut keeper, mut store, head, mine, c.tree, [])? != 0 { fail Stop { text: "fatal: cherry-pick failed", status: 128 } }
+        move_head(repo, mut keeper, head, id, "cherry-pick: fast-forward", who)?
+        return .Fine
+    }
+    let names: bit.ort.Names = ch.names
+    names.favor = q.favor
+    let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, ch.old, ours, ch.new, names)?
+    let state: u8 = bit.write.checkout.bring(repo, mut keeper, mut store, head, ours, m.tree, m.clashes)?
+    if state != 0 { fail Stop { text: "fatal: ${q.name()} failed", status: 128 } }
+    begun = true
+    if !m.words.is_empty() { let _ = bit.sys.say(m.words) }
+    let file: str = "${repo.git_dir}/MERGE_MSG"
+    let mark: str = "${repo.git_dir}/${if q.back { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }}"
+    if !m.clashes.is_empty() {
+        let left: Vec<u8> = text.view_of().to_vec()
+        if left.len() > 0 && left[left.len() - 1] != '\n' { left.push('\n') }
+        bit.write.merge.list_clashes(m, mut left)
+        let r: Result<(), std.os.Errno> = try {
+            bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${m.tree.hex()}\n"))?
+            bit.sys.write_file(file, left)?
+            if q.commit || q.back { bit.sys.write_file(mark, std.bytes.of_str("${id.hex()}\n"))? }
+        }
+        if r is .Err(_) { fail Stop { text: "fatal: could not write the state of the ${q.name()} in '${repo.git_dir}'", status: 128 } }
+        std.sys.Stdio.eprintln("error: could not ${if q.back { "revert" } else { "apply" }} ${ch.short}... ${ch.title}")
+        advise(repo, q)?
+        return .Stopped
+    }
+    bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${m.tree.hex()}\n")) catch { std.os.Errno { .. } => {} }
+    if !q.commit {
+        bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail error("could not write '$file'") }
+        if q.back { bit.sys.write_file(mark, std.bytes.of_str("${id.hex()}\n")) catch { std.os.Errno { .. } => fail error("could not write '$mark'") } }
+        return .Fine
+    }
+    let same: bool = m.tree == mine
+    if same && !q.redundant {
+        let was_empty: bool = ch.old == ch.new
+        if !(was_empty && q.empty) {
+            if q.drop && !was_empty { std.sys.Stdio.eprintln("dropping ${id.hex()} ${ch.title} -- patch contents already upstream"); std.os.unlink_bytes_quiet("${repo.git_dir}/AUTO_MERGE"); return .Dropped }
+            // There is nothing to commit. git asks `commit`, which says so.
+            bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail error("could not write '$file'") }
+            if !q.back { bit.sys.write_file(mark, std.bytes.of_str("${id.hex()}\n")) catch { std.os.Errno { .. } => fail error("could not write '$mark'") } }
+            let words: Vec<str> = ["commit", "-n", "-F", file]
+            if q.edit ?? (q.back && lib.ReadSys.isatty(0) != 0) { words.push("-e") }
+            let _ = commit_as(q.name(), words)?
+            return .Stopped
+        }
+    }
+    let edits: bool = q.edit ?? (q.back && lib.ReadSys.isatty(0) != 0)
+    if edits {
+        bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail error("could not write '$file'") }
+        if !q.back { bit.sys.write_file(mark, std.bytes.of_str("${id.hex()}\n")) catch { std.os.Errno { .. } => fail error("could not write '$mark'") } }
+        let words: Vec<str> = ["commit", "-n", "-e", "-F", file]
+        if same && q.empty { words.push("--allow-empty") }
+        let status: u8 = commit_as(q.name(), words)?
+        return if status == 0 { .Fine } else { .Stopped }
+    }
+    if bit.messages.blank(text) && !q.blank { bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => {} }; fail Stop { text: "Aborting commit due to empty commit message.", status: 1 } }
+    let _ = record(repo, mut keeper, mut store, mut w, head, m.tree, [head], author, who, text, q.name(), true)?
+    std.os.unlink_bytes_quiet(file)
+    std.os.unlink_bytes_quiet(mark)
+    .Fine
+}
+
+fn committer(line: [u8]) -> [u8] { let end: u64 = line.len; while end > 0 && line[end - 1] != '>' { end -= 1 }; line[0..end] }
+
+fn move_head(repo: lib.Repo, mut keeper: bit.lock.Keeper, from: lib.Oid, to: lib.Oid, note: str, who: [u8]) needs { Sys } fails { Stop } {
+    let c: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(to), old: .Some(from), message: std.bytes.of_str(note) }
+    bit.refs.apply(repo, mut keeper, c, who) catch { bit.refs.Broken { text } => fail Stop { text: "fatal: $text", status: 128 }, lib.Pass {} => fail Stop { text: "fatal: ${bit.refs.trouble(repo, c)}", status: 128 } }
+}
+
+/// Stores a commit and moves `HEAD` to it. `action` is what the reflog calls it. With `told` it says what `commit` says.
+pub fn record(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, mut w: bit.objects.Writer, head: lib.Oid, tree: lib.Oid, parents: Vec<lib.Oid>, author: [u8], who: [u8], message: [u8], action: str, told: bool) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    let before: lib.Oid = if parents.is_empty() { bit.ort.EMPTY } else { lib.read_commit(mut store, parents[0])?.tree }
+    let body: std.bytes.Bytes = bit.commits.body(tree, parents, author, who, message)
+    if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
+    let id: lib.Oid = bit.trees.short(w.put_shared(mut store, .Commit, body) catch { _ => fail Stop { text: "fatal: failed to write commit object", status: 128 } })?
+    let title: std.bytes.Bytes = std.bytes.Bytes.new()
+    title.push_str("$action: ")
+    title.push_bytes(message[0..std.bytes.find_byte(message, 0, message.len, '\n')])
+    let c: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(head), message: title.into_vec() }
+    bit.refs.apply(repo, mut keeper, c, who) catch { bit.refs.Broken { text } => fail Stop { text: "fatal: $text", status: 128 }, lib.Pass {} => fail Stop { text: "fatal: ${bit.refs.trouble(repo, c)}", status: 128 } }
+    let _ = try bit.hooks.run(repo, "post-commit", [], [], false)
+    if told { let _ = bit.write.commit.announce(repo, lib.current_branch(repo)?, head, before, id, tree, who) }
+    id
+}
+
+/// `git commit` with these words, under the name of another command in the reflog.
+pub fn commit_as(action: str, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass } {
+    let old: Option<std.bytes.Bytes> = std.os.env_bytes("GIT_REFLOG_ACTION")
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_REFLOG_ACTION"), lib.c_path(action), 1)
+    let done: Result<u8, lib.Pass> = match bit.write.commit.run(bit.sys.words(words)) { .Done { status } => .Ok(status), .Original => if bit.sys.original_git().is_none() { .Err(lib.Pass {}) } else { .Ok(bit.pull.original(words)) } }
+    if old is .Some(v) { let _ = lib.ReadSys.setenv(lib.c_path("GIT_REFLOG_ACTION"), lib.c_path(std.text.from_utf8_lossy(v)), 1) } else { let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_REFLOG_ACTION")) }
+    done?
+}
+
+/// What to do about a conflict.
+fn advise(repo: lib.Repo, q: Ask) needs { std.sys.Stdio } fails { lib.Pass } {
+    if !repo.config.flag("advice", .None, "mergeconflict", true)? { return }
+    let n: str = q.name()
+    std.sys.Stdio.eprintln(if q.commit { "hint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\nhint: \"git $n --continue\".\nhint: You can instead skip this commit with \"git $n --skip\".\nhint: To abort and get back to the state before \"git $n\",\nhint: run \"git $n --abort\".\nhint: Disable this message with \"git config advice.mergeConflict false\"" } else { "hint: after resolving the conflicts, mark the corrected paths\nhint: with 'git add <paths>' or 'git rm <paths>'\nhint: Disable this message with \"git config advice.mergeConflict false\"" })
+}
+
+// Going on, and not
+
+/// The rest of the list, the step in the middle first.
+fn read_todo(repo: lib.Repo) -> Vec<(lib.Oid, bool)> needs { Sys } fails { lib.Pass, Stop } {
+    let .Some(d) = lib.read_small("${repo.git_dir}/sequencer/todo", 67108864)? else { return [] }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
+    let r: Result<Vec<(lib.Oid, bool)>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let out: Vec<(lib.Oid, bool)> = []
+        for l in lib.text(d)?.lines() {
+            let w: Vec<str> = l.split(" ")
+            if l.trim().is_empty() || l.starts_with("#") { continue }
+            if w.len() < 2 || (w[0] != "pick" && w[0] != "revert") { fail lib.Pass {} }
+            let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut h, w[1])?.id } catch { lib.NoName { .. } => fail lib.Pass {}, _ => ? }
+            out.push((id, w[0] == "revert"))
+        }
+        out
+    }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    r?
+}
+
+fn go_on(asked: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = asked.clone()
+    let single: bool = lib.named("${repo.git_dir}/CHERRY_PICK_HEAD") || lib.named("${repo.git_dir}/REVERT_HEAD")
+    let listed: bool = lib.named("${repo.git_dir}/sequencer/todo")
+    if !single && !listed { fail error("no cherry-pick or revert in progress") }
+    let list: Vec<(lib.Oid, bool)> = read_todo(repo)?
+    if listed { read_options(mut q, repo)? }
+    if single {
+        let words: Vec<str> = ["commit"]
+        if q.edit != .Some(true) && (q.edit.is_some() || lib.ReadSys.isatty(0) == 0) { words.push("--no-edit"); words.push("--cleanup=strip") }
+        let done: bit.Outcome = bit.write.commit.run(bit.sys.words(words))
+        let status: u8 = match done { .Done { status } => status, .Original => bit.pull.original(words) }
+        if status != 0 { return status }
+    }
+    if !listed { return 0 }
+    if !single {
+        // Between two commits everything has to be committed, even where the next one won't be.
+        let store: lib.Store = lib.open_store(repo.common)?
+        let why: Result<Option<Stop>, lib.Pass> = try { untidy(repo, bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }, lib.read_commit(mut store, head_of(repo)?)?.tree, q.name())? }
+        lib.close_store(move store)
+        if why? is .Some(s) { fail s }
+    }
+    // What was in the middle is committed now, by us or by hand.
+    let rest: Vec<(lib.Oid, bool)> = [list[k] for k in std.num.min(1, list.len())..list.len()]
+    if rest.is_empty() { drop_list(repo); return 0 }
+    work(q, repo, rest, true, list)?
+}
+
+fn skip(asked: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = asked.clone()
+    let listed: bool = lib.named("${repo.git_dir}/sequencer/todo")
+    let list: Vec<(lib.Oid, bool)> = read_todo(repo)?
+    if !lib.named("${repo.git_dir}/${if q.back { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }}") {
+        if !listed || list.is_empty() || list[0].1 != q.back { fail error("no ${q.name()} in progress") }
+        let safe: str = lib.text(lib.read_small("${repo.git_dir}/sequencer/abort-safety", 4096)? ?? std.bytes.Bytes.new())?.trim().clone()
+        if safe != head_of(repo)?.hex() { fail error("there is nothing to skip\nhint: have you committed already?\nhint: try \"git ${q.name()} --continue\"") }
+    }
+    if listed { read_options(mut q, repo)? }
+    rewind(head_of(repo)?)?
+    if !listed { return 0 }
+    let rest: Vec<(lib.Oid, bool)> = [list[k] for k in std.num.min(1, list.len())..list.len()]
+    if rest.is_empty() { drop_list(repo); return 0 }
+    work(q, repo, rest, true, list)?
+}
+
+fn abort(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let here: lib.Oid = head_of(repo)?
+    let .Some(d) = lib.read_small("${repo.git_dir}/sequencer/head", 4096)? else {
+        if !lib.named("${repo.git_dir}/CHERRY_PICK_HEAD") && !lib.named("${repo.git_dir}/REVERT_HEAD") { fail error("no cherry-pick or revert in progress") }
+        rewind(here)?
+        return 0
+    }
+    let .Some(from) = lib.Oid.from_hex(lib.text(d)?.trim()) else { fail error("stored pre-cherry-pick HEAD file '${repo.git_dir}/sequencer/head' is corrupt") }
+    let safe: str = lib.text(lib.read_small("${repo.git_dir}/sequencer/abort-safety", 4096)? ?? std.bytes.Bytes.new())?.trim().clone()
+    if safe != here.hex() { std.sys.Stdio.eprintln("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!"); drop_list(repo); bit.write.checkout.forget_all(repo); return 0 }
+    rewind(from)?
+    drop_list(repo)
+    0
+}
+
+/// `reset --merge`: undoes what a step did to files and index, and keeps what was changed before.
+fn rewind(to: lib.Oid) needs { Sys } fails { lib.Pass, Stop } {
+    let words: Vec<str> = ["reset", "--merge", to.hex().clone()]
+    let status: u8 = match bit.write.checkout.run(.Reset, bit.sys.words(words)) { .Done { status } => status, .Original => { if bit.sys.original_git().is_none() { fail lib.Pass {} }; bit.pull.original(words) } }
+    if status != 0 { fail Stop { text: "fatal: could not go back to ${to.hex()}", status: 128 } }
+}

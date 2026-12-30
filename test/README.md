@@ -17,7 +17,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `edge.py`, `shallow_write.py` | reading and writing where the history ends early: shallow clones of every depth, replaced and grafted parents |
 | `add.py`, `commit.py`, `checkout.py`, `read_tree.py`, `commit_tree.py`, `hash_object.sh`, `write_tree.sh`, `update_ref.sh`, `index.sh` | one command each: files, index, refs, reflogs, output, status |
 | `front.py`, `hooks.py`, `fsync.py`, `renew.py`, `partial.py`, `links.py` | `-C` and `-c`, hooks, what is flushed, old objects used again, partial clones, refs that are links |
-| `apply.py`, `marks.py`, `merge.py`, `merge_both.py`, `merge_file.py`, `stash.py` | random patches, branches and tags, merges, stashes |
+| `apply.py`, `marks.py`, `merge.py`, `merge_both.py`, `merge_file.py`, `stash.py` | random patches, branches and tags, merges, cherry-picks, reverts, rebases, stashes |
 | `live.sh BIN` | which calls bit answers itself, and which go to git |
 | `clone.py`, `fetch.py`, `pull.py` BIN | the network commands over HTTP, from git's own http-backend on this machine (`https_server.py`) |
 | `config.py` BIN SECONDS SEED | changes of config files and questions about them |

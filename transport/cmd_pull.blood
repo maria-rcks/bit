@@ -1,5 +1,6 @@
 /// `git pull`: a fetch, then a merge or a rebase, as git does it. All that could send the whole call to the
-/// original is found out before the fetch changes anything. Afterwards the original only does the second half.
+/// original is found out before the fetch changes anything. Afterwards [[bit.write.merge]] or [[bit.write.rebase]] does
+/// the second half, and the original only what those two leave to it.
 namespace bit.pull
 
 @derive(Copy, Eq)
@@ -140,8 +141,7 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
     let clean: bool = staged && kept
     if p.way == .Rebase {
         // With changes that aren't committed it doesn't even fetch, or puts them away first.
-        if !clean && stash { fail lib.Pass {} }
-        if !clean {
+        if !clean && !stash {
             let text: str = if kept { "error: cannot pull with rebase: Your index contains uncommitted changes.\n" } else { "error: cannot pull with rebase: You have unstaged changes.\n" }
             if !kept && !staged { text.push("error: additionally, your index contains uncommitted changes.\n") }
             p.refused = "${text}error: Please commit or stash them."
@@ -150,14 +150,7 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
         if lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply") { fail lib.Pass {} }
         if last is .Some(tip) {
             if tip == ours && ends_with("${repo.common}/logs/$seen", tip) { p.fork = .Some(ours) }
-            else if bit.sys.original_git() is .Some(git) {
-                let c: std.sys.Command = std.sys.command(git)
-                for w in ["merge-base", "--fork-point", seen, branch] { std.sys.arg(mut c, w) }
-                try {
-                    let all: Vec<std.sys.BytesOutput> = std.sys.run_capture_batch([c], 1)?
-                    if all[0].status is .Code(0) { p.fork = lib.Oid.from_hex(std.text.from_utf8_lossy(all[0].stdout).trim()) }
-                } catch { std.sys.IoError { .. } => fail lib.Pass {} }
-            }
+            else { p.fork = lib.Oid.from_hex((bit.write.pick.ask(["merge-base", "--fork-point", seen, branch]) catch { bit.write.pick.Stop { .. } => "", _ => ? }).trim()) }
         }
     } else if stash && q.stash.is_some() && !clean { fail lib.Pass {} }
     p
@@ -262,9 +255,7 @@ fn join(q: Ask, p: Plan, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass } 
         hint("You have divergent branches and need to specify how to reconcile them.\nYou can do so by running one of the following commands sometime before\nyour next pull:\n\n  git config pull.rebase false  # merge\n  git config pull.rebase true   # rebase\n  git config pull.ff only       # fast-forward only\n\nYou can replace \"git config\" with \"git config --global\" to set a default\npreference for all repositories. You can also pass --rebase, --no-rebase,\nor --ff-only on the command line to override the configured default per\ninvocation.")
         return say("fatal: Need to specify how to reconcile divergent branches.")
     }
-    // A rebase by the original brings its files itself. With all of them here it can take one it has just written for
-    // missing, and stops when the server doesn't have it.
-    if !done && !many && (!rebase || forward) { let ours: Option<lib.Oid> = head_of(repo)?; let _ = bit.fetch.supply(repo, ours, theirs[0], q.quiet) }
+    if !done && !many { let ours: Option<lib.Oid> = head_of(repo)?; let _ = bit.fetch.supply(repo, ours, theirs[0], q.quiet) }
     let stash: str = if q.stash is .Some(on) { if on { "--autostash" } else { "--no-autostash" } } else { "" }
     if !rebase || forward {
         let ff: str = if rebase { "--ff-only" } else { p.ff.clone() }
@@ -287,6 +278,7 @@ fn join(q: Ask, p: Plan, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass } 
     words.push("--onto")
     words.push(theirs[0].hex())
     words.push(upstream(repo, p.fork, theirs[0])?.hex())
+    if bit.write.rebase.run(bit.sys.words(words)) is .Done { status } { return status }
     original(words)
 }
 
