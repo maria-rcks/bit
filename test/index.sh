@@ -1,7 +1,7 @@
 #!/bin/bash
 # real git's indexes through our reader and writer must come back byte for byte
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-R=/opt/git-2.47.3/bin/git; O=$BIT; export BLOOD_GIT_ORIGINAL=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b
+R=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; export BLOOD_GIT_ORIGINAL=/bin/false GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b
 d=$(mktemp -d /dev/shm/index.XXXX); n=0; bad=0
 rt(){ n=$((n+1)); $O blood-index-roundtrip .git/index $h >$d/out 2>$d/err; rc=$?; cmp -s .git/index $d/out || { bad=$((bad+1)); echo "DIFF $h v$v $1 rc=$rc $(head -c 200 $d/err) $(stat -c%s .git/index $d/out | xargs)"; cmp .git/index $d/out | head -1; }; }
 for h in sha1 sha256; do for v in 2 3 4; do
@@ -20,10 +20,10 @@ python3 -I - "$O" .git/index $d <<'P'
 import subprocess,sys,random,hashlib,collections
 o,src,d=sys.argv[1:]; b=open(src,'rb').read()[:0]; random.seed(7); full=open(src,'rb').read()
 import struct
-small=subprocess.run(['/opt/git-2.47.3/bin/git','init','-q',d+'/s']); 
+small=subprocess.run([os.environ.get('GIT', '/opt/git-2.47.3/bin/git'),'init','-q',d+'/s']); 
 for i in range(12): open(f'{d}/s/n{i}','w').write(str(i))
 import os; os.makedirs(d+'/s/k/l'); open(d+'/s/k/l/m','w').write('m')
-g=lambda *a: subprocess.run(['/opt/git-2.47.3/bin/git','-C',d+'/s',*a],check=True,capture_output=True)
+g=lambda *a: subprocess.run([os.environ.get('GIT', '/opt/git-2.47.3/bin/git'),'-C',d+'/s',*a],check=True,capture_output=True)
 g('add','-A'); g('commit','-qm','x'); base={2:open(d+'/s/.git/index','rb').read()}
 g('update-index','--index-version','4'); base[4]=open(d+'/s/.git/index','rb').read()
 c=collections.Counter()

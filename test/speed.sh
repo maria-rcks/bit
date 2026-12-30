@@ -1,7 +1,7 @@
 #!/bin/bash
 # speed.sh [FOLDER]: commit, checkout, switch, restore and saving a working tree beside the index on 20,000 files, git then ours
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-R=/opt/git-2.47.3/bin/git; O=$BIT; export BLOOD_GIT_ORIGINAL=$R GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b
+R=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; export BLOOD_GIT_ORIGINAL=$R GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b
 d=$(mktemp -d ${1:-/dev/shm}/speed-XXXX); export HOME=$d; cd $d; $R init -q -b main r; cd r; $R config gc.auto 0; $R config maintenance.auto false
 python3 -I - <<'P'
 import os, random

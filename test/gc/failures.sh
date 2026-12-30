@@ -1,7 +1,7 @@
 #!/bin/bash
 # gc on a full disk, without permission, and stopped by SIGTERM. Nothing may be lost or left behind.
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/../.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-export HOME=/tmp/nohome BLOOD_GIT_ORIGINAL=/opt/git-2.47.3/bin/git; G=/opt/git-2.47.3/bin/git; O=$BIT; B=/dev/shm/hardbase; mkdir -p $HOME
+export HOME=/tmp/nohome BLOOD_GIT_ORIGINAL=${GIT:-/opt/git-2.47.3/bin/git}; G=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; B=/dev/shm/hardbase; mkdir -p $HOME
 rm -rf $B; $G init -q $B; cd $B; $G config gc.auto 0; $G config fetch.unpackLimit 1000000; $G config user.name a; $G config user.email a@example.com
 T=$($G -C $HOME/bit-case/src.git rev-list --skip=70000 -n1 HEAD); $G fetch -q $HOME/bit-case/src.git $T 2>/dev/null || $G fetch -q $HOME/bit-case/src.git HEAD~70000 2>/dev/null
 [ -f .git/FETCH_HEAD ] || { $G -C $HOME/bit-case/src.git branch -f hardtip $T; $G fetch -q $HOME/bit-case/src.git hardtip; }

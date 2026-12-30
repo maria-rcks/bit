@@ -1,7 +1,7 @@
 #!/bin/bash
 # gc --auto on a fresh copy of the hard case: how fast it gives the terminal back, two at once, and commits during it.
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/../.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-export HOME=/tmp/nohome BLOOD_GIT_ORIGINAL=/opt/git-2.47.3/bin/git GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com; H=$HOME; G=/opt/git-2.47.3/bin/git; O=$BIT; R=$H/run/auto
+export HOME=/tmp/nohome BLOOD_GIT_ORIGINAL=${GIT:-/opt/git-2.47.3/bin/git} GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com; H=$HOME; G=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; R=$H/run/auto
 rm -rf $R; cp -a $H/bit-case/repo $R; $G -C $R config --unset gc.auto; cd $R; s=$(date +%s.%N); t() { printf '%6.2f s  ' $(echo "$(date +%s.%N) - $s" | bc); }
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; $G config user.name a; $G config user.email a@example.com
 $O maintenance run --auto 2>&1 < /dev/null; t; echo "first call back, rc $?"; sleep .3; cat .git/gc.pid; echo

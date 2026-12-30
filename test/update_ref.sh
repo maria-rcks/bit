@@ -1,7 +1,7 @@
 #!/bin/bash
 # update-ref: ours against real git. part = same | race | speed; kill.py does the crashes
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-H=$HOME; R=/opt/git-2.47.3/bin/git; O=$BIT; export HOME=/dev/shm/ur-home-$$ BLOOD_GIT_ORIGINAL=$T/original.sh GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=' C O, Mitter.' GIT_COMMITTER_EMAIL='<c@d>' GIT_COMMITTER_DATE='1700000000 -0330' GIT_AUTHOR_DATE='1700000000 +0100'
+H=$HOME; R=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; export HOME=/dev/shm/ur-home-$$ BLOOD_GIT_ORIGINAL=$T/original.sh GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=' C O, Mitter.' GIT_COMMITTER_EMAIL='<c@d>' GIT_COMMITTER_DATE='1700000000 -0330' GIT_AUTHOR_DATE='1700000000 +0100'
 O=$BIT; BLOOD_GIT_ORIGINAL=$T/original.sh; mkdir -p $HOME
 d=$(mktemp -d /dev/shm/ur-$1.XXXX); cd $d; export HANDOFF=$d/handoff; : >$HANDOFF
 make_repo(){ $R init -q -b main $1; cd $1; for i in 1 2 3; do echo $i >f; $R add f; $R commit -qm c$i; $R tag t$i; $R branch b/$i; done; $R pack-refs --all; $R branch loose; $R branch both t1; $R pack-refs --all; $R update-ref refs/heads/both t2; $R branch deep/a/b/c; $R tag -a -m x ann; $R symbolic-ref refs/heads/sym refs/heads/both; cd ..; }

@@ -1,6 +1,6 @@
 #!/bin/bash
 # all.sh [SECONDS]: every check that needs no big clone, side by side. SECONDS is for each random one, 45 unless given.
-cd "$(dirname "$0")";  s=${1:-45}; export BIT=${BIT:-$(realpath ../dist/git)} BLOOD_GIT_ORIGINAL=/opt/git-2.47.3/bin/git; o=$(mktemp -d); J=$(( $(nproc) / 8 + 1 ))
+cd "$(dirname "$0")";  s=${1:-45}; export BIT=${BIT:-$(realpath ../dist/git)} BLOOD_GIT_ORIGINAL=${GIT:-/opt/git-2.47.3/bin/git}; o=$(mktemp -d); J=$(( $(nproc) / 8 + 1 ))
 r() { n=$1; shift; ( "$@" > "$o/$n" 2>&1; echo "exit $?" >> "$o/$n" ) & }
 for t in add commit checkout; do r $t python3 -I $t.py; done; wait
 for t in commit_tree read_tree renew hooks front partial links fsync init names worktree marks apply merge merge_both stash; do r $t python3 -I $t.py; done; r race python3 -I race.py 12; r packing python3 -I packing.py 12; r hash_object bash hash_object.sh; r index bash index.sh

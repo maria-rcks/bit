@@ -1,6 +1,6 @@
 # Damaged links: ours has to hand over (H) wherever the real gc refuses, and leave everything as it was.
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/../.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-G=/opt/git-2.47.3/bin/git; O=$BIT; export HOME=/tmp/nohome GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com; W=$(mktemp -d); printf '#!/bin/sh\n[ "$1" = gc ] && { echo x > %s/mark; exit 0; }; exec /opt/git-2.47.3/bin/git "$@"\n' $W > $W/orig; chmod +x $W/orig; export BLOOD_GIT_ORIGINAL=$W/orig
+G=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; export HOME=/tmp/nohome GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com; W=$(mktemp -d); printf '#!/bin/sh\n[ "$1" = gc ] && { echo x > %s/mark; exit 0; }; exec /opt/git-2.47.3/bin/git "$@"\n' $W > $W/orig; chmod +x $W/orig; export BLOOD_GIT_ORIGINAL=$W/orig
 try() { name=$1; shift; rm -rf $W/r; $G init -q $W/r; cd $W/r; echo a > a; $G add a; $G commit -qm 1; b=$($G rev-parse HEAD:a); t=$($G rev-parse HEAD^{tree}); c=$($G rev-parse HEAD); "$@"; ls .git/objects/?? > $W/before; cp -a $W/r $W/q; rm -f $W/mark; $O gc > $W/e 2>&1; o=$?; [ -f $W/mark ] && o=H; ls .git/objects/?? > $W/after 2>/dev/null; cd $W/q; $G gc > $W/g 2>&1; g=$?; cd /; rm -rf $W/q; echo "$name: git $g, ours $o, $(cmp -s $W/before $W/after && echo untouched || echo changed) | $(head -1 $W/g | cut -c1-80)"; }
 obj() { $G hash-object -t $1 -w --stdin --literally; }
 hexbin() { echo -n $1 | sed 's/../\\x&/g'; }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # ours against real git: names, stored objects, fsck, speed
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-R=/opt/git-2.47.3/bin/git; export BLOOD_GIT_ORIGINAL=$R; O=$BIT
+R=${GIT:-/opt/git-2.47.3/bin/git}; export BLOOD_GIT_ORIGINAL=$R; O=$BIT
 d=$(mktemp -d /dev/shm/hash.XXXX); cd $d; bad=0
 $R init -q sha1; $R init -q --object-format=sha256 sha256
 printf '' >e; printf 'hi' >a; printf 'hi\n' >b; head -c 70000 /dev/urandom >r; head -c 3000000 /dev/zero >z; head -c 5000000 /dev/urandom | base64 >t; printf '\0\r\n\xff' >x

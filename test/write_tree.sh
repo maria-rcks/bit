@@ -1,7 +1,7 @@
 #!/bin/bash
 # write-tree: ours against real git. part = same | race | speed; kill.py does the crashes
 BIT=$(realpath "${BIT:-$(cd "$(dirname "$0")/.." && pwd)/dist/git}"); T=$(cd "$(dirname "$0")" && pwd)
-R=/opt/git-2.47.3/bin/git; O=$BIT; export BLOOD_GIT_ORIGINAL=$T/original.sh GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME=/nonexistent GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b
+R=${GIT:-/opt/git-2.47.3/bin/git}; O=$BIT; export BLOOD_GIT_ORIGINAL=$T/original.sh GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME=/nonexistent GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b
 d=$(mktemp -d /dev/shm/wt-$1.XXXX); cd $d; export HANDOFF=$d/handoff; : >$HANDOFF
 tree(){ mkdir -p a/b/c a-b d; for i in 1 2 3; do echo $i$1 >a/b/f$i; echo $i$1 >a/b/c/g$i; echo $i >d/h$i; done; echo x >a.x; echo y$1 >a-b/z; echo r >run; chmod +x run; ln -sf d lnk; printf q >$'caf\xc3\xa9'; }
 case $1 in
