@@ -1,0 +1,86 @@
+/// `git reflog list` and `exists`, and what `git stash` shows of its entries.
+namespace read
+
+/// `list` or `exists REF`.
+pub fn past(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_anywhere(start)?
+    if words[0] == "exists" {
+        if words.len() != 2 { fail lib.Pass {} }
+        let name: str = words[1].clone()
+        // Anything but a whole name has none.
+        if name != "HEAD" && !lib.own_to_worktree(name) && !name.starts_with("refs/") { return 1 }
+        if !lib.plain_name(name) { fail lib.Pass {} }
+        return if lib.look("${if lib.own_to_worktree(name) { repo.git_dir } else { repo.common }}/logs/$name").kind is .File { 0 } else { 1 }
+    }
+    if words.len() != 1 || !repo.git_dir.eq(repo.common) { fail lib.Pass {} }
+    let names: Vec<str> = []
+    logs_in("${repo.common}/logs", "", mut names, 0)?
+    names.sort()
+    if names.is_empty() { return 0 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for n in names { out.push_str("$n\n") }
+    lib.write_out(out)?
+}
+
+priv fn logs_in(dir: str, name: str, mut out: Vec<str>, depth: u64) needs { std.os.Libc } fails { lib.Pass } {
+    if depth > 100 { fail lib.Pass {} }
+    let l: Vec<std.sys.DirEntry> = std.os.list_dir(dir) catch { std.os.Errno { code } => { if code == std.os.ENOENT { return }; fail lib.Pass {} } }
+    for e in l {
+        let full: str = if name.is_empty() { e.name.clone() } else { "$name/${e.name}" }
+        if e.kind is .Dir { logs_in("$dir/${e.name}", full, mut out, depth + 1)? } else { out.push(full) }
+    }
+}
+
+/// `stash list` and `stash show`.
+pub fn stashed(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    if from >= args.len() { fail lib.Pass {} }
+    if std.bytes.eq(args[from], b"list") {
+        // Like a log of its own.
+        let all: Vec<std.bytes.Bytes> = bit.sys.words(["--format=%gd: %gs", "-g", "--first-parent", "-m"])
+        for a in args.view_of()[from + 1..] { if a.len() > 0 && a.byte(0) != '-' { fail lib.Pass {} }; all.push(a.clone()) }
+        for a in bit.sys.words(["refs/stash", "--"]) { all.push(a.clone()) }
+        let q: LogQuery = parse_log(all, 0, .Log)?
+        q.stashes = true
+        return .Log { query: q }
+    }
+    if !std.bytes.eq(args[from], b"show") { fail lib.Pass {} }
+    let options: Vec<std.bytes.Bytes> = []
+    let name: str = ""
+    for a in args.view_of()[from + 1..] {
+        let w: str = lib.text(a)?
+        if w.starts_with("-") { if w == "-u" || w.contains("untracked") || w == "--" { fail lib.Pass {} }; options.push(a.clone()); continue }
+        if !name.is_empty() { fail lib.Pass {} }
+        name = w
+    }
+    let digits: str = if name.is_empty() { "0" } else if name.starts_with("stash@{") && name.ends_with("}") { name[7..name.len() - 1].clone() } else if name.starts_with("refs/stash@{") && name.ends_with("}") { name[12..name.len() - 1].clone() } else { name.clone() }
+    if digits.len() > 6 { fail lib.Pass {} }
+    let which: u64 = std.num.parse_u64(digits) catch { _ => fail lib.Pass {} }
+    let plain: bool = options.is_empty()
+    if plain { options.push(bit.sys.words(["--stat"])[0].clone()) }
+    for a in bit.sys.words(["HEAD", "HEAD"]) { options.push(a.clone()) }
+    let q: DiffQuery = parse_diff(options, 0)?
+    q.usual = plain
+    .Stash { which, name, query: move q }
+}
+
+/// The changes of one stash, from the commit it was made on.
+pub fn show_stash(which: u64, name: str, move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_work(start)?
+    if repo.config.flag("stash", .None, "showincludeuntracked", false)? { fail lib.Pass {} }
+    if q.usual {
+        q.shape.stat = repo.config.flag("stash", .None, "showstat", true)?
+        q.shape.patch = repo.config.flag("stash", .None, "showpatch", false)?
+        if !q.shape.stat && !q.shape.patch { return 0 }
+    }
+    let lines: Vec<lib.LogLine> = lib.read_reflog(repo, "refs/stash")? ?? []
+    if lines.is_empty() {
+        if lib.named("${repo.common}/refs/stash") { fail lib.Pass {} }
+        lib.complain(if name.is_empty() { "No stash entries found.\n" } else { "error: ${if name.starts_with("stash@") || name.starts_with("refs/") { name } else { "refs/stash@{$which}" }} is not a valid reference\n" })
+        return 1
+    }
+    if which == lines.len() { lib.complain("error: ${if name.starts_with("stash@") || name.starts_with("refs/") { name } else { "refs/stash@{$which}" }} is not a valid reference\n"); return 1 }
+    if which >= lines.len() { return lib.complain("fatal: log for 'refs/stash' only has ${lines.len()} entries\n") }
+    let id: lib.Oid = lines[lines.len() - 1 - which].new
+    q.words = ["${id.hex()}^1", id.hex().clone()]
+    diff(move q, lib.Start { at: 0, folders: [], sets: start.sets.clone() })?
+}

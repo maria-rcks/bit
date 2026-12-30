@@ -40,6 +40,12 @@ pub struct LogQuery {
     joined: bool = false
     /// `--no-walk` keeps the order that was typed.
     unsorted: bool = false
+    /// `-g`: the reflog of a ref instead of what leads to it.
+    past: bool = false
+    /// It is `stash list`, which has nothing to say without a stash.
+    stashes: bool = false
+    /// `--date` was typed. Entries of a reflog are then called by their dates.
+    dated: bool = false
     /// `--boundary` and `--left-right` print where a commit stands.
     paint: lib.Paint
 }
@@ -126,7 +132,8 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.eq("--clear-decorations") || a.eq("--use-mailmap") || a.eq("--mailmap") { }
         else if a.eq("--relative-date") { q.dates = lib.parse_dates("relative", mut q.pattern)? }
         else if a.eq("--patch-with-stat") { q.shape.patch = true; q.shape.stat = true }
-        else if a.starts_with("--date=") { q.dates = lib.parse_dates(a[7..].clone(), mut q.pattern)? }
+        else if a.eq("-g") || a.eq("--walk-reflogs") { q.past = true }
+        else if a.starts_with("--date=") { q.dated = true; q.dates = lib.parse_dates(a[7..].clone(), mut q.pattern)? }
         else if a.eq("--oneline") {
             q.layout = .Oneline
             q.short_ids = true
@@ -529,7 +536,13 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     // What `show` was asked for that is no commit, each before the commit with this place in `picked`.
     let aside: Vec<(u64, Aside)> = []
     let walks: bool = for w in q.words { if w.starts_with("--") && !w.eq("--not") { break true } } else { ranged }
-    if (q.kind == .Show || q.no_walk) && !walks {
+    // By place in `picked`, what the reflog says.
+    let notes: Vec<lib.Note> = []
+    if q.past {
+        if q.kind != .Log || q.no_walk || q.seek.any() || q.paths.len() > 0 || q.shape.filter.len() > 0 || q.merges.is_some() || q.parents || q.count { fail lib.Pass {} }
+        if q.reverse { lib.die("fatal: options '--reverse' and '--walk-reflogs' cannot be used together\n") }
+        read_past(q, repo, packed, time, mut store, mut history, mut picked, mut notes)?
+    } else if (q.kind == .Show || q.no_walk) && !walks {
         if q.most != std.u64.MAX || q.skip > 0 || q.reverse || q.merges.is_some() { fail lib.Pass {} }
         let revs: Vec<str> = []
         let in_paths: bool = false
@@ -605,7 +618,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         paint: q.paint.clone(),
         marks: if named { .Some(lib.read_marks(repo, packed, mut store, q.decorate == 'f')?) } else { .None },
     }
-    if picked.len() > 0 { settle_names(q, repo, packed, mut store, mut history, walk, history.commits[picked[0]].clone(), named || wide)? }
+    if picked.len() > 0 && !q.past { settle_names(q, repo, packed, mut store, mut history, walk, history.commits[picked[0]].clone(), named || wide)? }
     if q.shape.any() || q.seek.needle.len() > 0 { lib.check_raw_attributes(repo)? }
     let blank: bool = q.layout == .Custom && q.format.len() == 0
     let stop: u8 = if q.shape.style.nul { 0 } else { '\n' }
@@ -630,7 +643,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
         let merge: bool = c.parents.len() > 1
         // How a merge is compared: with each parent, with the first, with all at once, or not at all.
-        let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else { q.merge_diffs }
+        let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else if q.past && q.first_parent && q.merge_diffs == 'm' { '1' } else { q.merge_diffs }
         for side in 0..(if way == 'm' && q.shape.any() { c.parents.len() } else { 1 }) {
             let changes: lib.Changes = lib.Changes.new()
             let ready: bool = !merge && n >= batch.from && n < batch.from + batch.changes.len()
@@ -648,7 +661,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             }
             if !first && !q.ends { out.push_byte(stop) }
             first = false
-            put_head(q, repo, c, if way == 'm' && q.shape.any() { .Some(c.parents[side]) } else { .None }, look, mut store, mut out)?
+            if q.past { put_past(q, c, notes[n], look, mut store, mut out)? } else { put_head(q, repo, c, if way == 'm' && q.shape.any() { .Some(c.parents[side]) } else { .None }, look, mut store, mut out)? }
             if q.ends && !blank { out.push_byte(stop) }
             if merge && way == '-' || !q.shape.any() && !merge { continue }
             let counts_only: bool = (q.shape.stat || q.shape.numbers || q.shape.short) && !(q.shape.patch || q.shape.raw || q.shape.summary)
@@ -700,6 +713,83 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     }
     if out.len() == 0 { return 0 }
     lib.write_out(out)?
+}
+
+/// The entries of the reflogs that were asked for, the newest first, and the commits they name.
+priv fn read_past(q: LogQuery, repo: lib.Repo, packed: std.ReadMap, now: u64, mut store: lib.Store, mut history: lib.History, mut picked: Vec<u64>, mut notes: Vec<lib.Note>) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if repo.config.find("log", .None, "date").is_some() { fail lib.Pass {} }
+    if q.stashes && lib.read_ref(repo, packed, "refs/stash")?.is_none() { return }
+    // Each as it was typed, by its whole name, and from which entry on.
+    let asked: Vec<(str, str, u64, bool)> = []
+    for w in q.words {
+        if w.eq("--all") {
+            let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+            for i in 0..refs.list.len() { let full: str = lib.text(refs.name(i))?.clone(); asked.push((full.clone(), full, 0, false)) }
+            asked.push(("HEAD", "HEAD", 0, false))
+            continue
+        }
+        if w.starts_with("-") || w.starts_with("^") { fail lib.Pass {} }
+        let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
+        if dots < w.len() { lib.die("fatal: cannot walk reflogs for ${w[0..dots]}\n") }
+        if !q.split && !lib.sort_word(repo, packed, mut store, mut history, w, false)? { fail lib.Pass {} }
+        if q.split { check_rev(repo, packed, mut store, mut history, w)? }
+        let cut: u64 = std.bytes.find(w, 0, w.len(), "@{")
+        let base: str = w[0..cut].clone()
+        let (from, dated): (u64, bool) = if cut == w.len() { (0, false) } else {
+            let inner: str = w[cut + 2..std.num.max(w.len(), 1) - 1].clone()
+            if inner == "now" { (0, true) } else { (std.num.parse_u64(inner) catch { _ => fail lib.Pass {} }, false) }
+        }
+        if base.is_empty() { base = if cut < w.len() { lib.current_branch(repo)? ?? "HEAD" } else { fail lib.Pass {} } }
+        if base == "@" { base = "HEAD" }
+        // A commit that isn't a ref has no past.
+        let .Some(full) = lib.whole_name(repo, packed, base)? else { continue }
+        asked.push((base, full, from, dated))
+    }
+    if q.words.len() == 0 { asked.push(("HEAD", "HEAD", 0, false)) }
+    let skip: u64 = q.skip
+    let zones: lib.Look = lib.Look { people: .None, dates: q.dates, pattern: q.pattern.clone(), now, marks: .None }
+    let logs: Vec<Vec<lib.LogLine>> = []
+    let shorts: Vec<str> = []
+    let next: Vec<u64> = []
+    for (_, full, from, _) in asked {
+        logs.push(lib.read_reflog(repo, full)? ?? [])
+        let short: str = if full.starts_with("refs/heads/") { full[11..].clone() } else if full.starts_with("refs/tags/") { full[10..].clone() } else if full.starts_with("refs/remotes/") { full[13..].clone() } else if full == "refs/stash" { "stash" } else { full.clone() }
+        // A short name that other refs share would stay longer.
+        if short != full { if lib.whole_name(repo, packed, short)? is .Some(same) { if same != full { fail lib.Pass {} } } else { fail lib.Pass {} } }
+        shorts.push(short)
+        next.push(from)
+    }
+    while picked.len() < q.most {
+        // Of several refs the one whose next entry is the newest.
+        let best: Option<(u64, u64)> = .None
+        for r in 0..logs.len() {
+            if next[r] >= logs[r].len() { continue }
+            let t: u64 = logs[r][logs[r].len() - 1 - next[r]].time
+            if best is .Some(b) { if t <= b.1 { continue } }
+            best = .Some((r, t))
+        }
+        let .Some((r, _)) = best else { break }
+        let k: u64 = next[r]
+        next[r] += 1
+        if skip > 0 { skip -= 1; continue }
+        let l: lib.LogLine = logs[r][logs[r].len() - 1 - k].clone()
+        if l.new == lib.NO_ID { fail lib.Pass {} }
+        let at: str = if q.dated || asked[r].3 { let t: std.bytes.Bytes = std.bytes.Bytes.new(); zones.put_time(l.time, l.zone, mut t)?; "@{${lib.text(t)?}}" } else { "@{$k}" }
+        // A tag or a file can have been there too.
+        picked.push(history.load(mut store, l.new)?)
+        notes.push(lib.Note { name: "${shorts[r]}$at", full: "${asked[r].0}$at", who: l.who.clone(), text: l.text.clone() })
+    }
+}
+
+/// [[put_head]] for an entry of a reflog.
+priv fn put_past(q: LogQuery, c: lib.Commit, note: lib.Note, look: lib.Look, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { lib.Pass } {
+    if q.layout == .Custom { lib.put_custom(mut store, c, q.format, look, .Some(note.clone()), mut out)?; return }
+    let hex: str = c.id.hex()
+    q.paint.put("diff.commit", "${if q.layout == .Oneline { "" } else { "commit " }}${hex[0..if q.short_ids && q.layout != .Raw { store.short_length(c.id)? } else { 40 }]}", mut out)
+    if q.decorate != 0 && look.marks is .Some(marks) { marks.put(c.id, " (", ")", q.paint, mut out) }
+    if q.layout == .Oneline { out.push_str(" ${note.full}: ${note.text}"); return }
+    out.push_str("\nReflog: ${note.full} (${note.who})\nReflog message: ${note.text}\n")
+    lib.put_commit(mut store, c, q.layout, look, mut out)?
 }
 
 /// Something `show` prints that is no commit: a tag (`t`), a folder (`d`) or a file (`b`).

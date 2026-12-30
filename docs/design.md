@@ -42,7 +42,8 @@ One program. It answers a command itself or hands the whole call to the git that
 | `ls-files`, `ls-tree`, `cat-file`, `symbolic-ref HEAD` | common forms | `ls-files -m`, `cat-file --batch` |
 | `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
-| `describe`, `reflog`, `shortlog`, `show-ref`, `diff-tree`, `diff-index`, `diff-files`, `ls-remote` | | all |
+| `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
+| `describe`, `shortlog`, `show-ref`, `diff-tree`, `diff-index`, `diff-files`, `ls-remote` | | all |
 
 Options for changes: `-p`, `-U`, `--stat` with all its numbers, `--compact-summary`, `--shortstat`, `--numstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-s`, `-z`, `--full-index`, `--abbrev`, prefixes, `-M`, `--no-renames`, `--diff-filter`, `-w`, `-b`, `--ignore-space-at-eol`, `--minimal`, `--color`.
 
@@ -67,7 +68,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `tag` | making or deleting one name: `NAME [START]`, `-f`, `-d`, `-a -m` |
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
 | `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
-| `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`. Paths, `-k`, `-a`, `-p`, `--staged`, `clear`, `list`, `show`, and `--index` where something was staged go to git |
+| `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`, `list`, `show`, `clear`. Paths, `-k`, `-a`, `-p`, `--staged`, `show -u`, and `--index` where something was staged go to git |
 | `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`, sparse checkouts or settings of single worktrees |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
 

@@ -3,9 +3,9 @@
 /// anything has changed.
 namespace bit.write.stash
 
-enum Deed { Push, Pop, Apply, Drop }
+enum Deed { Push, Pop, Apply, Drop, Clear }
 
-struct Ask { deed: Deed, quiet: bool = false, untracked: bool = false, message: Vec<u8> = [], which: u64 = 0, name: str = "refs/stash@{0}", index: bool = false }
+struct Ask { deed: Deed, quiet: bool = false, untracked: bool = false, message: Vec<u8> = [], which: u64 = 0, name: str = "refs/stash@{0}", index: bool = false, given: bool = false }
 
 /// One stash: the commit it stands on, what was staged, and what was untracked. All are trees but `id`.
 struct Kept { id: lib.Oid, base: lib.Oid, staged: lib.Oid, work: lib.Oid, untracked: Option<lib.Oid> }
@@ -25,7 +25,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
         if repo.config.find("merge", .None, "renormalize").is_some() || lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
         if bit.refs.linked("${repo.common}/refs/stash") || lib.named("${repo.common}/refs/stash.lock") { fail lib.Pass {} }
         let store: lib.Store = lib.open_store(repo.common)?
-        let done: Result<u8, lib.Pass> = try { match q.deed { .Push => push(q, repo, mut store)?, .Drop => { let k: Kept = kept(repo, mut store, q.which)?; drop(repo, q, k.id)? }, _ => apply(q, repo, mut store)? } }
+        let done: Result<u8, lib.Pass> = try { if no_entry(q, repo)? is .Some(status) { status } else { match q.deed { .Push => push(q, repo, mut store)?, .Clear => clear(repo)?, .Drop => { let k: Kept = kept(repo, mut store, q.which)?; drop(repo, q, k.id)? }, _ => apply(q, repo, mut store)? } } }
         lib.close_store(move store)
         done?
     }
@@ -43,6 +43,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "pop" => { q.deed = .Pop; k = 2 },
             "apply" => { q.deed = .Apply; k = 2 },
             "drop" => { q.deed = .Drop; k = 2 },
+            "clear" => { if args.len() > 2 { fail lib.Pass {} }; q.deed = .Clear; k = 2 },
             _ => {},
         }
     }
@@ -62,6 +63,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
         else if a == "--index" && !pushes && !(q.deed is .Drop) { q.index = true }
         else if !pushes && !named && !a.starts_with("-") {
             named = true
+            q.given = true
             let digits: str = if a.starts_with("stash@{") && a.ends_with("}") { q.name = a.clone(); a[7..a.len() - 1].clone() } else { q.name = "refs/stash@{$a}"; a.clone() }
             if digits.len() == 0 || digits.len() > 6 { fail lib.Pass {} }
             q.which = std.num.parse_u64(digits) catch { _ => fail lib.Pass {} }
@@ -72,6 +74,31 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
 }
 
 // Putting work away
+
+/// Ends a call about an entry that isn't there.
+priv fn no_entry(q: Ask, repo: lib.Repo) -> Option<u8> needs { std.os.Libc, std.sys.Stdio, lib.StatSys } fails { lib.Pass } {
+    if q.deed is .Push { return .None }
+    let there: bool = stash_ref(repo)?.is_some()
+    if q.deed is .Clear { return if there { .None } else { .Some(0) } }
+    let count: u64 = if there { (lib.read_reflog(repo, "refs/stash")? ?? []).len() } else { 0 }
+    if count == 0 && q.given { std.sys.Stdio.eprintln("error: ${q.name} is not a valid reference"); return .Some(1) }
+    if count == 0 { std.sys.Stdio.eprintln("No stash entries found."); return .Some(1) }
+    if q.which == count { std.sys.Stdio.eprintln("error: ${q.name} is not a valid reference"); return .Some(1) }
+    if q.which > count { std.sys.Stdio.eprintln("fatal: log for 'refs/stash' only has $count entries"); return .Some(128) }
+    .None
+}
+
+/// Forgets every stash.
+priv fn clear(repo: lib.Repo) -> u8 needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let .Some(id) = stash_ref(repo)? else { return 0 }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    try { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "refs/stash", new: .None, old: .Some(id) }, person(repo, "committer")?)? } catch {
+        bit.refs.Broken { text } => { std.sys.Stdio.eprintln("error: $text"); return 1 },
+        _ => ?,
+    }
+    std.os.unlink_bytes_quiet("${repo.common}/logs/refs/stash")
+    0
+}
 
 /// Who and when. Without a name `stash` calls itself one, as git does.
 priv fn person(repo: lib.Repo, role: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
