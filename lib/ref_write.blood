@@ -15,6 +15,8 @@ pub struct Change {
     pub message: Vec<u8> = []
     /// Start a reflog where git by default keeps none.
     pub start_log: bool = false
+    /// `HEAD` hears nothing of it, even when it is there.
+    aside: bool = false
 }
 
 /// A change that broke off halfway, with git's words for it.
@@ -74,23 +76,29 @@ pub fn blocked(repo: lib.Repo, branch: Option<str>, other: Option<str>) -> Optio
     .None
 }
 
+/// The names of all loose refs below a folder, whatever is in them.
+priv fn every_name(path: str, name: str, mut out: Vec<str>) needs { std.os.Libc } {
+    let listing: std.os.DirListing = std.os.list_dir_lossless(path) catch { std.os.Errno { .. } => { out.push(name.clone()); return } }
+    for e in listing.entries { if !"${e.name}".ends_with(".lock") { every_name("$path/${e.name}", "$name/${e.name}", mut out) } }
+}
+
 /// Why [[apply]] couldn't make a change, in git's words.
 pub fn trouble(repo: lib.Repo, c: Change) -> str needs { std.os.Libc, lib.ReadSys, lib.StatSys } {
     let start: str = "cannot lock ref '${c.name}': "
     for path in ["${folder(repo, c.name)}/${c.name}", "${repo.git_dir}/HEAD", "${repo.common}/packed-refs"] {
         if lib.named("$path.lock") { return "$start${bit.lock.Error.text(bit.lock.Error.Held { path: path.clone() })}" }
     }
+    let names: Vec<str> = []
+    every_name("${repo.common}/refs", "refs", mut names)
+    let packed: Option<std.bytes.Bytes> = lib.read_small("${repo.common}/packed-refs", 1 << 28) catch { lib.Pass {} => .None }
+    if packed is .Some(d) { for l in std.text.from_utf8_lossy(d.view_of()).lines() { if l.len() > 41 && l.byte(40) == ' ' { names.push(l[41..].clone()) } } }
+    names.sort()
+    if c.new.is_some() { for n in names { if n.starts_with("${c.name}/") || c.name.starts_with("$n/") { return "$start'$n' exists; cannot create '${c.name}'" } } }
     let why: str = try {
-        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
-        let all: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
-        lib.unmap(move packed)
-        let refs: lib.Refs = all?
-        let now: Option<lib.Oid> = .None
-        for i in 0..refs.list.len() {
-            let n: str = lib.text(refs.name(i))?.clone()
-            if n == c.name { now = .Some(refs.list[i].id) }
-            if c.new.is_some() && (n.starts_with("${c.name}/") || c.name.starts_with("$n/")) { return "$start'$n' exists; cannot create '${c.name}'" }
-        }
+        let map: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let read: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, map, c.name)
+        lib.unmap(move map)
+        let now: Option<lib.Oid> = read?
         let want: lib.Oid = c.old ?? ZERO
         if now is .Some(id) { if c.old.is_some() && is_zero(want) { "reference already exists" } else if id != want { "is at ${id.hex()} but expected ${want.hex()}" } else { "" } }
         else if c.old.is_some() && !is_zero(want) { "unable to resolve reference '${c.name}'" } else { "" }
@@ -187,6 +195,65 @@ priv fn drop_parents(base: str, name: str) needs { std.os.Libc } {
 /// Makes the change. Raises `Pass` with nothing changed, or `Broken` when it could not be finished.
 pub fn apply(repo: lib.Repo, mut keeper: bit.lock.Keeper, c: Change, who: [u8]) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } { let none: Option<Vec<Move>> = .None; change(repo, mut keeper, c, who, move none)? }
 
+/// Gives a branch another name, with its reflog, or copies it. The new ref is there before the old one goes, and `HEAD` moves in
+/// between when it was on it (`current`). Only where one name is a folder in the other the old one has to go first; then it comes back
+/// should the new one fail.
+pub fn rename(repo: lib.Repo, mut keeper: bit.lock.Keeper, from: str, to: str, id: lib.Oid, there: Option<lib.Oid>, who: [u8], words: str, copies: bool, current: bool)
+    needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken }
+{
+    let base: str = repo.common.clone()
+    let log: Option<std.bytes.Bytes> = lib.read_small("$base/logs/$from", 1 << 30)?
+    let make: Change = Change { name: to.clone(), new: .Some(id), old: .Some(there ?? ZERO), itself: true, message: std.bytes.of_str(words) }
+    let drop: Change = Change { name: from.clone(), new: .None, old: .Some(id), itself: true, aside: true }
+    let nested: bool = to.starts_with("$from/") || from.starts_with("$to/")
+    if nested && !copies {
+        apply(repo, mut keeper, drop, who)?
+        let made: Result<(), Broken> = try { apply(repo, mut keeper, make, who)?; .Ok(()) } catch { lib.Pass {} => .Err(Broken { text: trouble(repo, make) }), Broken { text } => .Err(Broken { text }) }
+        if made is .Err(b) {
+            let back: Change = Change { name: from.clone(), new: .Some(id), old: .Some(ZERO), itself: true, aside: true }
+            let _ = apply(repo, mut keeper, back, who) catch { _ => {} }
+            if log is .Some(d) { put_log("$base/logs/$from", d) }
+            fail b
+        }
+    } else { apply(repo, mut keeper, make, who)? }
+    // Its past comes along, and one line about today.
+    if log is .Some(d) {
+        let all: std.bytes.Bytes = std.bytes.Bytes.new()
+        all.push_bytes(d)
+        all.push_str("${id.hex()} ${id.hex()} ")
+        all.push_bytes(who)
+        all.push_str("\t$words\n")
+        put_log("$base/logs/$to", all)
+    }
+    if current && !copies {
+        point_head(repo, mut keeper, to[11..].clone(), std.bytes.of_str(words), who, false)?
+        // As git tells it: the old branch went, and the new one came.
+        if log_of(repo, "HEAD", false)? is .Some(path) { append_log(path, id, ZERO, who, std.bytes.of_str(words))?; append_log(path, ZERO, id, who, std.bytes.of_str(words))? }
+    }
+    if !copies && !nested { apply(repo, mut keeper, drop, who)? }
+}
+
+/// A ref that gets the name it has: only the reflogs hear of it.
+pub fn rename_to_itself(repo: lib.Repo, name: str, id: lib.Oid, who: [u8], words: str, current: bool) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
+    if log_of(repo, name, false)? is .Some(path) { append_log(path, id, id, who, std.bytes.of_str(words))? }
+    if !current { return }
+    if log_of(repo, "HEAD", false)? is .Some(path) { append_log(path, id, ZERO, who, std.bytes.of_str(words))?; append_log(path, id, id, who, std.bytes.of_str(words))? }
+}
+
+/// Puts a whole reflog in place at once.
+priv fn put_log(path: str, d: [u8]) needs { std.os.Libc } {
+    let side: str = "$path.new"
+    let done: Result<(), std.os.Errno> = try {
+        make_parents(path) catch { lib.Pass {} => fail std.os.Errno { code: std.os.ENOTDIR } }
+        let fd: std.os.Fd = std.os.open_bytes(side, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666u32)?
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, d)
+        std.os.close(move fd)?
+        wrote?
+        std.os.rename_bytes(side, path)?
+    }
+    if done is .Err(_) { std.os.unlink_bytes_quiet(side) }
+}
+
 /// A line of `HEAD`'s reflog: from where, to where, and why.
 pub struct Move { pub from: lib.Oid, pub to: lib.Oid, pub why: Vec<u8> }
 
@@ -236,7 +303,7 @@ pub fn movable(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, li
 
 /// Points `HEAD` at a branch, and records the move in `HEAD`'s reflog. Raises `Pass` with nothing
 /// changed, or `Broken`.
-pub fn point_head(repo: lib.Repo, mut keeper: bit.lock.Keeper, branch: str, message: [u8], who: [u8]) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
+pub fn point_head(repo: lib.Repo, mut keeper: bit.lock.Keeper, branch: str, message: [u8], who: [u8], logs: bool = true) needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
     let to: str = "refs/heads/$branch"
     if !lib.plain_name(to) { fail lib.Pass {} }
     check(repo)?
@@ -260,7 +327,7 @@ pub fn point_head(repo: lib.Repo, mut keeper: bit.lock.Keeper, branch: str, mess
             let wrote: Result<(), bit.lock.Error> = try { l.write("ref: $to\n")?; if sync { l.flush()? } }
             if wrote is .Err(_) { keeper.abandon(move l); fail lib.Pass {} }
             // A branch without a commit leaves no trace, as in git.
-            if after is .Some(id) { if log is .Some(path) {
+            if after is .Some(id) && logs { if log is .Some(path) {
                 let logged: Result<(), Broken> = try append_log(path, before, id, who, message)
                 if logged is .Err(b) { bad = .Some(b.text.clone()) }
             } }
@@ -284,7 +351,7 @@ priv fn plan(repo: lib.Repo, c: Change) -> Vec<Step> needs { std.os.Libc, lib.Re
     } else if target(repo, name)?.is_some() && c.new.is_none() && name == "HEAD" { fail lib.Pass {} }
     steps.push(Step { name: name.clone(), value: true, before: ZERO, log: log_of(repo, name, c.start_log)?, write: true })
     // A branch changed directly while `HEAD` points to it: `HEAD`'s reflog records that too.
-    if c.name != "HEAD" {
+    if c.name != "HEAD" && !c.aside {
         if target(repo, "HEAD")? is .Some(at) {
             if at == name { steps.push(Step { name: "HEAD", value: false, before: ZERO, log: log_of(repo, "HEAD", c.start_log)?, write: true }) }
         }
@@ -352,7 +419,7 @@ priv fn check_values(repo: lib.Repo, c: Change, mut steps: Vec<Step>, packed: [u
             let d: [u8] = data.view_of()
             if d.len > 5 && std.bytes.eq(d[0..5], b"ref: ") {
                 // It became symbolic after we looked, unless that is what `itself` is for.
-                if !c.itself || c.new.is_none() { fail lib.Pass {} }
+                if !c.itself { fail lib.Pass {} }
                 pointer = true
                 let to: str = lib.text(d[5..])?.trim().clone()
                 held = match lib.read_small("${folder(repo, to)}/$to", 8192)? {

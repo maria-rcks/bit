@@ -54,11 +54,12 @@ A file whose times changed but not its content is noted in the index on the side
 |---|---|
 | `add` | `-A`, `-u`, `.` and plain paths, from the top folder |
 | `commit` | what is staged, `-a`, or some paths; `-m`, `-F`, `--amend --no-edit`, `--allow-empty`. No editor, signing or hooks |
-| `checkout`, `switch` | a branch, tag or commit; `-b`, `-B`, `-c`, `-C`, `--detach`, `-f`. When local changes are in the way, git decides |
-| `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`; no patterns |
+| `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
+| `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |
 | `reset` | `--hard`, `--soft`, and `-q` for the index alone |
 | `init` | an ordinary or a bare repository |
-| `branch`, `tag` | making or deleting one name: `NAME [START]`, `-f`, `-d`, and for tags `-a -m` |
+| `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
+| `tag` | making or deleting one name: `NAME [START]`, `-f`, `-d`, `-a -m` |
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
 | `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
 | `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`. Paths, `-k`, `-a`, `-p`, `--staged`, `clear`, `list`, `show`, and `--index` where something was staged go to git |

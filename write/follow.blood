@@ -1,0 +1,78 @@
+/// Which branch another one follows: finding out from where it starts, and writing it down, by `--track` in git-branch(1).
+namespace bit.follow
+
+/// `full` is our ref for it, `remote` and `merge` what the settings get.
+pub struct Upstream { pub full: str, pub remote: str, pub merge: str, pub shown: str }
+
+/// What a word means as something to follow, if it is a branch, ours or a remote's. Raises [[Unclear]] when several remotes fit.
+pub fn meant(repo: lib.Repo, packed: std.ReadMap, word: str) -> Option<Upstream> needs { std.os.Libc } fails { lib.Pass } {
+    let full: str = ""
+    if word == "HEAD" || word == "@" { if lib.current_branch(repo)? is .Some(b) { full = "refs/heads/$b" } else { return .None } }
+    else {
+        for one in [word.clone(), "refs/$word", "refs/tags/$word", "refs/heads/$word", "refs/remotes/$word", "refs/remotes/$word/HEAD"] {
+            if !one.starts_with("refs/") || !lib.plain_name(one) { continue }
+            let found: Option<(lib.Oid, str)> = lib.follow_ref(repo, packed, one) catch { lib.Pass {} => .None }
+            if found is .Some(f) { full = f.1; break }
+        }
+    }
+    if full.starts_with("refs/heads/") { return .Some(Upstream { shown: full[11..].clone(), full: full.clone(), remote: ".", merge: full }) }
+    if !full.starts_with("refs/") || full.starts_with("refs/tags/") { return .None }
+    let c: lib.Config = repo.config
+    let found: Option<Upstream> = .None
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq(lib.lower(c.section(s)), b"remote") || !std.bytes.eq(lib.lower(c.key(s)), b"fetch") { continue }
+        let spec: str = lib.text(c.value(s) ?? { continue })?.clone()
+        if spec.starts_with("+") { let rest: str = spec[1..].clone(); spec = rest }
+        let cut: u64 = std.bytes.find_byte(spec, 0, spec.len(), ':')
+        if spec.starts_with("^") || cut == spec.len() { continue }
+        let from: str = spec[0..cut].clone()
+        let to: str = spec[cut + 1..].clone()
+        let star: u64 = std.bytes.find_byte(to, 0, to.len(), '*')
+        let merge: str = if star == to.len() { if to == full { from } else { continue } } else {
+            let tail: u64 = to.len() - star - 1
+            if full.len() < star + tail || !full.starts_with(to[0..star]) || !full.ends_with(to[star + 1..]) { continue }
+            from.replace("*", full[star..full.len() - tail])
+        }
+        // Two remotes that store in the same place.
+        if found.is_some() { fail lib.Pass {} }
+        found = .Some(Upstream { full: full.clone(), remote: lib.text(c.sub(s))?.clone(), merge, shown: lib.shorten(repo, packed, full)? })
+    }
+    found
+}
+
+/// Whether and how a new branch follows what it starts from: `n`ot, `d`irect or `i`nherit. `asked` is the option's word.
+pub fn manner(repo: lib.Repo, asked: str, up: Option<Upstream>, name: str) -> u8 fails { lib.Pass } {
+    if asked == "no" { return 'n' }
+    if asked == "direct" { return 'd' }
+    if asked == "inherit" { return 'i' }
+    let how: str = if repo.config.text("branch", .None, "autosetupmerge")? is .Some(v) { lib.text(lib.lower(v))?.clone() } else { "true" }
+    let .Some(u) = up else { return if how == "inherit" { 'i' } else { 'n' } }
+    let far: bool = u.remote != "."
+    match how {
+        "always" => 'd',
+        "inherit" => 'i',
+        "simple" => if far && u.merge == "refs/heads/$name" { 'd' } else { 'n' },
+        "false" | "no" | "off" | "0" => 'n',
+        _ => if far { 'd' } else { 'n' },
+    }
+}
+
+fn line(branch: str, key: str, value: str) -> bit.config.Work { .One { name: bit.config.Name { section: "branch", sub: .Some(branch.clone()), key: key.clone() }, how: .Set { value: value.clone() } } }
+
+/// Writes down that `branch` follows `up`, and answers git's words about it.
+pub fn set(repo: lib.Repo, branch: str, up: Upstream) -> str needs { bit.sys.ProcSys, bit.lock.LockSys, std.os.Libc, std.sys.ProcSys, lib.ReadSys } fails { lib.Pass, bit.config.Error } {
+    let rebase: bool = if repo.config.text("branch", .None, "autosetuprebase")? is .Some(v) { match lib.text(v)?.clone() { "always" => true, "local" => up.remote == ".", "remote" => up.remote != ".", _ => false } } else { false }
+    let work: Vec<bit.config.Work> = [line(branch, "remote", up.remote), line(branch, "merge", up.merge)]
+    if rebase { work.push(line(branch, "rebase", "true")) }
+    bit.config.edit("${repo.common}/config", work, bit.settings.sync_of(repo.config)?.refs)?
+    "branch '$branch' set up to track '${up.shown}'${if rebase { " by rebasing" } else { "" }}."
+}
+
+/// What a branch follows itself, for one that inherits it.
+pub fn inherited(repo: lib.Repo, packed: std.ReadMap, from: str) -> Option<Upstream> needs { std.os.Libc } fails { lib.Pass } {
+    let c: lib.Config = repo.config
+    let .Some(remote) = c.text("branch", .Some(from.clone()), "remote")? else { return .None }
+    let .Some(merge) = c.text("branch", .Some(from.clone()), "merge")? else { return .None }
+    let full: str = lib.upstream_of(repo, from)? ?? ""
+    .Some(Upstream { full: full.clone(), remote: lib.text(remote)?.clone(), merge: lib.text(merge)?.clone(), shown: if full.is_empty() { "" } else { lib.shorten(repo, packed, full)? } })
+}

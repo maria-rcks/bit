@@ -24,6 +24,14 @@ pub fn name_rev(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: Histor
     let d: [u8] = word
     let colon: u64 = colon_of(d)
     if colon == d.len { return Named { id: name_steps(repo, packed, mut store, mut h, word)?, mode: 0, path: "" } }
+    // `:/TEXT`: the newest commit that says so, wherever it is.
+    if word.starts_with(":/") {
+        let from: Vec<Oid> = []
+        if read_ref(repo, packed, "HEAD")? is .Some(id) { from.push(id) }
+        for r in list_refs(repo, packed, "refs/")?.list { from.push(peel_to_commit(mut store, r.id) catch { Pass {} => continue }) }
+        let .Some(id) = saying(mut store, mut h, from, word[2..].clone())? else { fail NoName { said: "" } }
+        return Named { id, mode: 0, path: "" }
+    }
     if colon == 0 { return name_staged(repo, word[1..].clone())? }
     let rev: str = word[0..colon].clone()
     let from: Oid = try { name_steps(repo, packed, mut store, mut h, rev)? } catch {
@@ -81,6 +89,22 @@ pub fn try_path(mut store: Store, move tree: Object, path: [u8]) -> Option<Entry
     .None
 }
 
+/// The first commit, newest first, whose message matches. `!-TEXT` finds one that doesn't, and `!!` stands for one `!`.
+priv fn saying(mut store: Store, mut h: History, from: Vec<Oid>, typed: str) -> Option<Oid> needs { std.os.Libc, std.tasks.Tasks } fails { Pass, NoName } {
+    let want: str = typed.clone()
+    let not: bool = want.starts_with("!-")
+    if not { want = want[2..].clone() } else if want.starts_with("!!") { want = want[1..].clone() } else if want.starts_with("!") { fail NoName { said: "" } }
+    let p: read.Pattern = read.translate(std.bytes.of_str(want), .Extended, false, false)?
+    let m: regex.Matcher = try { regex.Matcher.compile(p.strict, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail Pass {} }
+    let w: Walk = Walk.new()
+    for f in from { w.start(mut store, mut h, f, false)? }
+    while w.step(mut store, mut h)? is .Some(i) {
+        let c: Commit = h.whole(mut store, i)?
+        if regex.is_match(m, text(message_of(c))?) != not { return .Some(c.id) }
+    }
+    .None
+}
+
 /// `PATH` or `N:PATH` behind a colon: an entry of the index.
 priv fn name_staged(repo: Repo, typed: str) -> Named needs { std.os.Libc } fails { Pass, NoName } {
     let stage: u8 = 0
@@ -134,6 +158,13 @@ fn name_steps(repo: Repo, packed: std.ReadMap, mut store: Store, mut h: History,
             at = end + 1
             if store.begun { store.touch(id)? } else { store.sure(id)? }
             if kind.is_empty() { id = peel(mut store, id)?; continue }
+            if kind.starts_with("/") {
+                // The newest one on the way down that says so.
+                if kind == "/" { id = peel_to_commit(mut store, id)?; continue }
+                let .Some(found) = saying(mut store, mut h, [peel_to_commit(mut store, id)?], kind[1..].clone())? else { fail NoName { said: "" } }
+                id = found
+                continue
+            }
             if kind == "object" { continue }
             if kind == "tag" { if !(read_object(mut store, id)?.kind is .Tag) { fail Pass {} }; continue }
             let last: Oid = peel(mut store, id)?

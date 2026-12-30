@@ -1,0 +1,327 @@
+/// `git branch` where it changes something: making, moving, copying and deleting branches, and what they follow. The lists are in
+/// `read/branches.blood`.
+namespace bit.write.branch
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+@derive(Copy, Eq)
+enum Do { Make, Delete, Move, Copy, Follow, Unfollow }
+
+struct Ask { what: Do = .Make, force: bool = false, quiet: bool = false, far: bool = false, track: str = "", log: bool = false, to: str = "", words: Vec<str> = [] }
+
+pub struct Stop { pub text: str, pub status: u8 }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(plan(args)?)? } } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => .Original,
+    }
+}
+
+/// Whether a call of `branch` changes something. The others list.
+pub fn changes(args: Vec<std.bytes.Bytes>, from: u64) -> bool {
+    let words: u64 = 0
+    let lists: bool = false
+    let k: u64 = from
+    while k < args.len() {
+        let a: [u8] = args[k]
+        k += 1
+        if std.bytes.eq(a, b"--") { return !lists && k < args.len() }
+        if a.len < 2 || a[0] != '-' { words += 1; continue }
+        if a[1] != '-' {
+            for b in a[1..] { if b == 'd' || b == 'D' || b == 'm' || b == 'M' || b == 'c' || b == 'C' || b == 'u' || b == 't' || b == 'f' { return true }; if b == 'l' || b == 'a' || b == 'r' || b == 'v' { lists = true } }
+            continue
+        }
+        for one in ["--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--track", "--no-track", "--force", "--create-reflog", "--edit-description"] { if lib.starts(a, std.bytes.of_str(one)) { return true } }
+        // Options of lists, some with a word behind them.
+        for one in ["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort", "--show-current", "--all", "--remotes", "--verbose", "--column", "--color", "--abbrev", "--no-abbrev", "--ignore-case", "--omit-empty"] { if lib.starts(a, std.bytes.of_str(one)) { lists = true } }
+    }
+    words > 0 && !lists
+}
+
+fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if a == "--" { while k < args.len() { q.words.push(lib.text(args[k])?.clone()); k += 1 }; break }
+        if !a.starts_with("-") || a.len() < 2 { q.words.push(a); continue }
+        if !a.starts_with("--") {
+            for i in 1..a.len() { match a.byte(i) {
+                'd' => { q.what = .Delete },
+                'D' => { q.what = .Delete; q.force = true },
+                'm' => { q.what = .Move }, 'M' => { q.what = .Move; q.force = true },
+                'c' => { q.what = .Copy }, 'C' => { q.what = .Copy; q.force = true },
+                'f' => { q.force = true }, 'q' => { q.quiet = true }, 'r' => { q.far = true }, 't' => { q.track = "direct" },
+                'u' => {
+                    q.what = .Follow
+                    if i + 1 < a.len() { q.to = a[i + 1..].clone() } else { if k >= args.len() { fail lib.Pass {} }; q.to = lib.text(args[k])?.clone(); k += 1 }
+                    break
+                },
+                _ => fail lib.Pass {},
+            } }
+            continue
+        }
+        match a {
+            "--delete" => { q.what = .Delete }, "--move" => { q.what = .Move }, "--copy" => { q.what = .Copy },
+            "--force" => { q.force = true }, "--quiet" => { q.quiet = true }, "--remotes" => { q.far = true },
+            "--track" | "--track=direct" => { q.track = "direct" }, "--track=inherit" => { q.track = "inherit" }, "--no-track" => { q.track = "no" },
+            "--create-reflog" => { q.log = true }, "--no-color" | "--no-column" => {},
+            "--unset-upstream" => { q.what = .Unfollow },
+            "--set-upstream-to" => { q.what = .Follow; if k >= args.len() { fail lib.Pass {} }; q.to = lib.text(args[k])?.clone(); k += 1 },
+            _ => { if !a.starts_with("--set-upstream-to=") { fail lib.Pass {} }; q.what = .Follow; q.to = a[18..].clone() },
+        }
+    }
+    q
+}
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+/// Whether git lets a branch have this name.
+pub fn is_name(name: str) -> bool { name != "HEAD" && !name.starts_with("-") && lib.plain_name("refs/heads/$name") }
+
+fn name_hint(repo: lib.Repo) -> str fails { lib.Pass } {
+    if repo.config.flag("advice", .None, "refsyntax", true)? { "\nhint: See `man git check-ref-format`\nhint: Disable this message with \"git config advice.refSyntax false\"" } else { "" }
+}
+
+pub fn odd_name(repo: lib.Repo, name: str) -> Stop fails { lib.Pass } { fatal("'$name' is not a valid branch name${name_hint(repo)?}") }
+
+fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let repo: lib.Repo = bit.env.open_shared()?
+    bit.commits.check(repo)?
+    // Branches of submodules too.
+    if repo.config.flag("submodule", .None, "recurse", false)? && repo.config.flag("submodule", .None, "propagatebranches", false)? { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+    let r: Result<u8, Stop> = try { .Ok(act(q, repo, packed, mut store)?) } catch {
+        Stop { text, status } => .Err(Stop { text, status }),
+        lib.Pass {} => { lib.close_store(move store); lib.unmap(move packed); fail lib.Pass {} },
+    }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    r?
+}
+
+fn act(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    let current: Option<str> = lib.current_branch(repo)?
+    match q.what {
+        .Make => make(q, repo, packed, mut store, current, who)?,
+        .Delete => delete(q, repo, packed, mut store, who)?,
+        .Move | .Copy => shift(q, repo, packed, current, who)?,
+        .Follow | .Unfollow => follow(q, repo, packed, current)?,
+    }
+}
+
+/// Changes a ref, and says why when that fails.
+fn change(repo: lib.Repo, mut keeper: bit.lock.Keeper, c: bit.refs.Change, who: std.bytes.Bytes) needs { Sys } fails { Stop } {
+    let why: str = try { bit.refs.apply(repo, mut keeper, c, who)?; return } catch { bit.refs.Broken { text } => text, lib.Pass {} => bit.refs.trouble(repo, c) }
+    fail fatal(why)
+}
+
+/// Where a branch is checked out, or nothing.
+fn place_of(repo: lib.Repo, current: Option<str>, name: str) -> str needs { Sys } fails { lib.Pass } {
+    if current == .Some(name.clone()) { return repo.root.clone() }
+    if !bit.write.checkout.in_use(repo, name)? { return "" }
+    lib.checked_out(repo, true)?.lookup(name) ?? { fail lib.Pass {} }
+}
+
+fn make(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, current: Option<str>, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.is_empty() { fail fatal("branch name required") }
+    if q.words.len() > 2 || q.far { fail lib.Pass {} }
+    let name: str = q.words[0].clone()
+    if !is_name(name) { fail odd_name(repo, name)? }
+    let full: str = "refs/heads/$name"
+    let old: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
+    if old.is_some() {
+        if !q.force { fail fatal("a branch named '$name' already exists") }
+        let at: str = place_of(repo, current, name)?
+        if !at.is_empty() { fail fatal("cannot force update the branch '$name' used by worktree at '$at'") }
+    }
+    let start: str = if q.words.len() > 1 { q.words[1].clone() } else { current.clone() ?? "HEAD" }
+    let h: lib.History = lib.open_history(repo)
+    let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut h, start)?.id } catch { lib.NoName { .. } => { if q.track == "direct" { fail no_upstream(repo, start)? }; fail fatal("not a valid object name: '$start'") }, lib.Pass {} => fail lib.Pass {} }
+    let to: lib.Oid = lib.peel(mut store, id)?
+    let kind: lib.Type = lib.read_object(mut store, to)?.kind
+    if !(kind is .Commit) { fail Stop { text: "error: object ${to.hex()} is a ${match kind { .Tree => "tree", .Blob => "blob", _ => "tag" }}, not a commit\nfatal: not a valid branch point: '$start'", status: 128 } }
+    let up: Option<bit.follow.Upstream> = bit.follow.meant(repo, packed, start)?
+    let how: u8 = bit.follow.manner(repo, q.track, up, name)?
+    if q.track == "direct" && up.is_none() { fail fatal("cannot set up tracking information; starting point '$start' is not a branch") }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    change(repo, mut keeper, bit.refs.Change { name: full, new: .Some(to), old: .Some(old ?? bit.refs.ZERO), message: std.bytes.of_str(if old.is_some() { "branch: Reset to $start" } else { "branch: Created from $start" }), start_log: q.log }, who)?
+    let said: str = ""
+    settle(repo, packed, name, start, how, up, q.quiet, mut said)?
+    if !said.is_empty() { let _ = bit.sys.say(said) }
+    0
+}
+
+/// Lets a new branch follow what it came from, where it should.
+pub fn settle(repo: lib.Repo, packed: std.ReadMap, name: str, start: str, how: u8, up: Option<bit.follow.Upstream>, quiet: bool, mut said: str) needs { Sys } fails { lib.Pass, Stop } {
+    let to: Option<bit.follow.Upstream> = if how == 'd' { up } else if how == 'i' { if up is .Some(u) && u.remote == "." { bit.follow.inherited(repo, packed, u.shown)? } else { .None } } else { .None }
+    let .Some(u) = to else { return }
+    // A branch doesn't follow itself.
+    if u.remote == "." && u.merge == "refs/heads/$name" { std.sys.Stdio.eprintln("warning: not setting branch '$name' as its own upstream"); return }
+    let line: str = try { bit.follow.set(repo, name, u)? } catch { bit.config.Error.Failed { text } => fail Stop { text: "error: $text\nerror: unable to write upstream branch configuration", status: 255 }, lib.Pass {} => fail lib.Pass {}, _ => fail lib.Pass {} }
+    if !quiet { said.push("$line\n") }
+}
+
+fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.is_empty() { fail fatal("branch name required") }
+    let current: Option<str> = lib.current_branch(repo)?
+    let bad: bool = false
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let h: lib.History = lib.open_history(repo)
+    let gone: Vec<(str, lib.Oid)> = []
+    let least: u64 = match bit.write.commit.abbrev(repo)? { .Some(n) => n, .None => store.usual_length()? }
+    for word in q.words {
+        // `@{-1}` and its like.
+        let name: str = if word == "-" || word.starts_with("@{-") { lib.earlier_branch(repo, if word == "-" { "1" } else { word[3..word.len() - 1].clone() })? ?? { fail lib.Pass {} } } else { word.clone() }
+        let full: str = if q.far { "refs/remotes/$name" } else { "refs/heads/$name" }
+        if !q.far {
+            let at: str = place_of(repo, current, name)?
+            if !at.is_empty() { std.sys.Stdio.eprintln("error: cannot delete branch '$name' used by worktree at '$at'"); bad = true; continue }
+        }
+        let found: Option<lib.Oid> = if lib.plain_name(full) { lib.read_ref(repo, packed, full)? } else { .None }
+        let .Some(id) = found else {
+            std.sys.Stdio.eprintln(if q.far { "error: remote-tracking branch '$name' not found" } else { "error: branch '$name' not found" })
+            bad = true
+            continue
+        }
+        if !q.far && !q.force {
+            // Its upstream has to have all of it, or where there is none `HEAD`.
+            let up: Option<str> = lib.upstream_of(repo, name) catch { lib.Pass {} => .None }
+            let base: Option<lib.Oid> = if up is .Some(u) { lib.read_ref(repo, packed, u)? } else { .None }
+            let head: Option<lib.Oid> = if current is .Some(b) { lib.read_ref(repo, packed, "refs/heads/$b")? } else { lib.read_ref(repo, packed, "HEAD")? }
+            let measure: Option<lib.Oid> = if base.is_some() { base } else { head }
+            let there: bool = if measure is .Some(b) { b == id || lib.leads_to(mut store, mut h, b, id)? } else { false }
+            if base.is_some() && head is .Some(b) {
+                let here: bool = b == id || lib.leads_to(mut store, mut h, b, id)?
+                if here != there { std.sys.Stdio.eprintln(if there { "warning: deleting branch '$name' that has been merged to\n         '${up ?? ""}', but not yet merged to HEAD" } else { "warning: not deleting branch '$name' that is not yet merged to\n         '${up ?? ""}', even though it is merged to HEAD" }) }
+            }
+            if !there {
+                std.sys.Stdio.eprintln("error: the branch '$name' is not fully merged${if repo.config.flag("advice", .None, "forcedeletebranch", true)? { "\nhint: If you are sure you want to delete it, run 'git branch -D $name'\nhint: Disable this message with \"git config advice.forceDeleteBranch false\"" } else { "" }}")
+                bad = true
+                continue
+            }
+        }
+        gone.push((name, id))
+    }
+    for (name, id) in gone {
+        let full: str = if q.far { "refs/remotes/$name" } else { "refs/heads/$name" }
+        let link: Option<str> = .None
+        if lib.read_small("${repo.common}/$full", 8192)? is .Some(d) { let t: str = lib.text(d)?.trim().clone(); if t.starts_with("ref: ") { link = .Some(t[5..].clone()) } }
+        let short: str = if link is .Some(t) { t } else { id.hex()[0..store.unique_length(id, least)?].clone() }
+        let done: Result<(), Stop> = try change(repo, mut keeper, bit.refs.Change { name: full, new: .None, old: if link.is_some() { .None } else { .Some(id) }, itself: true }, who)
+        if done is .Err(e) { std.sys.Stdio.eprintln("error: ${if e.text.starts_with("fatal: ") { e.text[7..].clone() } else { e.text.clone() }}"); bad = true; continue }
+        if !q.far { forget(repo, name) }
+        if !q.quiet { let _ = bit.sys.say("Deleted ${if q.far { "remote-tracking " } else { "" }}branch $name (was $short).\n") }
+    }
+    if bad { 1 } else { 0 }
+}
+
+/// Removes a branch's settings, if it has any.
+fn forget(repo: lib.Repo, name: str) needs { Sys } {
+    let any: bool = for s in repo.config.settings { if s.level is .Local && s.has_sub && std.bytes.eq(lib.lower(repo.config.section(s)), b"branch") && std.bytes.eq(repo.config.sub(s), std.bytes.of_str(name)) { break true } } else { false }
+    if !any { return }
+    let _ = move_settings(repo, name, .None)
+}
+
+/// Gives a branch's settings to another name, or removes them. A failure is said and changes nothing else.
+fn move_settings(repo: lib.Repo, name: str, to: Option<str>) -> bool needs { Sys } {
+    let old: bit.config.Name = bit.config.Name { section: "branch", sub: .Some(name.clone()), key: "" }
+    let new: Option<bit.config.Name> = if to is .Some(t) { .Some(bit.config.Name { section: "branch", sub: .Some(t.clone()), key: "" }) } else { .None }
+    let flush: bit.settings.Sync = bit.settings.sync_of(repo.config) catch { lib.Pass {} => return false }
+    let sync: bool = flush.refs
+    try { bit.config.edit("${repo.common}/config", [.Section { old, new }], sync)?; true } catch {
+        bit.config.Error.Missing => true,
+        bit.config.Error.Failed { text } => { std.sys.Stdio.eprintln("error: $text\nwarning: update of config-file failed"); false },
+        _ => { std.sys.Stdio.eprintln("warning: update of config-file failed"); false },
+    }
+}
+
+fn shift(q: Ask, repo: lib.Repo, packed: std.ReadMap, current: Option<str>, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let copies: bool = q.what == .Copy
+    let verb: str = if copies { "copy" } else { "rename" }
+    if q.words.is_empty() { fail fatal("branch name required") }
+    if q.words.len() > 2 || q.far { fail fatal("too many arguments for a ${verb} operation") }
+    let old: str = if q.words.len() == 2 { q.words[0].clone() } else { current.clone() ?? { fail fatal("cannot $verb the current branch while not on any") } }
+    let new: str = q.words[q.words.len() - 1].clone()
+    if old.starts_with("@{") || new.starts_with("@{") || old == "-" { fail lib.Pass {} }
+    let (from, to): (str, str) = ("refs/heads/$old", "refs/heads/$new")
+    if !is_name(old) { fail fatal("invalid branch name: '$old'${name_hint(repo)?}") }
+    let id: Option<lib.Oid> = if lib.plain_name(from) { lib.read_ref(repo, packed, from)? } else { .None }
+    // A branch without a commit has only `HEAD` to change.
+    if id.is_none() && !(current == .Some(old.clone())) { fail fatal("no branch named '$old'") }
+    if !is_name(new) { fail odd_name(repo, new)? }
+    let there: Option<lib.Oid> = lib.read_ref(repo, packed, to)?
+    if there.is_some() && old != new {
+        if !q.force { fail fatal("a branch named '$new' already exists") }
+        let at: str = place_of(repo, current, new)?
+        if !at.is_empty() { fail fatal("cannot force update the branch '$new' used by worktree at '$at'") }
+    }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let .Some(tip) = id else {
+        if copies { fail fatal("no commit on branch '$old' yet") }
+        bit.refs.point_head(repo, mut keeper, new, [], who) catch { _ => fail fatal("cannot lock ref 'HEAD'") }
+        if !move_settings(repo, old, .Some(new)) { return 128 }
+        return 0
+    }
+    if old == new {
+        if !copies { bit.refs.rename_to_itself(repo, from, tip, who, "Branch: renamed $from to $to", current == .Some(old.clone())) catch { bit.refs.Broken { text } => fail fatal(text), lib.Pass {} => () } }
+        return 0
+    }
+    if bit.refs.symbolic("${repo.common}/$from")? { fail Stop { status: 128, text: "error: refname $from is a symbolic ref, ${if copies { "copying" } else { "renaming" }} it is not supported\nfatal: branch $verb failed" } }
+    // Other worktrees that are on it would lose their branch.
+    if !copies && !(current == .Some(old.clone())) && bit.write.checkout.in_use(repo, old)? { fail lib.Pass {} }
+    if !copies && lib.named("${repo.common}/worktrees") && bit.write.checkout.in_use(repo, old)? { fail lib.Pass {} }
+    let words: str = if copies { "Branch: copied $from to $to" } else { "Branch: renamed $from to $to" }
+    bit.refs.rename(repo, mut keeper, from, to, tip, there, who, words, copies, current == .Some(old.clone())) catch {
+        bit.refs.Broken { text } => fail fatal("${text}\nfatal: branch $verb failed"),
+        lib.Pass {} => fail fatal("${bit.refs.trouble(repo, bit.refs.Change { name: to, new: .Some(tip), old: .Some(there ?? bit.refs.ZERO) })}\nfatal: branch $verb failed"),
+    }
+    if copies { copy_settings(repo, old, new)? } else if !move_settings(repo, old, .Some(new)) { return 128 }
+    0
+}
+
+/// A copy gets the settings too.
+fn copy_settings(repo: lib.Repo, old: str, new: str) needs { Sys } fails { lib.Pass, Stop } {
+    let c: lib.Config = repo.config
+    let work: Vec<bit.config.Work> = []
+    for s in c.settings {
+        if !(s.level is .Local) || !s.has_sub || !std.bytes.eq(lib.lower(c.section(s)), b"branch") || !std.bytes.eq(c.sub(s), std.bytes.of_str(old)) { continue }
+        work.push(.One { name: bit.config.Name { section: "branch", sub: .Some(new.clone()), key: lib.text(c.key(s))?.clone() }, how: .Add { value: lib.text(c.value(s) ?? { fail lib.Pass {} })?.clone() } })
+    }
+    if work.is_empty() { return }
+    bit.config.edit("${repo.common}/config", work, bit.settings.sync_of(c)?.refs) catch { _ => fail fatal("branch is copied, but update of config-file failed") }
+}
+
+fn no_upstream(repo: lib.Repo, word: str) -> Stop fails { lib.Pass } { fatal("the requested upstream branch '$word' does not exist${if repo.config.flag("advice", .None, "setupstreamfailure", true)? { "\nhint:\nhint: If you are planning on basing your work on an upstream\nhint: branch that already exists at the remote, you may need to\nhint: run \"git fetch\" to retrieve it.\nhint:\nhint: If you are planning to push out a new local branch that\nhint: will track its remote counterpart, you may want to use\nhint: \"git push -u\" to set the upstream config as you push.\nhint: Disable this message with \"git config advice.setUpstreamFailure false\"" } else { "" }}") }
+
+fn follow(q: Ask, repo: lib.Repo, packed: std.ReadMap, current: Option<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let sets: bool = q.what == .Follow
+    if q.words.len() > 1 { fail fatal(if sets { "too many arguments to set new upstream" } else { "too many arguments to unset upstream" }) }
+    let name: str = if q.words.len() == 1 && q.words[0] != "HEAD" && q.words[0] != "@" { q.words[0].clone() } else {
+        current.clone() ?? { fail fatal(if sets { "could not set upstream of HEAD to ${q.to} when it does not point to any branch" } else { "could not unset upstream of HEAD when it does not point to any branch" }) }
+    }
+    if !sets {
+        let any: bool = for s in repo.config.settings { if repo.config.names(s, "branch", .Some(name.clone()), "merge") { break true } } else { false }
+        if !any { fail fatal("branch '$name' has no upstream information") }
+        let gone: Vec<bit.config.Work> = []
+        for key in ["remote", "merge"] { if repo.config.find("branch", .Some(name.clone()), key).is_some() { gone.push(.One { name: bit.config.Name { section: "branch", sub: .Some(name.clone()), key: key.clone() }, how: .UnsetAll }) } }
+        bit.config.edit("${repo.common}/config", gone, bit.settings.sync_of(repo.config)?.refs) catch { bit.config.Error.Failed { text } => fail fatal(text), _ => fail lib.Pass {} }
+        return 0
+    }
+    if lib.read_ref(repo, packed, "refs/heads/$name")?.is_none() { fail fatal(if current == .Some(name.clone()) { "no commit on branch '$name' yet" } else { "branch '$name' does not exist" }) }
+    let word: str = if q.to == "-" || q.to.starts_with("@{") { fail lib.Pass {} } else { q.to.clone() }
+    let up: Option<bit.follow.Upstream> = bit.follow.meant(repo, packed, word)?
+    let .Some(u) = up else {
+        let any: bool = for one in [word.clone(), "refs/$word", "refs/tags/$word", "refs/heads/$word", "refs/remotes/$word"] { if one.starts_with("refs/") && lib.plain_name(one) && lib.read_ref(repo, packed, one)?.is_some() { break true } } else { false }
+        if any { fail fatal("cannot set up tracking information; starting point '$word' is not a branch") }
+        fail no_upstream(repo, word)?
+    }
+    let said: str = ""
+    settle(repo, packed, name, word, 'd', .Some(u), q.quiet, mut said)?
+    if !said.is_empty() { let _ = bit.sys.say(said) }
+    0
+}
