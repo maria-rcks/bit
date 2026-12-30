@@ -9,6 +9,7 @@ pub struct BlameQuery {
     last: u64
     /// `-L 3,+2` counts from the first line.
     counted: bool
+    incremental: bool
     whole: bool
     bare: bool
     mail: bool
@@ -21,7 +22,7 @@ pub struct BlameQuery {
 
 pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { lib.Pass } {
     let q: BlameQuery = BlameQuery {
-        words: [], path: .None, first: 1, last: 0, counted: false, whole: false, bare: false, mail: false, numbers: false, named: false, root: false, dates: .Iso, pattern: "",
+        words: [], path: .None, first: 1, last: 0, counted: false, incremental: false, whole: false, bare: false, mail: false, numbers: false, named: false, root: false, dates: .Iso, pattern: "",
     }
     let ranged: bool = false
     let k: u64 = from
@@ -50,6 +51,7 @@ pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { 
                 if q.last == 0 || (!q.counted && q.last < q.first) { fail lib.Pass {} }
             }
         }
+        else if a.eq("--incremental") { q.incremental = true }
         else if a.eq("-s") { q.bare = true }
         else if a.eq("-l") { q.whole = true }
         else if a.eq("-e") || a.eq("--show-email") { q.mail = true }
@@ -137,13 +139,58 @@ priv fn print_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let last: u64 = if q.last == 0 { total } else if q.counted { std.num.min(total, q.first + q.last - 1) } else { std.num.min(total, q.last) }
     // Git has something to say about a range outside of the file.
     if q.first > total || (!q.counted && q.last > total) { fail lib.Pass {} }
-    let found: lib.Blame = lib.find_blame(mut store, mut history, head, path, disk, q.first - 1, last - q.first + 1)?
+    let found: lib.Blame = lib.find_blame(mut store, mut history, head, path, disk, q.first - 1, last - q.first + 1, q.incremental)?
     // Git asks for the attributes of each file it reads, in old commits too.
     lib.check_raw_attributes(repo)?
     let attributes: lib.Attributes = lib.Attributes.new(repo, false, false)
     attributes.check(found.paths)?
     attributes.check(found.asked)?
+    if q.incremental { return put_incremental(q, repo, packed, mut store, mut history, found)? }
     put_blame(q, repo, packed, mut store, mut history, found, now, ends)?
+}
+
+priv fn put_identity(kind: str, line: [u8], look: lib.Look, mut out: std.bytes.Bytes) fails { lib.Pass } {
+    let (name, mail, time, _) = look.author(line)?
+    if line.len < 5 { fail lib.Pass {} }
+    out.push_str("$kind $name\n$kind-mail <$mail>\n$kind-time $time\n$kind-tz ")
+    out.push_bytes(line[line.len - 5..])
+    out.push_byte('\n')
+}
+
+/// Buffer until the last check: a Pass must leave stdout untouched for git.
+priv fn put_incremental(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: .Raw, pattern: "", now: 0, marks: .None }
+    let high: bool = repo.config.flag("core", .None, "quotepath", true)?
+    let seen: Set<u64> = Set.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for r in found.runs {
+        let hex: str = history.commits[r.commit].id.hex()
+        out.push_str("$hex ${r.first + 1} ${q.first + r.final} ${r.count}\n")
+        if seen.insert(r.commit) {
+            let c: lib.Commit = history.whole(mut store, r.commit)?
+            if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
+            let .Some(author) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
+            let .Some(committer) = lib.header_line(c, b"committer ") else { fail lib.Pass {} }
+            put_identity("author", author, look, mut out)?
+            put_identity("committer", committer, look, mut out)?
+            let msg: [u8] = lib.message_of(c)
+            let end: u64 = std.bytes.find_byte(msg, 0, msg.len, '\n')
+            if end == 0 { fail lib.Pass {} }
+            out.push_str("summary ")
+            out.push_bytes(msg[0..end])
+            out.push_byte('\n')
+            if !q.root && c.parents.len() == 0 { out.push_str("boundary\n") }
+        }
+        if r.previous is .Some(pair) {
+            out.push_str("previous ${history.commits[pair.0].id.hex()} ")
+            lib.put_name("", found.paths[pair.1], high, mut out)
+            out.push_byte('\n')
+        }
+        out.push_str("filename ")
+        lib.put_name("", found.paths[r.path], high, mut out)
+        out.push_byte('\n')
+    }
+    lib.write_out(out)?
 }
 
 /// What is shown of one commit.

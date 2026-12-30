@@ -16,7 +16,18 @@ priv struct Suspect { commit: u64, path: u64, blob: Oid, spans: Vec<Stretch> }
 @derive(Copy)
 pub struct Blamed { pub commit: u64, pub path: u64, pub line: u64 }
 
+/// One answer in discovery order. The previous name belongs to the parent, even across a rename.
+pub struct BlameRun {
+    pub commit: u64
+    pub path: u64
+    pub first: u64
+    pub final: u64
+    pub count: u64
+    pub previous: Option<(u64, u64)>
+}
+
 pub struct Blame {
+    pub runs: Vec<BlameRun>
     pub paths: Vec<str>
     walks: Vec<Walk>
     open: Vec<Suspect>
@@ -33,13 +44,14 @@ pub const ON_DISK: u64 = 0xFFFFFFFFFFFFFFFF
 
 /// Finds the commits of the lines `ranges` of `path` as commit `start` has it. With `disk`, the file has that content
 /// now, and `start` is its parent. Lines of `disk` that no commit has are [[ON_DISK]].
-pub fn find_blame(mut store: Store, mut h: History, start: u64, path: str, disk: Option<Vec<u8>>, first: u64, count: u64) -> Blame needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    let b: Blame = Blame { paths: [], walks: [], open: [], book: LineBook.new(), versions: [], lines: Vec.filled(count, Blamed { commit: ON_DISK, path: 0, line: 0 }), asked: [] }
+pub fn find_blame(mut store: Store, mut h: History, start: u64, path: str, disk: Option<Vec<u8>>, first: u64, count: u64, incremental: bool) -> Blame needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let b: Blame = Blame { runs: [], paths: [], walks: [], open: [], book: LineBook.new(), versions: [], lines: Vec.filled(if incremental { 0 } else { count }, Blamed { commit: ON_DISK, path: 0, line: 0 }), asked: [] }
     let _ = b.path_number(path)
     let .Some(e) = path_entry(mut store, h.commits[start].tree, path)? else { fail Pass {} }
     if e.mode & 0xF000 != 0x8000 { fail Pass {} }
     let spans: Vec<Stretch> = [Stretch { at: first, count, final: 0 }]
     if disk is .Some(now) {
+        if incremental { fail Pass {} }
         let old: Object = read_object(mut store, e.id)?
         for k in 0..count { b.lines[k].line = first + k }
         let was: Numbered = b.book.read(old.data.clone(), Numbered.empty())
@@ -153,6 +165,15 @@ priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, s: Suspect)
             let passed: Vec<Stretch> = pass_on(b.book.changes(b.versions[old].1, b.versions[now].1), mut left)
             b.give(h, p, path, id, passed)
         }
+    }
+    if b.lines.len() == 0 {
+        // A merge can have more than one previous name and a different traversal order.
+        if n > 1 { fail Pass {} }
+        let previous: Option<(u64, u64)> = if sources.len() == 0 { .None } else { .Some((sources[0].0, sources[0].1)) }
+        for span in left {
+            b.runs.push(BlameRun { commit: i, path: s.path, first: span.at, final: span.final, count: span.count, previous })
+        }
+        return
     }
     for span in left { for k in 0..span.count { b.lines[span.final + k] = Blamed { commit: i, path: s.path, line: span.at + k } } }
 }
