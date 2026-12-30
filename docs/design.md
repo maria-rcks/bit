@@ -78,7 +78,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `merge` | one side, with `--ff-only`, `--no-ff`, `--no-commit`, `--squash`, `-m`, `-F`, `-e`, `--log`, `--signoff`, `--cleanup`, `--autostash`, `-X ours` or `theirs`, `-s ours`, unrelated histories, hooks, the settings for all of these; conflicts, `--continue`, `--abort` and `--quit`. No merges of three and more, `-s resolve` or `subtree`, or `rerere` |
 | `cherry-pick`, `revert` | commits and ranges, `-n`, `-x`, `-s`, `-e`, `-m`, `-X`, `--ff`, `--allow-empty`, `--empty`, and `--continue`, `--skip`, `--abort`, `--quit`. No signing or `--cleanup` |
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
-| `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`, `list`, `show`, `clear`. Paths, `-k`, `-a`, `-p`, `--staged`, `show -u`, and `--index` where something was staged go to git |
+| `stash` | `push` with paths, `-u`, `-a`, `-k`, `-S`, `-m` and `-q`, `save`, `create`, `store`, `pop`, `apply`, `branch`, `drop`, `list`, `show`, `clear`. `-p`, `show -u`, `-S` for a file that changed again since, and `--index` on another commit go to git |
 | `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`, sparse checkouts or settings of single worktrees |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
 
@@ -120,6 +120,7 @@ Proxies, client certificates, `git://`, signed pushes and submodules that go alo
 
 - **`rm` of a file seen through a link:** where a tracked folder has become a link, git deletes the files in the folder the link leads to. bit only takes them out of the index.
 - **`mv` that fails halfway:** git leaves what it moved so far in the new place, with an index that doesn't know. bit moves it back.
+- **`stash push -- PATH` of a file whose mode changed:** git can leave a mode that was staged by itself as it is, or give up with "No valid patches in input". bit takes it back to the last commit like the rest. Git also speaks up about spaces at line ends then.
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
 - **A merge git gives up on:** it takes your changes away and puts them back, which costs you folders with nothing in them. bit looks before it touches anything. It also gets out of some conflicts with `merge --abort` where git says that an entry isn't up to date.
 - **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.

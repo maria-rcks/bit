@@ -1,7 +1,7 @@
 """stash: ours against real git, several calls one after another in random working trees. Files, index, the stash's
 commits, refs/stash with its reflog, words and exit status have to be the same after every call.
 SPOIL=NAME puts an altered git in our place; the test has to find each."""
-import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
+import re, collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='st-', dir='/dev/shm')
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EDITOR': 'true', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
 SPOILS = {'index': '"$G" "$@"; s=$?; case "$2" in pop|apply) "$G" add -u;; esac; exit $s', 'untracked': '[ "$2" = push ] && { shift 2; for a; do [ "$a" = -u ] || set -- "$@" "$a"; shift; done; set -- stash push "$@"; }; "$G" "$@"', 'keep': '[ "$2" = pop ] && { shift 2; set -- stash apply "$@"; }; "$G" "$@"',
@@ -42,8 +42,10 @@ def inside(r, m): return '' if r.random() < .7 else r.choice(sorted(os.path.relp
 def call(r, some):
     n = r.choice([[], [], [], ['stash@{0}'], ['stash@{1}'], ['1'], ['stash@{7}']]); q = r.choice([[], [], ['-q']])
     if some and r.random() < .55: return r.choice([['stash', 'pop', *q]] * 5 + [['stash', 'pop', *n], ['stash', 'apply', *q], ['stash', 'apply', *q, *n], ['stash', 'pop', '--index'], ['stash', 'drop', *n]])
+    name = lambda: r.choice(NAMES + ['.', 'd', '*', ':!a', 'nope', ':/', '../a'])
+    if r.random() < .5: return ['stash', *r.choice([['push'], ['push'], ['push', '-m', 'words'], []]), *r.sample(['-u', '-k', '-a', '-q', '-S', '--no-keep-index'], r.choice([0, 0, 1, 1, 2])), *r.choice([[], ['--', name()], ['--', name()], ['--', name(), name()]])]
     return r.choice([['stash']] * 3 + [['stash', 'push', *q], ['stash', 'push', '-u', *q], ['stash', '-u'], ['stash', 'push', '-m', 'my words', *q], ['stash', 'push', '-um', 'both'], ['stash', 'push', '-k'], ['stash', 'save', 'old words'], ['stash', 'push', '-a'], ['stash', 'push', '--', 'a'], ['stash', 'push', '--staged']]
-        + [['stash', 'pop', *q]] * 4 + [['stash', 'pop', *n], ['stash', 'pop', '--index'], ['stash', 'apply', *q, *n], ['stash', 'apply', *n], ['stash', 'drop', *q, *n], ['stash', 'drop', *n], ['stash', 'clear'], ['stash', 'list'], ['stash', 'show', *n], ['stash', 'create'], ['stash', 'branch', 'from', *n]])
+        + [['stash', 'pop', *q]] * 4 + [['stash', 'pop', *n], ['stash', 'pop', '--index'], ['stash', 'apply', *q, *n], ['stash', 'apply', *n], ['stash', 'drop', *q, *n], ['stash', 'drop', *n], ['stash', 'clear'], ['stash', 'list'], ['stash', 'show', *n], ['stash', 'create'], ['stash', 'create', 'some', 'words'], ['stash', 'store', 'stash@{1}'], ['stash', 'store', '-m', 'again', 'HEAD'], ['stash', 'branch', 'from', *n], ['stash', 'branch', 'from'], ['stash', 'branch', 'main']])
 def case(seed):
     r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); git('init', '-q', '-b', 'main')
     if r.random() < .5: open(m + '/.gitignore', 'w').write('ign\n')
@@ -59,10 +61,14 @@ def case(seed):
         rules = seed % 6 == 0 and step in (1, 2)
         if rules and step == 1: open(m + '/.gitattributes', 'w').write(r.choice(['* text eol=crlf\n', '* text eol=crlf\n', '* text\n', '# none\n'])); open(m + '/fresh', 'wb').write(r.choice([b'1\n2\n', b'1\r\n2\r\n']))
         some = bool(git('stash', 'list')[1]); edit(r, m, r.choice([0, 0, 1, 1]) if some else r.choice([1, 2, 3])); r.random() < .15 and git('add', '-A'); r.random() < (.5 if some else .1) and git('commit', '-qam', f'step {step}'); strange = r.random() if r.random() < .03 else None; a = [['stash', '-u'], ['stash', 'pop']][step - 1] if rules else call(r, some); at = inside(r, m); git('update-index', '-q', '--refresh'); got = []
+        # With paths git leaves a mode that was staged by itself where it is: a difference we want.
+        if '--' in a: [git('reset', '-q', '--', l.split('\t')[1]) for l in git('-c', 'core.quotepath=off', 'diff-index', '--cached', 'HEAD')[1].decode(errors='replace').splitlines() if l.split()[2] == l.split()[3]]
         # Dates as people and scripts write them; ours reads only the plain one.
         when = {} if seed % 4 else {f'GIT_{x}_DATE': random.Random(seed * 9 + step).choice(['2026-01-02 12:00:00 +0000', '2026-01-02T12:00:00Z', 'Fri, 2 Jan 2026 12:00:00 -0930', '@0 +0000', '4102444800 +1400']) for x in ('AUTHOR', 'COMMITTER')}
         for exe, k in ((R, 'r'), (O, 'o')):
-            t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); run(R, 'update-index', '-q', '--refresh', cwd=t); strange and odd(random.Random(strange), t); open(w + '/hand', 'w').close(); x = run(exe, *a, cwd=f'{t}/{at}', env={'HANDOFF': w + '/hand', **when}); got.append((x, shape(t)))
+            t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); run(R, 'update-index', '-q', '--refresh', cwd=t); strange and odd(random.Random(strange), t); open(w + '/hand', 'w').close(); x = run(exe, *a, cwd=f'{t}/{at}', env={'HANDOFF': w + '/hand', **when})
+            # With paths git goes through `apply`, which speaks up about spaces at line ends. Ours doesn't.
+            got.append(((*x[:2], re.sub(rb'(<stdin>:\d+: [^\n]*\n[^\n]*\n)|(warning: (squelched \d+ whitespace errors?|\d+ lines? (adds?|applied) [^\n]*)\n)', b'', x[2]).replace(t.encode(), b'TOP')), shape(t)))
         what = a[1] if len(a) > 1 and a[1] in ('pop', 'apply', 'drop') else 'push' if a[-1] not in ('clear', 'list', 'create') and (len(a) == 1 or a[1] in ('push', '-u')) else 'other'; theirs = any(l.split()[:1] == ['stash'] for l in open(w + '/hand')); n[what] += got[0][0][0] == 0; n[what + ' ours'] += got[0][0][0] == 0 and not theirs; n['calls'] += 1; n['conflicts'] += b'CONFLICT' in got[0][0][1]; n['conflicts ours'] += b'CONFLICT' in got[0][0][1] and not theirs
         if got[0] != got[1]: x, y = got[0][1], got[1][1]; bad.append(f'DIFF seed {seed} step {step} in {at!r} {a}: said {got[0][0]} / {got[1][0]} | ' + str([(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3])[:900])
         shutil.rmtree(m); os.rename(f'{w}/r', m); strange and subprocess.run(['chmod', '-R', 'u+r', m])
