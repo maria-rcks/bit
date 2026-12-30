@@ -80,20 +80,69 @@ pub fn run(common: str, t: transport.odb.Table, g: transport.graph.Graph, mut k:
     needs { std.sys.Fs, std.sys.Clock, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys, transport.sys.DirSys }
 {
     let hex: u64 = t.width * 2
-    let path: str = "$common/packed-refs"
-    // Others hold it for a moment each time they delete a ref. git waits a second for it too.
-    let tries: u64 = 0
-    let held: bit.lock.Lock = loop {
-        let got: Result<bit.lock.Lock, bit.lock.Error> = try k.take(path, 0o666)
-        match move got { .Ok(l) => break l, .Err(_) => { tries += 1; if tries >= 40 { return false } } }
-        std.time.sleep(std.time.millis(20 + (tries.to_i64() * 7) % 23))
-    }
-    let .Some(all) = read_packed(path, hex) else { k.abandon(move held); return false }
+    let .Some(held) = hold(common, mut k) else { return false }
+    let .Some(all) = read_packed("$common/packed-refs", hex) else { k.abandon(move held); return false }
     let loose: Vec<Entry> = []
     read_loose(common, "refs", hex, mut loose)
     let fresh: Vec<Entry> = []
     for e in move loose { if peel(t, g, mut e) { fresh.push(e) } }
-    if fresh.is_empty() { k.abandon(move held); return true }
+    put(common, move held, move all, fresh, true, mut k)
+}
+
+/// `git pack-refs`. Without `--all` only tags.
+pub fn command(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys }
+{
+    let (every, prunes): (bool, bool) = (false, true)
+    for a in args.view_of()[1..] { match a.to_str() ?? "" { "--all" => { every = true }, "--no-all" => { every = false }, "--prune" => { prunes = true }, "--no-prune" => { prunes = false }, _ => return .Original } }
+    let good: bool = try {
+        let repo: lib.Repo = bit.env.open_bare()?
+        let k: bit.lock.Keeper = bit.lock.Keeper.new()
+        let .Some(held) = hold(repo.common, mut k) else { std.sys.Stdio.eprintln("fatal: ${bit.lock.Error.Held { path: "${repo.common}/packed-refs" }.text()}"); return .Done { status: 128 } }
+        let .Some(all) = read_packed("${repo.common}/packed-refs", 40) else { k.abandon(move held); fail lib.Pass {} }
+        let loose: Vec<Entry> = []
+        read_loose(repo.common, "refs", 40, mut loose)
+        let fresh: Vec<Entry> = []
+        let store: Result<lib.Store, lib.Pass> = try lib.open_store(repo.common)
+        match move store {
+            .Err(_) => { k.abandon(move held); fail lib.Pass {} },
+            .Ok(s) => {
+                let done: Result<(), lib.Pass> = try {
+                    for e in move loose {
+                        if !every && !e.name.starts_with("refs/tags/") { continue }
+                        let .Some(id) = lib.Oid.from_hex(e.value) else { fail lib.Pass {} }
+                        // A ref to nothing stays where git finds and names it.
+                        if !lib.is_here(mut s, id)? { fail lib.Pass {} }
+                        let to: lib.Oid = lib.peel(mut s, id)?
+                        if to != id { e.peeled = to.hex().clone() }
+                        fresh.push(e)
+                    }
+                }
+                lib.close_store(move s)
+                if done is .Err(_) { k.abandon(move held); fail lib.Pass {} }
+            },
+        }
+        // The first time there is a file afterwards, whatever is in it.
+        put(repo.common, move held, move all, fresh, prunes, mut k, !lib.named("${repo.common}/packed-refs"))
+    } catch { lib.Pass {} => return .Original }
+    .Done { status: if good { 0 } else { 1 } }
+}
+
+/// Others hold the lock for a moment each time they delete a ref. git waits a second for it too.
+priv fn hold(common: str, mut k: bit.lock.Keeper) -> Option<bit.lock.Lock> needs { std.sys.Clock, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } {
+    let tries: u64 = 0
+    loop {
+        let got: Result<bit.lock.Lock, bit.lock.Error> = try k.take("$common/packed-refs", 0o666)
+        match move got { .Ok(l) => return .Some(l), .Err(_) => { tries += 1; if tries >= 40 { return .None } } }
+        std.time.sleep(std.time.millis(20 + (tries.to_i64() * 7) % 23))
+    }
+}
+
+/// Writes the old entries with the fresh ones, and then removes the loose files of those.
+priv fn put(common: str, move held: bit.lock.Lock, move all: Vec<Entry>, fresh: Vec<Entry>, prunes: bool, mut k: bit.lock.Keeper, always: bool = false) -> bool
+    needs { std.sys.Fs, std.sys.Clock, bit.lock.LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys, transport.sys.DirSys }
+{
+    if fresh.is_empty() && !always { k.abandon(move held); return true }
     let at: Map<str, u64> = Map.new<str, u64>()
     for i in 0..all.len() { at.insert(all[i].name.clone(), i) }
     for e in fresh { if at.lookup(e.name) is .Some(i) { all[i] = e.clone() } else { all.push(e.clone()) } }
@@ -114,7 +163,7 @@ pub fn run(common: str, t: transport.odb.Table, g: transport.graph.Graph, mut k:
     if !placed { return false }
     // The new name has to be on disk too before the loose files go.
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(common))? } catch { std.sys.IoError { .. } => return false }
-    for e in fresh { prune(common, e, mut k) }
+    if prunes { for e in fresh { prune(common, e, mut k) } }
     true
 }
 

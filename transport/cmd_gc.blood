@@ -261,33 +261,65 @@ priv fn seconds_given() -> u64 needs { std.sys.Env } {
     std.num.parse_u64(v) ?? 900
 }
 
-/// What a step of the original may take after that, seconds, and how long it has to clean up.
-priv const STEP: u64 = 600
-priv const GRACE: u64 = 30
+/// `git update-server-info`.
+pub fn inform(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys } {
+    if args.len() > 1 { return .Original }
+    try { tell_servers(bit.env.open_bare()?)?; .Done { status: 0 } } catch { lib.Pass {} => .Original }
+}
 
-/// Runs one step with the original git. Its errors go where ours do. Where no other git can be started the step is left out:
-/// each of them only tidies up or makes later calls faster, and what is in the repository is complete without it.
-priv fn original(root: str, sets: Vec<str>, words: Vec<str>) -> bool needs { bit.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(program) = bit.sys.original_git() else { return true }
-    // What is missing in a partial clone stays missing: nothing here may start a fetch.
-    let env: Vec<str> = ["GIT_NO_LAZY_FETCH=1"]
-    for e in std.os.environ_bytes() { try { env.push(e.to_str()?) } catch { std.Malformed { .. } => {} } }
-    let all: Vec<str> = []
-    for s in sets { all.push("-c"); all.push(s.clone()) }
-    for w in words { all.push(w.clone()) }
-    try {
-        let cmd = std.sys.Command { program: program.clone(), args: all, cwd: root.clone(), env: .Some(env), stdout: .Null, stderr: .Inherit, timeout_ns: 0 }
-        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
-        // It removes its locks when asked to end, and leaves them behind when it is killed.
-        let end: Option<std.sys.Exit> = c.wait_within(STEP * 1_000_000_000) ?? .None
-        if end is .None {
-            std.sys.Stdio.eprintln("error: git ${words[0]} took more than $STEP seconds and was stopped")
-            try { std.sys.Process.kill(c.pid().to_u64(), 15i32)? } catch { std.os.Errno { .. } => {} }
-            if (c.wait_within(GRACE * 1_000_000_000) ?? .None) is .None { std.sys.IoChild.abort(move c); return false }
+/// `update-server-info`: lists of refs and packs for servers without git's own protocol.
+fn tell_servers(repo: lib.Repo) needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let refs: Result<std.bytes.Bytes, lib.Pass> = try {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let store: lib.Store = lib.open_store(repo.common)?
+        let done: Result<(), lib.Pass> = try {
+            let all: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+            for i in 0..all.list.len() {
+                let name: str = lib.text(all.name(i))?.clone()
+                out.push_str("${all.list[i].id.hex()}\t$name\n")
+                let to: lib.Oid = lib.peel(mut store, all.list[i].id)?
+                if to != all.list[i].id { out.push_str("${to.hex()}\t$name^{}\n") }
+            }
         }
-        let status = std.sys.IoChild.close_exit(move c)?
-        status is .Code { code: 0 }
-    } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: git ${words[0]} can't be started: ${if path.is_empty() { program } else { path }}: ${kind.message()}"); false } }
+        lib.close_store(move store)
+        done?
+        out
+    }
+    lib.unmap(move packed)
+    let packs: std.bytes.Bytes = std.bytes.Bytes.new()
+    let names: Vec<str> = [e.name.clone() for e in list("${repo.common}/objects/pack") if e.name.starts_with("pack-") && e.name.ends_with(".pack")]
+    names.sort()
+    for n in names { packs.push_str("P $n\n") }
+    packs.push_byte('\n')
+    let lists: Vec<(str, std.bytes.Bytes)> = [("${repo.common}/objects/info/packs", packs)]
+    // One list doesn't wait for the other.
+    if refs is .Ok(text) { lists.push(("${repo.common}/info/refs", text.clone())) }
+    for (file, text) in lists {
+        // Unchanged it stays as it is.
+        if lib.read_small(file, 268435456)? is .Some(old) { if std.bytes.eq(old, text) { continue } }
+        let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+        let l: bit.lock.Lock = keeper.take(file, 0o666u32) catch { _ => continue }
+        let wrote: Result<(), bit.lock.Error> = try l.write(text)
+        if wrote is .Err(_) { keeper.abandon(move l) } else { let _ = try keeper.commit(move l, false) }
+    }
+}
+
+/// `rerere gc`: forgets how conflicts were solved more than 60 days ago, and those that nobody solved after 15.
+fn forget_solved(repo: lib.Repo, now: u64) needs { std.sys.Fs, transport.sys.DirSys, std.os.Libc } fails { lib.Pass } {
+    let (after, unsolved): (u64, u64) = (60, 15)
+    if repo.config.text("gc", .None, "rerereresolved")? is .Some(v) { after = std.num.parse_u64(lib.text(v)?) catch { _ => return } }
+    if repo.config.text("gc", .None, "rerereunresolved")? is .Some(v) { unsolved = std.num.parse_u64(lib.text(v)?) catch { _ => return } }
+    for e in list("${repo.common}/rr-cache") {
+        if !(e.kind is .Dir) || e.name.len() != 40 { continue }
+        let dir: str = "${repo.common}/rr-cache/${e.name}"
+        let files: Vec<str> = [f.name.clone() for f in list(dir)]
+        let solved: bool = files.contains("postimage")
+        let last: i64 = try { std.sys.Fs.stat("$dir/${if solved { "postimage" } else { "preimage" }}")?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => continue }
+        if last + ((if solved { after } else { unsolved }) * 86400).to_i64() >= now.to_i64() { continue }
+        for f in files { drop_file("$dir/$f") }
+        transport.sys.remove_empty(dir)
+    }
 }
 
 /// `worktree prune`: removes what is kept for worktrees whose folder is certainly gone, whose index is
@@ -539,15 +571,15 @@ priv fn collect(repo: lib.Repo, f: lib.Start, prune: transport.when.Limit, trees
         return .Done { status: 128 }
     }
     if empty && !quiet { try { std.sys.Stdio.write_out("Nothing new to pack.\n")? } catch { std.sys.IoError { .. } => {} } }
-    // Where others delete refs all the time they stay as they are until the next clean-up.
-    let busy: bool = (bit.refuse.age("$common/packed-refs.lock") ?? 10) < 10
-    let ok: bool = refs_packed || busy || original(top, f.sets, ["pack-refs", "--all", "--prune"])
-    // What servers without git's own protocol hand out. Git doesn't mind either when this fails.
-    if repo.config.flag("repack", .None, "updateserverinfo", true) ?? true { let _ = original(top, f.sets, ["update-server-info"]) }
+    // Where others change refs all the time, or an older git has packed them, they stay as they are.
+    let _ = refs_packed
+    // None of what follows keeps anything from working when it can't be done.
+    if repo.config.flag("repack", .None, "updateserverinfo", true) ?? true { let _ = try tell_servers(repo) }
     if held.is_empty() { match prune { .At { secs } => sweep(common, secs.to_i64()), .Now => sweep(common, std.i64.MAX), .Never => {} } }
-    if held.len() > 0 {} else if transport.when.parse(trees, now) is .Some(limit) { if !(limit is .Never) { prune_trees(common, seconds(limit, now)) } } else { ok = original(top, f.sets, ["worktree", "prune", "--expire", trees.clone()]) && ok }
-    if lib.named("$common/rr-cache") { ok = original(top, f.sets, ["rerere", "gc"]) && ok }
-    ok = original(top, f.sets, ["commit-graph", "write", "--reachable", "--no-progress"]) && ok
+    if held.is_empty() { if transport.when.parse(trees, now) is .Some(limit) { if !(limit is .Never) { prune_trees(common, seconds(limit, now)) } } }
+    if lib.named("$common/rr-cache") { let _ = try forget_solved(repo, now) }
+    let table: bool = (repo.config.flag("core", .None, "commitgraph", true) ?? true) && (repo.config.flag("gc", .None, "writecommitgraph", true) ?? true)
+    let ok: bool = !table || (bit.write.commit_graph.write(repo) catch { lib.Pass {} => true })
     if ok { drop_file("$common/gc.log") }
     if ok && held.is_empty() { try { std.sys.write_text("$common/gc.last", "")? } catch { std.sys.IoError { .. } => {} } }
     drop_file("$common/gc.pid")

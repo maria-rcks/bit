@@ -1,0 +1,159 @@
+/// `git commit-graph write --reachable`: a table of all commits that refs lead to, which spares later calls reading them one by
+/// one. The format is in gitformat-commit-graph(5). Nothing depends on it: without the file everything only takes longer.
+namespace bit.write.commit_graph
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+priv struct One { id: lib.Oid, tree: lib.Oid, parents: Vec<lib.Oid>, date: u64, level: u64, fixed: u64 }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let words: Vec<str> = []
+    for a in args { words.push(lib.text(a) catch { lib.Pass {} => return .Original }) }
+    if words.len() < 3 || words[1] != "write" { return .Original }
+    let reaches: bool = false
+    for w in words.view_of()[2..] { match w { "--reachable" => { reaches = true }, "--no-progress" | "--no-split" | "--no-changed-paths" => {}, _ => return .Original } }
+    if !reaches { return .Original }
+    try {
+        let repo: lib.Repo = bit.env.open_bare()?
+        if !repo.config.flag("core", .None, "commitgraph", true)? { std.sys.Stdio.eprintln("warning: attempting to write a commit-graph, but 'core.commitGraph' is disabled"); return .Done { status: 0 } }
+        .Done { status: if write(repo)? { 0 } else { 1 } }
+    } catch { lib.Pass {} => .Original }
+}
+
+/// Writes the file for all that refs lead to. `false` when it couldn't be put in its place. Raises `Pass`, with nothing
+/// changed, for what can't be read, and where the table would drop what another git put in it.
+pub fn write(repo: lib.Repo) -> bool needs { Sys } fails { lib.Pass } {
+    let dir: str = "${repo.common}/objects/info"
+    // Where history ends early, or objects stand in for others, git has no such table.
+    if lib.named("${repo.common}/shallow") { return true }
+    if lib.named("$dir/commit-graphs") || filtered("$dir/commit-graph")? { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<std.bytes.Bytes, lib.Pass> = try {
+        if lib.replaces(packed)? { fail lib.Pass {} }
+        let store: lib.Store = lib.open_store(repo.common)?
+        let made: Result<Vec<One>, lib.Pass> = try gather(repo, packed, mut store)
+        lib.close_store(move store)
+        table(made?)?
+    }
+    lib.unmap(move packed)
+    let bytes: std.bytes.Bytes = r?
+    if bytes.is_empty() { return true }
+    let _ = try std.os.mkdir_bytes(dir, 0o777u32)
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take("$dir/commit-graph", 0o444u32) catch { e => { std.sys.Stdio.eprintln("fatal: ${e.text()}"); return false } }
+    let wrote: Result<(), bit.lock.Error> = try l.write(bytes)
+    if wrote is .Err(_) { keeper.abandon(move l); return false }
+    (try keeper.commit(move l, true)).is_ok()
+}
+
+/// Whether the table there is has filters of changed paths, which take long to make.
+priv fn filtered(path: str) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(map) = lib.map_file(path)? else { return false }
+    let d: [u8] = map.view_of()
+    let found: bool = false
+    if d.len > 8 { for k in 0..d[6].to_u64() { if d.len >= 8 + k * 12 + 12 && std.bytes.eq(d[8 + k * 12..12 + k * 12], b"BDAT") { found = true } } }
+    lib.unmap(move map)
+    found
+}
+
+/// All commits, by their names.
+priv fn gather(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> Vec<One> needs { std.os.Libc, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+    let open: Vec<lib.Oid> = []
+    for i in 0..refs.list.len() {
+        let to: lib.Oid = lib.peel(mut store, refs.list[i].id)?
+        if lib.read_object(mut store, to)?.kind is .Commit { open.push(to) }
+    }
+    let at: Map<lib.Oid, u64> = Map.new()
+    let all: Vec<One> = []
+    while open.len() > 0 {
+        let id: lib.Oid = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        if at.contains(id) { continue }
+        let c: lib.Commit = lib.stored_commit(mut store, id)?
+        at.insert(id, all.len())
+        for p in c.parents { if !at.contains(p) { open.push(p) } }
+        all.push(One { id, tree: c.tree, parents: c.parents.clone(), date: c.date & 0x3FFFFFFFF, level: 0, fixed: 0 })
+    }
+    // Every commit comes after its parents: its level is one more, and its date is put right to be later too.
+    for i in 0..all.len() {
+        let way: Vec<u64> = [i]
+        while way.len() > 0 {
+            let k: u64 = way[way.len() - 1]
+            if all[k].level > 0 { way.truncate(way.len() - 1); continue }
+            let (level, fixed, ready): (u64, u64, bool) = (0, 0, true)
+            for p in all[k].parents.clone() {
+                let q: u64 = at.lookup(p) ?? { fail lib.Pass {} }
+                if all[q].level == 0 { way.push(q); ready = false; continue }
+                level = std.num.max(level, all[q].level)
+                fixed = std.num.max(fixed, all[q].fixed)
+            }
+            if !ready { continue }
+            all[k].level = std.num.min(level + 1, 0x3FFFFFFF)
+            all[k].fixed = std.num.max(fixed + 1, all[k].date)
+            way.truncate(way.len() - 1)
+        }
+    }
+    all.sort_by { a, b => std.bytes.cmp(a.id.raw, b.id.raw) }
+    all
+}
+
+priv const NO_PARENT: u32 = 0x70000000
+
+priv fn table(all: Vec<One>) -> std.bytes.Bytes fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if all.is_empty() { return out }
+    let n: u64 = all.len()
+    let at: Map<lib.Oid, u64> = Map.new()
+    for i in 0..n { at.insert(all[i].id, i) }
+    let edges: std.bytes.Bytes = std.bytes.Bytes.new()
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 36)
+    let dates: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4)
+    let late: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in all {
+        data.push_bytes(c.tree.raw)
+        let to: Vec<u32> = [(at.lookup(p) ?? { fail lib.Pass {} }).to_u32() for p in c.parents]
+        data.push_u32_be(if to.len() > 0 { to[0] } else { NO_PARENT })
+        if to.len() < 2 { data.push_u32_be(NO_PARENT) } else if to.len() == 2 { data.push_u32_be(to[1]) } else {
+            data.push_u32_be(0x80000000u32 | (edges.len() / 4).to_u32())
+            for k in 1..to.len() { edges.push_u32_be(if k + 1 == to.len() { to[k] | 0x80000000u32 } else { to[k] }) }
+        }
+        data.push_u32_be(((c.level << 2) | (c.date >> 32)).to_u32())
+        data.push_u32_be((c.date & 0xFFFFFFFF).to_u32())
+        // How much later the date is that was put right. A large number has its own place.
+        let more: u64 = c.fixed - c.date
+        if more <= 0x7FFFFFFF { dates.push_u32_be(more.to_u32()) } else {
+            dates.push_u32_be(0x80000000u32 | (late.len() / 8).to_u32())
+            late.push_u32_be((more >> 32).to_u32())
+            late.push_u32_be((more & 0xFFFFFFFF).to_u32())
+        }
+    }
+    let parts: Vec<(str, u64)> = [("OIDF", 1024), ("OIDL", n * 20), ("CDAT", data.len()), ("GDA2", dates.len())]
+    if late.len() > 0 { parts.push(("GDO2", late.len())) }
+    if edges.len() > 0 { parts.push(("EDGE", edges.len())) }
+    out.push_str("CGPH")
+    for b in [1u8, 1, parts.len().to_u8(), 0] { out.push_byte(b) }
+    let place: u64 = 8 + (parts.len() + 1) * 12
+    for (name, size) in parts {
+        out.push_str(name)
+        out.push_u32_be((place >> 32).to_u32())
+        out.push_u32_be((place & 0xFFFFFFFF).to_u32())
+        place += size
+    }
+    out.push_u32_be(0)
+    out.push_u32_be((place >> 32).to_u32())
+    out.push_u32_be((place & 0xFFFFFFFF).to_u32())
+    let k: u64 = 0
+    for b in 0..256u64 {
+        while k < n && all[k].id.raw[0].to_u64() <= b { k += 1 }
+        out.push_u32_be(k.to_u32())
+    }
+    for c in all { out.push_bytes(c.id.raw) }
+    out.push_bytes(data)
+    out.push_bytes(dates)
+    out.push_bytes(late)
+    out.push_bytes(edges)
+    let sum: [u8; 20] = std.crypto.sha1(out)
+    out.push_bytes(sum)
+    out
+}
