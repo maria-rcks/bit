@@ -1,0 +1,211 @@
+/// `git shortlog`: who made which commits. It is a log in a form of its own, put together by who made them.
+namespace read
+
+/// What stands between the parts of an entry, and behind it. Neither is in a name or a title that git keeps.
+priv const PART: u8 = 0x1F
+priv const END: u8 = 0x1E
+
+pub struct ShortAsk {
+    by_count: bool = false, counts: bool = false, mail: bool = false, custom: bool = false
+    /// The width of a line, or 0 to leave them whole, and what stands before the first and the others.
+    width: u64 = 0, first: u64 = 6, others: u64 = 9
+    /// What to put together by: formats of the log, or `c` and `a` for one of the two people.
+    keys: Vec<str> = []
+}
+
+fn parse_short(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { lib.ReadSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let s: ShortAsk = ShortAsk {}
+    let rest: Vec<std.bytes.Bytes> = []
+    let form: str = "%s"
+    let words: u64 = 0
+    let split: bool = false
+    for k in from..args.len() {
+        let a: str = lib.text(args[k])?
+        if split { rest.push(args[k].clone()); continue }
+        if a == "--" { split = true; rest.push(args[k].clone()); continue }
+        if !a.starts_with("-") { words += 1; rest.push(args[k].clone()); continue }
+        match a {
+            "--numbered" => { s.by_count = true }, "--summary" => { s.counts = true }, "--email" => { s.mail = true }, "--committer" => { s.key("c") },
+            "--no-numbered" => { s.by_count = false }, "--no-summary" => { s.counts = false }, "--no-email" => { s.mail = false },
+            "--group" | "-z" | "-h" => fail lib.Pass {},
+            _ => {
+                if a.starts_with("--group=") {
+                    let by: str = a[8..].clone()
+                    if by == "author" { s.key("a") } else if by == "committer" { s.key("c") } else if by.starts_with("format:") && !by.contains("%n") && !by.contains("%x") { s.key(by[7..].clone()) } else if by.contains("%") && !by.starts_with("trailer:") && !by.contains("%n") && !by.contains("%x") { s.key(by) } else { fail lib.Pass {} }
+                }
+                else if a.starts_with("--format=") || a.starts_with("--pretty=") {
+                    form = a[9..].clone()
+                    if form.starts_with("format:") { form = form[7..].clone() } else if form.starts_with("tformat:") { form = form[8..].clone() } else if !form.contains("%") { fail lib.Pass {} }
+                    if form.contains("%n") || form.contains("%x") || form.contains("%B") || form.contains("%b") || form.contains("%N") || form.contains("%G") || form.contains("%d") || form.contains("%D") { fail lib.Pass {} }
+                    s.custom = true
+                }
+                else if a.starts_with("-w") { s.wrap(a[2..].clone())? }
+                else {
+                    // Letters of its own can stand together.
+                    let own: bool = !a.starts_with("--") && for b in std.bytes.of_str(a)[1..] { if b != 'n' && b != 's' && b != 'e' && b != 'c' { break false } } else { a.len() > 1 }
+                    if own { for b in std.bytes.of_str(a)[1..] { match b { 'n' => { s.by_count = true }, 's' => { s.counts = true }, 'e' => { s.mail = true }, _ => { s.key("c") } } } }
+                    else {
+                        if a == "--all" || a.starts_with("--branches") || a.starts_with("--tags") || a.starts_with("--remotes") || a.starts_with("--glob") { words += 1 }
+                        rest.push(args[k].clone())
+                    }
+                }
+            },
+        }
+    }
+    if s.keys.is_empty() { s.keys.push("a") }
+    // Without a commit it reads a log, unless somebody sits there.
+    if words == 0 { if rest.len() > 0 || lib.ReadSys.isatty(0) != 0 || s.keys.len() > 1 || s.keys[0].len() != 1 || s.custom { fail lib.Pass {} }; return .Read { short: s } }
+    let format: std.bytes.Bytes = std.bytes.Bytes.new()
+    format.push_str("--format=tformat:")
+    for key in s.keys {
+        format.push_str(if key == "a" { if s.mail { "%aN <%aE>" } else { "%aN" } } else if key == "c" { if s.mail { "%cN <%cE>" } else { "%cN" } } else { key.clone() })
+        format.push_byte(PART)
+    }
+    format.push_str(form)
+    format.push_byte(END)
+    let all: Vec<std.bytes.Bytes> = [format]
+    for a in rest { all.push(a.clone()) }
+    let q: LogQuery = parse_log(all, 0, .Log)?
+    if q.shape.any() || q.drawn || q.past || q.left_right || q.cherry != 0 || q.follow || q.count || q.decorate != 0 || q.parents || q.joined { fail lib.Pass {} }
+    q.short = .Some(s)
+    .Log { query: q }
+}
+
+priv fn ShortAsk.key(mut s: ShortAsk, name: str) { if !s.keys.contains(name.clone()) { s.keys.push(name.clone()) } }
+
+/// `-w[WIDTH[,FIRST[,OTHERS]]]`.
+priv fn ShortAsk.wrap(mut s: ShortAsk, text: str) fails { lib.Pass } {
+    s.width = 76
+    s.first = 6
+    s.others = 9
+    if text.is_empty() { return }
+    let parts: Vec<str> = [p.clone() for p in text.split(",")]
+    if parts.len() > 3 { fail lib.Pass {} }
+    let read: Vec<Option<u64>> = []
+    for p in parts { read.push(if p.is_empty() { .None } else { .Some(std.num.parse_u64(p) catch { _ => fail lib.Pass {} }) }) }
+    if read[0] is .Some(n) { s.width = n }
+    if read.len() > 1 { if read[1] is .Some(n) { s.first = n } }
+    if read.len() > 2 { if read[2] is .Some(n) { s.others = n } }
+    if s.width > 100000 || s.first > 100000 || s.others > 100000 || (s.width > 0 && (s.first >= s.width || s.others >= s.width)) { fail lib.Pass {} }
+}
+
+/// Puts the entries of a log together.
+fn ShortAsk.gather(s: ShortAsk, d: [u8]) -> std.bytes.Bytes {
+    let found: Map<str, Vec<str>> = Map.new()
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, END)
+        let entry: [u8] = d[at..end]
+        at = end + 2
+        let from: u64 = 0
+        let names: Vec<str> = []
+        for _ in 0..s.keys.len() {
+            let cut: u64 = std.bytes.find_byte(entry, from, entry.len, PART)
+            let name: str = std.text.from_utf8_lossy(entry[from..cut]).clone()
+            // One that is both is counted once.
+            if !names.contains(name) { names.push(name) }
+            from = cut + 1
+        }
+        let title: str = titled(entry[from..])
+        for n in names { s.note(n, title, mut found) }
+    }
+    s.show(found)
+}
+
+priv fn ShortAsk.note(s: ShortAsk, name: str, title: str, mut found: Map<str, Vec<str>>) {
+    let list: Vec<str> = found.remove(name) ?? []
+    list.push(if s.counts { "" } else { title.clone() })
+    found.insert(name.clone(), move list)
+}
+
+/// A title without what a mailed patch has before it.
+priv fn titled(d: [u8]) -> str {
+    let from: u64 = 0
+    while from < d.len && lib.is_space(d[from]) { from += 1 }
+    if lib.starts(d[from..], b"[PATCH") {
+        let close: u64 = std.bytes.find_byte(d, from, d.len, ']')
+        if close < d.len { from = close + 1; while from < d.len && lib.is_space(d[from]) { from += 1 } }
+    }
+    let end: u64 = d.len
+    while end > from && lib.is_space(d[end - 1]) { end -= 1 }
+    if from == end { "<none>" } else { std.text.from_utf8_lossy(d[from..end]).clone() }
+}
+
+priv fn ShortAsk.show(s: ShortAsk, found: Map<str, Vec<str>>) -> std.bytes.Bytes {
+    let names: Vec<str> = [k.clone() for k in found.keys()]
+    names.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) }
+    let rows: Vec<(str, u64)> = [(n.clone(), if found.get_view(n) is .Some(l) { l.len() } else { 0u64 }) for n in names]
+    if s.by_count { rows.sort_by { a, b => std.Ord.cmp(b.1, a.1) } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (name, n) in rows {
+        if s.counts {
+            let digits: str = "$n"
+            for _ in digits.len()..6 { out.push_byte(' ') }
+            out.push_str("$digits\t$name\n")
+            continue
+        }
+        out.push_str("$name ($n):\n")
+        if found.get_view(name) is .Some(list) {
+            // The oldest first.
+            for k in 0..list.len() { if s.width == 0 { out.push_str("      ${list[list.len() - 1 - k]}\n") } else { s.put_wrapped(list[list.len() - 1 - k], mut out) } }
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// A title in lines of a width. A tab goes to the next eighth column.
+priv fn ShortAsk.put_wrapped(s: ShortAsk, title: str, mut out: std.bytes.Bytes) {
+    let d: [u8] = std.bytes.of_str(title)
+    for _ in 0..s.first { out.push_byte(' ') }
+    let w: u64 = s.first
+    let at: u64 = 0
+    // The gap before the next word.
+    let from: u64 = 0
+    while at < d.len {
+        let end: u64 = at
+        while end < d.len && d[end] != ' ' && d[end] != '\t' { end += 1 }
+        let next: u64 = w
+        for b in d[from..at] { next = if b == '\t' { (next | 7) + 1 } else { next + 1 } }
+        let wide: u64 = lib.columns_of(d[at..end])
+        if at > 0 && next + wide > s.width { out.push_byte('\n'); for _ in 0..s.others { out.push_byte(' ') }; w = s.others } else { out.push_bytes(d[from..at]); w = next }
+        out.push_bytes(d[at..end])
+        w += wide
+        from = end
+        at = end
+        // Behind a second space comes a word without letters.
+        if at < d.len { at += 1 }
+    }
+    out.push_byte('\n')
+}
+
+/// Reads what `git log` printed.
+fn read_short(s: ShortAsk, start: lib.Start) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let repo: Option<lib.Repo> = if lib.in_repository()? { .Some(lib.open_anywhere(start)?) } else { .None }
+    let map: Option<lib.MailMap> = if repo is .Some(r) { if r.no_files() { fail lib.Pass {} }; lib.read_mailmap(r.root)? } else { .None }
+    let (long, raw): (str, str) = if s.keys[0] == "c" { ("Commit: ", "committer ") } else { ("Author: ", "author ") }
+    let found: Map<str, Vec<str>> = Map.new()
+    let feed: Feed = Feed.new('\n')
+    let line: Option<Vec<u8>> = feed.next()
+    while line is .Some(l) {
+        let skip: u64 = if lib.starts(l, std.bytes.of_str(long)) { long.len() } else if lib.starts(l, std.bytes.of_str(raw)) { raw.len() } else { 0 }
+        if skip == 0 { line = feed.next(); continue }
+        let who: [u8] = l.view_of()[skip..]
+        // The rest of the head, an empty line, and then the title.
+        let next: Option<Vec<u8>> = feed.next()
+        while next is .Some(n) && n.len() > 0 { next = feed.next() }
+        while next is .Some(n) && n.len() == 0 { next = feed.next() }
+        let open: u64 = std.bytes.find_byte(who, 0, who.len, '<')
+        let close: u64 = std.bytes.find_byte(who, open, who.len, '>')
+        if close < who.len {
+            let end: u64 = open
+            while end > 0 && lib.is_space(who[end - 1]) { end -= 1 }
+            let (called, mail): (Vec<u8>, Vec<u8>) = if map is .Some(m) { m.find(who[0..end], who[open + 1..close]) } else { (std.slice.to_vec(who[0..end]), std.slice.to_vec(who[open + 1..close])) }
+            let name: str = std.text.from_utf8_lossy(called).clone()
+            if s.mail { name.push(" <${std.text.from_utf8_lossy(mail)}>") }
+            s.note(name, titled(next ?? []), mut found)
+        }
+        line = feed.next()
+    }
+    say_all(s.show(found))?
+}

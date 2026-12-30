@@ -105,6 +105,8 @@ def command(r, ids, refs):
         two = [r.choice(["", "", "main"]) + "..." + r.choice(["side", "HEAD~2", "topic/x", "main~3^2"])]
         if r.random() < .3: return ["log", "--follow"] + r.choice([[], ["--oneline"], ["--name-status", "--oneline"], ["-p"], ["--stat", "-3"], ["--skip=1", "--format=%s"], ["--reverse"]]) + ["--", r.choice(FILES)]
         return [r.choice(["log", "rev-list"])] + r.sample(["--left-right", "--cherry-pick", "--cherry-mark", "--left-only", "--right-only", "--no-merges", "--count", "--topo-order", "--date-order", "-3", "--cherry"], r.choice([1, 1, 2, 3])) + two
+    if k < .06:
+        return ["shortlog"] + r.sample(["-s", "-n", "-e", "-sn", "-sne", "-c", "-w", f"-w{r.choice([12, 20, 33])}", f"-w{r.choice([30, 50])},{r.randrange(9)},{r.randrange(9)}", "--no-merges", "--format=%h %s", "--format=%an", "--group=committer", "--group=author", "--group=format:%as", "-3", "--grep=fix", "--reverse"], r.choice([0, 1, 1, 2, 3])) + r.choice([[rev()], [rev()], ["--all"], [f"{rev()}..{rev()}"], [rev(), "--", r.choice(FILES)], [], ["nope"]])
     if k < .12: return ["merge-base"] + r.choice([[], [], ["--is-ancestor"]]) + [rev(), rev()]
     if k < .25: return ["rev-parse"] + r.choice([[], [], ["--verify"], ["--short"], ["--short=6"], ["--short=12"], ["--abbrev-ref"]]) + r.choice([[rev()], [rev()], ["HEAD"], [rev(), rev()], ["--show-toplevel"], ["nope"]])
     a = [r.choice(["log", "log", "log", "show", "rev-list"])]
@@ -134,9 +136,9 @@ def worker(seed):
         try:
             ids, refs = make(r, d)
             for _ in range(80):
-                a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
+                a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True, stdin=subprocess.DEVNULL); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; continue
-                g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
+                g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True, stdin=subprocess.DEVNULL); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1
                     if len(bad) < int(os.environ.get("SHOW", 3)):

@@ -232,6 +232,8 @@ pub struct Walk {
     /// Several places to start from beside something hidden: with a parent newer than its child, what is hidden then
     /// depends on the order git visits commits in.
     pub strict: bool
+    /// There is no git to ask in such a case. Then the walk goes on until what is hidden is certain.
+    pub alone: bool
     /// With a commit graph, whether to follow what is hidden for as long as it could lead to a commit that is shown, whatever
     /// the dates say. Git finds out when it looks for the common ancestors of `A...B`.
     pub exact: bool
@@ -270,7 +272,7 @@ priv const ALONE: u64 = 2000
 /// Set for commits the front has passed. Finding common ancestors uses the same bit, but never during a walk.
 priv const FORESEEN: u8 = 16
 
-pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, exact: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 }, names: Map.new() } }
+pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, alone: false, exact: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 }, names: Map.new() } }
 
 fn Walk.insert(mut w: Walk, h: History, i: u64) {
     let date: u64 = h.commits[i].date
@@ -402,7 +404,11 @@ priv fn Walk.collect(mut w: Walk, mut store: Store, mut h: History) needs { std.
                         slop = 1
                         continue
                     }
-                    if w.strict { w.check_rest(mut store, mut h)? }
+                    if (w.strict || w.alone) && w.odd_rest(mut store, mut h)? {
+                        if !w.alone { fail Pass {} }
+                        slop = 1
+                        continue
+                    }
                     break
                 }
             }
@@ -414,14 +420,15 @@ priv fn Walk.collect(mut w: Walk, mut store: Store, mut h: History) needs { std.
     }
 }
 
-/// Raises [[Pass]] when a commit still in the queue has a parent newer than itself.
-priv fn Walk.check_rest(w: Walk, mut store: Store, mut h: History) needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+/// Whether a commit still in the queue has a parent newer than itself.
+priv fn Walk.odd_rest(w: Walk, mut store: Store, mut h: History) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
     for q in w.queue {
         for k in 0..h.commits[q].parents.len() {
             let p: u64 = h.parent(mut store, q, k)?
-            if h.commits[p].date > h.commits[q].date { fail Pass {} }
+            if h.commits[p].date > h.commits[q].date { return true }
         }
     }
+    false
 }
 
 /// Whether something still in the queue could lead to a commit of generation `lowest`.
@@ -458,7 +465,7 @@ priv fn Walk.visit(mut w: Walk, mut store: Store, mut h: History, i: u64) needs 
     }
     for k in from..to {
         let p: u64 = h.parent(mut store, i, k)?
-        if w.strict && h.commits[p].date > h.commits[i].date { fail Pass {} }
+        if w.strict && !w.alone && h.commits[p].date > h.commits[i].date { fail Pass {} }
         if hidden {
             h.flags[p] = h.flags[p] | HIDDEN
             hide_parents(mut h, p)
