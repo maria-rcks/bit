@@ -1,0 +1,205 @@
+/// `git merge-tree [--write-tree]`: what a merge would give, as a tree, with nothing touched but the objects it needs.
+namespace bit.write.merge_tree
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DetachSys }
+
+struct Ask {
+    /// Whether messages are wanted; without a word on it, when something clashed.
+    words: Option<bool> = .None
+    names: bool = false, nul: bool = false, strangers: bool = false
+    /// Several merges, one in each line.
+    many: bool = false
+    base: Option<str> = .None
+    favor: lib.MergeFavor = .None
+    sides: Vec<str> = []
+}
+
+struct Stop { text: str, status: u8 }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let typed: Option<std.bytes.Bytes> = .None
+    let r: Option<u8> = try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_bare()?
+        bit.settings.objects(repo.config)?
+        if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+        let jobs: Vec<(Option<str>, str, str)> = if q.many { let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1 << 26) catch { std.sys.IoError { .. } => fail Stop { text: "fatal: could not read standard input", status: 128 } }; typed = .Some(raw.clone()); lines(raw)? } else { [(q.base.clone(), q.sides[0].clone(), q.sides[1].clone())] }
+        let state: u8 = 0
+        for (base, ours, theirs) in jobs { state = one(repo, q, base, ours, theirs, mut out)? }
+        .Some(if q.many { 0 } else { state })
+    } catch {
+        lib.Pass {} => .None,
+        Stop { text, status } => { let _ = bit.sys.say(out); std.sys.Stdio.eprintln(text); return .Done { status } },
+    }
+    let .Some(status) = r else {
+        lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+        if typed is .Some(raw) { if !bit.write.apply.hand_back(raw) { std.sys.Stdio.eprintln("fatal: could not pass the merges on"); return .Done { status: 128 } } }
+        return .Original
+    }
+    if !bit.sys.say(out) { return .Done { status: 128 } }
+    .Done { status }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let k: u64 = 1
+    let plain: bool = false
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if plain || !a.starts_with("-") || a == "-" { q.sides.push(a); continue }
+        let value: Option<str> = .None
+        for (short, long) in [("-X", "--strategy-option"), ("", "--merge-base")] {
+            if a == long || (!short.is_empty() && a == short) { if k >= args.len() { fail lib.Pass {} }; value = .Some(lib.text(args[k])?); k += 1; a = long.clone(); break }
+            if a.starts_with("$long=") { value = .Some(a[long.len() + 1..].clone()); a = long.clone(); break }
+            if !short.is_empty() && a.starts_with(short) { value = .Some(a[2..].clone()); a = long.clone(); break }
+        }
+        match a {
+            "--" => { plain = true }, "--write-tree" => {}, "-z" => { q.nul = true }, "--name-only" => { q.names = true },
+            "--messages" => { q.words = .Some(true) }, "--no-messages" => { q.words = .Some(false) },
+            "--allow-unrelated-histories" => { q.strangers = true }, "--stdin" => { q.many = true; q.nul = true },
+            "--merge-base" => { q.base = value.clone() },
+            "--strategy-option" => { q.favor = match value ?? "" { "ours" => .Ours, "theirs" => .Theirs, _ => fail lib.Pass {} } },
+            _ => fail lib.Pass {},
+        }
+    }
+    // Three names mean the old way, with a list of differences.
+    if q.many { if q.sides.len() > 0 || q.base.is_some() { fail lib.Pass {} } } else if q.sides.len() != 2 { fail lib.Pass {} }
+    q
+}
+
+/// `[BASE -- ] OURS THEIRS` in each line of standard input.
+priv fn lines(d: [u8]) -> Vec<(Option<str>, str, str)> fails { lib.Pass, Stop } {
+    let out: Vec<(Option<str>, str, str)> = []
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: str = lib.text(d[at..end])?
+        at = end + 1
+        let words: Vec<str> = [w.clone() for w in l.split(" ")]
+        if words.len() == 2 && !words[0].is_empty() && !words[1].is_empty() { out.push((.None, words[0].clone(), words[1].clone())); continue }
+        if words.len() == 4 && words[1] == "--" && !words[0].is_empty() && !words[2].is_empty() && !words[3].is_empty() { out.push((.Some(words[0].clone()), words[2].clone(), words[3].clone())); continue }
+        fail Stop { text: "fatal: malformed input line: '$l'.", status: 128 }
+    }
+    out
+}
+
+priv fn one(repo: lib.Repo, q: Ask, base: Option<str>, ours: str, theirs: str, mut out: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<(bit.ort.Merged, Option<Stop>), lib.Pass> = try merged(repo, mut store, q, base, ours, theirs)
+    lib.close_store(move store)
+    let (m, stop): (bit.ort.Merged, Option<Stop>) = r?
+    if stop is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+    let clean: bool = m.clashes.is_empty()
+    let end: u8 = if q.nul { 0 } else { '\n' }
+    if q.many { out.push_byte(if clean { '1' } else { '0' }); out.push_byte(0) }
+    out.push_str(m.tree.hex())
+    out.push_byte(end)
+    for c in m.clashes {
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        let seen: std.bytes.Bytes = lib.relative(c.path, std.bytes.of_str(repo.prefix))
+        if q.nul { name.push_bytes(seen) } else { lib.put_name("", seen, repo.config.flag("core", .None, "quotepath", true)?, mut name) }
+        if q.names { out.push_bytes(name); out.push_byte(end); continue }
+        let n: u64 = 0
+        for side in [c.old, c.ours, c.theirs] {
+            n += 1
+            let .Some((mode, id)) = side else { continue }
+            lib.put_mode(mode, mut out)
+            out.push_str(" ${id.to_hex()} $n\t")
+            out.push_bytes(name)
+            out.push_byte(end)
+        }
+    }
+    if q.words ?? !clean {
+        out.push_byte(end)
+        for (path, text) in m.notes {
+            if !q.nul { out.push_str("$text\n"); continue }
+            let kind: str = if text.starts_with("Auto-merging ") { "Auto-merging" } else if text.starts_with("CONFLICT (content)") || text.starts_with("CONFLICT (add/add)") { "CONFLICT (contents)" } else if text.starts_with("CONFLICT (modify/delete)") { "CONFLICT (modify/delete)" } else { fail lib.Pass {} }
+            out.push_str("1")
+            out.push_byte(0)
+            out.push_bytes(path)
+            out.push_byte(0)
+            out.push_str(kind)
+            out.push_byte(0)
+            out.push_str("$text\n")
+            out.push_byte(0)
+        }
+    }
+    if q.many { out.push_byte(0) }
+    if clean { 0 } else { 1 }
+}
+
+priv fn nothing(text: str, status: u8) -> (bit.ort.Merged, Option<Stop>) { (bit.ort.Merged { tree: bit.ort.EMPTY, clashes: [], words: "" }, .Some(Stop { text: text.clone(), status })) }
+
+priv fn merged(repo: lib.Repo, mut store: lib.Store, q: Ask, base: Option<str>, ours: str, theirs: str) -> (bit.ort.Merged, Option<Stop>) needs { Sys } fails { lib.Pass } {
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let here: bit.index.Index = rules(repo, mut store)?
+    let h: lib.History = lib.open_history(repo)
+    let ids: Vec<lib.Oid> = []
+    let label: str = ""
+    if base is .Some(b) {
+        // Any trees will do.
+        for word in [b.clone(), ours.clone(), theirs.clone()] {
+            let .Some(id) = named(repo, mut store, mut h, word)? else { return nothing("fatal: could not parse as tree '$word'", 128) }
+            let .Some(tree) = tree_id(mut store, id)? else { return nothing("fatal: could not parse as tree '$word'", 128) }
+            ids.push(tree)
+        }
+        label = b.clone()
+    } else {
+        let sides: Vec<lib.Oid> = []
+        for word in [ours.clone(), theirs.clone()] {
+            let .Some(id) = named(repo, mut store, mut h, word)? else { return nothing("merge-tree: $word - not something we can merge", 1) }
+            let top: lib.Oid = lib.peel(mut store, id)?
+            let o: lib.Object = lib.read_object(mut store, top)?
+            if !(o.kind is .Commit) { return nothing("error: $word: expected commit type, but the object dereferences to ${match o.kind { .Tree => "tree", _ => "blob" }} type\nmerge-tree: $word - not something we can merge", 1) }
+            sides.push(top)
+        }
+        let bases: Vec<lib.Oid> = lib.merge_bases(mut store, mut h, sides[0], sides[1])?
+        if bases.is_empty() && !q.strangers { return nothing("fatal: refusing to merge unrelated histories", 128) }
+        let (old, name): (lib.Oid, str) = bit.ort.ancestor(repo, mut store, mut w, here, mut h, bases, 0)?
+        ids = [old, lib.read_commit(mut store, sides[0])?.tree, lib.read_commit(mut store, sides[1])?.tree]
+        label = name
+    }
+    let part: bit.index.Index = bit.index.Index.new(.Sha1)
+    bit.trees.read_beside(mut part, mut store, ids[1], here)?
+    let names: bit.ort.Names = bit.ort.Names { ours: ours.clone(), theirs: theirs.clone(), old: label, favor: q.favor }
+    if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
+    (bit.ort.merge_asking(repo, mut store, mut w, mut part, ids[0], ids[1], ids[2], names, here)?, .None)
+}
+
+priv fn named(repo: lib.Repo, mut store: lib.Store, mut h: lib.History, word: str) -> Option<lib.Oid> needs { std.os.Libc, std.tasks.Tasks, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if !word.starts_with("@") && bit.names.doubtful(repo, word)? { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<lib.Oid>, lib.Pass> = try { .Ok(.Some(lib.name_rev(repo, packed, mut store, mut h, word)?.id)) } catch { lib.NoName { .. } => .Ok(.None), lib.Pass {} => .Err(lib.Pass {}) }
+    lib.unmap(move packed)
+    r?
+}
+
+/// The index to ask for attributes files that aren't on disk. Without a working tree git reads those of `HEAD`.
+priv fn rules(repo: lib.Repo, mut store: lib.Store) -> bit.index.Index needs { Sys } fails { lib.Pass } {
+    if !repo.no_files() {
+        let path: str = bit.env.index_of(repo)?
+        if !lib.named(path) { return bit.index.Index.new(.Sha1) }
+        return bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+    }
+    if repo.config.find("attr", .None, "tree").is_some() { fail lib.Pass {} }
+    let ix: bit.index.Index = bit.index.Index.new(.Sha1)
+    let id: Option<lib.Oid> = try { .Some(bit.names.one(repo, mut store, "HEAD")?) } catch { lib.Pass {} => .None }
+    let none: bit.index.Index = bit.index.Index.new(.Sha1)
+    if id is .Some(at) { let .Some(tree) = tree_id(mut store, at)? else { fail lib.Pass {} }; bit.trees.read_beside(mut ix, mut store, tree, none)? }
+    for e in ix.entries {
+        let name: [u8] = ix.path(e)
+        if name.len < 14 || !std.bytes.eq(name[name.len - 14..], b".gitattributes") || (name.len > 14 && name[name.len - 15] != '/') { continue }
+        // What they say about merging is for the original.
+        if bit.ort.speaks(lib.read_object(mut store, bit.trees.short(e.id)?)?.data) { fail lib.Pass {} }
+    }
+    bit.index.Index.new(.Sha1)
+}
+
+priv fn tree_id(mut store: lib.Store, id: lib.Oid) -> Option<lib.Oid> needs { std.os.Libc } fails { lib.Pass } {
+    let top: lib.Oid = lib.peel(mut store, id)?
+    match lib.read_object(mut store, top)?.kind { .Commit => .Some(lib.read_commit(mut store, top)?.tree), .Tree => .Some(top), _ => .None }
+}

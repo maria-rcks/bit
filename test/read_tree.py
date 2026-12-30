@@ -1,5 +1,5 @@
-"""read-tree TREE: ours against real git, byte for byte, on fixed and random trees. `speed` times it."""
-import os, random, shutil, subprocess, sys, tempfile
+"""read-tree TREE and update-index: ours against real git, byte for byte, on fixed and random trees and states. `speed` times the first."""
+import os, random, re, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
 d = tempfile.mkdtemp(prefix='rt-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand,
@@ -48,8 +48,8 @@ git('gc', '-q', cwd=g); [both(w) for w in trees[:60]]
 open(g + '/.git/index.lock', 'w').close(); a, b = [git('read-tree', 't', cwd=g, exe=e) for e in (R, O)]; bad += a != b; os.unlink(g + '/.git/index.lock')
 # --reset on a used index: staged and unstaged edits, removals, conflicts, flags, old and young files.
 import time
-def reset_case(seed):
-    r = random.Random(seed); m = f'{d}/m{seed}'; os.makedirs(m + '/s/t'); names = ['a', 'b', 's/c', 's/t/d', 's/e', 'z']; ran = lambda *a: git(*a, cwd=m)
+def reset_case(seed, calls=None):
+    r = random.Random(seed); m = f'{d}/m{calls and "u"}{seed}'; os.makedirs(m + '/s/t'); names = ['a', 'b', 's/c', 's/t/d', 's/e', 'z']; ran = lambda *a: git(*a, cwd=m)
     ran('init', '-q', '-b', 'main')
     for k in range(3):
         os.makedirs(m + '/s/t', exist_ok=True)
@@ -67,15 +67,50 @@ def reset_case(seed):
         elif x < .49: ran('update-index', '--skip-worktree', f_)
         elif x < .52: open(f'{m}/{f_}n', 'w').write('n'); ran('add', '-N', f_ + 'n')
     if r.random() < .3: ran('update-index', '--index-version', '4')
+    if calls: bad = calls(r, m, names, seed); shutil.rmtree(m); return bad
     old = r.random() < .5; got = []; word = r.choice(['HEAD', 'v0', 'v1', 'v2', 'HEAD^{tree}'])
     for exe in (R, O):
         shutil.copy(m + '/.git/index', m + '/.git/tmp')
         if old: t = time.time() - 5; os.utime(m + '/.git/tmp', (t, t))
         got.append((git('read-tree', '--reset', word, cwd=m, exe=exe, env={'GIT_INDEX_FILE': m + '/.git/tmp'}), open(m + '/.git/tmp', 'rb').read(), git('ls-files', '-v', '-s', cwd=m, env={'GIT_INDEX_FILE': m + '/.git/tmp'})))
     shutil.rmtree(m); return [] if got[0] == got[1] else [f'DIFF --reset seed {seed} {word}: {got[0][0]} {got[1][0]} {got[0][2]} {got[1][2]}']
+def update(r, m, names, seed):
+    """Some calls of update-index in a row, each on what the last one left."""
+    bad = []; ids = [git('hash-object', '-w', '--stdin', cwd=m, inp=str(k).encode())[1].decode().strip() for k in range(3)] + ['1' * 40]; more = names + ['s', 's/t', 'a/x', 'new', 's/new', 'n/e/w', 'nothere', 'é', 'b c']
+    if r.random() < .3: open(m + '/new', 'w').write('n'); open(m + '/é', 'w').write('e'); os.path.lexists(m + '/b c') or os.symlink('a', m + '/b c')
+    for step in range(5):
+        a = []; inp = b''; x = r.random(); mode = lambda: r.choice(['100644'] * 5 + ['100755', '100755', '120000', '160000', '100600', '644'])
+        a += [o for o, k in (('--add', .6), ('--replace', .2), ('--remove', .3), ('--verbose', .2), ('-q', .1)) if r.random() < k]
+        if x < .35:
+            for _ in range(r.choice([1, 1, 2, 4])): i = [mode(), r.choice(ids), r.choice(more)]; a += ['--cacheinfo'] + (i if r.random() < .4 else [','.join(i)])
+        elif x < .55:
+            nul = r.random() < .3; a += ['-z'] * nul + ['--index-info']
+            for _ in range(r.choice([1, 2, 5, 30])):
+                q = r.choice(more); q = '"' + q.replace('é', '\\303\\251') + '"' if not nul and r.random() < .3 else q; y = r.random()
+                inp += (f'0 {"0" * 40}\t{q}' if y < .25 else f'{mode()} blob {r.choice(ids)}\t{q}' if y < .45 else f'{mode()} {r.choice(ids)} {r.randint(0, 3)}\t{q}' if y < .6 else f'{mode()} {r.choice(ids)}\t{q}' if y < .99 else 'junk').encode() + (b'\0' if nul else b'\n')
+        elif x < .65: a += r.choice([['--refresh'], ['-q', '--refresh'], ['--ignore-missing', '--refresh'], ['--refresh', '--force-write-index']])
+        else:
+            a += r.choice([[]] * 5 + [['--force-remove'], ['--force-remove'], ['--chmod=+x'], ['--chmod=-x'], ['--skip-worktree'], ['--no-skip-worktree'], ['--assume-unchanged'], ['--no-assume-unchanged']]); some = r.choices(more, k=r.choice([1, 1, 2, 5]))
+            if r.random() < .4: nul = r.random() < .5; a += ['-z'] * nul + ['--stdin']; inp = b''.join(q.encode() + (b'\0' if nul else b'\n') for q in some)
+            else: a += some
+        at = '/s' if r.random() < .15 and os.path.isdir(m + '/s') else ''; old = r.random() < .5; got = []; t = m + '/.git/tmp'; when = time.time() - 5 * old
+        for exe in (R, O):
+            shutil.copy(m + '/.git/index', t)
+            os.utime(t, (when, when))
+            ran = git('update-index', *a, cwd=m + at, exe=exe, env={'GIT_INDEX_FILE': t}, inp=inp); left = index(t) == index(m + '/.git/index') and abs(os.stat(t).st_mtime - when) < .001; got.append((ran, git('ls-files', '-v', '-s', '--debug', cwd=m, env={'GIT_INDEX_FILE': t}), git('write-tree', '--missing-ok', cwd=m, env={'GIT_INDEX_FILE': t})))
+            shutil.copy(t, m + f'/.git/tmp.{exe == O}')
+        # git also writes an index that nothing changed in, and marks files as doubtful by a size of 0. One that we left alone, with its old time, says the same.
+        if left: got = [(*g[:1], tuple(re.sub(rb'size: \d+', b'', x) if isinstance(x, bytes) else x for x in g[1]), *g[2:]) for g in got]
+        if got[0] != got[1]: bad.append(f'DIFF update seed {seed} {step} {a} {inp[:300]} {at}: ' + (f'{got[0][0]} {got[1][0]}' if got[0][0] != got[1][0] else ' '.join(str([(x, y) for x, y in zip(p[1].splitlines(), q[1].splitlines()) if x != y][:4]) for p, q in zip(got[0][1:], got[1][1:])))); break
+        shutil.copy(m + '/.git/tmp.False', m + '/.git/index')
+    return bad
 import concurrent.futures as cf
 seen_before = len(open(hand, 'rb').read().splitlines())
 with cf.ThreadPoolExecutor(14) as pool: wrong = [x for y in pool.map(reset_case, range(500)) for x in y]
 again = [x for x in wrong if reset_case(int(x.split()[3])) and reset_case(int(x.split()[3]))]; bad += len(again); print('\n'.join(x[:600] for x in again[:5])); n += 500
-print(f'--reset: 500 states, {len(again)} differ, {len(open(hand, "rb").read().splitlines()) - seen_before} handed to the original')
+handed_before = len(open(hand, 'rb').read().splitlines())
+with cf.ThreadPoolExecutor(14) as pool: wrong = [x for y in pool.map(lambda k: reset_case(k, update), range(int(os.environ.get('FROM', 0)), int(os.environ.get('N', 700)))) for x in y]
+bad += len(wrong); print('\n'.join(x[:900] for x in wrong[:int(os.environ.get('SHOW', 5))])); n += 700
+print(f'update-index: {len(wrong)} differ, {len([l for l in open(hand, "rb").read().splitlines()[handed_before:] if l.split()[0] == b"update-index"])} handed to the original')
+print(f'--reset: 500 states, {len(again)} differ, {handed_before - seen_before} handed to the original')
 print(f'same: {n + 1} trees, {bad} differences; {len(handed)} of {len(words)} handed to the original, {sum(w in odd for w in [h.split()[-1] for h in handed])} of them for odd names'); subprocess.run(['rm', '-rf', d])

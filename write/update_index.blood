@@ -1,0 +1,433 @@
+/// `git update-index`: entries by name and object, lists of them, single files, marks and `--refresh`. Everything is worked
+/// out in memory under the lock, and the index is replaced once at the end or not at all.
+namespace bit.write.update_index
+
+bundle Sys = { std.sys.Stdio, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DetachSys }
+
+/// Nothing changes, and these are git's words. An empty text says nothing.
+struct Stop { text: str, status: u8 }
+
+/// What becomes of one path. The last one counts.
+struct Change {
+    gone: bool = false
+    mode: u32 = 0
+    id: git.Oid = git.Oid.zero(.Sha1)
+    /// It comes from the file, which is stored at the end.
+    file: bool = false
+    st: std.sys.CStat
+    /// The versions of a conflict. Any of them means that there is no settled one.
+    sides: [Option<(u32, git.Oid)>; 3] = [.None, .None, .None]
+    torn: bool = false
+}
+
+/// Options so far, and all that was asked for.
+struct Work {
+    add: bool = false, remove: bool = false, replace: bool = false, force: bool = false, wordy: bool = false
+    quiet: bool = false, nul: bool = false, lenient: bool = false, always: bool = false
+    /// `--chmod`: `+` or `-`.
+    mode: u8 = 0
+    /// Flags to set and to clear.
+    valid: u8 = 0, skip: u8 = 0
+    changes: Map<Vec<u8>, Change> = Map.new()
+    /// Folders of new files, to see whether a name is both.
+    folders: Set<Vec<u8>> = Set.new()
+    /// Modes and flags to give at the end.
+    modes: Map<Vec<u8>, u8> = Map.new()
+    marks: Map<Vec<u8>, (u8, u8)> = Map.new()
+    touched: bool = false
+    said: str = ""
+    status: u8 = 0
+    /// Standard input, once it has been read.
+    typed: Option<std.bytes.Bytes> = .None
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let w: Work = Work {}
+    try { .Done { status: answer(args, mut w)? } } catch {
+        Stop { text, status } => { if !w.said.is_empty() { let _ = bit.sys.say(w.said) }; if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => {
+            lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
+            if w.typed is .Some(raw) { if !bit.write.apply.hand_back(raw) { std.sys.Stdio.eprintln("fatal: could not pass the list on"); return .Done { status: 128 } } }
+            .Original
+        },
+    }
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>, mut w: Work) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let repo: lib.Repo = bit.env.open_bare()?
+    bit.env.plain_index(repo)?
+    bit.settings.objects(repo.config)?
+    bit.settings.files(repo.config)?
+    let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
+    if !repo.no_files() { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    // git only minds a lock when there is something to write.
+    match move (try keeper.take(path, 0o666u32)) {
+        .Err(e) => {
+            if work(repo, path, args, mut w, sync.loose)?.is_some() { fail Stop { text: if w.quiet { "" } else { "fatal: ${e.text()}" }, status: 128 } }
+        },
+        .Ok(l) => {
+            let stopped: Option<Stop> = .None
+            let made: Result<Option<std.bytes.Bytes>, lib.Pass> = try { .Ok(work(repo, path, args, mut w, sync.loose)?) } catch { Stop { text, status } => { stopped = .Some(Stop { text, status }); .Ok(.None) }, lib.Pass {} => .Err(lib.Pass {}) }
+            match move made {
+                .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+                .Ok(bytes) => {
+                    if bytes is .Some(b) {
+                        let wrote: Result<(), bit.lock.Error> = try l.write(b)
+                        if wrote is .Err(_) { keeper.abandon(move l); fail Stop { text: "fatal: Unable to write new index file", status: 128 } }
+                        keeper.commit(move l, sync.index) catch { _ => fail Stop { text: "fatal: Unable to write new index file", status: 128 } }
+                    } else { keeper.abandon(move l) }
+                    if stopped is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+                },
+            }
+        },
+    }
+    if !w.said.is_empty() { let _ = bit.sys.say(w.said) }
+    w.status
+}
+
+priv fn usage(text: str) -> Stop { Stop { text: "error: $text", status: 129 } }
+
+/// Goes through the call from left to right, as git does. Returns the new index when there is one.
+priv fn work(repo: lib.Repo, path: str, args: Vec<std.bytes.Bytes>, mut w: Work, sync: bool) -> Option<std.bytes.Bytes> needs { Sys } fails { lib.Pass, Stop } {
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    // The untracked cache and the file system monitor keep records of their own.
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    // A list can leave a settled version beside those of a conflict.
+    for i in 1..ix.entries.len() { if ix.entries[i].stage() != 0 && ix.entries[i - 1].stage() == 0 && std.bytes.eq(ix.path(ix.entries[i]), ix.path(ix.entries[i - 1])) { fail lib.Pass {} } }
+    let k: u64 = 1
+    let plain: bool = false
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if plain || !a.starts_with("-") || a == "-" { one_path(repo, ix, a, mut w)?; continue }
+        match a {
+            "--" => { plain = true }, "--add" => { w.add = true }, "--no-add" => { w.add = false }, "--remove" => { w.remove = true }, "--no-remove" => { w.remove = false },
+            "--replace" => { w.replace = true }, "--no-replace" => { w.replace = false }, "--force-remove" => { w.force = true }, "--verbose" => { w.wordy = true },
+            "-q" => { w.quiet = true }, "-z" => { w.nul = true }, "--ignore-missing" => { w.lenient = true }, "--force-write-index" => { w.always = true }, "--ignore-submodules" => {},
+            "--assume-unchanged" => { w.valid = '+' }, "--no-assume-unchanged" => { w.valid = '-' }, "--skip-worktree" => { w.skip = '+' }, "--no-skip-worktree" => { w.skip = '-' },
+            "--chmod=+x" => { w.mode = '+' }, "--chmod=-x" => { w.mode = '-' },
+            "--refresh" => refresh(repo, mut ix, mut w)?,
+            "--cacheinfo" => {
+                if w.valid != 0 { fail lib.Pass {} }
+                let wrong: Stop = usage("option 'cacheinfo' expects <mode>,<sha1>,<path>")
+                if k >= args.len() { fail wrong }
+                let first: str = lib.text(args[k])?.clone()
+                let (parts_mode, parts_id, parts_name): (str, str, str) = ("", "", "")
+                // Commas in the name are its own.
+                let one: u64 = std.bytes.find_byte(first, 0, first.len(), ',')
+                if one < first.len() {
+                    if first.len() < one + 43 || first.byte(one + 41) != ',' { fail wrong }
+                    parts_mode = first[0..one].clone(); parts_id = first[one + 1..one + 41].clone(); parts_name = first[one + 42..].clone()
+                    k += 1
+                } else {
+                    if k + 2 >= args.len() { fail wrong }
+                    parts_mode = first.clone(); parts_id = lib.text(args[k + 1])?.clone(); parts_name = lib.text(args[k + 2])?.clone()
+                    k += 3
+                }
+                let .Some(mode) = octal(std.bytes.of_str(parts_mode)) else { fail wrong }
+                let .Some(id) = whole_id(std.bytes.of_str(parts_id)) else { fail wrong }
+                let name: Vec<u8> = std.slice.to_vec(std.bytes.of_str(parts_name))
+                if name.is_empty() { fail lib.Pass {} }
+                if wrong_name(name)? { fail Stop { text: "error: Invalid path '${parts_name}'\nfatal: git update-index: --cacheinfo cannot add ${parts_name}", status: 128 } }
+                if put(repo, ix, name, mode, id, w.add, w.replace, mut w)? is .Some(text) { fail Stop { text: "$text\nfatal: git update-index: --cacheinfo cannot add ${parts_name}", status: 128 } }
+                if w.wordy { w.said.push("add '${parts_name}'\n") }
+            },
+            "--index-info" => {
+                if k != args.len() { fail usage("option 'index-info' must be the last argument") }
+                w.typed = .Some(std.sys.Stdio.read_all_bytes(1 << 30) catch { std.sys.IoError { .. } => fail lib.Pass {} })
+                many(repo, ix, mut w)?
+            },
+            "--stdin" => {
+                if k != args.len() { fail usage("option 'stdin' must be the last argument") }
+                w.typed = .Some(std.sys.Stdio.read_all_bytes(1 << 30) catch { std.sys.IoError { .. } => fail lib.Pass {} })
+                for l in lines(w)? { one_path(repo, ix, lib.text(if w.nul { l } else { bare(l)? })?, mut w)? }
+            },
+            _ => fail lib.Pass {},
+        }
+    }
+    if !w.touched && !w.always { return .None }
+    finish(repo, mut ix, mut w, sync)?
+    .Some(ix.to_bytes())
+}
+
+/// The lines of standard input, or its parts between zero bytes.
+priv fn lines(w: Work) -> Vec<Vec<u8>> fails { lib.Pass } {
+    let .Some(raw) = w.typed else { fail lib.Pass {} }
+    let out: Vec<Vec<u8>> = []
+    let d: [u8] = raw.view_of()
+    let end: u8 = if w.nul { 0 } else { '\n' }
+    let at: u64 = 0
+    while at < d.len { let to: u64 = std.bytes.find_byte(d, at, d.len, end); out.push(d[at..to].to_vec()); at = to + 1 }
+    out
+}
+
+/// Without the quotes a name may be in.
+priv fn bare(l: Vec<u8>) -> Vec<u8> fails { lib.Pass } {
+    if l.is_empty() || l[0] != '"' { return l.clone() }
+    lib.unquoted(l) ?? { fail lib.Pass {} }
+}
+
+priv fn octal(d: [u8]) -> Option<u32> {
+    if d.len == 0 || d.len > 7 { return .None }
+    let n: u32 = 0
+    for b in d { if b < '0' || b > '7' { return .None }; n = n * 8 + (b - '0').to_u32() }
+    .Some(n)
+}
+
+priv fn whole_id(d: [u8]) -> Option<git.Oid> {
+    if d.len != 40 { return .None }
+    let raw: [u8; 20] = [0u8; 20]
+    for i in 0..40u64 {
+        let b: u8 = d[i]
+        let v: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        raw[i / 2] = raw[i / 2] << 4 | v
+    }
+    .Some(git.Oid.from_sha1(raw))
+}
+
+/// Whether git refuses a name. The ways to write `.git` that only some systems know are left to it.
+priv fn wrong_name(name: [u8]) -> bool fails { lib.Pass } {
+    let at: u64 = 0
+    while at <= name.len {
+        let end: u64 = std.bytes.find_byte(name, at, name.len, '/')
+        let part: [u8] = name[at..end]
+        if part.len == 0 || std.bytes.eq(part, b".") || std.bytes.eq(part, b"..") || std.bytes.eq(part, b".git") { return true }
+        at = end + 1
+    }
+    if bit.trees.risky_path(name) || name.len >= 4096 { fail lib.Pass {} }
+    false
+}
+
+/// Whether a path has a settled entry now.
+priv fn there(ix: bit.index.Index, w: Work, name: [u8]) -> bool fails { lib.Pass } {
+    if w.changes.get_view(name.to_vec()) is .Some(c) { return !c.gone && !c.torn }
+    ix.at(name).is_some()
+}
+
+/// The first entry at or after a name.
+priv fn first_at(ix: bit.index.Index, name: [u8]) -> u64 {
+    let low: u64 = 0
+    let high: u64 = ix.entries.len()
+    while low < high { let mid: u64 = low + (high - low) / 2; if std.bytes.cmp(ix.path(ix.entries[mid]), name) is .Less { low = mid + 1 } else { high = mid } }
+    low
+}
+
+priv fn torn_at(ix: bit.index.Index, name: [u8]) -> bool { let i: u64 = first_at(ix, name); i < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[i]), name) && ix.entries[i].stage() != 0 }
+
+/// Enters one version of a path. Answers git's words when it can't be.
+priv fn put(repo: lib.Repo, ix: bit.index.Index, name: Vec<u8>, mode: u32, id: git.Oid, add: bool, replace: bool, mut w: Work) -> Option<str> fails { lib.Pass } {
+    // Folders in the index are for sparse ones.
+    let kind: u32 = mode & 0o170000u32
+    if kind == 0o040000u32 { fail lib.Pass {} }
+    let real: u32 = if kind == 0o120000u32 { 0o120000u32 } else if kind == 0o160000u32 { 0o160000u32 } else if mode & 0o100u32 != 0 { 0o100755u32 } else { 0o100644u32 }
+    let text: str = std.text.from_utf8_lossy(name).clone()
+    if w.modes.contains(name) || w.marks.contains(name) { fail lib.Pass {} }
+    // Settling a conflict leaves a note of what it was.
+    if torn_at(ix, name) && !w.changes.contains(name) { fail lib.Pass {} }
+    if !there(ix, w, name)? {
+        if !add { return .Some("error: $text: cannot add to the index - missing --add option?") }
+        let .None = clears(ix, name, replace, mut w)? else { return .Some("error: '$text' appears as both a file and as a directory\nerror: $text: cannot add to the index - missing --add option?") }
+    }
+    enter(name, Change { mode: real, id, st: std.sys.zero_stat() }, mut w)
+    .None
+}
+
+priv fn enter(name: Vec<u8>, move c: Change, mut w: Work) {
+    if !c.gone && !c.torn { for k in 0..name.len() { if name[k] == '/' { let _ = w.folders.insert(name.view_of()[0..k].to_vec()) } } }
+    w.changes.insert(name.clone(), c)
+    w.touched = true
+}
+
+/// Whether a new name is a folder of others, or lies below a file. With `replace` those go; otherwise it answers one.
+priv fn clears(ix: bit.index.Index, name: Vec<u8>, replace: bool, mut w: Work) -> Option<Vec<u8>> fails { lib.Pass } {
+    let others: Vec<Vec<u8>> = []
+    for k in 0..name.len() { if name[k] == '/' && there(ix, w, name.view_of()[0..k])? { others.push(name.view_of()[0..k].to_vec()) } }
+    let below: Vec<u8> = name.clone()
+    below.push('/')
+    let i: u64 = first_at(ix, below)
+    while i < ix.entries.len() && lib.starts(ix.path(ix.entries[i]), below) {
+        let one: Vec<u8> = ix.path(ix.entries[i]).to_vec()
+        if ix.entries[i].stage() != 0 { fail lib.Pass {} }
+        if there(ix, w, one)? { others.push(one) }
+        i += 1
+    }
+    if w.folders.contains(name) { for one in w.changes.keys() { if lib.starts(one, below) && ix.at(one).is_none() && there(ix, w, one)? { others.push(one.clone()) } } }
+    // A folder that also holds versions of a conflict stays in git's eyes.
+    for o in others { let deep: Vec<u8> = o.clone(); deep.push('/'); let j: u64 = first_at(ix, deep); while j < ix.entries.len() && lib.starts(ix.path(ix.entries[j]), deep) { if ix.entries[j].stage() != 0 { fail lib.Pass {} }; j += 1 } }
+    if others.is_empty() { return .None }
+    if !replace { return .Some(others[0].clone()) }
+    for o in others { if w.modes.contains(o) || w.marks.contains(o) { fail lib.Pass {} }; enter(o.clone(), Change { gone: true, st: std.sys.zero_stat() }, mut w) }
+    .None
+}
+
+/// `--index-info`: `MODE ID<tab>PATH`, `MODE TYPE ID<tab>PATH` or `MODE ID STAGE<tab>PATH`, where mode 0 takes a path away.
+priv fn many(repo: lib.Repo, ix: bit.index.Index, mut w: Work) needs { std.sys.Stdio } fails { lib.Pass, Stop } {
+    let list: Vec<Vec<u8>> = lines(w)?
+    for l in list {
+        let wrong: Stop = Stop { text: "fatal: malformed index info ${std.text.from_utf8_lossy(l)}", status: 128 }
+        let tab: u64 = std.bytes.find_byte(l, 0, l.len(), '\t')
+        if tab >= l.len() { fail wrong }
+        let head: [u8] = l.view_of()[0..tab]
+        let one: u64 = std.bytes.find_byte(head, 0, head.len, ' ')
+        let .Some(mode) = octal(head[0..one]) else { fail wrong }
+        if one >= head.len { fail wrong }
+        let rest: [u8] = head[one + 1..]
+        let stage: u64 = 0
+        if rest.len > 42 && rest[rest.len - 41] == ' ' { rest = rest[rest.len - 40..] }
+        else if rest.len == 42 && rest[40] == ' ' { if rest[41] < '0' || rest[41] > '3' { fail wrong }; stage = (rest[41] - '0').to_u64(); rest = rest[0..40] }
+        let .Some(id) = whole_id(rest) else { fail wrong }
+        let name: Vec<u8> = l.view_of()[tab + 1..].to_vec()
+        if !w.nul { name = bare(name)? }
+        if name.is_empty() { fail lib.Pass {} }
+        if wrong_name(name)? { std.sys.Stdio.eprintln("Ignoring path ${std.text.from_utf8_lossy(name)}"); continue }
+        if mode == 0 { take_out(ix, name, mut w)?; continue }
+        if stage == 0 { if put(repo, ix, name, mode, id, true, true, mut w)? is .Some(_) { fail lib.Pass {} }; if w.wordy { w.said.push("add '${std.text.from_utf8_lossy(name)}'\n") }; continue }
+        // A version of a conflict.
+        if (mode & 0o170000u32) == 0o040000u32 || w.modes.contains(name) || w.marks.contains(name) || torn_at(ix, name) && !w.changes.contains(name) || there(ix, w, name)? { fail lib.Pass {} }
+        let c: Change = if w.changes.get_view(name) is .Some(old) { old.to_owned() } else { Change { st: std.sys.zero_stat() } }
+        // Whether a name is a file and a folder at once is asked for each version by itself.
+        if !c.torn { for one in w.changes.keys() { if one.len() != name.len() && (lib.starts(one, name) || lib.starts(name, one)) { fail lib.Pass {} } } }
+        for k in 0..name.len() { if name[k] == '/' && torn_at(ix, name.view_of()[0..k]) { fail lib.Pass {} } }
+        let below: Vec<u8> = name.clone()
+        below.push('/')
+        let i: u64 = first_at(ix, below)
+        while i < ix.entries.len() && lib.starts(ix.path(ix.entries[i]), below) { if ix.entries[i].stage() != 0 { fail lib.Pass {} }; i += 1 }
+        c.gone = false
+        c.torn = true
+        let kind: u32 = mode & 0o170000u32
+        c.sides[stage - 1] = .Some((if kind == 0o120000u32 || kind == 0o160000u32 { kind } else if mode & 0o100u32 != 0 { 0o100755u32 } else { 0o100644u32 }, id))
+        if w.wordy { w.said.push("add '${std.text.from_utf8_lossy(name)}'\n") }
+        enter(name, c, mut w)
+    }
+}
+
+priv fn take_out(ix: bit.index.Index, name: Vec<u8>, mut w: Work) fails { lib.Pass } {
+    if w.modes.contains(name) || w.marks.contains(name) { fail lib.Pass {} }
+    if torn_at(ix, name) && !w.changes.contains(name) { fail lib.Pass {} }
+    if w.changes.contains(name) || ix.at(name).is_some() { enter(name, Change { gone: true, st: std.sys.zero_stat() }, mut w) }
+}
+
+/// What to do with a path that was named, by the options before it.
+priv fn one_path(repo: lib.Repo, ix: bit.index.Index, typed: str, mut w: Work) needs { Sys } fails { lib.Pass, Stop } {
+    if repo.no_files() { fail lib.Pass {} }
+    if bit.write.add.outside(repo, typed)? { fail Stop { text: "fatal: '$typed' is outside repository at '${repo.root}'", status: 128 } }
+    let full: str = if typed.starts_with("/") { std.path.normalize(typed) } else { std.path.normalize("${repo.root}/${repo.prefix}$typed") }
+    let text: str = if full.len() > repo.root.len() { full[repo.root.len() + 1..].clone() } else { "" }
+    if text.is_empty() || (typed.ends_with("/") && !text.is_empty()) { std.sys.Stdio.eprintln("Ignoring path ${if text.is_empty() { "" } else { "$text/" }}"); return }
+    let name: Vec<u8> = std.slice.to_vec(std.bytes.of_str(text))
+    if wrong_name(name)? { std.sys.Stdio.eprintln("Ignoring path $text"); return }
+    if w.valid != 0 || w.skip != 0 {
+        if w.changes.contains(name) { fail lib.Pass {} }
+        let .Some(_) = ix.at(name) else { if torn_at(ix, name) { fail lib.Pass {} }; fail Stop { text: "fatal: Unable to mark file $text", status: 128 } }
+        w.marks.insert(name.clone(), (w.valid, w.skip))
+        w.touched = true
+    } else if w.force {
+        take_out(ix, name, mut w)?
+        if w.wordy { w.said.push("remove '$text'\n") }
+    } else {
+        from_file(repo, ix, name, text, mut w)?
+        if w.wordy { w.said.push("add '$text'\n") }
+    }
+    if w.mode != 0 {
+        if w.valid != 0 || w.skip != 0 { fail lib.Pass {} }
+        let mode: u32 = if w.changes.get_view(name) is .Some(c) { if c.gone || c.torn { 0 } else { c.mode } } else if ix.at(name) is .Some(i) { ix.entries[i].mode } else { 0 }
+        let sign: str = if w.mode == '+' { "+" } else { "-" }
+        if (mode & 0o170000u32) != 0o100000u32 { fail Stop { text: "fatal: git update-index: cannot chmod ${sign}x '$text'", status: 128 } }
+        w.modes.insert(name.clone(), w.mode)
+        w.touched = true
+        if w.wordy { w.said.push("chmod ${sign}x '$text'\n") }
+    }
+}
+
+priv fn from_file(repo: lib.Repo, ix: bit.index.Index, name: Vec<u8>, text: str, mut w: Work) needs { Sys } fails { lib.Pass, Stop } {
+    let unable: str = "\nfatal: Unable to process path $text"
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    if bit.write.add.through_link(name, mut known) || torn_at(ix, name) { fail lib.Pass {} }
+    let old: Option<u64> = if w.changes.contains(name) { .None } else { ix.at(name) }
+    // What is assumed about a file is for the original to weigh.
+    if old is .Some(i) { if ix.entries[i].flags != 0 || ix.entries[i].ext != 0 || (ix.entries[i].mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_bytes_code(name, mut st)
+    if code == std.os.ENOENT || code == std.os.ENOTDIR {
+        if !w.remove { fail Stop { text: "error: $text: does not exist and --remove not passed$unable", status: 128 } }
+        take_out(ix, name, mut w)?
+        return
+    }
+    if code != 0 { fail lib.Pass {} }
+    let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+    if kind == 0o040000u32 {
+        if there(ix, w, name)? || lib.named("$text/.git") { fail lib.Pass {} }
+        let below: str = "$text/"
+        let i: u64 = first_at(ix, std.bytes.of_str(below))
+        if w.changes.len() > 0 { fail lib.Pass {} }
+        let holds: bool = i < ix.entries.len() && lib.starts(ix.path(ix.entries[i]), std.bytes.of_str(below))
+        fail Stop { text: "error: $text: is a directory - add ${if holds { "individual files" } else { "files inside" }} instead$unable", status: 128 }
+    }
+    if kind != 0o100000u32 && kind != 0o120000u32 { fail lib.Pass {} }
+    if old is .Some(i) { if ix.settled(ix.entries[i], st) { return } }
+    if !there(ix, w, name)? {
+        if w.add && clears(ix, name, w.replace, mut w)?.is_some() { fail lib.Pass {} }
+        if !w.add { fail Stop { text: "error: $text: cannot add to the index - missing --add option?$unable", status: 128 } }
+    }
+    let mode: u32 = if kind == 0o120000u32 { kind } else if std.sys.stat_mode(st).to_u32() & 0o100u32 != 0 { 0o100755u32 } else { 0o100644u32 }
+    // The mode asked for later is given to what is stored now.
+    enter(name, Change { mode, file: true, st }, mut w)
+}
+
+priv fn refresh(repo: lib.Repo, mut ix: bit.index.Index, mut w: Work) needs { Sys } fails { lib.Pass } {
+    if w.changes.len() > 0 || w.modes.len() > 0 || w.marks.len() > 0 || repo.no_files() { fail lib.Pass {} }
+    if ix.entries.is_empty() { return }
+    if ix.refresh(repo)? { w.touched = true }
+    if w.quiet { return }
+    for i in 0..ix.entries.len() {
+        if ix.fresh[i] { continue }
+        let name: [u8] = ix.path(ix.entries[i])
+        if w.lenient { let st: std.sys.CStat = std.sys.zero_stat(); if std.os.lstat_bytes_code(name, mut st) == std.os.ENOENT { continue } }
+        w.said.push("${lib.text(name)?}: needs update\n")
+        w.status = 1
+    }
+}
+
+/// Stores what files bring and puts everything into the index.
+priv fn finish(repo: lib.Repo, mut ix: bit.index.Index, mut w: Work, sync: bool) needs { Sys } fails { lib.Pass, Stop } {
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let puts: Vec<bit.index.Put> = []
+    let items: Vec<bit.write.add.Item> = []
+    let clashes: Vec<bit.index.Clash> = []
+    let names: Vec<Vec<u8>> = w.changes.keys()
+    let all: Vec<Change> = w.changes.values()
+    for n in 0..names.len() {
+        let name: Vec<u8> = names[n].clone()
+        let c: Change = all[n].clone()
+        if c.gone || c.torn { if ix.at(name) is .Some(i) { gone[i] = true } }
+        if c.torn { let s: [Option<(u32, git.Oid)>; 3] = c.sides; clashes.push(bit.index.Clash { path: name.clone(), old: s[0], ours: s[1], theirs: s[2] }) }
+        else if c.file && !c.gone { items.push(bit.write.add.Item { path: name.clone(), st: c.st }) }
+        else if !c.gone {
+            if c.id == git.Oid.zero(.Sha1) { fail Stop { text: "error: cache entry has null sha1: ${std.text.from_utf8_lossy(name)}\nfatal: Unable to write new index file", status: 128 } }
+            puts.push(bit.index.Put { path: name.clone(), mode: c.mode, id: c.id, st: std.sys.zero_stat() })
+        }
+    }
+    if items.len() > 0 { items.sort_by { a, b => std.bytes.cmp(a.path, b.path) }; for p in bit.write.add.store(repo, ix, items, sync)? { puts.push(p.clone()) } }
+    puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    clashes.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    // Before the merge, so only files that weren't just read are looked at again.
+    if !repo.no_files() { bit.write.add.unconverted(repo, ix.smudge_racy(repo.root, puts))? }
+    if !ix.merge(gone, puts) { fail lib.Pass {} }
+    for name in w.modes.keys() {
+        let sign: u8 = w.modes.lookup(name) ?? '+'
+        let .Some(i) = ix.at(name) else { continue }
+        ix.entries[i].mode = if sign == '+' { 0o100755u32 } else { 0o100644u32 }
+        ix.forget(name)
+    }
+    for name in w.marks.keys() {
+        let (valid, skip): (u8, u8) = w.marks.lookup(name) ?? (0u8, 0u8)
+        let .Some(i) = ix.at(name) else { continue }
+        if valid == '+' { ix.entries[i].flags = ix.entries[i].flags | 0x8000 } else if valid == '-' { ix.entries[i].flags = ix.entries[i].flags & 0x7fff }
+        if skip == '+' { ix.entries[i].ext = ix.entries[i].ext | bit.index.SKIP_WORKTREE } else if skip == '-' { ix.entries[i].ext = ix.entries[i].ext & ~bit.index.SKIP_WORKTREE }
+    }
+    ix.clash(clashes)
+}

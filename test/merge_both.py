@@ -129,8 +129,21 @@ def walk(seed):
         for k, (x, y) in enumerate(zip(*got)):
             if x != y: bad.append(f'DIFF walk {seed} step {step} {e} {[" ".join(z[0]) for z in got[0][:k + 1]]}: ' + (f'said {x[1]} / {y[1]} | ' if x[1] != y[1] else '') + str([(q, x[2].get(q), y[2].get(q)) for q in {**x[2], **y[2]} if x[2].get(q) != y[2].get(q)][:3])[:900]); break
     shutil.rmtree(w); return n, bad
+def trees(r, w, m, seed, n):
+    """The same merges as trees alone, in the working tree, in one of its folders and inside of `.git`. What both store has to be there."""
+    bad = []
+    for _ in range(4):
+        sides = r.choice([['main', 'far']] * 4 + [['far', 'main'], ['main', 'other'], ['main~1', 'far'], ['note', 'HEAD'], ['main', 'main'], ['main', 'nothing'], ['main', 'far^{tree}']])
+        a = r.choice([['--write-tree']] * 5 + [[]]) + r.choice([[], [], ['--name-only'], ['-z'], ['--no-messages'], ['--messages'], ['--name-only', '--no-messages'], ['--name-only', '-z']]) + r.choice([[]] * 5 + [['-X', 'ours'], ['-Xtheirs'], ['--merge-base=other'], ['--merge-base', 'main~1'], ['--merge-base=far~1^{tree}']])
+        at = r.choice([inside(r, m)] * 3 + ['.git']); got = []
+        for exe, k in ((R, 'r'), (O, 'o')):
+            t = f'{w}/t{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); open(w + '/hand', 'w').close(); one = run(exe, 'merge-tree', *a, *sides, cwd=f'{t}/{at}', env={'HANDOFF': w + '/hand'}); tree = one[1][:40].decode()
+            got.append((one, run(R, 'ls-tree', '-r', '-t', tree, cwd=t) if tree else '', run(R, 'fsck', '--no-dangling', tree, cwd=t)[0] if tree else 0, run(R, 'status', '--porcelain', cwd=t)[1]))
+        n['trees'] += 1; n['trees given away'] += os.path.getsize(w + '/hand') > 0
+        if got[0] != got[1]: bad.append(f'DIFF seed {seed} step -1 merge-tree {a} {sides} in {at!r}: said {got[0][0]} / {got[1][0]}')
+    return bad
 def case(seed):
-    r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); grow(r, m, git)
+    r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); grow(r, m, git); bad += trees(random.Random(f'trees {seed}'), w, m, seed, n)
     for step in range(3):
         git('checkout', '-qf', 'main'); git('clean', '-fdqx')
         if r.random() < .25: edit(r, m, 1); r.random() < .2 and git('add', '-A')

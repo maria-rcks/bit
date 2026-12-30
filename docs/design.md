@@ -69,6 +69,8 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |
 | `reset` | `--hard`, `--soft`, `--mixed`, `--merge`, `--keep`, `-q`, and paths from `HEAD` or another tree |
 | `rm`, `mv` | all their options but `--sparse` and `--pathspec-from-file` |
+| `merge-tree` | the merge as a tree, with `--merge-base`, `-X ours`, `-X theirs`, `--name-only`, `--[no-]messages`, `-z`, `--stdin` and `--allow-unrelated-histories`, also in a bare repository. The old form with three trees goes to git |
+| `update-index` | `--cacheinfo`, `--index-info`, `--stdin`, files by name with `--add`, `--remove`, `--replace` and `--force-remove`, `--chmod`, `--refresh`, `--[no-]assume-unchanged`, `--[no-]skip-worktree`. An index in which nothing changes is left alone; git writes it again |
 | `clean` | `-f`, `-d`, `-x`, `-X`, `-n`, `-q`, `-e` with plain patterns, and paths. No `-i` |
 | `remote` | `add`, `rename`, `remove`, `set-url`, `set-head`, `set-branches`, `prune`, `update` |
 | `init` | an ordinary or a bare repository |
