@@ -68,7 +68,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
 | `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
 | `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`. Paths, `-k`, `-a`, `-p`, `--staged`, `clear`, `list`, `show`, and `--index` where something was staged go to git |
-| `worktree add` | a new worktree with its files |
+| `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`, sparse checkouts or settings of single worktrees |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
 
 Submodules, filters, line ends that need converting, rebases, `cherry-pick`, `revert`, SHA-256 and reftable go to the original.

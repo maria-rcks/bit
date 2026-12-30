@@ -1,74 +1,535 @@
-/// `git worktree add`: the original makes the worktree, we fill it.
+/// `git worktree`, by git-worktree(1): `add`, `list`, `remove`, `prune`, `lock`, `unlock` and `move`.
 ///
-/// git does the same in two steps, `reset --hard` in the new folder being the second. That one takes
-/// nearly all the time, and ours writes files on several cores.
+/// A worktree is a folder with files and a folder in `.git/worktrees` that keeps its `HEAD` and index. `remove`
+/// refuses one with work in it, asks `status` for that, and deletes the files before the other folder, so that an
+/// interruption leaves a worktree that can still be found.
 namespace bit.write.worktree
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
-{
-    let ready: Result<(Vec<str>, str, bool), lib.Pass> = try {
-        let asked: (Vec<str>, str, bool) = parse(args)?
-        let repo: lib.Repo = bit.env.open_shared()?
-        // It would run after our part, but only the original can start it with the right environment.
-        if bit.env.has_hook(repo, "post-checkout")? { fail lib.Pass {} }
-        // Without a commit git makes a branch without one too, and takes no `--no-checkout` with that.
+bundle Sys = { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+/// One of the worktrees of a repository. The main one has no `name`.
+struct Tree {
+    name: str
+    path: str
+    head: str = ""
+    branch: str = ""
+    bare: bool = false
+    /// `Some` with the reason, which may be empty.
+    lock: Option<str> = .None
+    /// Why it can be forgotten.
+    lost: str = ""
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    let done: bit.Outcome = try {
+        if args.len() < 2 { fail lib.Pass {} }
+        let words: Vec<str> = []
+        for a in args.view_of()[2..] { words.push(lib.text(a)?) }
+        let what: str = lib.text(args[1])?
+        let repo: lib.Repo = bit.env.open_bare()?
+        // From a worktree it is known as `.git/worktrees/NAME/../..`.
+        repo.common = std.path.normalize(repo.common).clone()
+        let status: u8 = match what {
+            "add" => add(repo, words, start)?,
+            "list" => list(repo, words)?,
+            "prune" => prune(repo, words)?,
+            "remove" => remove(repo, words)?,
+            "lock" => lock(repo, words, true)?,
+            "unlock" => lock(repo, words, false)?,
+            "move" => move_tree(repo, words)?,
+            _ => fail lib.Pass {},
+        }
+        .Done { status }
+    } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => .Original,
+    }
+    if done is .Original { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } } }
+    done
+}
+
+fn read_line(path: str) -> Option<str> needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small(path, 65536)? else { return .None }
+    .Some(lib.text(d)?.trim_end().clone())
+}
+
+/// What `HEAD` of a worktree says.
+fn Tree.read_head(mut t: Tree, repo: lib.Repo, dir: str) needs { std.os.Libc } fails { lib.Pass } {
+    t.head = "0000000000000000000000000000000000000000"
+    let .Some(line) = read_line("$dir/HEAD")? else { return }
+    if line.starts_with("ref: ") {
+        t.branch = line[5..].trim().clone()
+        if !lib.plain_name(t.branch) { fail lib.Pass {} }
         let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
-        defer lib.unmap(move packed)
-        if lib.read_ref(repo, packed, "HEAD")?.is_none() { fail lib.Pass {} }
-        asked
-    }
-    let .Ok((words, folder, quiet)) = ready else { return .Original }
-    let made: u8 = beside(words)
-    if made != 0 { return .Done { status: made } }
-    let here: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Done { status: 128 } }
-    lib.ReadSys.chdir(lib.c_path(folder)) catch { std.os.Errno { .. } => return .Done { status: 128 } }
-    let fill: Vec<str> = if quiet { ["reset", "--hard", "--quiet"] } else { ["reset", "--hard"] }
-    let status: u8 = match bit.write.checkout.run(.Reset, bytes(fill)) {
-        .Done { status } => status,
-        .Original => { fill.push("--no-recurse-submodules"); beside(fill) },
-    }
-    if status != 0 {
-        // git takes a worktree away again that it couldn't fill.
-        lib.ReadSys.fchdir(here) catch { std.os.Errno { .. } => return .Done { status } }
-        let _ = beside(["worktree", "remove", "--force", folder])
-    }
-    .Done { status }
+        let r: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, packed, t.branch)
+        lib.unmap(move packed)
+        if r? is .Some(id) { t.head = id.hex().clone() }
+    } else if lib.Oid.from_hex(line) is .Some(_) { t.head = line } else { fail lib.Pass {} }
 }
 
-/// The call that makes the worktree without files, its folder, and whether `-q` was given.
-priv fn parse(args: Vec<std.bytes.Bytes>) -> (Vec<str>, str, bool) fails { lib.Pass } {
-    let words: Vec<str> = ["worktree", "add", "--no-checkout"]
-    let folder: Option<str> = .None
-    let quiet: bool = false
-    let k: u64 = 2
-    while k < args.len() {
-        let a: str = lib.text(args[k])?
-        words.push(a.clone())
+/// All worktrees, the main one first and the others by their paths. Entries that name no place are left out.
+fn trees(repo: lib.Repo) -> Vec<Tree> needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    let bare: bool = repo.config.flag("core", .None, "bare", false)?
+    let first: Tree = Tree { name: "", path: if !bare && repo.common.ends_with("/.git") { repo.common[0..repo.common.len() - 5].clone() } else { repo.common.clone() }, bare }
+    first.read_head(repo, repo.common)?
+    let out: Vec<Tree> = []
+    if lib.named("${repo.common}/worktrees") {
+        for e in std.os.list_dir("${repo.common}/worktrees") catch { std.os.Errno { .. } => fail lib.Pass {} } {
+            if !(e.kind is .Dir) { continue }
+            let dir: str = "${repo.common}/worktrees/${e.name}"
+            let .Some(there) = read_line("$dir/gitdir")? else { continue }
+            if there.is_empty() { continue }
+            // Newer versions of git can write these down as seen from here.
+            if there.starts_with("..") { fail lib.Pass {} }
+            let t: Tree = Tree { name: e.name.clone(), path: if there.ends_with("/.git") { there[0..there.len() - 5].clone() } else { there.clone() } }
+            t.read_head(repo, dir)?
+            t.lock = read_line("$dir/locked")?
+            if t.lock.is_none() { t.lost = lost(dir)? }
+            out.push(t)
+        }
+    }
+    out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.path), std.bytes.of_str(b.path)) }
+    let all: Vec<Tree> = [first]
+    for t in out { all.push(t.clone()) }
+    all
+}
+
+/// Why a worktree's folder in `.git` leads nowhere, or nothing when it is fine.
+fn lost(dir: str) -> str needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    let .Some(there) = read_line("$dir/gitdir")? else { return "gitdir file does not exist" }
+    if there.is_empty() { return "invalid gitdir file" }
+    if there.starts_with("..") { fail lib.Pass {} }
+    if lib.named(there) { "" } else { "gitdir file points to non-existent location" }
+}
+
+fn list(repo: lib.Repo, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (plain, nul, loud): (bool, bool, bool) = (false, false, false)
+    for w in words { match w { "--porcelain" => { plain = true }, "-z" => { nul = true }, "-v" | "--verbose" => { loud = true }, "--no-porcelain" => { plain = false }, _ => fail lib.Pass {} } }
+    if nul && !plain { fail fatal("the option '-z' requires '--porcelain'") }
+    if plain && loud { fail fatal("options '--verbose' and '--porcelain' cannot be used together") }
+    let all: Vec<Tree> = trees(repo)?
+    let out: str = ""
+    if plain {
+        let end: str = if nul { "\0" } else { "\n" }
+        for t in all {
+            out.push("worktree ${t.path}$end")
+            if t.bare { out.push("bare$end") } else { out.push("HEAD ${t.head}$end${if t.branch.is_empty() { "detached" } else { "branch ${t.branch}" }}$end") }
+            if t.lock is .Some(why) { out.push(if why.is_empty() { "locked$end" } else { "locked ${if nul { why } else { quoted(why)? }}$end" }) }
+            if !t.lost.is_empty() { out.push("prunable ${t.lost}$end") }
+            out.push(end)
+        }
+        let _ = bit.sys.say(out)
+        return 0
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let shorts: Result<Vec<str>, lib.Pass> = try {
+        let least: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?
+        let r: Vec<str> = []
+        for t in all { r.push(if lib.Oid.from_hex(t.head) is .Some(id) && id != lib.NO_ID { t.head[0..store.unique_length(id, least)?].clone() } else { t.head[0..least].clone() }) }
+        r
+    }
+    lib.close_store(move store)
+    let ids: Vec<str> = shorts?
+    let (wide, long): (u64, u64) = (0, 0)
+    for k in 0..all.len() { wide = std.num.max(wide, letters(all[k].path)); long = std.num.max(long, ids[k].len()) }
+    for k in 0..all.len() {
+        let t: Tree = all[k]
+        let line: str = t.path.clone()
+        for _ in letters(t.path)..wide + 1 { line.push(" ") }
+        if t.bare { line.push(" (bare)") } else {
+            line.push(" ${ids[k]}")
+            for _ in ids[k].len()..long + 1 { line.push(" ") }
+            line.push(if t.branch.is_empty() { "(detached HEAD)" } else { "[${brief(t.branch)}]" })
+        }
+        if t.lock is .Some(why) { line.push(if loud && !why.is_empty() { "\n\tlocked: $why" } else { " locked" }) }
+        else if !t.lost.is_empty() { line.push(if loud { "\n\tprunable: ${t.lost}" } else { " prunable" }) }
+        out.push("$line\n")
+    }
+    let _ = bit.sys.say(out)
+    0
+}
+
+/// How many letters a name has.
+fn letters(s: str) -> u64 { let n: u64 = 0; for b in std.bytes.of_str(s) { if (b & 0xC0) != 0x80 { n += 1 } }; n }
+
+fn brief(name: str) -> str { if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() } }
+
+fn quoted(s: str) -> str fails { lib.Pass } { let out: std.bytes.Bytes = std.bytes.Bytes.new(); lib.put_name("", std.bytes.of_str(s), true, mut out); lib.text(out)?.clone() }
+
+/// Forgets worktrees whose folders are gone.
+fn prune(repo: lib.Repo, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (dry, loud): (bool, bool) = (false, false)
+    let k: u64 = 0
+    while k < words.len() {
+        match words[k] {
+            "-n" | "--dry-run" => { dry = true }, "-v" | "--verbose" => { loud = true }, "--expire=now" => {},
+            // Any other moment is about how old they are.
+            _ => fail lib.Pass {},
+        }
         k += 1
-        if a == "-b" || a == "-B" {
-            if k >= args.len() { fail lib.Pass {} }
-            words.push(lib.text(args[k])?)
-            k += 1
-        } else if a == "-q" || a == "--quiet" { quiet = true }
-        else if a == "--detach" || a == "-d" || a == "-f" || a == "--force" || a == "--no-track" || a == "--checkout" { continue }
-        else if a.starts_with("-") || a.len() == 0 { fail lib.Pass {} }
-        else if folder.is_none() { folder = .Some(a.clone()) }
     }
-    let .Some(f) = folder else { fail lib.Pass {} }
-    // The last word would win.
-    words.retain { w => w != "--checkout" }
-    (words, f.clone(), quiet)
+    let top: str = "${repo.common}/worktrees"
+    if !lib.named(top) { return 0 }
+    let names: Vec<str> = []
+    for e in std.os.list_dir(top) catch { std.os.Errno { .. } => fail lib.Pass {} } { names.push(e.name.clone()) }
+    names.sort()
+    let gone: Vec<(str, str)> = []
+    let places: Set<str> = Set.new<str>()
+    for n in names {
+        let dir: str = "$top/$n"
+        if !(lib.look(dir).kind is .Dir) { gone.push((n.clone(), "not a valid directory")); continue }
+        if lib.named("$dir/locked") { continue }
+        let why: str = lost(dir)?
+        if !why.is_empty() { gone.push((n.clone(), why)); continue }
+        // Two that claim the same folder.
+        if !places.insert(read_line("$dir/gitdir")? ?? "") { fail lib.Pass {} }
+    }
+    let bad: bool = false
+    for (n, why) in gone {
+        if dry || loud { std.sys.Stdio.eprintln("Removing worktrees/$n: $why") }
+        if !dry { if bit.files.clear_away("$top/$n", 0) is .Some(t) { std.sys.Stdio.eprintln("error: failed to delete '$top/$n': $t"); bad = true } }
+    }
+    if !dry { let _ = try std.os.rmdir_bytes(top) }
+    if bad { 1 } else { 0 }
 }
 
-priv fn bytes(words: Vec<str>) -> Vec<std.bytes.Bytes> {
-    let out: Vec<std.bytes.Bytes> = []
-    for w in words { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(w); out.push(b) }
-    out
+fn last_part(path: str) -> str { let cut: u64 = path.len(); while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }; path[cut..].clone() }
+
+/// Whether two paths lead to one folder.
+fn same_place(a: str, b: str) -> bool needs { lib.StatSys } {
+    let (x, y): (std.sys.CStat, std.sys.CStat) = (std.sys.zero_stat(), std.sys.zero_stat())
+    lib.StatSys.stat(lib.c_path(a), mut x) == 0 && lib.StatSys.stat(lib.c_path(b), mut y) == 0 && std.sys.stat_ino(x) == std.sys.stat_ino(y) && std.sys.stat_dev(x) == std.sys.stat_dev(y)
+}
+
+/// The worktree a word means: the end of its path, if no other ends like that, or the path itself.
+fn find(repo: lib.Repo, all: Vec<Tree>, word: str) -> Tree needs { lib.ReadSys, lib.StatSys, std.os.Libc } fails { lib.Pass, Stop } {
+    let hits: Vec<u64> = []
+    let bare: str = word.clone()
+    while bare.len() > 1 && bare.ends_with("/") { bare = bare[0..bare.len() - 1].clone() }
+    for k in 1..all.len() { if all[k].path == bare || all[k].path.ends_with("/$bare") { hits.push(k) } }
+    if hits.len() == 1 { return all[hits[0]].clone() }
+    let full: str = std.path.normalize(if word.starts_with("/") { word.clone() } else { "${lib.cwd()?}/$word" })
+    while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+    for t in all { if t.path == full { return t.clone() } }
+    // It may be spelled through links.
+    for t in all { if same_place(t.path, full) { return t.clone() } }
+    fail fatal("'$word' is not a working tree")
+}
+
+fn lock(repo: lib.Repo, words: Vec<str>, on: bool) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (why, names): (str, Vec<str>) = ("", [])
+    let k: u64 = 0
+    while k < words.len() {
+        if on && words[k] == "--reason" { if k + 1 >= words.len() { fail lib.Pass {} }; why = words[k + 1].clone(); k += 2; continue }
+        if on && words[k].starts_with("--reason=") { why = words[k][9..].clone(); k += 1; continue }
+        if words[k].starts_with("-") { fail lib.Pass {} }
+        names.push(words[k].clone())
+        k += 1
+    }
+    if names.len() != 1 { fail lib.Pass {} }
+    let t: Tree = find(repo, trees(repo)?, names[0])?
+    if t.name.is_empty() { fail fatal("The main working tree cannot be locked or unlocked") }
+    let file: str = "${repo.common}/worktrees/${t.name}/locked"
+    if on {
+        if t.lock is .Some(old) { fail fatal(if old.is_empty() { "'${names[0]}' is already locked" } else { "'${names[0]}' is already locked, reason: $old" }) }
+        put(file, if why.is_empty() { "" } else if why.ends_with("\n") { why } else { "$why\n" })?
+        return 0
+    }
+    if t.lock.is_none() { fail fatal("'${names[0]}' is not locked") }
+    std.os.unlink_bytes_quiet(file)
+    0
+}
+
+fn put(file: str, text: str) needs { std.os.Libc } fails { Stop } {
+    bit.sys.write_file(file, std.bytes.of_str(text)) catch { std.os.Errno { code } => fail fatal("could not open '$file' for writing: ${std.sys.io_of(code, "").kind.message()}") }
+}
+
+/// Raises when a lock is in the way.
+fn check_lock(t: Tree, force: u64, what: str) fails { Stop } {
+    if force >= 2 { return }
+    if t.lock is .Some(why) { fail fatal(if why.is_empty() { "cannot $what a locked working tree;\nuse '$what -f -f' to override or unlock first" } else { "cannot $what a locked working tree, lock reason: $why\nuse '$what -f -f' to override or unlock first" }) }
+}
+
+fn remove(repo: lib.Repo, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (force, names): (u64, Vec<str>) = (0, [])
+    for w in words { if w == "-f" || w == "--force" { force += 1 } else if w == "-ff" { force += 2 } else if w.starts_with("-") { fail lib.Pass {} } else { names.push(w.clone()) } }
+    if names.len() != 1 { fail lib.Pass {} }
+    let t: Tree = find(repo, trees(repo)?, names[0])?
+    if t.name.is_empty() { fail fatal("'${names[0]}' is a main working tree") }
+    check_lock(t, force, "remove")?
+    let dir: str = "${repo.common}/worktrees/${t.name}"
+    let there: bool = lib.named(t.path)
+    if there {
+        // It has to be the folder that is meant: its `.git` leads back here.
+        let .Some(link) = read_line("${t.path}/.git")? else { fail fatal("validation failed, cannot remove working tree: '${t.path}/.git' does not exist") }
+        if link != "gitdir: $dir" { fail lib.Pass {} }
+        if lib.named("$dir/modules") { fail fatal("working trees containing submodules cannot be moved or removed") }
+        if force == 0 && !clean(t.path)? { fail fatal("'${names[0]}' contains modified or untracked files, use --force to delete it") }
+    }
+    let bad: bool = false
+    // Everything from here on deletes. We may stand in the folder that goes.
+    lib.ReadSys.chdir(lib.c_path(repo.common)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if there { if bit.files.clear_away(t.path, 0) is .Some(why) { std.sys.Stdio.eprintln("error: failed to delete '${t.path}': $why"); bad = true } }
+    if bit.files.clear_away(dir, 0) is .Some(why) { std.sys.Stdio.eprintln("error: failed to delete '$dir': $why"); bad = true }
+    let _ = try std.os.rmdir_bytes("${repo.common}/worktrees")
+    if bad { 255 } else { 0 }
+}
+
+/// Whether `status` has nothing to say about a worktree.
+fn clean(path: str) -> bool needs { Sys } fails { lib.Pass, Stop } {
+    let done: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        let argv: Vec<std.bytes.Bytes> = bit.sys.words([std.sys.Process.self_path()?, "status", "--porcelain"])
+        let c: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+        c.cwd = path.clone()
+        let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([c], 1)?
+        all[0].clone()
+    }
+    let .Ok(o) = done else { fail lib.Pass {} }
+    if !(o.status is .Code { code: 0 }) { fail fatal("failed to run 'git status' on '$path'") }
+    o.stdout.len() == 0
+}
+
+fn move_tree(repo: lib.Repo, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (force, names): (u64, Vec<str>) = (0, [])
+    for w in words { if w == "-f" || w == "--force" { force += 1 } else if w == "-ff" { force += 2 } else if w.starts_with("-") { fail lib.Pass {} } else { names.push(w.clone()) } }
+    if names.len() != 2 { fail lib.Pass {} }
+    let t: Tree = find(repo, trees(repo)?, names[0])?
+    if t.name.is_empty() { fail fatal("'${names[0]}' is a main working tree") }
+    let to: str = absolute(names[1])?
+    if lib.look(to).kind is .Dir { to = "$to/${last_part(t.path)}" }
+    if lib.named(to) { fail fatal("target '$to' already exists") }
+    let dir: str = "${repo.common}/worktrees/${t.name}"
+    if lib.named("$dir/modules") { fail fatal("working trees containing submodules cannot be moved or removed") }
+    check_lock(t, force, "move")?
+    let .Some(link) = read_line("${t.path}/.git")? else { fail fatal("validation failed, cannot move working tree: '${t.path}/.git' does not exist") }
+    if link != "gitdir: $dir" { fail lib.Pass {} }
+    let r: Result<(), std.os.Errno> = try std.os.rename_bytes(t.path, to)
+    if r is .Err(e) { fail fatal("failed to move '${t.path}' to '$to': ${std.sys.io_of(e.code, "").kind.message()}") }
+    put("$dir/gitdir", "$to/.git\n") catch { Stop { text, status } => { let _ = try std.os.rename_bytes(to, t.path); fail Stop { text, status } } }
+    0
+}
+
+/// A typed path from the root of everything, without `..` and links in the part that exists.
+fn absolute(typed: str) -> str needs { lib.ReadSys, lib.StatSys, std.os.Libc } fails { lib.Pass } {
+    let p: str = std.path.normalize(if typed.starts_with("/") { typed.clone() } else { "${lib.cwd()?}/$typed" })
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    if p.contains("\n") { fail lib.Pass {} }
+    p
+}
+
+struct Ask { force: u64 = 0, make: str = "", reset: bool = false, detach: bool = false, fill: bool = true, locks: bool = false, why: str = "", quiet: bool = false, track: str = "", orphan: bool = false, words: Vec<str> = [] }
+
+fn parse(words: Vec<str>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let k: u64 = 0
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if split || !w.starts_with("-") || w == "-" { if w.is_empty() { fail lib.Pass {} }; q.words.push(w); continue }
+        match w {
+            "--" => { split = true },
+            "-f" | "--force" => { q.force += 1 }, "-ff" => { q.force += 2 },
+            "-b" | "-B" => { if k >= words.len() || !q.make.is_empty() { fail lib.Pass {} }; q.make = words[k].clone(); q.reset = w == "-B"; k += 1 },
+            "-d" | "--detach" => { q.detach = true },
+            "--checkout" => { q.fill = true }, "--no-checkout" => { q.fill = false },
+            "--lock" => { q.locks = true },
+            "--reason" => { if k >= words.len() { fail lib.Pass {} }; q.why = words[k].clone(); k += 1 },
+            "-q" | "--quiet" => { q.quiet = true },
+            "--track" => { q.track = "--track" }, "--no-track" => { q.track = "--no-track" },
+            "--orphan" => { q.orphan = true },
+            "--no-guess-remote" => {},
+            _ => fail lib.Pass {},
+        }
+    }
+    if q.words.is_empty() || q.words.len() > 2 || (!q.make.is_empty() && q.detach) || (!q.why.is_empty() && !q.locks) { fail lib.Pass {} }
+    if q.orphan && (q.detach || q.words.len() > 1 || !q.fill || !q.track.is_empty()) { fail lib.Pass {} }
+    if !q.track.is_empty() && q.make.is_empty() { fail lib.Pass {} }
+    q
+}
+
+fn add(repo: lib.Repo, words: Vec<str>, start: i32) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = parse(words)?
+    let c: lib.Config = repo.config
+    if c.flag("worktree", .None, "guessremote", false)? || c.flag("extensions", .None, "worktreeconfig", false)? || c.flag("core", .None, "sparsecheckout", false)? || c.flag("extensions", .None, "relativeworktrees", false)? || c.flag("worktree", .None, "userelativepaths", false)? { fail lib.Pass {} }
+    bit.refs.movable(repo)?
+    let shown: str = q.words[0].clone()
+    let path: str = absolute(shown)?
+    let from: str = if q.words.len() > 1 { q.words[1].clone() } else { "HEAD" }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    if from == "-" { from = lib.earlier_branch(repo, "1")? ?? { fail fatal("invalid reference: @{-1}") } }
+    if from == "HEAD" && !q.orphan && lib.read_ref(repo, packed, "HEAD")?.is_none() {
+        // Without any commit the new worktree starts without one too.
+        if !lib.list_refs(repo, packed, "refs/heads/")?.list.is_empty() || !lib.list_refs(repo, packed, "refs/remotes/")?.list.is_empty() || q.detach { fail lib.Pass {} }
+        if !q.quiet { std.sys.Stdio.eprintln("No possible source branch, inferring '--orphan'") }
+        q.orphan = true
+    }
+    // `branch` is what the worktree is on, or nothing for a commit alone; `made` is a branch to make first.
+    let (branch, made, id): (str, str, Option<lib.Oid>) = ("", q.make.clone(), .None)
+    let last: str = last_part(path)
+    if q.make.is_empty() && !q.detach && q.words.len() == 1 {
+        // The folder's name is the branch's.
+        if !q.orphan && lib.plain_name("refs/heads/$last") && lib.read_ref(repo, packed, "refs/heads/$last")?.is_some() { from = last.clone() } else { made = last.clone() }
+    }
+    if q.orphan && made.is_empty() { made = last.clone() }
+    let track: str = q.track.clone()
+    if !q.orphan {
+        id = commit_of(repo, packed, from)?
+        if id.is_none() && made.is_empty() && !q.detach && !from.contains("/") || (id.is_none() && q.words.len() > 1 && made.is_empty() && !q.detach) {
+            // A branch that only a remote has.
+            if bit.write.checkout.far_branch(repo, packed, from)? is .Some(full) { made = from.clone(); from = full[13..].clone(); id = commit_of(repo, packed, full)?; track = "--track" }
+        }
+        if id.is_none() { fail fatal("invalid reference: $from") }
+        if made.is_empty() && !q.detach && lib.plain_name("refs/heads/$from") && lib.read_ref(repo, packed, "refs/heads/$from")?.is_some() { branch = from.clone() }
+    }
+    let old: Option<lib.Oid> = if !made.is_empty() && lib.plain_name("refs/heads/$made") { lib.read_ref(repo, packed, "refs/heads/$made")? } else { .None }
+    let all: Vec<Tree> = trees(repo)?
+    let taken: str = ""
+    for t in all { if !t.bare && ((!branch.is_empty() && t.branch == "refs/heads/$branch") || (!made.is_empty() && t.branch == "refs/heads/$made")) && taken.is_empty() { taken = t.path.clone() } }
+    if !made.is_empty() && q.reset && old.is_some() && q.force == 0 && !taken.is_empty() { fail fatal("'$made' is already used by worktree at '$taken'") }
+    if !q.quiet {
+        let short: str = if id is .Some(i) { brief_id(repo, i)? } else { "" }
+        std.sys.Stdio.eprintln("Preparing worktree (${if !made.is_empty() { if old is .Some(was) && q.reset { "resetting branch '$made'; was at ${brief_id(repo, was)?}" } else { "new branch '$made'" } } else if !branch.is_empty() { "checking out '$branch'" } else { "detached HEAD $short" }})")
+    }
+    if q.orphan {
+        if !bit.write.branch.is_name(made) { fail lib.Pass {} }
+        if old.is_some() { fail fatal("a branch named '$made' already exists") }
+    } else if !made.is_empty() {
+        let call: Vec<str> = ["branch"]
+        if q.reset { call.push("--force") }
+        if q.quiet { call.push("--quiet") }
+        if !track.is_empty() { call.push(track.clone()) }
+        call.push(made.clone())
+        call.push(from.clone())
+        match bit.write.branch.run(bit.sys.words(call)) { .Done { status } => { if status != 0 { return 255 } }, .Original => fail lib.Pass {} }
+        branch = made.clone()
+    }
+    // The folder may be there when it is empty.
+    let kind: lib.Kind = lib.look(path).kind
+    if !(kind is .Missing) {
+        let l: Result<Vec<std.sys.DirEntry>, std.os.Errno> = try std.os.list_dir(path)
+        if !(l is .Ok(v) && v.is_empty()) { fail fatal("'$shown' already exists") }
+    }
+    for t in all {
+        if t.name.is_empty() || t.path != path { continue }
+        if t.lock.is_some() && q.force < 2 { fail fatal("'$shown' is a missing but locked worktree;\nuse 'add -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear") }
+        if q.force == 0 { fail fatal("'$shown' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear") }
+        if bit.files.clear_away("${repo.common}/worktrees/${t.name}", 0).is_some() { fail fatal("unable to re-add worktree '$shown'") }
+    }
+    if !branch.is_empty() && made.is_empty() && !taken.is_empty() && q.force == 0 { fail fatal("'$branch' is already used by worktree at '$taken'") }
+    let dir: str = make_home(repo, last)?
+    let status: u8 = fill(q, repo, path, dir, branch, if q.orphan { made } else { "" }, id) catch { Stop { text, status } => { std.sys.Stdio.eprintln(text); status }, lib.Pass {} => { std.sys.Stdio.eprintln("fatal: could not set up the worktree"); 128 } }
+    if status != 0 {
+        // Nobody has worked in it yet.
+        let _ = lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return status }
+        let _ = bit.files.clear_away(path, 0)
+        let _ = bit.files.clear_away(dir, 0)
+        let _ = try std.os.rmdir_bytes("${repo.common}/worktrees")
+        return status
+    }
+    hook(repo, path, dir, q, id)
+}
+
+fn commit_of(repo: lib.Repo, packed: std.ReadMap, word: str) -> Option<lib.Oid> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<Option<lib.Oid>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let n: lib.Named = provide { std.tasks.Tasks.Deterministic } { lib.name_rev(repo, packed, mut store, mut h, word)? }
+        .Ok(.Some(lib.peel_to_commit(mut store, n.id)?))
+    } catch { lib.NoName { .. } => .Ok(.None), lib.Pass {} => .Err(lib.Pass {}) }
+    lib.close_store(move store)
+    r?
+}
+
+fn brief_id(repo: lib.Repo, id: lib.Oid) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u64, lib.Pass> = try { let least: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length()?; store.unique_length(id, least)? }
+    lib.close_store(move store)
+    id.hex()[0..r?].clone()
+}
+
+/// Makes a folder for it in `.git/worktrees`, with a name nobody has.
+fn make_home(repo: lib.Repo, last: str) -> str needs { std.os.Libc } fails { lib.Pass, Stop } {
+    // Names git would change first.
+    if !lib.plain_name("refs/$last") { fail lib.Pass {} }
+    let top: str = "${repo.common}/worktrees"
+    let r: Result<(), std.os.Errno> = try std.os.mkdir_bytes(top, 0o777u32)
+    if r is .Err(e) { if e.code != std.os.EEXIST { fail fatal("could not create directory of '$top': ${std.sys.io_of(e.code, "").kind.message()}") } }
+    for n in 0..10000 {
+        let dir: str = if n == 0 { "$top/$last" } else { "$top/$last$n" }
+        let made: Result<(), std.os.Errno> = try std.os.mkdir_bytes(dir, 0o777u32)
+        if made is .Ok(_) { return dir }
+        if made is .Err(e) { if e.code != std.os.EEXIST { fail fatal("could not create directory of '$dir': ${std.sys.io_of(e.code, "").kind.message()}") } }
+    }
+    fail fatal("could not create directory of '$top/$last'")
+}
+
+/// Writes down what makes the folder a worktree, points it at its branch or commit, and brings the files.
+fn fill(q: Ask, repo: lib.Repo, path: str, dir: str, branch: str, unborn: str, id: Option<lib.Oid>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    // As long as it is locked nobody clears it away.
+    put("$dir/locked", if q.locks { if q.why.is_empty() { "added with --lock\n" } else { "${q.why}\n" } } else { "initializing\n" })?
+    let way: str = ""
+    for part in path.split("/") { if part.is_empty() { continue }; way = "$way/$part"; let _ = try std.os.mkdir_bytes(way, 0o777u32) }
+    lib.ReadSys.chdir(lib.c_path(path)) catch { std.os.Errno { code } => fail fatal("cannot change to '$path': ${std.sys.io_of(code, "").kind.message()}") }
+    // The way here may have led through links.
+    let real: str = lib.cwd()?
+    put("$dir/gitdir", "$real/.git\n")?
+    put("$real/.git", "gitdir: $dir\n")?
+    put("$dir/HEAD", "${bit.refs.ZERO.hex()}\n")?
+    put("$dir/commondir", "../..\n")?
+    let _ = try std.os.mkdir_bytes("$dir/refs", 0o777u32)
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    let line: str = if !unborn.is_empty() { "ref: refs/heads/$unborn\n" } else if !branch.is_empty() { "ref: refs/heads/$branch\n" } else if id is .Some(i) { "${i.hex()}\n" } else { fail lib.Pass {} }
+    put("$dir/HEAD", line)?
+    if id is .Some(i) && unborn.is_empty() {
+        let logs: Option<std.bytes.Bytes> = repo.config.text("core", .None, "logallrefupdates")?
+        let on: bool = if logs is .Some(v) { std.bytes.eq(lib.lower(v), b"always") || repo.config.flag("core", .None, "logallrefupdates", true)? } else { !repo.config.flag("core", .None, "bare", false)? }
+        if on {
+            let _ = try std.os.mkdir_bytes("$dir/logs", 0o777u32)
+            let log: std.bytes.Bytes = std.bytes.Bytes.new()
+            log.push_str("${bit.refs.ZERO.hex()} ${i.hex()} ")
+            log.push_bytes(who)
+            log.push_byte('\n')
+            bit.sys.write_file("$dir/logs/HEAD", log.into_vec()) catch { std.os.Errno { code } => fail fatal("unable to append to '$dir/logs/HEAD': ${std.sys.io_of(code, "").kind.message()}") }
+        }
+        if q.fill {
+            let words: Vec<str> = ["reset", "--hard"]
+            if q.quiet { words.push("--quiet") }
+            let status: u8 = match bit.write.checkout.run(.Reset, bit.sys.words(words)) { .Done { status } => status, .Original => { words.push("--no-recurse-submodules"); beside(words) } }
+            if status != 0 { return status }
+        }
+    }
+    if !unborn.is_empty() {
+        let ix: bit.index.Index = bit.index.Index.new(.Sha1)
+        bit.write.checkout.know_empty(mut ix)
+        bit.sys.write_file("$dir/index", ix.to_bytes().into_vec()) catch { std.os.Errno { .. } => fail fatal("Unable to write new index file") }
+    }
+    if !q.locks { std.os.unlink_bytes_quiet("$dir/locked") }
+    0
+}
+
+/// Runs `post-checkout` in the new worktree.
+fn hook(repo: lib.Repo, path: str, dir: str, q: Ask, id: Option<lib.Oid>) -> u8 needs { Sys } {
+    let .Some(i) = id else { return 0 }
+    if !q.fill { return 0 }
+    if (bit.hooks.find(repo, "post-checkout") catch { lib.Pass {} => .None }).is_none() { return 0 }
+    let there: lib.Repo = repo.clone()
+    there.root = path.clone()
+    there.git_dir = dir.clone()
+    there.prefix = ""
+    let code: u64 = bit.hooks.run(there, "post-checkout", [bit.refs.ZERO.hex().clone(), i.hex().clone(), "1"], [], false) catch { lib.Pass {} => 0 }
+    if code > 255 { 255 } else { code.to_u8() }
 }
 
 /// Runs the original beside us, on our streams.
-pub fn beside(words: Vec<str>) -> u8 needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+fn beside(words: Vec<str>) -> u8 needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     let .Some(path) = bit.sys.original_git() else { return 127 }
     let c: std.sys.Command = std.sys.command(path)
     for w in words { std.sys.arg(mut c, w) }
