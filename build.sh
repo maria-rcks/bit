@@ -12,7 +12,7 @@ top=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "${args[0]:-$top/dist/git}
 rev=${BIT_REVISION:-$(git -C "$top" rev-parse --short=7 HEAD 2> /dev/null || echo unknown)}
 [[ $rev =~ ^[A-Za-z0-9._+-]+$ ]] || { echo "build.sh: an odd BIT_REVISION" >&2; exit 1; }
 # A command that is only in one of the two lists would go to the original without a word.
-f=$top/lib/front.blood; [ "$(grep -oE '^ *"[a-z-]+" => bit\.' "$f" | cut -d'"' -f2 | sort)" = "$(sed -n 's/^priv const COMMANDS: .* = //p' "$f" | grep -oE '"[a-z-]+"' | tr -d '"' | sort)" ] || { echo "build.sh: COMMANDS and pick() in lib/front.blood differ" >&2; exit 1; }
+f=$top/lib/front.blood; [ "$(grep -E '^ *"[a-z-]+"( \| "[a-z-]+")* => bit\.' "$f" | sed 's/ => .*//' | grep -oE '[a-z][a-z-]*' | sort)" = "$(sed -n 's/^priv const COMMANDS: .* = //p' "$f" | grep -oE '"[a-z-]+"' | tr -d '"' | sort)" ] || { echo "build.sh: COMMANDS and pick() in lib/front.blood differ" >&2; exit 1; }
 mkdir "$w/git" "$w/o"; cp -r "$top"/{lib,read,transport,write,main.blood,package.blood,package.lock} "$w/git/"
 sed -i "s/^priv const REVISION: str = \"dev\"$/priv const REVISION: str = \"$rev\"/" "$w/git/main.blood"; grep -q "REVISION: str = \"$rev\"" "$w/git/main.blood"
 (cd "$w/git" && blood pkg fetch > /dev/null && blood build bit.main --emit ir -o "$w/ir")
