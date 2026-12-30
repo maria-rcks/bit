@@ -64,7 +64,7 @@ def links(r, g, top):
     p = where("refs/heads/main")
     if r.random() < .2 and os.path.isfile(p) and not os.path.islink(p): x = open(p).read(); open(p, "w").write(r.choice([x.upper(), "", x.strip(), x + "more\n"]))
 FRONT = [["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"], ["-c", "core.fsmonitor=false", "-c", "sparse.expectFilesOutsideOfPatterns=false", "-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never", "-c", "core.fsync=objects,reference", "-c", "core.fsyncMethod=fsync", "-c", "index.sparse=true"],
-    ["-c", "user.name=q"], ["-c", "core.filemode=false"], ["-c", "core.symlinks=false"], ["-c", "core.trustctime=false"], ["-c", "core.checkStat=minimal"], ["-c", "core.ignoreCase=true"], ["-c", "core.fileMode=no", "-c", "core.longpaths=true"], ["-c", "core.splitIndex=true"], ["-c", "core.untrackedCache=true"], ["-c", "core.untrackedCache=keep"], ["-c", "feature.manyFiles=true"], ["-c", "index.version=4"], ["-c", "index.threads=true", "-c", "core.preloadIndex=true"], ["-c", "color.ui=never"], ["-c", "color.ui=always"], ["-c", "core.quotePath=false"], ["-c", "core.quotepath=true"], ["-c", "log.showSignature=false"], ["-c", "core.autocrlf=false"], ["-c", "foo.bar"], ["-c", "foo.bar="], ["-c", "foo.Sub.X y.bar=a \"b\" \\\\ c\nd"], ["-c", "nodot"], ["-c", "a.1b=2"], ["-c", "include.path=/nope"],
+    ["-c", "user.name=q"], ["-c", "core.filemode=false"], ["-c", "core.symlinks=false"], ["-c", "core.trustctime=false"], ["-c", "core.checkStat=minimal"], ["-c", "core.ignoreCase=true"], ["-c", "core.fileMode=no", "-c", "core.longpaths=true"], ["-c", "core.splitIndex=true"], ["-c", "core.untrackedCache=true"], ["-c", "core.untrackedCache=keep"], ["-c", "feature.manyFiles=true"], ["-c", "index.version=4"], ["-c", "index.threads=true", "-c", "core.preloadIndex=true"], ["-c", "color.ui=never"], ["-c", "color.ui=always"], ["-c", "core.quotePath=false"], ["-c", "core.quotepath=off"], ["-c", "log.showSignature=false"], ["-c", "core.autocrlf=false"], ["-c", "foo.bar"], ["-c", "foo.bar="], ["-c", "foo.Sub.X y.bar=a \"b\" \\\\ c\nd"], ["-c", "nodot"], ["-c", "a.1b=2"], ["-c", "include.path=/nope"],
     ["--no-pager"], ["-P"], ["--no-optional-locks"], ["-C", ""], ["-C", "nope"], ["-c", "diff.renames=false"], ["-c", "core.bare=true"], ["-c", "status.short=true"], ["-c", "remote.zz.url=q"]]
 def around(r, d):
     """Somewhere to start, options before the command, and settings in the environment."""
@@ -73,7 +73,7 @@ def around(r, d):
     if r.random() < .15: t = r.choice(dirs); f += r.choice([["-C", os.path.relpath(t, w)], ["-C", t], ["-C", "..", "-C", os.path.relpath(t, os.path.dirname(w))]])
     for _ in range(r.choice([0, 0, 0, 1, 1, 2])): f += r.choice(FRONT)
     if r.random() < .15:
-        k = [("core.fsmonitor", "false"), ("user.name", "env"), ("foo.bar", "from env"), ("core.quotePath", "true"), ("remote.zz.url", "u")]; n = r.randrange(4); x["GIT_CONFIG_COUNT"] = r.choice([str(n)] * 5 + ["", "x", "9"])
+        k = [("core.fsmonitor", "false"), ("user.name", "env"), ("foo.bar", "from env"), ("core.quotePath", "false"), ("remote.zz.url", "u")]; n = r.randrange(4); x["GIT_CONFIG_COUNT"] = r.choice([str(n)] * 5 + ["", "x", "9"])
         for i in range(n): x[f"GIT_CONFIG_KEY_{i}"], x[f"GIT_CONFIG_VALUE_{i}"] = r.choice(k)
     if r.random() < .1: x["GIT_CONFIG_GLOBAL"] = r.choice(["/dev/null", "", d + "/.gitmore", "/nope"])
     if r.random() < .1: x["GIT_CONFIG_NOSYSTEM"] = "1"

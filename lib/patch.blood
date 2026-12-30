@@ -7,8 +7,6 @@ pub enum Format { Patch, Stat, ShortStat, NumStat, Names, NamesAndStatus, Raw, S
 pub struct PatchStyle {
     pub format: Format
     pub context: u64 = 3
-    /// Quote bytes above ASCII in names.
-    pub high: bool = true
     /// Columns for `--stat`.
     pub width: u64 = 80
     /// Names end in a NUL and are never quoted.
@@ -233,7 +231,7 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
                         put_path(c.name(i), style, '\n', mut out)
                         continue
                     }
-                    put_rename(c.old_name(i), c.name(i), style.high, mut out)
+                    put_rename(c.old_name(i), c.name(i), style.paint.high, mut out)
                     out.push_byte('\n')
                 } else { put_path(c.name(i), style, '\n', mut out) }
             }
@@ -245,7 +243,7 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
 
 /// A name and what ends it: a NUL, or `after`.
 fn put_path(name: [u8], style: PatchStyle, after: u8, mut out: std.bytes.Bytes) {
-    if style.nul { out.push_bytes(name) } else { put_name("", name, style.high, mut out) }
+    if style.nul { out.push_bytes(name) } else { put_name("", name, style.paint.high, mut out) }
     out.push_byte(if style.nul { 0 } else { after })
 }
 
@@ -276,13 +274,13 @@ priv fn put_summary(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.By
         out.push_str(if e.old.mode == 0 { " create mode " } else { " delete mode " })
         put_mode(if e.old.mode == 0 { e.new.mode } else { e.old.mode }, mut out)
         out.push_byte(' ')
-        put_name("", c.name(i), style.high, mut out)
+        put_name("", c.name(i), style.paint.high, mut out)
         out.push_byte('\n')
         return
     }
     if e.score > 0 {
         out.push_str(if e.copied { " copy " } else { " rename " })
-        put_rename(c.old_name(i), c.name(i), style.high, mut out)
+        put_rename(c.old_name(i), c.name(i), style.paint.high, mut out)
         out.push_str(" (${e.score * 100 / FULL_SCORE}%)\n")
     }
     if e.old.mode == e.new.mode { return }
@@ -292,7 +290,7 @@ priv fn put_summary(c: Changes, i: u64, style: PatchStyle, mut out: std.bytes.By
     put_mode(e.new.mode, mut out)
     if e.score == 0 {
         out.push_byte(' ')
-        put_name("", c.name(i), style.high, mut out)
+        put_name("", c.name(i), style.paint.high, mut out)
     }
     out.push_byte('\n')
 }
@@ -487,15 +485,16 @@ priv fn eof_blank(a: [u8], b: [u8]) -> u64 {
 priv fn blank_tail(d: [u8]) -> (u64, u64) {
     let lines: u64 = std.bytes.count_byte(d, '\n') + (if d.len > 0 && d[d.len - 1] != '\n' { 1 } else { 0 })
     let n: u64 = 0
-    let end: u64 = d.len
-    while end > 0 {
-        let from: u64 = end - 1
+    // From the last letter of one line to that of the line above. Git stops at the very first letter of the file, even
+    // when an empty line ends there.
+    let end: u64 = if d.len > 0 && d[d.len - 1] == '\n' { d.len - 1 } else { d.len }
+    while end > 1 {
+        let from: u64 = end
         while from > 0 && d[from - 1] != '\n' { from -= 1 }
-        // The very first line doesn't count when it has one letter or none.
-        if from == 0 && end <= 2 { break }
         for b in d[from..end] { if !is_gap(b) { return (n, lines) } }
         n += 1
-        end = from
+        if from == 0 { break }
+        end = from - 1
     }
     (n, lines)
 }
@@ -607,7 +606,9 @@ priv fn painted(d: [u8], eof: u64, was: (u64, u64), p: Paint) -> std.bytes.Bytes
             while plus < text.len && text[plus] >= '0' && text[plus] <= '9' { line = line * 10 + (text[plus] - '0').to_u64(); plus += 1 }
         }
         else if sign == '+' {
-            put_added(text[1..], line >= eof && old >= begin, p, mut out)
+            // The line above the empty ones counts too, which only shows when git has missed it for being the first.
+            let empty: bool = for b in text[1..] { if !is_gap(b) { break false } } else { true }
+            put_added(text[1..], empty && line + 1 >= eof && old >= begin, p, mut out)
             line += 1
         }
         else {
@@ -644,9 +645,9 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     if !shows && e.score == 0 && !piece.binary && piece.text.len() == 0 { return }
     let from: u64 = out.len()
     out.push_str("diff --git ")
-    put_name(style.before, before, style.high, mut out)
+    put_name(style.before, before, style.paint.high, mut out)
     out.push_byte(' ')
-    put_name(style.after, name, style.high, mut out)
+    put_name(style.after, name, style.paint.high, mut out)
     out.push_byte('\n')
     if e.old.mode == 0 {
         out.push_str("new file mode ")
@@ -665,9 +666,9 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     }
     if e.score > 0 {
         out.push_str("similarity index ${e.score * 100 / FULL_SCORE}%\n${if e.copied { "copy" } else { "rename" }} from ")
-        put_name("", before, style.high, mut out)
+        put_name("", before, style.paint.high, mut out)
         out.push_str(if e.copied { "\ncopy to " } else { "\nrename to " })
-        put_name("", name, style.high, mut out)
+        put_name("", name, style.paint.high, mut out)
         out.push_byte('\n')
     }
     let new: Oid = e.new.id
@@ -698,9 +699,9 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     }
     if piece.binary {
         out.push_str("Binary files ")
-        if e.old.mode == 0 { out.push_str("/dev/null") } else { put_name(style.before, before, style.high, mut out) }
+        if e.old.mode == 0 { out.push_str("/dev/null") } else { put_name(style.before, before, style.paint.high, mut out) }
         out.push_str(" and ")
-        if e.new.mode == 0 { out.push_str("/dev/null") } else { put_name(style.after, name, style.high, mut out) }
+        if e.new.mode == 0 { out.push_str("/dev/null") } else { put_name(style.after, name, style.paint.high, mut out) }
         out.push_str(" differ\n")
         if style.paint.on {
             // The last line of these is no part of the heading.
@@ -717,12 +718,12 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     if piece.text.len() == 0 { if style.paint.on { repaint(from, style.paint, mut out) }; return }
     out.push_str("--- ")
     if e.old.mode == 0 { out.push_str("/dev/null\n") } else {
-        put_name(style.before, before, style.high, mut out)
+        put_name(style.before, before, style.paint.high, mut out)
         out.push_str(line_end(before))
     }
     out.push_str("+++ ")
     if e.new.mode == 0 { out.push_str("/dev/null\n") } else {
-        put_name(style.after, name, style.high, mut out)
+        put_name(style.after, name, style.paint.high, mut out)
         out.push_str(line_end(name))
     }
     if style.paint.on { repaint(from, style.paint, mut out) }
@@ -788,7 +789,7 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
         if skips(c.list[i], pieces[i]) { continue }
         shown.push(i)
         let name: std.bytes.Bytes = std.bytes.Bytes.new()
-        if !std.bytes.eq(c.old_name(i), c.name(i)) { put_rename(c.old_name(i), c.name(i), style.high, mut name) } else { put_name("", c.name(i), style.high, mut name) }
+        if !std.bytes.eq(c.old_name(i), c.name(i)) { put_rename(c.old_name(i), c.name(i), style.paint.high, mut name) } else { put_name("", c.name(i), style.paint.high, mut name) }
         if style.kinds { name.push_str(kind_note(c.list[i])) }
         // The counts below are of all files, and the widths of those that are listed.
         if style.most_files > 0 && shown.len() > style.most_files {
