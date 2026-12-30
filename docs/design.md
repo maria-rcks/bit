@@ -37,7 +37,9 @@ One program. It answers a command itself or hands the whole call to the git that
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point` | `--octopus`, `:/TEXT`, `^{/TEXT}`, bare repositories |
-| `ls-files`, `ls-tree`, `cat-file`, `for-each-ref`, `config --get`, `symbolic-ref HEAD`, `branch`, `tag` | common forms; branch lists with `-a`, `-r`, `-v`, `-vv` | `ls-files -m`, `cat-file --batch`, `--sort`, `--contains` |
+| `branch`, `tag`, `for-each-ref` | lists with `--format`, `--sort`, `--contains`, `--merged`, `--points-at`, `-v`, `-n` | `%(trailers)`, `%(raw)`, `%(describe)`, columns |
+| `config` | every command and option, also the older ones: all scopes, `--type`, `--show-origin`, changes under git's own lock | `edit`, `--get-urlmatch`, sections like `[a.b]` |
+| `ls-files`, `ls-tree`, `cat-file`, `symbolic-ref HEAD` | common forms | `ls-files -m`, `cat-file --batch` |
 | `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |
 | `remote` | `remote`, `-v`, `get-url` | changes |
 | `describe`, `reflog`, `shortlog`, `show-ref`, `diff-tree`, `diff-index`, `diff-files`, `ls-remote` | | all |

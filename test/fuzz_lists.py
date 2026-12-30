@@ -4,9 +4,22 @@ import fuzz_log, fuzz_status
 from fuzz_log import BIT, SECS, JOBS, ENV, OURS
 CONFIG = ['[remote "up"]\n\turl = https://e.org/a.git\n\tfetch = +refs/heads/*:refs/remotes/up/*\n', '[remote "b.c"]\n\turl = ../x y\n\turl = second\n\tpushurl = git@h:p\n', '[remote "p"]\n\turl = z # note\n\tpartialclonefilter = blob:none\n', '[remote "p"]\n\tpromisor = true\n', '[Foo "Sub.X y"]\n\tBar = "a \\"q\\" b" ; c\n\tbar = x\\ty \\\n  more  \n\tempty\n\tblank =\n', '[foo]\n\tbar=1\n', '[remote "nourl"]\n\tfetch = x\n', '[user]\n\tname = "A  B"  \n']
 KEYS = ["foo.bar", "Foo.BAR", "foo.Sub.X y.bar", "foo.Sub.X y.blank", "foo.Sub.X y.empty", "foo.sub.x y.bar", "user.name", "remote.up.url", "remote.b.c.url", "core.bare", "nope.x", "nope", "foo.only", "remote.inc.url", "remote.zz.url", "a.b.c", "remote.p.promisor", "core.repositoryformatversion"]
+ATOMS = ["refname", "refname:short", "refname:lstrip=2", "refname:rstrip=1", "refname:lstrip=-1", "objectname", "objectname:short", "objectname:short=6", "objecttype", "objectsize", "tree", "numparent", "object", "type", "tag", "author", "authorname",
+    "authoremail", "authoremail:trim", "authordate", "authordate:short", "authordate:iso8601", "authordate:iso-strict", "authordate:unix", "authordate:format:%Y-%m", "committerdate", "committerdate:raw", "taggername", "taggerdate", "creator", "creatordate", "creatordate:short", "subject", "subject:sanitize", "body",
+    "contents", "contents:subject", "contents:body", "contents:lines=2", "contents:size", "upstream", "upstream:short", "upstream:track", "upstream:track,nobracket", "upstream:trackshort", "symref", "symref:short", "HEAD", "*objectname", "*objecttype", "*subject", "*authorname", "ahead-behind:HEAD", "push", "push:short", "worktreepath", "upstream:remotename", "nope"]
+KEYS_ = ["refname", "-refname", "version:refname", "-v:refname", "objectname", "authordate", "-committerdate", "creatordate", "-creatordate", "-taggerdate", "objecttype", "authorname", "objectsize", "-numparent", "subject", "upstream", "nope"]
+def table(r, rev):
+    def form(): return "".join(r.choice(["%%(%s)" % a, "%%(%s) " % a, "|%%(%s)" % a, "%%(align:12)%%(%s)%%(end)" % a, "%%(if)%%(%s)%%(then)Y%%(else)n%%(end)" % a, "%%(if:equals=main)%%(%s)%%(then)M%%(end)" % a]) for a in r.sample(ATOMS, r.randrange(1, 4))) + r.choice(["", "", "%%", "%0a", "x"])
+    o = []
+    for _ in range(r.choice([0, 1, 1, 2, 3])): o += r.choice([["--format=" + form()], ["--format=" + form()], ["--format", form()], ["--sort=" + r.choice(KEYS_)], ["--sort", r.choice(KEYS_)], ["--sort=" + r.choice(KEYS_)], ["--contains", rev()], ["--contains=" + rev()], ["--no-contains", rev()], ["--merged", rev()], ["--merged=" + rev()], ["--no-merged", rev()], ["--points-at", rev()], ["--points-at=HEAD"], ["--ignore-case"]])
+    k = r.randrange(3)
+    if k == 0: return ["for-each-ref", *o, *r.choice([[], [], ["--count=2"], ["--omit-empty"], ["--exclude=refs/tags"]]), *r.choice([[], [], ["refs/heads"], ["refs/tags/*"], ["refs/tags", "refs/heads/main"], ["refs/heads/t*"], ["refs/remotes"], ["refs/heads/[mt]*"], ["heads"]])]
+    if k == 1: return ["branch", *r.choice([[], [], ["-a"], ["-r"], ["-v"], ["-vv"], ["-avv"], ["--list"], ["--all", "-v"], ["-v", "--no-abbrev"], ["-v", "--abbrev=9"]]), *o, *r.choice([[], [], ["--list", "m*"], ["--list", "t*", "*/*"]])]
+    return ["tag", *r.choice([[], ["-n"], ["-n3"], ["-l"], ["--list"], ["-l", "-n2"]]), *o, *r.choice([[], ["-l", "v*"], ["-l", "*1*", "t*"]])]
 def command(r, ids, refs, files):
     rev = lambda: r.choice(refs + ["HEAD", "HEAD~1", r.choice(ids), r.choice(ids)[:8], "HEAD^{tree}", "nope"])
     p = lambda: r.choice(files + ["src", "src/", "docs/", "src/lib", "*.txt", "nope", "src/lib/", ".", "src/*", "..", "../", "./", "../a.txt", "lib", "b.txt", "./b.txt", ":/src", ":!b.txt", ":!src"])
+    if r.random() < float(os.environ.get("TABLES", .3)): return table(r, rev)
     k = r.randrange(9)
     if k == 0: return ["ls-files", *r.choice([[], [], ["-z"], ["-s"], ["--stage", "-z"], ["-c"], ["-o", "--exclude-standard"], ["--others", "--exclude-standard", "-z"], ["-m"]]), *r.choice([[], [], ["--", p()], [p()], [p(), p()]])]
     if k == 1: return ["ls-tree", *r.choice([[], ["-r"], ["-r", "--name-only"], ["--name-only"], ["-d"], ["-d", "--name-only"], ["-z"], ["-r", "-z"], ["--full-tree"], ["--full-name", "-r"], ["-r", "--name-only", "--full-tree"]]), rev(), *r.choice([[], [], [p()], ["--", p()], [p(), p()]])]
@@ -30,11 +43,11 @@ def worker(seed):
             for _ in range(80):
                 a = command(r, ids, refs, fuzz_log.FILES); w, f, x = fuzz_log.around(r, d)
                 j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
-                if j.returncode == 97: c[a[0] + " handed over"] += 1; continue
+                if j.returncode == 97: c[a[0] + " handed over"] += 1; "HANDS" in os.environ and print("HAND", (j.stderr.decode().strip().split("\n") or [""])[-1 if "LAST" in os.environ else 0][:70], *f, *a); continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; fuzz_log.note(c, d, w, f, x); c["~with includes"] += inc
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1
-                    if len(bad) < 3: bad.append((seed, f, a, w[len(d):], x, g.returncode, j.returncode, g.stderr[:80], j.stderr[:150], g.stdout[:200], j.stdout[:200]))
+                    if len(bad) < int(os.environ.get("SHOW", 3)): bad.append((seed, f, a, w[len(d):], x, g.returncode, j.returncode, g.stderr[:80], j.stderr[:150], g.stdout[:200], j.stdout[:200]))
         finally: shutil.rmtree(d, ignore_errors=True)
     return c, bad
 if __name__ == "__main__":
@@ -44,4 +57,4 @@ if __name__ == "__main__":
     for c, _ in rs: t.update(c)
     print("seed", base, dict(sorted(t.items())), "WRONG", t["WRONG"])
     for _, b in rs:
-        for x in b[:2]: print("  ", *x, sep=" | ")
+        for x in b[:int(os.environ.get("SHOW", 2))]: print("  ", *x, sep=" | ")

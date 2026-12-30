@@ -10,11 +10,12 @@ pub enum List {
     Remotes { long: bool }
     RemoteUrl { name: str }
     Refs { format: str, most: u64, patterns: Vec<str> }
+    Table { ask: RefAsk, patterns: Vec<str> }
     Setting { name: str }
     Head { short: bool }
     Branch
     Branches { query: BranchQuery }
-    Tags { patterns: Vec<str> }
+    Tags { ask: RefAsk, lines: Option<u64>, patterns: Vec<str> }
 }
 
 @derive(Copy)
@@ -30,7 +31,7 @@ pub fn parse_list(words: Vec<str>) -> Option<List> fails { lib.Pass } {
         if n == 1 && rest[0].eq("--show-current") { return .Some(.Branch) }
         return .Some(.Branches { query: parse_branches(rest)? })
     }
-    if name.eq("tag") { return .Some(.Tags { patterns: parse_tags(rest)? }) }
+    if name.eq("tag") { return .Some(parse_tags(rest)?) }
     if name.eq("symbolic-ref") {
         if n == 1 && rest[0].eq("HEAD") { return .Some(.Head { short: false }) }
         if n == 2 && rest[0].eq("--short") && rest[1].eq("HEAD") { return .Some(.Head { short: true }) }
@@ -54,18 +55,28 @@ pub fn parse_list(words: Vec<str>) -> Option<List> fails { lib.Pass } {
         fail lib.Pass {}
     }
     if name.eq("for-each-ref") {
-        let format: str = "%(objectname) %(objecttype)\t%(refname)"
-        let most: u64 = std.u64.MAX
+        let ask: RefAsk = RefAsk {}
         let patterns: Vec<str> = []
-        for w in rest {
-            if w.starts_with("--format=") { format = w[9..].clone() }
-            else if w.starts_with("--count=") { most = number(w[8..].clone())? }
-            else if w.eq("--sort=refname") { }
-            else if w.starts_with("-") { fail lib.Pass {} }
-            else { patterns.push(w.clone()) }
+        let k: u64 = 0
+        while k < n {
+            let w: str = rest[k].clone()
+            k += 1
+            let next: Option<str> = if k < n { .Some(rest[k].clone()) } else { .None }
+            let used: bool = false
+            if w.eq("--") { while k < n { patterns.push(rest[k].clone()); k += 1 } }
+            else if w.starts_with("--count=") { ask.most = number(w[8..].clone())? }
+            else if w.eq("--count") { ask.most = number(next ?? { fail lib.Pass {} })?; used = true }
+            else if w.starts_with("--exclude=") { ask.exclude.push(w[10..].clone()) }
+            else if w.starts_with("-") { if !ask.take(w, next, mut used)? { fail lib.Pass {} } }
+            else { patterns.push(w) }
+            if used { k += 1 }
         }
-        if most == 0 { fail lib.Pass {} }
-        return .Some(.Refs { format, most, patterns })
+        if ask.format.is_empty() { ask.format = "%(objectname) %(objecttype)\t%(refname)" }
+        // The plainest ones need no table.
+        let simple: bool = !ask.filters() && !ask.fold && !ask.skip_empty && ask.exclude.is_empty() && ask.format.replace("%(objectname)", "").replace("%(objecttype)", "").replace("%(refname)", "").contains("%") == false && (ask.sorts.is_empty() || (ask.sorts.len() == 1 && ask.sorts[0] == "refname")) && !ask.format.contains("%%")
+        for p in patterns { if !p.starts_with("refs/") || p.contains("[") || p.contains("\\") || p.contains("?") { simple = false } }
+        if simple { return .Some(.Refs { format: ask.format.clone(), most: if ask.most == 0 { std.u64.MAX } else { ask.most }, patterns }) }
+        return .Some(.Table { ask, patterns })
     }
     let split: bool = false
     let nul: bool = false
@@ -115,7 +126,7 @@ pub fn parse_list(words: Vec<str>) -> Option<List> fails { lib.Pass } {
 
 priv fn finish_list(out: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { lib.Pass } { if out.len() == 0 { 0 } else { lib.write_out(out)? } }
 
-pub fn list(what: List, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn list(what: List, start: lib.Start) -> u8 needs { std.sys.Clock, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_work(start)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     match what {
@@ -156,7 +167,7 @@ pub fn list(what: List, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc
     fail lib.Pass {}
 }
 
-priv fn look_up(what: List, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn look_up(what: List, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let history: lib.History = lib.open_history(repo)
     match what {
         .Tree { style, rev, paths } => {
@@ -185,7 +196,8 @@ priv fn look_up(what: List, repo: lib.Repo, packed: std.ReadMap, mut store: lib.
             else { fail lib.Pass {} }
         }
         .Branches { query } => put_branches(query, repo, packed, mut store, mut out)?,
-        .Tags { patterns } => put_tags(repo, packed, patterns, mut out)?,
+        .Tags { ask, lines, patterns } => put_tags(repo, packed, ask, lines, patterns, mut store, mut history, mut out)?,
+        .Table { ask, patterns } => put_table(repo, packed, ask, patterns, mut store, mut history, mut out)?,
         .Refs { format, most, patterns } => put_refs(repo, packed, mut store, format, most, patterns, mut out)?,
         _ => fail lib.Pass {},
     }
@@ -391,9 +403,28 @@ priv fn remotes(repo: lib.Repo, long: bool) -> u8 needs { std.os.Libc, lib.StatS
 /// stops at a slash.
 priv fn covers_ref(pattern: str, name: [u8]) -> bool {
     let p: [u8] = pattern
+    if p.len == 0 { return false }
     let folder: bool = p[p.len - 1] == '/'
     let d: [u8] = if folder { p[0..p.len - 1] } else { p }
-    (std.bytes.eq(name, d) && !folder) || (name.len > d.len && lib.starts(name, d) && name[d.len] == '/') || (pattern.contains("*") && lib.wildmatch(p, name, true, false))
+    (std.bytes.eq(name, d) && !folder) || (name.len > d.len && lib.starts(name, d) && name[d.len] == '/') || (lib.is_pattern(pattern) && lib.wildmatch(p, name, true, false))
+}
+
+priv fn put_table(repo: lib.Repo, packed: std.ReadMap, ask: RefAsk, patterns: Vec<str>, mut store: lib.Store, mut h: lib.History, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+    let t: RefTable = RefTable.new(repo, now(), false)?
+    let rows: Vec<RefRow> = []
+    for i in 0..refs.list.len() {
+        let name: [u8] = refs.name(i)
+        let folded: std.bytes.Bytes = lib.lower(name)
+        let wanted: bool = patterns.is_empty()
+        for p in patterns { if (if ask.fold { covers_ref(lib.text(lib.lower(p))?, folded) } else { covers_ref(p, name) }) { wanted = true } }
+        for p in ask.exclude { if covers_ref(p, name) { wanted = false } }
+        if wanted { rows.push(RefRow { full: lib.text(name)?.clone(), id: refs.list[i].id, link: if refs.link(i) is .Some(l) { .Some(l.clone()) } else { .None } }) }
+    }
+    t.choose(ask, mut rows, packed, mut store, mut h)?
+    t.arrange(ask, [], mut rows, packed, mut store, mut h)?
+    if ask.most > 0 && rows.len() > ask.most { rows.truncate(ask.most) }
+    t.put(ask, ask.format, rows, packed, mut store, mut h, mut out)?
 }
 
 priv fn put_refs(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, format: str, most: u64, patterns: Vec<str>, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {

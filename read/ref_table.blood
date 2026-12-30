@@ -1,0 +1,570 @@
+/// Lists of refs as `for-each-ref`, `branch` and `tag` print them: which ones, in what order, and in what words, by
+/// git-for-each-ref(1).
+namespace read
+
+/// What a list was asked for. Words that name commits are looked up when the repository is open.
+pub struct RefAsk {
+    pub format: str = ""
+    pub sorts: Vec<str> = []
+    pub contains: Vec<str> = []
+    pub lacks: Vec<str> = []
+    pub merged: Vec<str> = []
+    pub unmerged: Vec<str> = []
+    pub points: Vec<str> = []
+    pub most: u64 = 0
+    pub fold: bool = false
+    pub skip_empty: bool = false
+    pub exclude: Vec<str> = []
+    /// Every name of a commit with its option, as typed.
+    typed: Vec<(str, str)> = []
+}
+
+pub fn RefAsk.filters(q: RefAsk) -> bool { q.contains.len() + q.lacks.len() + q.merged.len() + q.unmerged.len() + q.points.len() > 0 }
+
+/// Takes an option that all three commands know. `next` is the word behind it; `used` says that it belongs to the option.
+pub fn RefAsk.take(mut q: RefAsk, w: str, next: Option<str>, mut used: bool) -> bool fails { lib.Pass } {
+    let name: str = w.clone()
+    let value: Option<str> = .None
+    let cut: u64 = std.bytes.find_byte(w, 0, w.len(), '=')
+    if w.starts_with("--") && cut < w.len() { name = w[0..cut].clone(); value = .Some(w[cut + 1..].clone()) }
+    match name {
+        "--ignore-case" | "-i" => { q.fold = true; return true },
+        "--omit-empty" => { q.skip_empty = true; return true },
+        "--format" | "--sort" | "--points-at" | "--contains" | "--no-contains" | "--with" | "--without" | "--merged" | "--no-merged" => {},
+        _ => return false,
+    }
+    if value.is_none() {
+        // The word is needed for some, and stands for `HEAD` when it is missing for others.
+        let optional: bool = name != "--format" && name != "--sort"
+        if next is .Some(n) && !(optional && n.starts_with("-") && n.len() > 1) { value = .Some(n.clone()); used = true }
+        else if optional { value = .Some("HEAD") } else { fail lib.Pass {} }
+    }
+    let v: str = value ?? ""
+    if name != "--format" && name != "--sort" { q.typed.push((if name == "--with" { "contains" } else if name == "--without" { "no-contains" } else { name[2..].clone() }, v.clone())) }
+    match name {
+        "--format" => { q.format = v },
+        // The one typed last counts first.
+        "--sort" => { q.sorts.push(v) },
+        "--points-at" => { q.points.push(v) },
+        "--contains" | "--with" => { q.contains.push(v) },
+        "--no-contains" | "--without" => { q.lacks.push(v) },
+        "--merged" => { q.merged.push(v) },
+        _ => { q.unmerged.push(v) },
+    }
+    true
+}
+
+/// One ref, or a line that stands for `HEAD` when that is on no branch: then `name` is what is shown.
+pub struct RefRow { pub full: str, pub id: lib.Oid, pub link: Option<str>, pub alone: bool = false }
+
+/// A field of a format, taken apart.
+priv struct Atom { name: str, deep: bool, more: str }
+
+priv enum RefPart { Text { d: Vec<u8> }, Field { a: Atom } }
+
+/// What is known about the repository while a list is made.
+pub struct RefTable {
+    repo: lib.Repo
+    branch: Option<str>
+    now: u64
+    kept: Map<lib.Oid, lib.Object>
+    colours: bool
+}
+
+pub fn RefTable.new(repo: lib.Repo, now: u64, colours: bool) -> RefTable needs { std.os.Libc } fails { lib.Pass } {
+    RefTable { repo: repo.clone(), branch: lib.current_branch(repo)?, now, kept: Map.new(), colours }
+}
+
+const FIELDS: [str; 48] = ["refname", "objecttype", "objectsize", "objectname", "tree", "parent", "numparent", "object", "type", "tag", "author", "authorname", "authoremail", "authordate",
+    "committer", "committername", "committeremail", "committerdate", "tagger", "taggername", "taggeremail", "taggerdate", "creator", "creatordate", "subject", "body", "contents", "upstream", "push", "symref", "HEAD",
+    "color", "align", "end", "if", "then", "else", "worktreepath", "ahead-behind", "raw", "trailers", "deltabase", "flag", "signature", "describe", "is-base", "rest", "import"]
+
+priv fn atom_of(text: str) -> Atom needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    let deep: bool = text.starts_with("*")
+    let t: str = if deep { text[1..].clone() } else { text.clone() }
+    let cut: u64 = std.bytes.find_byte(t, 0, t.len(), ':')
+    let name: str = t[0..cut].clone()
+    // `if=equals`.
+    let eq: u64 = std.bytes.find_byte(name, 0, name.len(), '=')
+    if eq < name.len() { name = name[0..eq].clone(); cut = eq }
+    let known: bool = for f in FIELDS { if f == name { break true } } else { false }
+    if !known { lib.die("fatal: unknown field name: $text\n") }
+    for odd in ["raw", "trailers", "deltabase", "flag", "signature", "describe", "is-base", "rest", "import"] { if name == odd { fail lib.Pass {} } }
+    Atom { name, deep, more: if cut < t.len() { t[cut + 1..].clone() } else { "" } }
+}
+
+priv fn parts_of(format: str) -> Vec<RefPart> needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    let out: Vec<RefPart> = []
+    let text: Vec<u8> = []
+    let i: u64 = 0
+    while i < format.len() {
+        let b: u8 = format.byte(i)
+        if b != '%' || i + 1 >= format.len() { text.push(b); i += 1; continue }
+        if format.byte(i + 1) == '%' { text.push('%'); i += 2; continue }
+        if format.byte(i + 1) == '(' {
+            let close: u64 = std.bytes.find_byte(format, i, format.len(), ')')
+            if close == format.len() { fail lib.Pass {} }
+            if !text.is_empty() { out.push(.Text { d: std.mem.take(mut text) }) }
+            out.push(.Field { a: atom_of(format[i + 2..close].clone())? })
+            i = close + 1
+            continue
+        }
+        if i + 2 < format.len() && std.enc.hex_nibble(format.byte(i + 1)) is .Some(a) && std.enc.hex_nibble(format.byte(i + 2)) is .Some(c) { text.push(a * 16 + c); i += 3; continue }
+        text.push(b)
+        i += 1
+    }
+    if !text.is_empty() { out.push(.Text { d: text }) }
+    out
+}
+
+/// `lstrip=N` and `rstrip=N`: parts of a name between slashes, counted from the other end when `n` is negative.
+priv fn strip(name: str, how: str) -> str fails { lib.Pass } {
+    let left: bool = how.starts_with("lstrip=") || how.starts_with("strip=")
+    if !left && !how.starts_with("rstrip=") { fail lib.Pass {} }
+    let v: str = how[std.bytes.find_byte(how, 0, how.len(), '=') + 1..].clone()
+    let back: bool = v.starts_with("-")
+    let n: u64 = std.num.parse_u64(if back { v[1..].clone() } else { v }) catch { _ => fail lib.Pass {} }
+    let parts: Vec<str> = name.split("/")
+    let drop: u64 = if back { if parts.len() > n { parts.len() - n } else { 0 } } else { n }
+    if drop >= parts.len() { return "" }
+    let out: str = ""
+    for k in (if left { drop } else { 0 })..(if left { parts.len() } else { parts.len() - drop }) { if !out.is_empty() { out.push("/") }; out.push(parts[k]) }
+    out
+}
+
+priv fn RefTable.named(t: RefTable, packed: std.ReadMap, full: str, how: str) -> str needs { std.os.Libc } fails { lib.Pass } {
+    if how.is_empty() { return full.clone() }
+    if how == "short" { return lib.shorten(t.repo, packed, full)? }
+    strip(full, how)?
+}
+
+priv fn RefTable.object(mut t: RefTable, mut store: lib.Store, id: lib.Oid) -> lib.Object needs { std.os.Libc } fails { lib.Pass } {
+    if t.kept.lookup(id) is .Some(o) { return o.clone() }
+    let o: lib.Object = lib.read_object(mut store, id)?
+    if t.kept.len() > 4 { t.kept = Map.new() }
+    t.kept.insert(id, o.clone())
+    o
+}
+
+priv fn who_line(o: lib.Object, name: str) -> Option<Vec<u8>> {
+    let d: [u8] = o.data.view_of()
+    if o.kind is .Commit && (name == "author" || name == "committer") { if lib.header_of(d, std.bytes.of_str("$name ")) is .Some(l) { return .Some(std.slice.to_vec(l)) } }
+    if o.kind is .Tag && name == "tagger" { if lib.header_of(d, b"tagger ") is .Some(l) { return .Some(std.slice.to_vec(l)) } }
+    if name == "creator" { return if o.kind is .Commit { who_line(o, "committer") } else if o.kind is .Tag { who_line(o, "tagger") } else { .None } }
+    .None
+}
+
+/// The time in an `author` line and its like, or 0.
+priv fn time_of(o: lib.Object, name: str) -> u64 fails { lib.Pass } { if who_line(o, name) is .Some(l) { lib.person(l)?.time } else { 0 } }
+
+/// Where the message starts and where a signature at its end does.
+priv fn message_at(o: lib.Object) -> (u64, u64) {
+    let d: [u8] = o.data.view_of()
+    let at: u64 = std.bytes.find(d, 0, d.len, b"\n\n")
+    let from: u64 = std.num.min(at + 2, d.len)
+    while from < d.len && d[from] == '\n' { from += 1 }
+    let end: u64 = d.len
+    if o.kind is .Tag {
+        let k: u64 = from
+        while k < d.len {
+            for mark in ["-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SSH SIGNATURE-----", "-----BEGIN SIGNED MESSAGE-----"] { if lib.starts(d[k..], mark) { return (from, k) } }
+            k = std.bytes.find_byte(d, k, d.len, '\n') + 1
+        }
+    }
+    (from, end)
+}
+
+/// The value of one field, as bytes.
+priv fn RefTable.value(mut t: RefTable, a: Atom, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> Vec<u8> needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let words: str = match a.name {
+        "refname" => { if r.alone { return std.slice.to_vec(std.bytes.of_str(r.full)) }; t.named(packed, r.full, a.more)? },
+        "symref" => if r.link is .Some(to) { t.named(packed, to, a.more)? } else { "" },
+        "HEAD" => if t.branch is .Some(b) && r.full == "refs/heads/$b" || r.alone { "*" } else { " " },
+        "upstream" | "push" => t.follows(a, r, packed, mut store, mut h)?,
+        "worktreepath" => t.place(r)?,
+        "ahead-behind" => {
+            let base: lib.Oid = commit_named(t.repo, packed, mut store, mut h, a.more)?
+            let id: lib.Oid = lib.peel(mut store, r.id)?
+            if !(t.object(mut store, id)?.kind is .Commit) { return [] }
+            let (x, y): (u64, u64) = lib.ahead_behind(mut store, mut h, id, base)?
+            "$x $y"
+        },
+        "color" => { if !t.colours { return [] }; lib.colour(a.more)? },
+        _ => return t.fact(a, r, mut store)?,
+    }
+    std.slice.to_vec(std.bytes.of_str(words))
+}
+
+/// A field that comes from the object, or with a star from what a tag is for.
+priv fn RefTable.fact(mut t: RefTable, a: Atom, r: RefRow, mut store: lib.Store) -> Vec<u8> needs { std.os.Libc } fails { lib.Pass } {
+    let id: lib.Oid = r.id
+    if a.deep {
+        if !(t.object(mut store, id)?.kind is .Tag) { return [] }
+        id = lib.peel(mut store, id)?
+    }
+    if a.name == "objectname" {
+        let n: u64 = 40
+        if a.more == "short" { n = store.short_length(id)? } else if a.more.starts_with("short=") {
+            let least: u64 = std.num.parse_u64(a.more[6..].clone()) catch { _ => fail lib.Pass {} }
+            n = store.unique_length(id, std.num.clamp(least, 4, 40))?
+        } else if !a.more.is_empty() { fail lib.Pass {} }
+        return std.slice.to_vec(std.bytes.of_str(id.hex()[0..n]))
+    }
+    let o: lib.Object = t.object(mut store, id)?
+    let d: [u8] = o.data.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for person in ["author", "committer", "tagger", "creator"] {
+        if !a.name.starts_with(person) { continue }
+        let part: str = a.name[person.len()..].clone()
+        let .Some(line) = who_line(o, person) else { return [] }
+        let p: lib.Person = lib.person(line)?
+        if part.is_empty() { return line }
+        if part == "name" { return std.slice.to_vec(line.view_of()[0..p.name_to]) }
+        if part == "email" {
+            let mail: [u8] = line.view_of()[p.mail_from..p.mail_to]
+            if a.more.is_empty() { return std.slice.to_vec(line.view_of()[p.mail_from - 1..p.mail_to + 1]) }
+            if a.more == "trim" { return std.slice.to_vec(mail) }
+            if a.more == "localpart" { return std.slice.to_vec(mail[0..std.bytes.find_byte(mail, 0, mail.len, '@')]) }
+            fail lib.Pass {}
+        }
+        let pattern: str = ""
+        let look: lib.Look = lib.Look { dates: lib.parse_dates(if a.more.is_empty() { "default" } else { a.more }, mut pattern)?, pattern: "", now: t.now, marks: .None, people: .None }
+        look.pattern = pattern
+        look.put_time(p.time, p.zone, mut out)?
+        return std.slice.to_vec(out)
+    }
+    match a.name {
+        "objecttype" => out.push_str(kind_name(o.kind)),
+        "objectsize" => { if !a.more.is_empty() { fail lib.Pass {} }; out.push_u64(d.len) },
+        "tree" | "parent" | "numparent" => {
+            if !(o.kind is .Commit) { return [] }
+            let c: lib.Commit = lib.parse_commit(id, o.data)?
+            let ids: Vec<lib.Oid> = if a.name == "tree" { [c.tree] } else { c.parents }
+            if a.name == "numparent" { out.push_u64(ids.len()) } else {
+                for k in 0..ids.len() {
+                    if k > 0 { out.push_byte(' ') }
+                    if !a.more.is_empty() && a.more != "short" { fail lib.Pass {} }
+                    let digits: u64 = if a.more == "short" { store.short_length(ids[k])? } else { 40u64 }
+                    out.push_str(ids[k].hex()[0..digits])
+                }
+            }
+        },
+        "object" | "type" | "tag" => {
+            if !(o.kind is .Tag) { return [] }
+            if lib.header_of(d, std.bytes.of_str("${a.name} ")) is .Some(l) { out.push_bytes(l) }
+        },
+        "subject" | "body" | "contents" => {
+            if !(o.kind is .Tag) && !(o.kind is .Commit) { return [] }
+            if lib.header_of(d, b"encoding ").is_some() { fail lib.Pass {} }
+            let (from, end): (u64, u64) = message_at(o)
+            let m: [u8] = d[from..d.len]
+            let sign: u64 = end - from
+            // The first paragraph, and what comes after it. Its lines may end in CRLF.
+            let stop: u64 = 0
+            while stop < sign && !(m[stop] == '\n' && (stop + 1 >= sign || m[stop + 1] == '\n' || (m[stop + 1] == '\r' && stop + 2 < sign && m[stop + 2] == '\n'))) { stop += 1 }
+            let rest: u64 = stop
+            while rest < sign && (m[rest] == '\n' || (m[rest] == '\r' && rest + 1 < sign && m[rest + 1] == '\n')) { rest += 1 }
+            while stop > 0 && m[stop - 1] == '\r' { stop -= 1 }
+            let what: str = if a.name == "contents" { a.more.clone() } else { a.name.clone() }
+            if a.name == "body" && !a.more.is_empty() { fail lib.Pass {} }
+            if what.is_empty() { out.push_bytes(m) }
+            else if what == "subject" {
+                let line: std.bytes.Bytes = std.bytes.Bytes.new()
+                for k in 0..stop { if m[k] == '\r' && k + 1 < stop && m[k + 1] == '\n' { continue }; line.push_byte(if m[k] == '\n' { ' ' } else { m[k] }) }
+                if a.name == "subject" && a.more == "sanitize" { put_file_name(line, mut out) } else if a.name == "contents" || a.more.is_empty() { out.push_bytes(line) } else { fail lib.Pass {} }
+            }
+            else if what == "body" { out.push_bytes(m[rest..if a.name == "body" { m.len } else { sign }]) }
+            else if what == "size" { out.push_u64(m.len) }
+            else if what == "signature" { out.push_bytes(m[sign..]) }
+            else if what.starts_with("lines=") {
+                let n: u64 = std.num.parse_u64(what[6..].clone()) catch { _ => fail lib.Pass {} }
+                put_first_lines(m[0..sign], n, mut out)
+            }
+            else { fail lib.Pass {} }
+        },
+        _ => fail lib.Pass {},
+    }
+    std.slice.to_vec(out)
+}
+
+/// The first `n` lines of a message, all but the first set in.
+priv fn put_first_lines(m: [u8], n: u64, mut out: std.bytes.Bytes) {
+    let end: u64 = m.len
+    while end > 0 && m[end - 1] == '\n' { end -= 1 }
+    let at: u64 = 0
+    for k in 0..n {
+        if at >= end { return }
+        let to: u64 = std.bytes.find_byte(m, at, end, '\n')
+        if k > 0 { out.push_str("\n    ") }
+        out.push_bytes(m[at..to])
+        at = to + 1
+    }
+}
+
+/// A subject as part of a file's name: letters, digits, dots and underscores, and one dash for all others in a row.
+pub fn put_file_name(d: [u8], mut out: std.bytes.Bytes) {
+    let gap: u8 = 2
+    let from: u64 = out.len()
+    for i in 0..d.len {
+        let b: u8 = d[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' {
+            if gap == 1 { out.push_byte('-') }
+            gap = 0
+            // No two dots after each other.
+            if b == '.' && i + 1 < d.len && d[i + 1] == '.' { continue }
+            out.push_byte(b)
+        } else if gap != 2 { gap = 1 }
+    }
+    while out.len() > from && (out.byte(out.len() - 1) == '.' || out.byte(out.len() - 1) == '-') { out.truncate(out.len() - 1) }
+}
+
+/// The path of the worktree that has a branch.
+priv fn RefTable.place(t: RefTable, r: RefRow) -> str needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    if !r.full.starts_with("refs/heads/") { return "" }
+    if t.branch is .Some(b) && r.full == "refs/heads/$b" { return t.repo.root.clone() }
+    lib.checked_out(t.repo, true)?.lookup(r.full[11..].clone()) ?? ""
+}
+
+/// The commit a word of an option names. Ends the program with git's words when there is none.
+pub fn commit_named(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, word: str, option: str = "contains") -> lib.Oid needs { std.os.Libc, lib.ReadSys, std.tasks.Tasks } fails { lib.Pass } {
+    let up: bool = option.ends_with("contains")
+    let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut h, word)?.id } catch { lib.NoName { .. } => { let _ = lib.complain("${if up { "error" } else { "fatal" }}: malformed object name $word\n"); lib.ReadSys.leave(if up { 129 } else { 128 }); fail lib.Pass {} }, _ => ? }
+    let to: lib.Oid = lib.peel(mut store, id)?
+    let kind: lib.Type = lib.read_object(mut store, to)?.kind
+    if !(kind is .Commit) {
+        let _ = lib.complain("error: object ${to.hex()} is a ${kind_name(kind)}, not a commit\nerror: ${if up { "no such commit $word" } else { "option `$option' must point to a commit" }}\n")
+        lib.ReadSys.leave(129)
+        fail lib.Pass {}
+    }
+    to
+}
+
+/// `upstream` and `push`.
+priv fn RefTable.follows(t: RefTable, a: Atom, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> str needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    if !r.full.starts_with("refs/heads/") || r.alone { return "" }
+    let b: str = r.full[11..].clone()
+    let c: lib.Config = t.repo.config
+    if a.more == "remotename" || a.more == "remoteref" {
+        let key: str = if a.more == "remotename" { "remote" } else { "merge" }
+        if a.name == "push" { fail lib.Pass {} }
+        return if c.text("branch", .Some(b.clone()), key)? is .Some(v) { lib.text(v)?.clone() } else { "" }
+    }
+    let up: Option<str> = lib.upstream_of(t.repo, b)?
+    if a.name == "push" {
+        // Where a push without words goes, and our copy of that.
+        for s in c.settings { if std.bytes.eq(lib.lower(c.section(s)), b"remote") && std.bytes.eq(lib.lower(c.key(s)), b"push") { fail lib.Pass {} } }
+        if c.text("branch", .Some(b.clone()), "pushremote")?.is_some() || c.text("remote", .None, "pushdefault")?.is_some() { fail lib.Pass {} }
+        let how: str = if c.text("push", .None, "default")? is .Some(v) { lib.text(v)?.clone() } else { "simple" }
+        let .Some(from) = c.text("branch", .Some(b.clone()), "remote")? else { return "" }
+        if how == "nothing" { return "" }
+        if how == "current" || how == "matching" { up = .Some("refs/remotes/${lib.text(from)?}/$b") }
+        else if how == "simple" { if c.text("branch", .Some(b.clone()), "merge")? is .Some(m) { if lib.text(m)? != "refs/heads/$b" { return "" } } else { return "" } }
+    }
+    let .Some(full) = up else { return "" }
+    if a.more.starts_with("track") {
+        let bare: bool = a.more.contains("nobracket")
+        let .Some(theirs) = lib.read_ref(t.repo, packed, full)? else { return if a.more == "trackshort" { "" } else if bare { "gone" } else { "[gone]" } }
+        let (x, y): (u64, u64) = lib.ahead_behind(mut store, mut h, r.id, theirs)?
+        if a.more == "trackshort" { return if x > 0 && y > 0 { "<>" } else if x > 0 { ">" } else if y > 0 { "<" } else { "=" } }
+        let s: str = if x > 0 && y > 0 { "ahead $x, behind $y" } else if x > 0 { "ahead $x" } else if y > 0 { "behind $y" } else { "" }
+        return if s.is_empty() || bare { s } else { "[$s]" }
+    }
+    t.named(packed, full, a.more)?
+}
+
+/// Something open in a format: what was written before it began, and for `if` how far it is.
+priv struct Open { kind: u8, out: std.bytes.Bytes, a: Atom, state: u8 = 0, yes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// One line of the list.
+priv fn RefTable.line(mut t: RefTable, parts: Vec<RefPart>, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> std.bytes.Bytes needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let open: Vec<Open> = []
+    let painted: bool = false
+    for p in parts {
+        match p {
+            .Text { d } => out.push_bytes(d),
+            .Field { a } => {
+                if a.name == "color" { painted = !(a.more == "reset") }
+                match a.name {
+                    "align" | "if" => { open.push(Open { kind: if a.name == "if" { 'i' } else { 'a' }, out: std.mem.take(mut out), a: a.clone() }) },
+                    "then" => {
+                        let n: u64 = open.len()
+                        if n == 0 || open[n - 1].kind != 'i' || open[n - 1].state != 0 { fail lib.Pass {} }
+                        let s: str = std.text.from_utf8_lossy(out.view_of()).clone()
+                        let want: str = open[n - 1].a.more.clone()
+                        let yes: bool = if want.is_empty() { !s.trim().is_empty() } else if want.starts_with("equals=") { s == want[7..] } else if want.starts_with("notequals=") { s != want[10..] } else { fail lib.Pass {} }
+                        open[n - 1].state = if yes { 1 } else { 2 }
+                        out.clear()
+                    },
+                    "else" => {
+                        let n: u64 = open.len()
+                        if n == 0 || open[n - 1].kind != 'i' || open[n - 1].state == 0 { fail lib.Pass {} }
+                        open[n - 1].yes = std.mem.take(mut out)
+                        open[n - 1].state += 2
+                    },
+                    "end" => {
+                        let last: Open = open.pop() catch { _ => fail lib.Pass {} }
+                        let inner: std.bytes.Bytes = std.mem.take(mut out)
+                        out = last.out
+                        if last.kind == 'i' {
+                            // 1 and 3: what stands behind `then` counts. 4: what stands behind `else`.
+                            if last.state == 0 { fail lib.Pass {} }
+                            if last.state == 1 || last.state == 4 { out.push_bytes(inner) } else if last.state == 3 { out.push_bytes(last.yes) }
+                        } else { put_aligned(inner, last.a.more, mut out)? }
+                    },
+                    _ => out.push_bytes(t.value(a, r, packed, mut store, mut h)?),
+                }
+            },
+        }
+    }
+    if !open.is_empty() { lib.die("fatal: format: %(end) atom missing\n") }
+    if painted && t.colours { out.push_str("\x1b[m") }
+    out
+}
+
+/// `align:WIDTH[,POSITION]`, in any order and with names.
+priv fn put_aligned(d: [u8], how: str, mut out: std.bytes.Bytes) fails { lib.Pass } {
+    let width: u64 = 0
+    let side: str = "left"
+    for w in how.split(",") {
+        let v: str = if w.starts_with("width=") { w[6..].clone() } else if w.starts_with("position=") { w[9..].clone() } else { w.clone() }
+        if v == "left" || v == "right" || v == "middle" { side = v } else { width = std.num.parse_u64(v) catch { _ => fail lib.Pass {} } }
+    }
+    let wide: u64 = lib.columns_of(d)
+    let room: u64 = if width > wide { width - wide } else { 0 }
+    let before: u64 = if side == "right" { room } else if side == "middle" { room / 2 } else { 0 }
+    for _k in 0..before { out.push_byte(' ') }
+    out.push_bytes(d)
+    for _k in before..room { out.push_byte(' ') }
+}
+
+/// Which commits each of some refs leads to: whether one of `goals` is among them.
+priv fn reaches(mut store: lib.Store, mut h: lib.History, from: lib.Oid, goals: Set<lib.Oid>, mut known: Map<u64, bool>) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let stack: Vec<(u64, u64)> = [(h.load(mut store, from)?, 0)]
+    while stack.len() > 0 {
+        let top: u64 = stack.len() - 1
+        let (i, k): (u64, u64) = stack[top]
+        if known.contains(i) { stack.truncate(top); continue }
+        if goals.contains(h.commits[i].id) { known.insert(i, true); stack.truncate(top); continue }
+        if k > 0 {
+            let p: u64 = h.load(mut store, h.commits[i].parents[k - 1])?
+            if known.lookup(p) == .Some(true) { known.insert(i, true); stack.truncate(top); continue }
+        }
+        if k == h.commits[i].parents.len() { known.insert(i, false); stack.truncate(top); continue }
+        stack[top] = (i, k + 1)
+        let next: u64 = h.load(mut store, h.commits[i].parents[k])?
+        if !known.contains(next) { stack.push((next, 0)) }
+    }
+    known.lookup(h.load(mut store, from)?) == .Some(true)
+}
+
+/// Leaves out what the filters don't want.
+pub fn RefTable.choose(mut t: RefTable, q: RefAsk, mut rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if !q.filters() { return }
+    // What is wrong with a name is said in the order they were typed.
+    for (option, w) in q.typed {
+        if option != "points-at" { let _ = commit_named(t.repo, packed, mut store, mut h, w, option)?; continue }
+        let _ = lib.name_rev(t.repo, packed, mut store, mut h, w) catch { lib.NoName { .. } => { let _ = lib.complain("error: malformed object name '$w'\n"); lib.ReadSys.leave(129); fail lib.Pass {} }, _ => ? }
+    }
+    if !q.points.is_empty() {
+        let ids: Set<lib.Oid> = Set.new()
+        for w in q.points {
+            let named: lib.Named = lib.name_rev(t.repo, packed, mut store, mut h, w) catch { lib.NoName { .. } => fail lib.Pass {}, _ => ? }
+            let id: lib.Oid = named.id
+            let _ = ids.insert(id)
+        }
+        let kept: Vec<RefRow> = []
+        for r in rows {
+            let hit: bool = ids.contains(r.id)
+            if !hit { let o: lib.Object = t.object(mut store, r.id)?; if o.kind is .Tag && lib.Oid.from_hex(o.data.view_of()[7..47]) is .Some(to) { hit = ids.contains(to) || ids.contains(lib.peel(mut store, r.id)?) } }
+            if hit { kept.push(r.clone()) }
+        }
+        rows = kept
+    }
+    for (words, wanted, up) in [(q.contains.clone(), true, true), (q.lacks.clone(), false, true), (q.merged.clone(), true, false), (q.unmerged.clone(), false, false)] {
+        if words.is_empty() { continue }
+        let goals: Set<lib.Oid> = Set.new()
+        let tips: Vec<lib.Oid> = []
+        for w in words { let id: lib.Oid = commit_named(t.repo, packed, mut store, mut h, w, if up { "contains" } else if wanted { "merged" } else { "no-merged" })?; let _ = goals.insert(id); tips.push(id) }
+        let known: Map<u64, bool> = Map.new()
+        let below: Set<lib.Oid> = Set.new()
+        if !up {
+            // All that the commits lead to.
+            let left: Vec<lib.Oid> = tips.clone()
+            while left.len() > 0 {
+                let at: lib.Oid = left[left.len() - 1]
+                left.truncate(left.len() - 1)
+                if !below.insert(at) { continue }
+                for p in h.commits[h.load(mut store, at)?].parents.clone() { left.push(p) }
+            }
+        }
+        let kept: Vec<RefRow> = []
+        for r in rows {
+            let id: lib.Oid = lib.peel(mut store, r.id)?
+            if !(t.object(mut store, id)?.kind is .Commit) { continue }
+            let hit: bool = if up { reaches(mut store, mut h, id, goals, mut known)? } else { below.contains(id) }
+            if hit == wanted { kept.push(r.clone()) }
+        }
+        rows = kept
+    }
+}
+
+/// Brings the rows in order. `usual` are the keys when none were typed.
+pub fn RefTable.arrange(mut t: RefTable, q: RefAsk, usual: Vec<str>, mut rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let keys: Vec<str> = if q.sorts.is_empty() { usual.clone() } else { q.sorts.clone() }
+    if keys.is_empty() || (keys.len() == 1 && keys[0] == "refname" && !q.fold) { return }
+    // For each row, what each key says: a number or a word.
+    let marks: Vec<Vec<(u64, Vec<u8>)>> = []
+    let ways: Vec<(bool, u8)> = []
+    let atoms: Vec<Atom> = []
+    for raw in keys {
+        let down: bool = raw.starts_with("-")
+        let k: str = if down { raw[1..].clone() } else { raw.clone() }
+        let version: bool = k.starts_with("version:") || k.starts_with("v:")
+        if version { k = k[std.bytes.find_byte(k, 0, k.len(), ':') + 1..].clone() }
+        let a: Atom = atom_of(k)?
+        ways.push((down, if version { 'v' } else if a.name.ends_with("date") || a.name == "objectsize" || a.name == "numparent" { 'n' } else { 's' }))
+        atoms.push(a)
+    }
+    for s in t.repo.config.settings { if t.repo.config.names(s, "versionsort", .None, "suffix") || t.repo.config.names(s, "versionsort", .None, "prereleasesuffix") { fail lib.Pass {} } }
+    for r in rows {
+        let one: Vec<(u64, Vec<u8>)> = []
+        for k in 0..atoms.len() {
+            if ways[k].1 != 'n' { let v: Vec<u8> = t.value(atoms[k], r, packed, mut store, mut h)?; one.push((0, if q.fold { std.slice.to_vec(lib.lower(v)) } else { v })); continue }
+            let n: u64 = if atoms[k].name.ends_with("date") {
+                let id: lib.Oid = r.id
+                if atoms[k].deep { id = lib.peel(mut store, id)? }
+                if atoms[k].deep && id == r.id { 0 } else { time_of(t.object(mut store, id)?, atoms[k].name[0..atoms[k].name.len() - 4].clone())? }
+            } else { std.num.parse_u64(std.text.from_utf8_lossy(t.fact(atoms[k], r, mut store)?.view_of())) catch { _ => 0 } }
+            one.push((n, []))
+        }
+        marks.push(one)
+    }
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    order.sort_by { a, b =>
+        // `HEAD` on no branch comes first.
+        if rows[a].alone != rows[b].alone { return if rows[a].alone { .Less } else { .Greater } }
+        let k: u64 = ways.len()
+        while k > 0 {
+            k -= 1
+            let (down, kind): (bool, u8) = ways[k]
+            let o: std.Ordering = if kind == 'n' { std.Ord.cmp(marks[a][k].0, marks[b][k].0) } else if kind == 'v' { lib.cmp_version(marks[a][k].1, marks[b][k].1) } else { std.bytes.cmp(marks[a][k].1, marks[b][k].1) }
+            if o is .Equal { continue }
+            return if !down { o } else if o is .Less { .Greater } else { .Less }
+        }
+        std.bytes.cmp(std.bytes.of_str(rows[a].full), std.bytes.of_str(rows[b].full))
+    }
+    rows = [rows[i].clone() for i in order]
+}
+
+/// Prints the rows in the words of `format`.
+pub fn RefTable.put(mut t: RefTable, q: RefAsk, format: str, rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let parts: Vec<RefPart> = parts_of(format)?
+    for p in parts { if p is .Field { a } { if a.name == "ahead-behind" { let _ = lib.name_rev(t.repo, packed, mut store, mut h, a.more) catch { lib.NoName { .. } => { lib.die("fatal: failed to find '${a.more}'\n"); fail lib.Pass {} }, _ => ? } } } }
+    for r in rows {
+        let line: std.bytes.Bytes = t.line(parts, r, packed, mut store, mut h)?
+        if line.is_empty() && q.skip_empty { continue }
+        out.push_bytes(line)
+        out.push_byte('\n')
+    }
+}
