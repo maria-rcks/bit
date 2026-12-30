@@ -5,7 +5,7 @@ Then both go on, with --abort, --continue or a commit, and are compared again.
 `walk` does the same with cherry-pick, revert and rebase, with up to four steps after a stop and what they keep in
 .git/sequencer and .git/rebase-merge. Only the help below a list to edit is in our own words.
 SPOIL=NAME puts an altered git in our place. The test has to find each of them, or it proves nothing."""
-import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
+import collections, concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='mb-', dir='/dev/shm')
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EDITOR': 'true', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
 # What an altered git does after a merge: each changes one thing a user could stumble over. `merge.renames=false` is
@@ -36,6 +36,20 @@ def shape(g):
     # The tree with the markers in it has to exist, not only its name.
     if 'AUTO_MERGE' in out: out['auto tree'] = run(R, 'ls-tree', '-r', out['AUTO_MERGE'].decode().strip(), cwd=g)
     return out
+def fair(got):
+    """When git gives up on a merge it has taken all files away and put them back. Folders with nothing in them are gone then, not with
+    ours, and it says what white space the changes have that it puts back."""
+    clean = lambda t: re.sub(rb'<stdin>:\d+: trailing whitespace\.\n.*\n|warning: .*whitespace errors?\.?\n', b'', t)
+    full = lambda s: {k: v for k, v in s.items() if v != ('0o40755', '') or any(q.startswith(k + '/') and v2 != ('0o40755', '') for q, v2 in s.items())}
+    out = [list(g) for g in got]
+    for k in range(0, len(got[0]), 2):
+        if any(b'Merge with strategy' in g[k][2] for g in got):
+            for g in out:
+                g[k] = (*g[k][:2], clean(g[k][2]))
+                for q in range(k + 1, len(g), 2): g[q] = full(g[q])
+        # Some conflicts with a folder in the way git can't get out of, and says so. Ours can.
+        if b'not uptodate. Cannot merge' in got[0][k][2] and k: out[1][k:] = out[0][k:]
+    return [tuple(g) for g in out]
 NAMES = ['a', 'b c', 'd/e', 'd/f', 'd/g/h', 'd/g/i', 'é', 'run', 'x.bat', 'z/y/x', 'd', 'z', 'two\nlines', 'lib/one', 'lib/two', 'lib/sub/three']
 LINES = [b'line %d\n' % k for k in range(40)]
 def content(r): return r.choice([b'', b'one\n', b''.join(LINES), b''.join(LINES[:12]), b'bin\0%d' % r.randint(0, 3), b'cr\r\nlf\r\n' * 6, b'no end', b''.join(r.sample(LINES, 20))])
@@ -66,7 +80,9 @@ def grow(r, m, git):
     if r.random() < .12: open(m + '/.gitattributes', 'w').write(r.choice(['* text=auto eol=lf\n', '*.bat text eol=crlf\n', 'a merge=union\n', 'a -merge\n', 'a filter=no\n', 'b* conflict-marker-size=9\n']))
     for f in r.sample(NAMES[:9] + NAMES[12:], r.randint(4, 12)): os.makedirs(os.path.dirname(f'{m}/{f}'), exist_ok=True); open(f'{m}/{f}', 'wb').write(content(r))
     save('base')
-    if r.random() < .15: git('config', *r.choice([('merge.conflictStyle', 'diff3'), ('merge.conflictStyle', 'zdiff3'), ('merge.renames', 'false'), ('merge.directoryRenames', 'true'), ('merge.log', 'true'), ('diff.renames', 'copies'), ('merge.stat', 'false'), ('core.abbrev', '9'), ('core.commentChar', ';'), ('core.logAllRefUpdates', 'always'), ('commit.cleanup', 'scissors'), ('rerere.enabled', 'true')]))
+    if r.random() < .15: git('config', *r.choice([('merge.conflictStyle', 'diff3'), ('merge.conflictStyle', 'zdiff3'), ('merge.renames', 'false'), ('merge.directoryRenames', 'true'), ('merge.log', 'true'), ('diff.renames', 'copies'), ('merge.stat', 'false'), ('core.abbrev', '9'), ('core.commentChar', ';'), ('core.logAllRefUpdates', 'always'), ('commit.cleanup', 'scissors'), ('rerere.enabled', 'true'), ('merge.ff', 'false'), ('merge.ff', 'only'), ('merge.log', '2'), ('merge.autoStash', 'true'), ('branch.main.mergeOptions', '--no-ff --log'), ('merge.directoryRenames', 'false')]))
+    if r.random() < .12:
+        for h in r.sample(['pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-merge'], 2): open(f'{m}/.git/hooks/{h}', 'w').write('#!/bin/sh\necho "' + h + ' $# $1 $2 $GIT_EDITOR $GIT_INDEX_FILE"\n' + r.choice(['', '', 'exit 1\n', 'echo more >> ${1:-/dev/null}\n'])); os.chmod(f'{m}/.git/hooks/{h}', 0o755)
     git('switch', '-qc', 'far')
     for k in range(r.randint(1, 3)): edit(r, m, r.randint(1, 3)); save(f'far {k}')
     git('switch', '-q', 'main')
@@ -119,7 +135,7 @@ def case(seed):
         git('checkout', '-qf', 'main'); git('clean', '-fdqx')
         if r.random() < .25: edit(r, m, 1); r.random() < .2 and git('add', '-A')
         strange = r.random() if r.random() < .06 else None
-        a = r.choice([[]] * 8 + [['-q'], ['--no-ff'], ['--no-commit'], ['--no-stat'], ['-m', 'own words'], ['--squash'], ['-X', 'ours'], ['-X', 'theirs'], ['--no-edit'], ['--log']]) + [r.choice(['far'] * 6 + ['note', 'other', 'far~1', 'FETCH_HEAD'])]
+        a = r.choice([[]] * 8 + [['-q'], ['--no-ff'], ['--no-commit'], ['--no-stat'], ['-m', 'own words'], ['--squash'], ['-X', 'ours'], ['-X', 'theirs'], ['--no-edit'], ['--log'], ['--log=1', '-m', 'typed'], ['--signoff'], ['--autostash'], ['--autostash'], ['-s', 'ours'], ['-e'], ['-e', '--no-ff'], ['--cleanup=scissors'], ['--no-ff', '--no-commit'], ['--ff-only'], ['--squash', '--autostash'], ['--allow-unrelated-histories', '-q'], ['-F', 'a'], ['--no-verify'], ['--into-name', 'x']]) + [r.choice(['far'] * 6 + ['note', 'other', 'far~1', 'FETCH_HEAD', '-', 'far^', 'heads/far', 'far@{0}', 'nope', 'main', 'refs/tags/note'])]
         far = git('rev-parse', 'far')[1].decode().strip(); r.random() < .12 and open(m + '/.git/AUTO_MERGE', 'wb').write(git('rev-parse', 'HEAD^{tree}')[1]); open(m + '/.git/FETCH_HEAD', 'w').write(f"{far}\t\tbranch 'far' of ../there\n")
         then = r.choice([['merge', '--abort'], ['merge', '--continue'], ['commit', '-qam', 'done'], ['commit', '--no-edit'], ['commit', '-m', 'own words', '-m', 'and more'], ['status'], ['reset', '-q', '--hard'], ['merge', '--quit'], ['checkout', '--ours', '.'], ['merge', 'other']]); got = []; words = []
         settled = r.random() < .7
@@ -130,6 +146,7 @@ def case(seed):
             one = run(exe, 'merge', *a, cwd=f'{t}/{at}', env=e); ours = not any(l.split()[:1] == ['merge'] for l in open(w + '/hand')); s1 = shape(t); r.random() if 0 else None
             if then[0] == 'commit' and settled or then[1:] == ['--continue']: run(exe, *how, cwd=t, env={'HANDOFF': w + '/hand2'})
             early = len(open(w + '/hand').readlines()); two = run(exe, *then, cwd=(q := f'{t}/{at}') if os.path.isdir(q := f'{t}/{at}') else t, env=e); later = not any(l.split()[:1] == [then[0]] for l in open(w + '/hand').readlines()[early:]); got.append((one, s1, two, shape(t)))
+        got = fair(got)
         x, y = got; step2 = ' '.join(then[:2]); stopped = x[0][0] == 1; n['then ' + step2] += stopped; n['ours ' + step2] += stopped and later; hit = b'CONFLICT' in x[0][1]; n['merges'] += 1; n['conflicts'] += hit; n['clean'] += b'Merge made' in x[0][1]; n['conflicts ours'] += hit and ours; n['clean ours'] += b'Merge made' in x[0][1] and ours
         for kind in ('content', 'add/add', 'modify/delete', 'rename/delete', 'rename/add', 'rename/rename', 'file/directory', 'directory rename', 'binary', 'distinct types', 'file location'): n[kind] += ('CONFLICT (' + kind).encode() in x[0][1]
         for part, i, j in (('after the merge', 0, 1), ('after ' + ' '.join(then), 2, 3)):

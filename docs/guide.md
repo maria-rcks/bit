@@ -34,7 +34,7 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 
 - proxies, `git://` and signed pushes
 - `bisect`, `rebase -r`
-- `describe`, `shortlog`, `log --graph`
+- `describe`, `shortlog`, `log -L`
 - signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable
 - rare options of the commands above
 

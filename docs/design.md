@@ -33,7 +33,7 @@ One program. It answers a command itself or hands the whole call to the git that
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
 | `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `-W`, `--patience`, `--histogram`, `--dirstat`, `-S`, `-G`, binary patches |
-| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `--grep`, `--author`, `--since`, `--decorate` | `--graph`, `--follow`, `-g`, `-G`, `-L`, `--topo-order`, `--left-right` but for counting |
+| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark` | `-G`, `-L`, `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
@@ -67,7 +67,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
 | `tag` | making, moving and deleting tags, with `-a`, `-m`, `-F`, `-e`, `--trailer`, `--cleanup` or an editor. No signing, `-v` or `--create-reflog` |
 | `apply` | patches as `git diff` writes them, from a file or a pipe: to the files, `--index`, `--cached`, `--check`, `-R`. No binary parts |
-| `merge` | a branch or commit, `--ff-only`, `--no-ff`, `--no-commit`, `-m`, `-X ours` or `theirs`; conflicts too |
+| `merge` | one side, with `--ff-only`, `--no-ff`, `--no-commit`, `--squash`, `-m`, `-F`, `-e`, `--log`, `--signoff`, `--cleanup`, `--autostash`, `-X ours` or `theirs`, `-s ours`, unrelated histories, hooks, the settings for all of these; conflicts, `--continue`, `--abort` and `--quit`. No merges of three and more, `-s resolve` or `subtree`, or `rerere` |
 | `cherry-pick`, `revert` | commits and ranges, `-n`, `-x`, `-s`, `-e`, `-m`, `-X`, `--ff`, `--allow-empty`, `--empty`, and `--continue`, `--skip`, `--abort`, `--quit`. No signing or `--cleanup` |
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
 | `stash` | `push` with `-u`, `-m` and `-q`, `pop`, `apply`, `drop`, `list`, `show`, `clear`. Paths, `-k`, `-a`, `-p`, `--staged`, `show -u`, and `--index` where something was staged go to git |
@@ -112,6 +112,8 @@ Proxies, client certificates, `git://`, signed pushes and submodules that go alo
 
 - **`rm` of a file seen through a link:** where a tracked folder has become a link, git deletes the files in the folder the link leads to. bit only takes them out of the index.
 - **`mv` that fails halfway:** git leaves what it moved so far in the new place, with an index that doesn't know. bit moves it back.
+- **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
+- **A merge git gives up on:** it takes your changes away and puts them back, which costs you folders with nothing in them. bit looks before it touches anything. It also gets out of some conflicts with `merge --abort` where git says that an entry isn't up to date.
 - **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.
 - **Warnings git prints and bit doesn't.** Files and exit status are the same:
   - when `.git/hooks`, `.git/info/exclude` or `.git/objects/pack` is there but closed to you;

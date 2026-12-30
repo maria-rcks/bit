@@ -1,0 +1,55 @@
+/// `log --follow`: the history of one file through the names it has had.
+namespace lib
+
+/// Where a file came from in the commit that made it: the name and content it had there, how alike they are, and whether the
+/// other file is still there. Every file of the parent can be it, not only those that are gone.
+pub struct Origin { pub name: str, pub old: Version, pub score: u64, pub copied: bool }
+
+/// Looks for the origin of `path`, which the tree `old` doesn't have and `new` has as `now`.
+pub fn origin_of(mut store: Store, old: Oid, new: Oid, path: str, now: Version) -> Option<Origin> needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let gone: Changes = Changes.new()
+    gone_files(mut store, old, .Some(new), b"", mut gone)?
+    let lost: Set<Vec<u8>> = Set.new()
+    for i in 0..gone.list.len() { lost.insert(std.slice.to_vec(gone.name(i))) }
+    let all: Changes = Changes.new()
+    gone_files(mut store, old, .None, b"", mut all)?
+    if all.list.len() == 0 { return .None }
+    // Equal content first, best a file that is gone, and best under the same last part of the name.
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.list.len() {
+        let e: Changed = all.list[i]
+        if e.old.id != now.id || (e.old.mode & 0xF000 != 0x8000 || now.mode & 0xF000 != 0x8000) && e.old.mode != now.mode { continue }
+        let worth: u64 = (if lost.contains(std.slice.to_vec(all.name(i))) { 1 } else { 0 }) + (if std.bytes.eq(base_name(all.name(i)), base_name(path)) { 1 } else { 0 }) + 1
+        if best is .Some(b) { if b.0 >= worth { continue } }
+        best = .Some((worth, i))
+    }
+    if best is .Some((_, i)) { return .Some(Origin { name: text(all.name(i))?.clone(), old: all.list[i].old, score: FULL_SCORE, copied: !lost.contains(std.slice.to_vec(all.name(i))) }) }
+    if now.mode & 0xF000 != 0x8000 { return .None }
+    if all.list.len() > MOST_FILES * MOST_FILES { fail Pass {} }
+    // Files whose sizes are too far apart can't be alike enough. That is known without reading them.
+    let size: u64 = read_object(mut store, now.id)?.data.len()
+    let sizes: Vec<u64> = store.sizes_of([e.old.id for e in all.list])?
+    let far: Map<Oid, u64> = Map.new()
+    for i in 0..all.list.len() { if std.num.min(size, sizes[i]) * 2 < std.num.max(size, sizes[i]) || all.list[i].old.mode & 0xF000 != 0x8000 { far.insert(all.list[i].old.id, sizes[i]) } }
+    let count: u64 = all.list.len()
+    all.add(path, NOTHING, now)
+    let pieces: Vec<Pieces> = cut_all(mut store, all, [i for i in 0..count + 1], far)?
+    // Git remembers a few of the best, and of those it takes one that is gone before any other.
+    let kept: [Candidate; 4] = [Candidate { score: 0, same_name: false, from: 0, used: false }; 4]
+    for k in 0..count {
+        let next: Candidate = Candidate { score: likeness(all, k, count, pieces[k], pieces[count], LEAST), same_name: std.bytes.eq(base_name(all.old_name(k)), base_name(path)), from: k, used: true }
+        let worst: u64 = 0
+        for i in 1..REMEMBERED { if compare_candidates(kept[i], kept[worst]) is .Greater { worst = i } }
+        if compare_candidates(kept[worst], next) is .Greater { kept[worst] = next }
+    }
+    let sorted: Vec<Candidate> = [one for one in kept]
+    sorted.sort_by { a, b => compare_candidates(a, b) }
+    for copies in [false, true] {
+        for one in sorted {
+            if !one.used || one.score < LEAST { break }
+            let there: bool = !lost.contains(std.slice.to_vec(all.name(one.from)))
+            if there == copies { return .Some(Origin { name: text(all.name(one.from))?.clone(), old: all.list[one.from].old, score: one.score, copied: copies }) }
+        }
+    }
+    .None
+}

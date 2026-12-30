@@ -96,6 +96,10 @@ def command(r, ids, refs):
         b = r.choice(refs + ["HEAD", "HEAD", "@", r.choice(ids), r.choice(ids)[:9]])
         return b + r.choice([""] * 6 + ["~1", "~3", "^", "^2", "^^", "~2^2", "^0", "^{commit}", "^{}", "~", "^{tree}"])
     k = r.random()
+    if k < .04:  # what stands on which side, and one file through its names
+        two = [r.choice(["", "", "main"]) + "..." + r.choice(["side", "HEAD~2", "topic/x", "main~3^2"])]
+        if r.random() < .3: return ["log", "--follow"] + r.choice([[], ["--oneline"], ["--name-status", "--oneline"], ["-p"], ["--stat", "-3"], ["--skip=1", "--format=%s"], ["--reverse"]]) + ["--", r.choice(FILES)]
+        return [r.choice(["log", "rev-list"])] + r.sample(["--left-right", "--cherry-pick", "--cherry-mark", "--left-only", "--right-only", "--no-merges", "--count", "--topo-order", "--date-order", "-3", "--cherry"], r.choice([1, 1, 2, 3])) + two
     if k < .12: return ["merge-base"] + r.choice([[], [], ["--is-ancestor"]]) + [rev(), rev()]
     if k < .25: return ["rev-parse"] + r.choice([[], [], ["--verify"], ["--short"], ["--short=6"], ["--short=12"], ["--abbrev-ref"]]) + r.choice([[rev()], [rev()], ["HEAD"], [rev(), rev()], ["--show-toplevel"], ["nope"]])
     a = [r.choice(["log", "log", "log", "show", "rev-list"])]
@@ -110,6 +114,7 @@ def command(r, ids, refs):
     elif r.random() < .4: a.append("--count")
     if a[0] != "show" and r.random() < .3:
         for _ in range(r.choice([1, 1, 2])): a += r.choice([["--grep=" + r.choice(["fix", "body", "FIX", "^more", "line.*two", "é", "nope", "a.b"])], ["--grep", "feat"], ["-i", "--grep=FIX"], ["-E", "--grep=(fix|feat)"], ["-F", "--grep=feat(x)"], ["--author=" + r.choice(["Ann", "bo@", "^Bo", "org>$", "Zoë", "nope", "ann.*org"])], ["--committer=Ann"], [f"--since={1700000000 + r.randrange(90000)}"], [f"--until=@{1700000000 + r.randrange(90000)}"], ["--since=2023-11-15"], ["--until", "2023-11-15 01:00"], ["--since=2023-11-15T00:30:00Z"], ["--before=2 days ago"], ["--after=yesterday"]])
+    if a[0] != "show" and r.random() < .2: a += r.choice([["--graph"], ["--graph"], ["--graph", "--date-order"], ["--topo-order"], ["--date-order"], ["--author-date-order"]])
     if a[0] == "rev-list" and r.random() < .15: a += r.choice([["--parents"], ["--no-walk"], ["--left-right", "--count"]])
     if a[0] != "show" and r.random() < .15: a.append(r.choice(["--all", "--all", "--branches", "--tags", "--remotes"]))
     if a[0] != "show" and r.random() < .1: a.append(f"{rev()}...{rev()}")
@@ -129,7 +134,7 @@ def worker(seed):
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1
-                    if len(bad) < 3:
+                    if len(bad) < int(os.environ.get("SHOW", 3)):
                         x, y = g.stdout.split(b"\n"), j.stdout.split(b"\n"); i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
                         bad.append((seed, a, g.returncode, j.returncode, g.stderr[:80], j.stderr[:200], len(x), len(y), x[max(0, i - 2):i + 3], y[max(0, i - 2):i + 3]))
         finally: shutil.rmtree(d)
@@ -141,4 +146,4 @@ if __name__ == "__main__":
     for c, _ in rs: t.update(c)
     print("seed", base, dict(sorted(t.items())), "WRONG", t["WRONG"])
     for _, b in rs:
-        for x in b[:2]: print("  ", *x, sep=" | ")
+        for x in b[:int(os.environ.get("SHOW", 2))]: print("  ", *x, sep=" | ")

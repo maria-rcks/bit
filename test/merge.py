@@ -1,10 +1,14 @@
 """merge: ours against real git, one call each on random histories, mostly ones that only move forward, with
 local, staged and untracked files about. Files, index, refs, reflogs, words and exit status have to be the same."""
-import concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
+import re, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='mg-', dir='/dev/shm')
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EDITOR': 'true', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
 def run(exe, *a, cwd, env={}): r = subprocess.run([exe, *a], cwd=cwd, env={**base, **env}, capture_output=True, stdin=subprocess.DEVNULL); return r.returncode, r.stdout, r.stderr
 def inside(r, m): return '' if r.random() < .7 else r.choice(sorted(os.path.relpath(p, m) for p, _, _ in os.walk(m) if '/.git' not in p))
+def fair(got):
+    """What git loses and says when it puts files back after a merge it gave up on, see `merge_both.py`."""
+    if not any(b'Merge with strategy' in g[0][2] for g in got): return got
+    return [((g[0][0], g[0][1], re.sub(rb'<stdin>:\d+: trailing whitespace\.\n.*\n|warning: .*whitespace errors?\.?\n', b'', g[0][2])), {k: v for k, v in g[1].items() if v != ('0o40755', '') or any(q.startswith(k + '/') and v2 != ('0o40755', '') for q, v2 in g[1].items())}) for g in got]
 def shape(g):
     out = {'refs': run(R, 'for-each-ref', cwd=g), 'index': run(R, 'ls-files', '-s', '-v', cwd=g)[1], 'status': run(R, 'status', '--porcelain', '--ignored', cwd=g)[1], 'fsck': run(R, 'fsck', cwd=g)[0]}
     for p, ds, fs in os.walk(g):
@@ -44,6 +48,7 @@ def case(seed):
             if k == 'r': at = inside(r, m)
             t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); open(w + '/hand', 'w').close(); got.append((run(exe, 'merge', *a, cwd=f'{t}/{at}', env={**e, 'HANDOFF': w + '/hand'}), shape(t)))
         forward = b'Fast-forward' in (got[0][1].get('/.git/logs/HEAD') or b'').splitlines()[-1]; n[0] += 1; n[1] += forward; theirs = forward and any(l.split()[:1] == ['merge'] for l in open(w + '/hand')); n[2] += theirs; theirs and n[3].append((seed, step, a, e, open(m + '/.git/config').read().split(']')[-1].strip(), os.path.exists(m + '/.gitattributes') and open(m + '/.gitattributes').read(), git('status', '--porcelain', '--ignored')[1]))
+        got = fair(got)
         if got[0] != got[1]: x, y = got[0][1], got[1][1]; bad.append(f'DIFF seed {seed} step {step} merge {a} {e}: said {got[0][0]} / {got[1][0]} | ' + str([(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3])[:700])
     shutil.rmtree(w); return n, bad
 with cf.ProcessPoolExecutor(16) as pool: got = list(pool.map(case, range(int(sys.argv[1]) if sys.argv[1:] else 300)))

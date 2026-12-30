@@ -287,7 +287,6 @@ priv fn check(repo: lib.Repo, q: Ask) -> bit.settings.Sync needs { std.sys.Env, 
     if bit.env.has_hook(repo, "reference-transaction")? { fail lib.Pass {} }
     if q.typed { bit.write.edit.check(repo.config)? }
     if q.amend { for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "notes") { fail lib.Pass {} } } }
-    for file in ["MERGE_AUTOSTASH"] { if lib.named("${repo.git_dir}/$file") { fail lib.Pass {} } }
     if (lib.read_small("${repo.git_dir}/MERGE_RR", 65536)? ?? std.bytes.Bytes.new()).len() > 0 { fail lib.Pass {} }
     // A pick that belongs to a rebase has rules of its own.
     if (lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply")) && lib.named("${repo.git_dir}/CHERRY_PICK_HEAD") { fail lib.Pass {} }
@@ -823,7 +822,7 @@ pub fn author_in(c: lib.Commit) -> std.bytes.Bytes needs { std.sys.Env, std.sys.
 
 /// What follows a commit: automatic maintenance and the summary. Nothing here can undo it.
 priv fn finish(q: Ask, repo: lib.Repo, base: Base, made: Result<lib.Oid, u8>, s: Staged, author: [u8], committer: [u8]) -> bit.Outcome
-    needs { bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+    needs { std.sys.Signals, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
 {
     let id: lib.Oid = match made { .Ok(i) => i, .Err(status) => return .Done { status } }
     maintain(repo, q.quiet)
@@ -832,7 +831,7 @@ priv fn finish(q: Ask, repo: lib.Repo, base: Base, made: Result<lib.Oid, u8>, s:
     let _ = try bit.hooks.run_with(repo, "post-commit", [], [], false, env)
     env = [(e.0.clone(), e.1.clone()) for e in env if e.0 != "GIT_INDEX_FILE"]
     if q.amend { if base.head is .Some(old) { let _ = try bit.hooks.run_with(repo, "post-rewrite", ["amend"], std.bytes.of_str("${old.hex()} ${id.hex()}\n"), false, env) } }
-    if q.quiet { return .Done { status: 0 } }
+    if q.quiet { bit.write.merge.unstash(repo, false); return .Done { status: 0 } }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let ours: Result<bool, lib.Pass> = try summary(q, repo, base, id, s, committer, mut out)
     let status: u8 = 0
@@ -841,8 +840,9 @@ priv fn finish(q: Ask, repo: lib.Repo, base: Base, made: Result<lib.Oid, u8>, s:
         // before that is known: when the original can't count, git prints nothing either.
         status = counted(id, mut out)
     }
-    if status != 0 { return .Done { status } }
+    if status != 0 { bit.write.merge.unstash(repo, false); return .Done { status } }
     if !bit.sys.say(out) { return .Done { status: 128 } }
+    bit.write.merge.unstash(repo, false)
     .Done { status: 0 }
 }
 

@@ -241,6 +241,8 @@ pub struct Walk {
     keys: Option<PathKeys>
     begun: bool
     far: Foresight
+    /// With `--follow`, the name the file has in a commit that changes it, and where it comes from when that commit made it.
+    pub names: Map<u64, (str, Option<Origin>)>
 }
 
 /// Without filters, comparing trees is most of the work, and no comparison needs another's answer. So a second front
@@ -268,7 +270,7 @@ priv const ALONE: u64 = 2000
 /// Set for commits the front has passed. Finding common ancestors uses the same bit, but never during a walk.
 priv const FORESEEN: u8 = 16
 
-pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, exact: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 } } }
+pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, exact: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 }, names: Map.new() } }
 
 fn Walk.insert(mut w: Walk, h: History, i: u64) {
     let date: u64 = h.commits[i].date
@@ -321,6 +323,29 @@ priv fn hide_parents(mut h: History, i: u64) {
         }
     }
 }
+
+/// Everything there is to show and what leads there without changing the paths, for an order that needs to know all of it.
+pub fn Walk.whole(mut w: Walk, mut store: Store, mut h: History) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
+    w.limited = false
+    w.collect(mut store, mut h)?
+    [w.ready[k] for k in 1..w.ready.len() if h.flags[w.ready[k]] & HIDDEN == 0]
+}
+
+/// Has [[Walk.step]] answer with the commits of [[Walk.whole]] in this order.
+pub fn Walk.reorder(mut w: Walk, list: Vec<u64>) {
+    w.ready = [0]
+    for i in list { w.ready.push(i) }
+    w.next = 1
+}
+
+/// Whether a commit the walk has seen is one to show.
+pub fn History.is_shown(h: History, i: u64) -> bool { h.flags[i] & (HIDDEN | DULL) == 0 }
+
+/// Whether nothing hides a commit.
+pub fn History.is_open(h: History, i: u64) -> bool { h.flags[i] & HIDDEN == 0 }
+
+/// Where a commit that changes none of the paths leads. Nowhere when it is hidden.
+pub fn History.leads_on(h: History, i: u64) -> Option<Oid> { if h.flags[i] & HIDDEN != 0 || h.commits[i].parents.len() == 0 { .None } else { .Some(h.commits[i].parents[0]) } }
 
 /// The next commit to show, or `None` at the end.
 pub fn Walk.step(mut w: Walk, mut store: Store, mut h: History) -> Option<u64> needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
@@ -653,7 +678,9 @@ pub fn merge_bases(mut store: Store, mut h: History, a: Oid, b: Oid) -> Vec<Oid>
     let best: Vec<Oid> = []
     for i in found { if h.flags[i] & STALE == 0 { best.push(h.commits[i].id) } }
     // Several can still lead to each other. Git then compares each with each.
-    if best.len() > 1 { fail Pass {} }
+    let drop: Vec<bool> = Vec.filled(best.len(), false)
+    for i in 0..best.len() { for j in 0..best.len() { if i != j && !drop[j] && !drop[i] && leads_to(mut store, mut h, best[j], best[i])? { drop[i] = true } } }
+    best = [best[i] for i in 0..best.len() if !drop[i]]
     for k in 0..h.flags.len() { h.flags[k] = 0 }
     best
 }
