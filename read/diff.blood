@@ -55,7 +55,7 @@ pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { st
 }
 
 /// What two sides a comparison has.
-priv struct Sides { revs: Vec<lib.Named>, specs: Vec<lib.Spec>, files: Vec<str> }
+priv struct Sides { revs: Vec<lib.Named>, specs: Vec<lib.Spec>, files: Vec<str>, notice: str }
 
 pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if q.outside { return outside(mut q, start)? }
@@ -95,7 +95,7 @@ pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, 
 
 /// Sorts the words into what is compared and which files count.
 priv fn sort_sides(q: DiffQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> Sides needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let s: Sides = Sides { revs: [], specs: [], files: [] }
+    let s: Sides = Sides { revs: [], specs: [], files: [], notice: "" }
     let history: lib.History = lib.open_history(repo)
     let in_paths: bool = false
     for n in 0..q.words.len() {
@@ -122,7 +122,7 @@ priv fn sort_sides(q: DiffQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
         let a: lib.Named = named(repo, packed, mut store, mut history, left)?
         let b: lib.Named = named(repo, packed, mut store, mut history, right)?
         // From where the two parted to the second one.
-        if three { a.id = parting(repo, mut store, mut history, a.id, b.id, word)? }
+        if three { a.id = parting(repo, mut store, mut history, a.id, b.id, word, mut s.notice)? }
         s.revs.push(a)
         s.revs.push(b)
     }
@@ -148,10 +148,10 @@ priv fn named(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut his
 }
 
 /// Where the two sides of `A...B` parted. With several such places git takes the first and says so.
-priv fn parting(repo: lib.Repo, mut store: lib.Store, mut history: lib.History, a: lib.Oid, b: lib.Oid, word: str) -> lib.Oid needs { std.os.Libc, lib.ReadSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn parting(repo: lib.Repo, mut store: lib.Store, mut history: lib.History, a: lib.Oid, b: lib.Oid, word: str, mut notice: str) -> lib.Oid needs { std.os.Libc, lib.ReadSys, std.tasks.Tasks } fails { lib.Pass } {
     let found: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, lib.peel_to_commit(mut store, a)?, lib.peel_to_commit(mut store, b)?)?
     if found.len() == 0 { lib.die("fatal: $word: no merge base\n") }
-    if found.len() > 1 { let _ = lib.complain("warning: $word: multiple merge bases, using ${found[0].hex()}\n") }
+    if found.len() > 1 { notice.push("warning: $word: multiple merge bases, using ${found[0].hex()}\n") }
     found[0]
 }
 
@@ -211,7 +211,7 @@ priv fn compare(q: DiffQuery, repo: lib.Repo, sides: Sides, index: lib.Index, un
         lib.close_index(move plain)
         return r?
     }
-    compare_with(q, repo, revs, specs, sides.files, index, [], unborn, mut attributes, mut store)?
+    compare_with(q, repo, revs, specs, sides.files, index, [], unborn, mut attributes, mut store, sides.notice)?
 }
 
 /// Files in conflict, for a patch: beside both sides at once those that both have.
@@ -231,7 +231,7 @@ priv fn conflicts(clashes: Vec<lib.Clash>, specs: Vec<lib.Spec>) -> Vec<lib.Many
     out
 }
 
-priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: Vec<lib.Spec>, typed: Vec<str>, index: lib.Index, clashes: Vec<lib.Clash>, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: Vec<lib.Spec>, typed: Vec<str>, index: lib.Index, clashes: Vec<lib.Clash>, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store, notice: str = "") -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let c: lib.Changes = lib.Changes.new()
     let files: u64 = 0
     for r in revs { if r.mode != 0 { files += 1 } }
@@ -335,6 +335,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     if q.shape.within is .Some(folder) { let to: str = near(repo, folder); if !to.is_empty() { try { lib.ReadSys.chdir(lib.c_path(to))? } catch { std.os.Errno { .. } => fail lib.Pass {} } } }
     let none: lib.Cooked = lib.Cooked.none()
     q.shape.put(mut store, c, mut out, mut none, 0)?
+    if !notice.is_empty() { let _ = lib.complain(notice) }
     let code: u8 = if out.len() > 0 { lib.write_out(out)? } else { 0 }
     if c.stale { bit.renew.quietly(repo) }
     if code != 0 { return code }

@@ -8,6 +8,8 @@ pub struct Version {
     pub id: Oid
     /// The content is in the working tree and `id` isn't known.
     pub on_disk: bool
+    /// Whether `id` is known all the same: looking for renames takes it from the content.
+    pub hashed: bool = false
 }
 
 /// A file that differs. The name is `changes.name(i)`, and `changes.old_name(i)` before a rename.
@@ -163,6 +165,48 @@ pub fn compare_trees(mut store: Store, old: Option<Oid>, new: Option<Oid>, folde
     }
 }
 
+/// The first level of [[compare_trees]]: a folder with changes counts as one of them.
+pub fn compare_tops(mut store: Store, old: Option<Oid>, new: Option<Oid>, specs: Vec<Spec>, mut out: Changes) needs { std.os.Libc } fails { Pass } {
+    let (a, b) = store.tree_pair(old, new)?
+    for d in unlike_entries(a, b)? {
+        // A folder that became a file, or the other way round, is two changes.
+        let kinds: (bool, bool) = (d.was is .Some(e) && e.mode == 0x4000, d.is_now is .Some(f) && f.mode == 0x4000)
+        if !(if kinds.0 || kinds.1 { names_folder(specs, d.name) } else { covers(specs, d.name) }) { continue }
+        out.add(d.name, any_version(d.was), any_version(d.is_now))
+    }
+}
+
+/// Whether a folder is asked for, or lies on the way that a path spells out before its first wildcard.
+priv fn names_folder(specs: Vec<Spec>, name: [u8]) -> bool {
+    if covers(specs, name) { return true }
+    for s in specs {
+        if !s.exclude && s.folder && s.fixed == name.len && std.bytes.eq(s.text.view_of()[0..name.len], name) { return true }
+        if !s.exclude && s.fixed > name.len && std.bytes.eq(s.text.view_of()[0..name.len], name) && s.text[name.len] == '/' { return true }
+    }
+    false
+}
+
+priv fn any_version(e: Option<Entry>) -> Version { if e is .Some(x) { Version { mode: x.mode, id: x.id, on_disk: false } } else { NOTHING } }
+
+/// Files whose times are others than the index remembers, whatever is in them, and those that are gone.
+pub fn disk_by_times(index: Index, specs: Vec<Spec>, mut out: Changes) needs { std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
+    let states: Vec<u8> = look_at_disk(index.rows, index.bytes(), specs)
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..states.len() {
+        if states[i] == SAME || states[i] == EQUAL { continue }
+        let e: IndexEntry = index.entry(i)
+        let old: Version = Version { mode: e.mode, id: e.id, on_disk: false }
+        if states[i] == GONE || states[i] == DIRECTORY { out.add(index.name(i), old, NOTHING); continue }
+        if std.os.lstat_bytes_code(index.name(i), mut st) != 0 { fail Pass {} }
+        let kind: u32 = std.sys.stat_mode(st).to_u32() & 0xF000
+        if kind != 0x8000 && kind != 0xA000 || e.mode & 0xF000 == 0xE000 { fail Pass {} }
+        if states[i] == TOUCHED && index.rows.same_seconds(index.bytes(), e, st) { continue }
+        // One with carriage returns and the old times could still be the same.
+        if states[i] == DOUBT && index.rows.same_facts(index.bytes(), e, st) { fail Pass {} }
+        out.add(index.name(i), old, Version { mode: if kind == 0xA000 { 0xA000 } else if std.sys.stat_mode(st) & 0x40 != 0 { 0x81ED } else { 0x81A4 }, id: NOTHING.id, on_disk: true })
+    }
+}
+
 priv struct Unlike { name: Vec<u8>, was: Option<Entry>, is_now: Option<Entry> }
 
 /// The entries two trees don't share, in git's order.
@@ -275,7 +319,7 @@ priv const DOUBT: u8 = 4
 /// The content is the same, but the index remembers other times. Git then updates the index.
 priv const TOUCHED: u8 = 5
 /// A folder has taken the file's place.
-priv const DIRECTORY: u8 = 6
+pub const DIRECTORY: u8 = 6
 /// Compared by content and the same, with the times the index remembers.
 priv const EQUAL: u8 = 7
 

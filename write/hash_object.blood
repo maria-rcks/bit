@@ -1,5 +1,5 @@
-/// `git hash-object`: names, and with `-w` stores, the bytes on standard input. Files go to the
-/// original until attribute filters exist here, since a path can change what is hashed.
+/// `git hash-object`: names, and with `-w` stores, files and the bytes on standard input. A file goes through the rules for line
+/// ends of the place it has, as `add` does it; filters are for the original.
 namespace bit.write.hash_object
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
@@ -7,44 +7,68 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
 {
     let store: bool = false
     let from_stdin: bool = false
+    let listed: bool = false
+    let raw: bool = false
+    let place_as: Option<str> = .None
+    let files: Vec<str> = []
     let kind: git.ObjectKind = .Blob
     let i: u64 = 1
+    let split: bool = false
     while i < args.len() {
-        let a: str = args[i].to_str() ?? ""
+        let a: str = args[i].to_str() catch { _ => return .Original }
+        i += 1
+        if split || !a.starts_with("-") { files.push(a.clone()); continue }
         match a {
             "-w" => { store = true },
-            "--stdin" => {
-                if from_stdin { return .Original }
-                from_stdin = true
-            },
+            "--stdin" => { if from_stdin { return .Original }; from_stdin = true },
+            "--stdin-paths" => { listed = true },
+            "--no-filters" => { raw = true },
+            "--literally" => {},
+            "--" => { split = true },
             "-t" => {
-                i += 1
                 if i >= args.len() { return .Original }
                 // Trees, commits and tags are checked for well-formedness first; not done here.
                 if !std.bytes.eq(args[i], b"blob") { return .Original }
+                i += 1
             },
-            _ => return .Original,
+            _ => { if a.starts_with("--path=") { place_as = .Some(a[7..].clone()) } else { return .Original } },
         }
-        i += 1
     }
-    if !from_stdin { return .Original }
+    if listed && (from_stdin || !files.is_empty() || place_as.is_some()) { return .Original }
+    if place_as.is_some() && raw { return .Original }
+    if !from_stdin && !listed && files.is_empty() { return .Original }
     let .Some(place) = bit.env.open_plain() else { return .Original }
     let (_, fmt, _): (git.Repo, git.ObjectFormat, str) = move place
+    if fmt != .Sha1 { return .Original }
     // Everything is settled before the first byte is read: afterwards the original would miss it.
     let sync: bool = false
-    let dir: str = ""
-    let shown: str = ""
-    if store {
-        let ready: Result<(), lib.Pass> = try {
-            let shared: lib.Repo = bit.env.open_bare()?
-            bit.settings.objects(shared.config)?
-            sync = bit.settings.sync_of(shared.config)?.loose
-            dir = "${shared.common}/objects"
-            shown = if dir == "${shared.root}/.git/objects" { ".git/objects" } else { dir.clone() }
-            lib.close_store(lib.open_store(shared.common)?)
+    let ready: Result<lib.Repo, lib.Pass> = try {
+        let shared: lib.Repo = bit.env.open_bare()?
+        if store { bit.settings.objects(shared.config)?; sync = bit.settings.sync_of(shared.config)?.loose; lib.close_store(lib.open_store(shared.common)?) }
+        shared
+    }
+    let .Ok(repo) = ready else { return .Original }
+    let dir: str = "${repo.common}/objects"
+    let shown: str = if dir == "${repo.root}/.git/objects" { ".git/objects" } else { dir.clone() }
+    if from_stdin && place_as.is_some() { return .Original }
+    // Files first, so that whoever takes over still finds the input.
+    let done: Vec<(git.ObjectKind, Vec<u8>)> = []
+    if !listed && !from_stdin {
+        for f in files {
+            let got: Result<(Vec<u8>, str), lib.Pass> = try content_of(repo, f, place_as ?? f, raw)
+            match got { .Err(_) => return .Original, .Ok((d, why)) => if why.is_empty() { done.push((.Blob, d)) } else { let _ = put(done, store, sync, dir, shown); std.sys.Stdio.eprintln(why); return .Done { status: 128 } } }
         }
-        if ready is .Err(_) || fmt != .Sha1 { return .Original }
-    } else if (try bit.env.open_bare()).is_err() { return .Original }
+        return .Done { status: put(done, store, sync, dir, shown) }
+    }
+    if listed {
+        let input: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => return .Done { status: 128 } }
+        for line in (input.to_str() ?? "").lines() {
+            let got: Result<(Vec<u8>, str), lib.Pass> = try content_of(repo, line, line, raw)
+            let status: u8 = match got { .Err(_) => { std.sys.Stdio.eprintln("fatal: the rules for '$line' are beyond this git"); 128 }, .Ok((d, why)) => if why.is_empty() { put([(.Blob, d)], store, sync, dir, shown) } else { std.sys.Stdio.eprintln(why); 128 } }
+            if status != 0 { return .Done { status } }
+        }
+        return .Done { status: 0 }
+    }
 
     let content: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -52,7 +76,18 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
             return .Done { status: 128 }
         },
     }
-    if !store { return say(bit.objects.name_of(fmt, kind, content)) }
+    if !store && files.is_empty() { return say(bit.objects.name_of(fmt, kind, content)) }
+    if !files.is_empty() {
+        let all: Vec<(git.ObjectKind, Vec<u8>)> = [(kind, content.view_of().to_vec())]
+        let bad: str = ""
+        for f in files {
+            let got: Result<(Vec<u8>, str), lib.Pass> = try content_of(repo, f, f, raw)
+            match got { .Err(_) => { bad = "fatal: the rules for '$f' are beyond this git"; break }, .Ok((d, why)) => if why.is_empty() { all.push((.Blob, d)) } else { bad = why; break } }
+        }
+        let status: u8 = put(all, store, sync, dir, shown)
+        if !bad.is_empty() { std.sys.Stdio.eprintln(bad); return .Done { status: 128 } }
+        return .Done { status }
+    }
     let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
     w.sync = sync
     let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { std.sys.Stdio.eprintln("fatal: unable to read the object store"); return .Done { status: 128 } } }
@@ -66,6 +101,57 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
             .Done { status: 128 }
         },
     }
+}
+
+/// The bytes of a file as the repository would have them, or git's words when there are none.
+priv fn content_of(repo: lib.Repo, file: str, place: str, raw: bool) -> (Vec<u8>, str) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if file.is_empty() || file.starts_with("/") && !repo.prefix.is_empty() { fail lib.Pass {} }
+    if lib.StatSys.stat(lib.c_path(file), mut st) != 0 {
+        if lib.named(file) { fail lib.Pass {} }
+        let why: str = "No such file or directory"
+        let letters: [u8] = std.bytes.of_str(file)
+        for k in 1..letters.len { if letters[k] == '/' { let kind: lib.Kind = lib.look(file[0..k].clone()).kind; if !(kind is .Dir) { if !(kind is .Missing) { why = "Not a directory" }; break } } }
+        return ([], "fatal: could not open '${repo.prefix}$file' for reading: $why")
+    }
+    if std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o040000u32 { return ([], "fatal: Unable to hash ${repo.prefix}$file") }
+    if std.sys.stat_mode(st).to_u32() & 0o170000u32 != 0o100000u32 { fail lib.Pass {} }
+    let .Some(d) = lib.read_small(file, 1072693248)? else { fail lib.Pass {} }
+    if raw || repo.no_files() { return (d.view_of().to_vec(), "") }
+    if place.starts_with("/") || place.contains("..") { fail lib.Pass {} }
+    // Rules are looked up from the top.
+    let here: str = lib.cwd()?
+    let name: str = lib.text(repo.path(place)?)?.clone()
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let ends: Result<Vec<bit.outgoing.Ends>, lib.Pass> = try bit.outgoing.ends_of(repo, [std.bytes.of_str(name)])
+    lib.ReadSys.chdir(lib.c_path(here)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if repo.config.find("core", .None, "autocrlf").is_some() || repo.config.find("core", .None, "safecrlf").is_some() { fail lib.Pass {} }
+    let v: Vec<u8> = d.view_of().to_vec()
+    let kept: bool = ends?[0] is .Kept
+    if kept || std.bytes.find_byte(v, 0, v.len(), '\r') == v.len() { return (v, "") }
+    // Under `text=auto` a file with odd bytes is left alone, and what the index has counts.
+    if ends?[0] is .Auto { fail lib.Pass {} }
+    let out: Vec<u8> = []
+    for k in 0..v.len() { if v[k] == '\r' && k + 1 < v.len() && v[k + 1] == '\n' { continue }; out.push(v[k]) }
+    (out, "")
+}
+
+/// Names all of them, or stores them, and says so one after the other.
+priv fn put(all: Vec<(git.ObjectKind, Vec<u8>)>, store: bool, sync: bool, dir: str, shown: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if all.is_empty() { return 0 }
+    let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
+    w.sync = sync
+    for k in 0..all.len() {
+        let id: git.Oid = bit.objects.name_of(.Sha1, all[k].0, all[k].1)
+        if store {
+            let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { std.sys.Stdio.eprintln("fatal: unable to read the object store"); return 128 } }
+            let made: Result<git.Oid, bit.objects.WriteError> = try w.put_shared(mut objects, all[k].0, all[k].1)
+            lib.close_store(move objects)
+            if made is .Err(e) { std.sys.Stdio.eprintln("error: ${e.text(shown)}\nfatal: Unable to add it to the database"); return 128 }
+        }
+        std.sys.Stdio.write_out("${id.to_hex()}\n") catch { std.sys.IoError { .. } => return 128 }
+    }
+    0
 }
 
 priv fn say(id: git.Oid) -> bit.Outcome needs { std.sys.Stdio } {

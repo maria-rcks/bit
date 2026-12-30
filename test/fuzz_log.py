@@ -130,7 +130,7 @@ def worker(seed):
             ids, refs = make(r, d)
             for _ in range(80):
                 a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
-                if j.returncode == 97: c[a[0] + " handed over"] += 1; continue
+                if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1

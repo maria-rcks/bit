@@ -1,0 +1,263 @@
+/// Small commands for programs: `show-ref`, `symbolic-ref` when it only asks, `count-objects`, `var`, `check-ref-format`.
+namespace read
+
+bundle Small = { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+/// The commands of this part. `words[0]` is the name.
+pub fn is_small(name: str) -> bool { for one in ["show-ref", "symbolic-ref", "count-objects", "var", "check-ref-format", "describe", "name-rev", "cat-file", "ls-tree", "diff-tree", "diff-index", "diff-files"] { if name == one { return true } }; false }
+
+pub fn small(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    if words[0] == "check-ref-format" { return check_format(words, start)? }
+    let repo: lib.Repo = lib.open_anywhere(start)?
+    repo.config.plain()?
+    match words[0] {
+        "count-objects" => count_objects(repo, words)?,
+        "var" => variable(repo, words)?,
+        "symbolic-ref" => symbolic_ref(repo, words)?,
+        "describe" => describe(repo, words)?,
+        "cat-file" => cat_file(repo, words)?,
+        "diff-tree" | "diff-index" | "diff-files" => compare_plain(repo, words)?,
+        "ls-tree" => ls_tree(repo, words)?,
+        "name-rev" => name_rev(repo, words)?,
+        _ => show_ref(repo, words)?,
+    }
+}
+
+priv fn say_all(out: std.bytes.Bytes) -> u8 needs { std.os.Libc } fails { lib.Pass } { if out.len() == 0 { 0 } else { lib.write_out(out)? } }
+
+priv fn tell(text: str) needs { std.sys.Stdio, std.os.Libc } { let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => {} } }
+
+priv fn show_ref(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let (heads, tags, head, peel, hash, verify, quiet, exists): (bool, bool, bool, bool, bool, bool, bool, bool) = (false, false, false, false, false, false, false, false)
+    let digits: Option<u64> = .None
+    let names: Vec<str> = []
+    let split: bool = false
+    for w in words.view_of()[1..] {
+        if split || !w.starts_with("-") { names.push(w.clone()); continue }
+        match w {
+            "--" => { split = true }, "--heads" | "--branches" => { heads = true }, "--tags" => { tags = true }, "--head" => { head = true },
+            "-d" | "--dereference" => { peel = true }, "-s" | "--hash" => { hash = true }, "--verify" => { verify = true }, "-q" | "--quiet" => { quiet = true }, "--exists" => { exists = true },
+            "--abbrev" => { digits = .Some(0) },
+            _ => {
+                if w.starts_with("--hash=") { hash = true; digits = .Some(number(w[7..].clone())?) } else if w.starts_with("--abbrev=") { digits = .Some(number(w[9..].clone())?) } else { fail lib.Pass {} }
+            },
+        }
+    }
+    if exists && (verify || names.len() != 1) { fail lib.Pass {} }
+    if verify && names.is_empty() { tell("fatal: --verify requires a reference"); return 128 }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    if exists {
+        if lib.plain_name(names[0]) && (names[0].starts_with("refs/") || lib.own_to_worktree(names[0])) && lib.read_ref(repo, packed, names[0])?.is_some() { return 0 }
+        // One that leads nowhere is there too.
+        if repo.common.len() > 0 && lib.named("${repo.common}/${names[0]}") { fail lib.Pass {} }
+        tell("error: reference does not exist")
+        return 2
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shown: bool = false
+    let missing: Option<str> = .None
+    let r: Result<(), lib.Pass> = try {
+        let list: Vec<(str, lib.Oid)> = []
+        if verify {
+            for n in names {
+                let id: Option<lib.Oid> = if (n.starts_with("refs/") && lib.plain_name(n)) || n == "HEAD" { lib.read_ref(repo, packed, n)? } else { .None }
+                if id is .Some(i) { list.push((n.clone(), i)) } else { missing = .Some(n.clone()); break }
+            }
+        } else {
+            if head { if lib.read_ref(repo, packed, "HEAD")? is .Some(i) { list.push(("HEAD", i)) } }
+            let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+            if !refs.lost().is_empty() { fail lib.Pass {} }
+            for i in 0..refs.list.len() {
+                let n: str = lib.text(refs.name(i))?.clone()
+                if (heads || tags) && !(heads && n.starts_with("refs/heads/")) && !(tags && n.starts_with("refs/tags/")) { continue }
+                // A pattern is the end of a name, from a slash on.
+                if !names.is_empty() && !(for p in names { if n == p || n.ends_with("/$p") { break true } } else { false }) { continue }
+                list.push((n, refs.list[i].id))
+            }
+        }
+        let least: u64 = if digits is .Some(d) { if d == 0 { store.usual_length()? } else { std.num.clamp(d, 4, 40) } } else { 40 }
+        for (n, id) in list {
+            shown = true
+            if quiet { continue }
+            out.push_str("${id.hex()[0..if least == 40 { 40 } else { store.unique_length(id, least)? }]}${if hash { "" } else { " $n" }}\n")
+            if !peel { continue }
+            let to: lib.Oid = lib.peel(mut store, id)?
+            if to != id { out.push_str("${to.hex()[0..if least == 40 { 40 } else { store.unique_length(to, least)? }]} $n^{}\n") }
+        }
+    }
+    lib.close_store(move store)
+    r?
+    if missing is .Some(n) {
+        if quiet { return 1 }
+        let _ = say_all(out)?
+        tell("fatal: '$n' - not a valid ref")
+        return 128
+    }
+    if !shown { return 1 }
+    say_all(out)?
+}
+
+/// Where a symbolic ref points, or nothing for one that isn't.
+priv fn points_to(repo: lib.Repo, name: str) -> Option<str> needs { std.os.Libc } fails { lib.Pass } {
+    if !lib.plain_name(name) { return .None }
+    let path: str = "${if lib.own_to_worktree(name) { repo.git_dir } else { repo.common }}/$name"
+    if bit.refs.linked(path) { fail lib.Pass {} }
+    let .Some(d) = lib.read_small(path, 8192)? else { return .None }
+    if !lib.starts(d, b"ref: ") { if lib.ref_id(std.bytes.of_str(lib.text(d)?.trim())) is .None { fail lib.Pass {} }; return .None }
+    let to: str = lib.text(d)?[5..].trim().clone()
+    // A broken one is no ref at all.
+    if !lib.plain_name(to) { fail lib.Pass {} }
+    .Some(to)
+}
+
+priv fn symbolic_ref(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let (quiet, short, deep): (bool, bool, bool) = (false, false, true)
+    let names: Vec<str> = []
+    for w in words.view_of()[1..] { match w { "-q" | "--quiet" => { quiet = true }, "--short" => { short = true }, "--recurse" => { deep = true }, "--no-recurse" => { deep = false }, _ => { if w.starts_with("-") { fail lib.Pass {} }; names.push(w.clone()) } } }
+    if names.len() != 1 { fail lib.Pass {} }
+    let .Some(to) = points_to(repo, names[0])? else {
+        if quiet { return 1 }
+        tell("fatal: ref ${names[0]} is not a symbolic ref")
+        return 128
+    }
+    if deep {
+        for _ in 0..5 { if points_to(repo, to)? is .Some(next) { to = next } else { break } }
+        // What is in the last one has to be a name.
+        if lib.read_small("${if lib.own_to_worktree(to) { repo.git_dir } else { repo.common }}/$to", 8192)? is .Some(d) { if lib.ref_id(std.bytes.of_str(lib.text(d)?.trim())) is .None { fail lib.Pass {} } }
+    }
+    if short {
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        defer lib.unmap(move packed)
+        to = lib.shorten(repo, packed, to)?
+    }
+    lib.write_out("$to\n")?
+}
+
+priv fn check_format(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let (one, pattern, tidy): (bool, bool, bool) = (false, false, false)
+    lib.user_config("")?.plain()?
+    let k: u64 = 1
+    if words.len() == 3 && words[1] == "--branch" {
+        let name: str = words[2].clone()
+        // `-` and `@{-1}` stand for the branch before this one.
+        if name == "-" || name.starts_with("@{") {
+            let repo: Option<lib.Repo> = try { .Some(lib.open_anywhere(start)?) } catch { lib.Pass {} => .None }
+            let before: Option<str> = if repo is .Some(r) && name.starts_with("@{-") && name.ends_with("}") { lib.earlier_branch(r, name[3..name.len() - 1].clone())? } else { .None }
+            let .Some(b) = before else { tell("fatal: '$name' is not a valid branch name"); return 128 }
+            return lib.write_out("$b\n")?
+        }
+        if name.starts_with("-") || !lib.plain_name("refs/heads/$name") || name == "HEAD" { tell("fatal: '$name' is not a valid branch name"); return 128 }
+        return lib.write_out("$name\n")?
+    }
+    while k < words.len() && words[k].starts_with("-") {
+        match words[k] { "--allow-onelevel" => { one = true }, "--no-allow-onelevel" => { one = false }, "--refspec-pattern" => { pattern = true }, "--normalize" | "--print" => { tidy = true }, _ => fail lib.Pass {} }
+        k += 1
+    }
+    if words.len() != k + 1 { fail lib.Pass {} }
+    let name: str = words[k].clone()
+    if tidy { let out: str = ""; let last: u8 = '/'; for b in std.bytes.of_str(name) { if b == '/' && last == '/' { continue }; out.push(std.text.from_utf8_lossy([b])); last = b }; if std.text.from_utf8_lossy(std.bytes.of_str(name)) != name || (for b in std.bytes.of_str(name) { if b >= 128 { break true } } else { false }) { fail lib.Pass {} }; name = out }
+    let judged: str = name.clone()
+    if pattern { let star: u64 = std.bytes.find_byte(name, 0, name.len(), '*'); if star < name.len() { judged = "${name[0..star]}x${name[star + 1..]}" } }
+    // In the middle of a name a dash and the word `worktrees` mean nothing.
+    let good: bool = lib.plain_name("refs/$judged") && judged != "@" && !judged.starts_with("/") && (one || judged.contains("/"))
+    if !good { return 1 }
+    if tidy { lib.write_out("$name\n")? } else { 0 }
+}
+
+priv fn variable(repo: lib.Repo, words: Vec<str>) -> u8 needs { Small } fails { lib.Pass } {
+    if words.len() != 2 { fail lib.Pass {} }
+    let c: lib.Config = repo.config
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match words[1] {
+        "GIT_AUTHOR_IDENT" => out.push_bytes(bit.ident.identity(c, "author")?),
+        "GIT_COMMITTER_IDENT" => out.push_bytes(bit.ident.identity(c, "committer")?),
+        "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" => {
+            let set: Option<std.bytes.Bytes> = .None
+            if words[1] == "GIT_SEQUENCE_EDITOR" { set = std.os.env_bytes("GIT_SEQUENCE_EDITOR"); if set.is_none() { set = c.text("sequence", .None, "editor")? } }
+            if set.is_none() { set = std.os.env_bytes("GIT_EDITOR") }
+            if set.is_none() { set = c.text("core", .None, "editor")? }
+            let dumb: bool = (std.sys.Env.var("TERM") ?? "dumb") == "dumb"
+            if set.is_none() && !dumb { set = std.os.env_bytes("VISUAL") }
+            if set.is_none() { set = std.os.env_bytes("EDITOR") }
+            if set.is_none() && dumb { return 1 }
+            if set is .Some(e) { out.push_bytes(e) } else { out.push_str("vi") }
+        },
+        "GIT_DEFAULT_BRANCH" => { if c.text("init", .None, "defaultbranch")? is .Some(v) { out.push_bytes(v) } else { out.push_str("master") } },
+        "GIT_SHELL_PATH" => out.push_str("/bin/sh"),
+        _ => fail lib.Pass {},
+    }
+    out.push_byte('\n')
+    lib.write_out(out)?
+}
+
+/// `12.34 KiB`, as git rounds it.
+priv fn human(n: u64) -> str {
+    for (shift, unit) in [(30u64, "GiB"), (20u64, "MiB"), (10u64, "KiB")] {
+        if n > (1u64 << shift) {
+            let rounded: u64 = n + (if shift == 30 { 5368709u64 } else if shift == 20 { 5243u64 } else { 5u64 })
+            let rest: u64 = ((rounded & ((1u64 << shift) - 1)) * 100) >> shift
+            return "${rounded >> shift}.${if rest < 10 { "0" } else { "" }}$rest $unit"
+        }
+    }
+    "$n ${if n == 1 { "byte" } else { "bytes" }}"
+}
+
+priv fn count_objects(repo: lib.Repo, words: Vec<str>) -> u8 needs { Small } fails { lib.Pass } {
+    let (long, plain): (bool, bool) = (false, true)
+    for w in words.view_of()[1..] { match w { "-v" | "--verbose" => { long = true }, "-H" | "--human-readable" => { plain = false }, "-vH" | "-Hv" => { long = true; plain = false }, _ => fail lib.Pass {} } }
+    if lib.named("${repo.common}/objects/info/alternates") || repo.git_dir != repo.common { fail lib.Pass {} }
+    let (count, size, twice): (u64, u64, u64) = (0, 0, 0)
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ids: Vec<lib.Oid> = []
+    let digits: str = "0123456789abcdef"
+    for a in 0..16 { for b in 0..16 {
+        let dir: str = "${digits[a..a + 1]}${digits[b..b + 1]}"
+        let path: str = "${repo.common}/objects/$dir"
+        if !lib.named(path) { continue }
+        let list: std.os.DirListing = try { std.os.list_dir_lossless(path)? } catch { std.os.Errno { .. } => fail lib.Pass {} }
+        if list.invalid.len() > 0 { fail lib.Pass {} }
+        for e in list.entries {
+            // What doesn't belong here is garbage, which git names.
+            let .Some(id) = lib.Oid.from_hex("$dir${e.name}") else { fail lib.Pass {} }
+            if e.name.len() != 38 { fail lib.Pass {} }
+            if std.os.lstat_bytes_code("$path/${e.name}", mut st) != 0 { fail lib.Pass {} }
+            count += 1
+            size += std.sys.stat_blocks(st).to_u64() * 512
+            ids.push(id)
+        }
+    } }
+    if !long { return lib.write_out(if plain { "$count objects, ${size / 1024} kilobytes\n" } else { "$count objects, ${human(size)}\n" })? }
+    let (packs, packed, pack_size): (u64, u64, u64) = (0, 0, 0)
+    let folder: str = "${repo.common}/objects/pack"
+    let names: Vec<str> = []
+    if lib.named(folder) {
+        let list: std.os.DirListing = try { std.os.list_dir_lossless(folder)? } catch { std.os.Errno { .. } => fail lib.Pass {} }
+        for e in list.entries { names.push(e.name.clone()) }
+        if list.invalid.len() > 0 { fail lib.Pass {} }
+    }
+    for n in names {
+        let known: bool = n == "multi-pack-index" || for end in [".pack", ".idx", ".rev", ".bitmap", ".keep", ".promisor", ".mtimes"] { if n.starts_with("pack-") && n.ends_with(end) && names.contains("${n[0..n.len() - end.len()]}.pack") && names.contains("${n[0..n.len() - end.len()]}.idx") { break true } } else { false }
+        if !known { fail lib.Pass {} }
+        if n.ends_with(".pack") { packs += 1 }
+        if n.ends_with(".pack") || n.ends_with(".idx") { if std.os.lstat_bytes_code("$folder/$n", mut st) != 0 { fail lib.Pass {} }; pack_size += std.sys.stat_size(st).to_u64() }
+    }
+    for n in names {
+        if !n.ends_with(".idx") { continue }
+        let .Some(map) = lib.map_file("$folder/$n")? else { fail lib.Pass {} }
+        let d: [u8] = map.view_of()
+        // The last of the 256 counts at the front is that of all.
+        let fine: bool = d.len > 1032 && lib.starts(d, b"\xfftOc\x00\x00\x00\x02")
+        if fine { packed += (d[1028].to_u64() << 24) | (d[1029].to_u64() << 16) | (d[1030].to_u64() << 8) | d[1031].to_u64() }
+        lib.unmap(move map)
+        if !fine { fail lib.Pass {} }
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let found: Result<Vec<lib.Place>, lib.Pass> = try lib.place_all(mut store, ids)
+    lib.close_store(move store)
+    for p in found? { if p.pack != lib.LOOSE { twice += 1 } }
+    let (a, b, c): (str, str, str) = if plain { ("${size / 1024}", "${pack_size / 1024}", "0") } else { (human(size), human(pack_size), human(0)) }
+    lib.write_out("count: $count\nsize: $a\nin-pack: $packed\npacks: $packs\nsize-pack: $b\nprune-packable: $twice\ngarbage: 0\nsize-garbage: $c\n")?
+}

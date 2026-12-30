@@ -531,7 +531,7 @@ priv fn marks_of(q: LogQuery, repo: lib.Repo, picked: Vec<u64>, a: lib.Oid, mut 
     let files: Map<str, (bool, bool)> = Map.new()
     let names: Map<u64, str> = Map.new()
     for i in picked {
-        if history.commits[i].parents.len() != 1 { continue }
+        if history.commits[i].parents.len() > 1 { continue }
         let t: str = bit.write.rebase.touched(mut store, history.commits[i].id)?
         let was: (bool, bool) = files.lookup(t) ?? (false, false)
         files.insert(t.clone(), (was.0 || left.contains(i), was.1 || !left.contains(i)))
@@ -759,8 +759,11 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 let dots: u64 = std.bytes.find(q.words[0], 0, q.words[0].len(), "...")
                 let a: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, if dots == 0 { "HEAD" } else { q.words[0][0..dots].clone() })?)?
                 sides = marks_of(q, repo, picked, a, mut store, mut history)?
-                // Between two that have nothing in common git leaves out neither side, unless it looks for equal changes.
-                if q.only != 0 && q.cherry == 0 {
+                // Git only leaves out a side once it has the whole list. It doesn't make one for an order that a commit
+                // graph gives as it goes, nor between two that have nothing in common.
+                let flows: bool = q.order != 0 && history.uses_graph()? && store.graph.count() > 0
+                if q.only != 0 && q.cherry == 0 && flows { q.only = 0 }
+                if q.only != 0 && q.cherry == 0 && q.order == 0 {
                     let b: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, if dots + 3 == q.words[0].len() { "HEAD" } else { q.words[0][dots + 3..].clone() })?)?
                     let other: lib.History = lib.open_history(repo)
                     if lib.merge_bases(mut store, mut other, a, b)?.is_empty() { q.only = 0 }
@@ -837,7 +840,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         // A walk with paths may have cut parents off. The commit is printed as it is.
         let c: lib.Commit = history.whole(mut store, i)?
         if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
-        if q.drawn && walk.specs.len() > 0 { c.parents = [history.commits[p].id for p in parents_shown(i, history)] }
+        if q.drawn && walk.specs.len() > 0 { c.parents = parents_told(i, history) }
         let merge: bool = c.parents.len() > 1
         // How a merge is compared: with each parent, with the first, with all at once, or not at all.
         let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else if q.past && q.first_parent && q.merge_diffs == 'm' { '1' } else { q.merge_diffs }
@@ -974,6 +977,20 @@ priv fn parents_shown(i: u64, history: lib.History) -> Vec<u64> {
     out
 }
 
+/// The same with those that something hides: they are in no drawing, but a merge with one is still a merge.
+priv fn parents_told(i: u64, history: lib.History) -> Vec<lib.Oid> {
+    let out: Vec<lib.Oid> = []
+    for id in history.commits[i].parents {
+        let next: Option<lib.Oid> = .Some(id)
+        while next is .Some(at) {
+            let p: Option<u64> = history.number(at)
+            if !(p is .Some(n) && history.is_open(n) && !history.is_shown(n)) { if !out.contains(at) { out.push(at) }; break }
+            next = if p is .Some(n) { history.leads_on(n) } else { .None }
+        }
+    }
+    out
+}
+
 /// Moves the entry in `out` to `page`, with the drawing before each of its lines.
 priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let parents: Vec<u64> = parents_shown(i, history)
@@ -998,6 +1015,8 @@ priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut o
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
         // The drawing comes to rest before the changes begin.
         if at >= told && at > 0 { while next < rows.rest.len() { page.push_str("${rows.rest[next]}\n"); next += 1 } }
+        // So it does when what is said ends with an empty line.
+        if at > 0 && end == at && end + 1 == told { while next < rows.rest.len() { page.push_str("${rows.rest[next]}\n"); next += 1 } }
         if at > 0 { if next < rows.rest.len() { page.push_str(rows.rest[next]); next += 1 } else { page.push_str(lanes.still()) } }
         page.push_bytes(d[at..end])
         if end < d.len { page.push_byte('\n') }

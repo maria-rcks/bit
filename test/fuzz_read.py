@@ -63,7 +63,7 @@ def worker(seed):
                 a = command(r, sha); w, f, x = fuzz_log.around(r, d)
                 j = subprocess.run([JUDGE, *f, *a], cwd=w, env={**n, **x}, capture_output=True)
                 c["commands"] += 1; k = a[0]
-                if j.returncode == 97: c[k + " handed over"] += 1; continue
+                if j.returncode == 97 and not j.stdout and not j.stderr: c[k + " handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[k + " answered"] += 1; fuzz_log.note(c, d, w, f, x); c[k + " with output"] += bool(g.stdout)
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1

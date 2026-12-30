@@ -16,10 +16,27 @@ def table(r, rev):
     if k == 0: return ["for-each-ref", *o, *r.choice([[], [], ["--count=2"], ["--omit-empty"], ["--exclude=refs/tags"]]), *r.choice([[], [], ["refs/heads"], ["refs/tags/*"], ["refs/tags", "refs/heads/main"], ["refs/heads/t*"], ["refs/remotes"], ["refs/heads/[mt]*"], ["heads"]])]
     if k == 1: return ["branch", *r.choice([[], [], ["-a"], ["-r"], ["-v"], ["-vv"], ["-avv"], ["--list"], ["--all", "-v"], ["-v", "--no-abbrev"], ["-v", "--abbrev=9"]]), *o, *r.choice([[], [], ["--list", "m*"], ["--list", "t*", "*/*"]])]
     return ["tag", *r.choice([[], ["-n"], ["-n3"], ["-l"], ["--list"], ["-l", "-n2"]]), *o, *r.choice([[], ["-l", "v*"], ["-l", "*1*", "t*"]])]
+def plumbing(r, rev, p):
+    """What programs ask."""
+    some = lambda l, *n: r.sample(l, r.choice(n or [0, 1, 1, 2]))
+    paths = r.choice([[], [], [], ["--", p()], ["--", p(), p()]])
+    k = r.randrange(12)
+    if k < 3: return ["ls-files", *some(["-m", "-d", "-o", "-c", "-s", "-t", "-z", "--directory", "--exclude-standard", "--full-name", "--deduplicate", "--error-unmatch", "--abbrev", "--exclude=b*", "-u", "-i", "--no-empty-directory", "-co", "--abbrev=5"], 1, 2, 2, 3), *paths]
+    if k == 3: return ["show-ref", *some(["--heads", "--tags", "--head", "-d", "-s", "--abbrev", "-q", "--hash=6"]), *r.choice([[], ["main"], ["side", "note"], ["nope"], ["heads/main"], ["--verify", "refs/heads/main"], ["--verify", "refs/heads/nope"], ["--exists", "refs/heads/side"]])]
+    if k == 4: return ["describe", *some(["--tags", "--all", "--always", "--long", "--abbrev=0", "--abbrev=9", "--first-parent", "--match=t*", "--exclude=t1*", "--candidates=2", "--contains", "--exact-match"]), *r.choice([[], ["--dirty"], [rev()], [rev(), rev()]])]
+    if k == 5: return ["name-rev", *some(["--name-only", "--tags", "--always", "--no-undefined", "--refs=refs/heads/*", "--refs=t*", "--exclude=refs/tags/*"]), rev(), *r.choice([[], [rev()]])]
+    if k == 6: return ["cat-file", r.choice(["-t", "-s", "-p", "-e", "blob", "commit", "tree", "tag"]), r.choice([rev(), rev() + ":" + p().rstrip("/"), ":" + p().rstrip("/"), "1" * 40])]
+    if k == 7: return ["ls-tree", *some(["-r", "-t", "-d", "-l", "--abbrev", "--abbrev=6", "--name-only", "--object-only", "-z", "--full-tree", "--full-name", "--format=%(objectname) %(objectsize:padded)|%(path)"]), rev(), *r.choice([[], [p()], [p(), p()]])]
+    shape = some(["-r", "--name-only", "--name-status", "-p", "--stat", "--numstat", "--abbrev", "-M", "--quiet", "--exit-code", "-z", "--diff-filter=AM", "--shortstat", "-s"])
+    if k == 8: return ["diff-tree", *shape, *some(["--root", "--no-commit-id", "--root"]), *r.choice([[rev()], [rev(), rev()], ["HEAD"]]), *paths]
+    if k == 9: return ["diff-index", *shape, *r.choice([[], ["--cached"]]), rev(), *paths]
+    if k == 10: return ["diff-files", *shape, *paths]
+    return r.choice([["count-objects"], ["count-objects", "-v"], ["symbolic-ref", *some(["-q", "--short"]), r.choice(["HEAD", "refs/remotes/origin/HEAD", "refs/heads/main", "nope"])], ["check-ref-format", *some(["--allow-onelevel", "--refspec-pattern"]), r.choice(["a/b", "a", "a..b", "a/*", "a/b.lock", "refs/heads/x", "@"])], ["hash-object", p()], ["var", "GIT_DEFAULT_BRANCH"]])
 def command(r, ids, refs, files):
     rev = lambda: r.choice(refs + ["HEAD", "HEAD~1", r.choice(ids), r.choice(ids)[:8], "HEAD^{tree}", "nope"])
     p = lambda: r.choice(files + ["src", "src/", "docs/", "src/lib", "*.txt", "nope", "src/lib/", ".", "src/*", "..", "../", "./", "../a.txt", "lib", "b.txt", "./b.txt", ":/src", ":!b.txt", ":!src"])
     if r.random() < float(os.environ.get("TABLES", .3)): return table(r, rev)
+    if r.random() < .45: return plumbing(r, rev, p)
     k = r.randrange(9)
     if k == 0: return ["ls-files", *r.choice([[], [], ["-z"], ["-s"], ["--stage", "-z"], ["-c"], ["-o", "--exclude-standard"], ["--others", "--exclude-standard", "-z"], ["-m"]]), *r.choice([[], [], ["--", p()], [p()], [p(), p()]])]
     if k == 1: return ["ls-tree", *r.choice([[], ["-r"], ["-r", "--name-only"], ["--name-only"], ["-d"], ["-d", "--name-only"], ["-z"], ["-r", "-z"], ["--full-tree"], ["--full-name", "-r"], ["-r", "--name-only", "--full-tree"]]), rev(), *r.choice([[], [], [p()], ["--", p()], [p(), p()]])]
@@ -43,7 +60,7 @@ def worker(seed):
             for _ in range(80):
                 a = command(r, ids, refs, fuzz_log.FILES); w, f, x = fuzz_log.around(r, d)
                 j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
-                if j.returncode == 97: c[a[0] + " handed over"] += 1; "HANDS" in os.environ and print("HAND", (j.stderr.decode().strip().split("\n") or [""])[-1 if "LAST" in os.environ else 0][:70], *f, *a); continue
+                if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; "HANDS" in os.environ and print("HAND", *f, *a); continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; fuzz_log.note(c, d, w, f, x); c["~with includes"] += inc
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1

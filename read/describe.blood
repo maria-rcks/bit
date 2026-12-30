@@ -1,0 +1,340 @@
+/// `git describe` names a commit by the nearest tag behind it, `git name-rev` by the nearest ref ahead of it.
+namespace read
+
+/// A ref that can lend its name. `rank`: 2 for a tag with an object of its own, 1 for another tag, 0 for the rest.
+priv struct Label { name: str, rank: u64, date: u64 }
+
+priv struct DescribeAsk {
+    rank: u64 = 2, contains: bool = false, abbrev: Option<u64> = .None, most: u64 = 10, long: bool = false, always: bool = false, straight: bool = false
+    dirty: Option<str> = .None, only: Vec<str> = [], never: Vec<str> = [], words: Vec<str> = []
+}
+
+/// Marks of the walk: the commit has been queued, and from bit 6 on, which candidates lead to it.
+priv struct Try { name: str, rank: u64, depth: u64, order: u64, bit: u64 }
+
+fn describe(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let q: DescribeAsk = DescribeAsk {}
+    let k: u64 = 1
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if !w.starts_with("-") { q.words.push(w); continue }
+        match w {
+            "--tags" => { q.rank = std.num.min(q.rank, 1) }, "--all" => { q.rank = 0 }, "--contains" => { q.contains = true }, "--long" => { q.long = true }, "--always" => { q.always = true },
+            "--exact-match" => { q.most = 0 }, "--first-parent" => { q.straight = true }, "--dirty" => { q.dirty = .Some("-dirty") }, "--no-abbrev" => { q.abbrev = .Some(0) }, "--abbrev" => { q.abbrev = .None },
+            "--match" | "--exclude" | "--candidates" => {
+                if k >= words.len() { fail lib.Pass {} }
+                if w == "--match" { q.only.push(words[k].clone()) } else if w == "--exclude" { q.never.push(words[k].clone()) } else { q.most = std.num.min(number(words[k].clone())?, 26) }
+                k += 1
+            },
+            _ => {
+                if w.starts_with("--abbrev=") { let n: u64 = number(w[9..].clone())?; q.abbrev = .Some(if n == 0 { 0 } else { std.num.clamp(n, 4, 40) }) }
+                else if w.starts_with("--match=") { q.only.push(w[8..].clone()) } else if w.starts_with("--exclude=") { q.never.push(w[10..].clone()) }
+                else if w.starts_with("--candidates=") { q.most = std.num.min(number(w[13..].clone())?, 26) }
+                else if w.starts_with("--dirty=") { q.dirty = .Some(w[8..].clone()) } else { fail lib.Pass {} }
+            },
+        }
+    }
+    if q.long && q.abbrev == .Some(0) { tell("fatal: options '--long' and '--abbrev=0' cannot be used together"); return 128 }
+    if q.contains {
+        if q.dirty.is_some() || q.long { fail lib.Pass {} }
+        let all: Vec<str> = ["name-rev", "--peel-tag", "--name-only", "--no-undefined"]
+        if q.always { all.push("--always") }
+        if q.rank > 0 { all.push("--tags"); for m in q.only { all.push("--refs=refs/tags/$m") }; for m in q.never { all.push("--exclude=refs/tags/$m") } }
+        if q.words.is_empty() { all.push("HEAD") }
+        for w in q.words { all.push(w.clone()) }
+        return name_rev(repo, all)?
+    }
+    if q.dirty.is_some() && !q.words.is_empty() { tell("fatal: option '--dirty' and commit-ishes cannot be used together"); return 128 }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wrong: Option<str> = .None
+    let r: Result<(), lib.Pass> = try {
+        let labels: Map<lib.Oid, Label> = labels_of(q, repo, packed, mut store)?
+        if labels.is_empty() && !q.always && q.dirty.is_some() && q.rank == 0 { fail lib.Pass {} }
+        if labels.is_empty() && !q.always { wrong = .Some("fatal: No names found, cannot describe anything.") } else {
+            let asked: Vec<str> = if q.words.is_empty() { ["HEAD"] } else { q.words.clone() }
+            for w in asked {
+                let h: lib.History = lib.open_history(repo)
+                let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, w)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
+                let .Some(at) = id else { wrong = .Some(if q.dirty.is_some() { "fatal: bad revision 'HEAD'" } else { "fatal: Not a valid object name $w" }); break }
+                let top: lib.Oid = lib.peel(mut store, at)?
+                // A file is described by the commit that brought it.
+                if !(lib.read_object(mut store, top)?.kind is .Commit) { fail lib.Pass {} }
+                match nearest(q, repo, labels, mut store, mut h, top)? {
+                    .Ok(line) => out.push_str("$line${if q.dirty is .Some(mark) && is_dirty(repo)? { mark } else { "" }}\n"),
+                    .Err(text) => { wrong = .Some(text); break },
+                }
+            }
+        }
+    }
+    lib.close_store(move store)
+    r?
+    let said: u8 = say_all(out)?
+    if wrong is .Some(text) { tell(text); return 128 }
+    said
+}
+
+/// Whether tracked files or the index differ from the last commit.
+priv fn is_dirty(repo: lib.Repo) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if repo.no_files() { fail lib.Pass {} }
+    let index: lib.Index = lib.open_index("${repo.git_dir}/index")?
+    let r: Result<bool, lib.Pass> = try {
+        let store: lib.Store = lib.open_store(repo.common)?
+        let staged: Result<bool, lib.Pass> = try {
+            let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+            let head: Result<lib.Oid, lib.Pass> = try lib.resolve(repo, packed, mut store, "HEAD")
+            lib.unmap(move packed)
+            let c: lib.Changes = lib.Changes.new()
+            lib.compare_index(mut store, lib.tree_of(mut store, head?)?, index, [], mut c)?
+            c.list.len() > 0
+        }
+        lib.close_store(move store)
+        if staged? { true } else { let c: lib.Changes = lib.Changes.new(); for s in lib.disk_states(repo, index, [], mut c)? { if s != lib.SAME { break true } } else { false } }
+    }
+    lib.close_index(move index)
+    r?
+}
+
+/// The best label of every commit that has one.
+priv fn labels_of(q: DescribeAsk, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> Map<lib.Oid, Label> needs { std.os.Libc } fails { lib.Pass } {
+    let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+    let out: Map<lib.Oid, Label> = Map.new()
+    for i in 0..refs.list.len() {
+        let full: str = lib.text(refs.name(i))?.clone()
+        let tag: bool = full.starts_with("refs/tags/")
+        if !tag && q.rank > 0 { continue }
+        // Patterns are for what stands behind the kind of ref. Other refs than these three kinds have no such name.
+        if !q.only.is_empty() || !q.never.is_empty() {
+            let short: Option<str> = .None
+            for kind in ["refs/tags/", "refs/heads/", "refs/remotes/"] { if full.starts_with(kind) { short = .Some(full[kind.len()..].clone()) } }
+            let .Some(s) = short else { continue }
+            if for p in q.never { if lib.wildmatch(p, s, false, false) { break true } } else { false } { continue }
+            if !q.only.is_empty() && !(for p in q.only { if lib.wildmatch(p, s, false, false) { break true } } else { false }) { continue }
+        }
+        let id: lib.Oid = refs.list[i].id
+        let to: lib.Oid = lib.peel(mut store, id)?
+        let own: bool = to != id
+        let l: Label = Label { name: if q.rank == 0 { full[5..].clone() } else { full[10..].clone() }, rank: if tag { if own { 2 } else { 1 } } else { 0 }, date: 0 }
+        if own {
+            let o: lib.Object = lib.read_object(mut store, id)?
+            let name: str = lib.text(lib.header_of(o.data, b"tag ") ?? { fail lib.Pass {} })?.clone()
+            l.date = if lib.header_of(o.data, b"tagger ") is .Some(line) { lib.person(line)?.time } else { 0 }
+            // One that was renamed is shown by its old name, with a warning.
+            if tag && name != full[10..] { fail lib.Pass {} }
+        }
+        if out.get_view(to) is .Some(was) { if !(was.rank < l.rank || (was.rank == 2 && l.rank == 2 && was.date < l.date)) { continue } }
+        out.insert(to, l)
+    }
+    out
+}
+
+priv fn nearest(q: DescribeAsk, repo: lib.Repo, labels: Map<lib.Oid, Label>, mut store: lib.Store, mut h: lib.History, top: lib.Oid) -> Result<str, str> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let _ = repo
+    let short: u64 = 0
+    if q.abbrev != .Some(0) { short = store.unique_length(top, if q.abbrev is .Some(n) { n } else { store.usual_length()? })? }
+    if labels.get_view(top) is .Some(l) { if l.rank >= q.rank || q.rank == 0 { return .Ok("${l.name}${if q.long { "-0-g${top.hex()[0..short]}" } else { "" }}") } }
+    if q.most == 0 { return .Err("fatal: no tag exactly matches '${top.hex()}'") }
+    let marks: Map<u64, u64> = Map.new()
+    let queue: Vec<u64> = [h.load(mut store, top)?]
+    marks.insert(queue[0], 1)
+    let found: Vec<Try> = []
+    let (seen, plain): (u64, u64) = (0, 0)
+    let stopped: Option<u64> = .None
+    while !queue.is_empty() {
+        let i: u64 = queue[queue.len() - 1]
+        queue.truncate(queue.len() - 1)
+        seen += 1
+        let own: u64 = marks.lookup(i) ?? 1
+        if labels.get_view(h.commits[i].id) is .Some(l) {
+            if l.rank < q.rank { plain += 1 } else if found.len() < q.most {
+                let t: Try = Try { name: l.name.clone(), rank: l.rank, depth: seen - 1, order: found.len(), bit: 1u64 << (found.len() + 6) }
+                own |= t.bit
+                marks.insert(i, own)
+                found.push(t)
+            } else { stopped = .Some(i); break }
+        }
+        for t in mut found { if own & t.bit == 0 { t.depth += 1 } }
+        // With nothing else to look at, the nearest one is known.
+        if found.len() > 0 && queue.is_empty() && (for t in found { if t.rank == 2 { break true } } else { false }) { follow_up(q, i, own, mut marks, mut queue, mut store, mut h)?; if queue.len() == 0 { break }; continue }
+        follow_up(q, i, own, mut marks, mut queue, mut store, mut h)?
+    }
+    if found.is_empty() {
+        if q.always { return .Ok(top.hex()[0..if q.abbrev == .Some(0) { 40 } else { short }].clone()) }
+        if plain > 0 { return .Err("fatal: No annotated tags can describe '${top.hex()}'.\nHowever, there were unannotated tags: try --tags.") }
+        return .Err("fatal: No tags can describe '${top.hex()}'.\nTry --always, or create some tags.")
+    }
+    found.sort_by { a, b => if a.depth != b.depth { std.Ord.cmp(a.depth, b.depth) } else { std.Ord.cmp(a.order, b.order) } }
+    let best: Try = Try { name: found[0].name.clone(), rank: found[0].rank, depth: found[0].depth, order: found[0].order, bit: found[0].bit }
+    if stopped is .Some(i) { insert_by_date(mut queue, h, i); seen -= 1 }
+    // What is left counts too, as long as the best one doesn't lead to all of it.
+    while !queue.is_empty() {
+        let i: u64 = queue[queue.len() - 1]
+        queue.truncate(queue.len() - 1)
+        let own: u64 = marks.lookup(i) ?? 1
+        if own & best.bit != 0 { if for n in queue { if (marks.lookup(n) ?? 1) & best.bit == 0 { break false } } else { true } { break } } else { best.depth += 1 }
+        follow_up(q, i, own, mut marks, mut queue, mut store, mut h)?
+    }
+    .Ok(if q.abbrev == .Some(0) || (best.depth == 0 && !q.long) { best.name.clone() } else { "${best.name}-${best.depth}-g${top.hex()[0..short]}" })
+}
+
+/// Queues the parents of a commit, which get its marks.
+priv fn follow_up(q: DescribeAsk, i: u64, own: u64, mut marks: Map<u64, u64>, mut queue: Vec<u64>, mut store: lib.Store, mut h: lib.History) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    for k in 0..h.commits[i].parents.len() {
+        let p: u64 = h.parent(mut store, i, k)?
+        if marks.lookup(p) is .None { insert_by_date(mut queue, h, p) }
+        marks.insert(p, (marks.lookup(p) ?? 0) | own)
+        if q.straight { break }
+    }
+}
+
+/// The newest stands last. Of two as new, the one that came first is taken first.
+priv fn insert_by_date(mut queue: Vec<u64>, h: lib.History, i: u64) {
+    let at: u64 = queue.len()
+    while at > 0 && h.commits[queue[at - 1]].date >= h.commits[i].date { at -= 1 }
+    queue.push(i)
+    let k: u64 = queue.len() - 1
+    while k > at { queue[k] = queue[k - 1]; k -= 1 }
+    queue[at] = i
+}
+
+/// The best name of a commit so far: `tip`, then `~steps`. A step to another parent than the first weighs much more.
+priv struct Way { tip: str, date: u64, steps: u64, far: u64, tag: bool }
+
+priv const ASIDE: u64 = 65535
+
+priv fn better(was: Way, now: Way) -> bool {
+    let (a, b): (u64, u64) = (was.far + if was.steps > 0 { ASIDE } else { 0 }, now.far + if now.steps > 0 { ASIDE } else { 0 })
+    if was.tag && now.tag { return a > b }
+    if was.tag != now.tag { return now.tag }
+    if a != b { return a > b }
+    was.date > now.date
+}
+
+fn name_rev(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let (names_only, tags_only, always, strict, peel): (bool, bool, bool, bool, bool) = (false, false, false, false, false)
+    let (only, never, asked): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for w in words.view_of()[1..] {
+        match w {
+            "--name-only" => { names_only = true }, "--tags" => { tags_only = true }, "--always" => { always = true }, "--undefined" => { strict = false }, "--no-undefined" => { strict = true }, "--peel-tag" => { peel = true },
+            _ => { if w.starts_with("--refs=") { only.push(w[7..].clone()) } else if w.starts_with("--exclude=") { never.push(w[10..].clone()) } else if w.starts_with("-") { fail lib.Pass {} } else { asked.push(w.clone()) } },
+        }
+    }
+    if asked.is_empty() { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let skipped: str = ""
+    let wrong: Option<str> = .None
+    let r: Result<(), lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        // What is asked for: as typed, the object, and the commit it leads to.
+        let list: Vec<(str, lib.Oid, Option<u64>)> = []
+        let oldest: u64 = std.u64.MAX
+        for w in asked {
+            let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, w)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
+            let .Some(at) = id else { skipped.push("Could not get sha1 for $w. Skipping.\n"); continue }
+            let top: lib.Oid = lib.peel(mut store, at)?
+            if !(lib.read_object(mut store, top)?.kind is .Commit) { fail lib.Pass {} }
+            let i: u64 = h.load(mut store, top)?
+            oldest = std.num.min(oldest, h.commits[i].date)
+            list.push((w.clone(), if peel { top } else { at }, .Some(i)))
+        }
+        // A clock can be wrong by a day.
+        let cut: u64 = if oldest > 86400 { oldest - 86400 } else { 0 }
+        let tips: Vec<(str, u64, u64, bool, bool)> = []
+        let exact: Map<lib.Oid, str> = Map.new()
+        let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+        for i in 0..refs.list.len() {
+            let full: str = lib.text(refs.name(i))?.clone()
+            let tag: bool = full.starts_with("refs/tags/")
+            if tags_only && !tag { continue }
+            let short: bool = tags_only && names_only
+            if for p in never { if fits(p, full).is_some() { break true } } else { false } { continue }
+            if !only.is_empty() {
+                let fit: Option<bool> = .None
+                for p in only { if fits(p, full) is .Some(below) { fit = .Some((fit ?? false) || below) } }
+                let .Some(below) = fit else { continue }
+                if below { short = true }
+            }
+            let id: lib.Oid = refs.list[i].id
+            let to: lib.Oid = lib.peel(mut store, id)?
+            if !(lib.read_object(mut store, to)?.kind is .Commit) { continue }
+            let at: u64 = h.load(mut store, to)?
+            let name: str = if short { lib.shorten(repo, packed, full)? } else if full.starts_with("refs/heads/") { full[11..].clone() } else { full[5..].clone() }
+            let date: u64 = h.commits[at].date
+            if to != id {
+                let o: lib.Object = lib.read_object(mut store, id)?
+                date = if lib.header_of(o.data, b"tagger ") is .Some(line) { lib.person(line)?.time } else { 0 }
+                if !exact.contains(id) { exact.insert(id, name.clone()) }
+            }
+            tips.push((name, at, date, tag, to != id))
+        }
+        // Tags come first, and the older of two.
+        tips.sort_by { a, b => if a.3 != b.3 { if a.3 { .Less } else { .Greater } } else { std.Ord.cmp(a.2, b.2) } }
+        let best: Map<u64, Way> = Map.new()
+        for t in tips { spread(t, cut, mut best, mut store, mut h)? }
+        for (typed, id, at) in list {
+            if !names_only { out.push_str("$typed ") }
+            let name: Option<str> = if exact.get_view(id) is .Some(n) { .Some(n.to_owned()) } else { .None }
+            if name.is_none() && at is .Some(i) { if h.commits[i].id == id { if best.get_view(i) is .Some(way) { name = .Some(if way.steps == 0 { way.tip.clone() } else { "${if way.tip.ends_with("^0") { way.tip[0..way.tip.len() - 2].clone() } else { way.tip.clone() }}~${way.steps}" }) } } }
+            if name is .Some(n) { out.push_str("$n\n"); continue }
+            if !strict { out.push_str("undefined\n"); continue }
+            if !always { wrong = .Some("fatal: cannot describe '${id.hex()}'"); break }
+            out.push_str("${id.hex()[0..store.unique_length(id, store.usual_length()?)?]}\n")
+        }
+    }
+    lib.close_store(move store)
+    r?
+    if !skipped.is_empty() { let _ = lib.complain(skipped) }
+    let said: u8 = say_all(out)?
+    if wrong is .Some(text) { tell(text); return 128 }
+    said
+}
+
+/// Whether a pattern covers a ref: from the start of the name, or, which is `true`, from a slash on.
+priv fn fits(pattern: str, full: str) -> Option<bool> {
+    let from: u64 = 0
+    while true {
+        if lib.wildmatch(pattern, full[from..], false, false) { return .Some(from > 0) }
+        let cut: u64 = std.bytes.find_byte(full, from, full.len(), '/')
+        if cut >= full.len() { return .None }
+        from = cut + 1
+    }
+    .None
+}
+
+/// Names what leads to a tip, wherever that is better than the name it has.
+priv fn spread(t: (str, u64, u64, bool, bool), cut: u64, mut best: Map<u64, Way>, mut store: lib.Store, mut h: lib.History) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    if h.commits[t.1].date < cut { return }
+    let first: Way = Way { tip: if t.4 { "${t.0}^0" } else { t.0.clone() }, date: t.2, steps: 0, far: 0, tag: t.3 }
+    if best.get_view(t.1) is .Some(was) { if !better(was, first) { return } }
+    best.insert(t.1, first)
+    let open: Vec<u64> = [t.1]
+    while !open.is_empty() {
+        let i: u64 = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let .Some(w) = best.get_view(i) else { continue }
+        let way: Way = Way { tip: w.tip.clone(), date: w.date, steps: w.steps, far: w.far, tag: w.tag }
+        let next: Vec<u64> = []
+        for k in 0..h.commits[i].parents.len() {
+            let p: u64 = h.parent(mut store, i, k)?
+            if h.commits[p].date < cut { continue }
+            let now: Way = if k == 0 { Way { tip: way.tip.clone(), date: way.date, steps: way.steps + 1, far: way.far + 1, tag: way.tag } } else {
+                let stem: str = if way.tip.ends_with("^0") { way.tip[0..way.tip.len() - 2].clone() } else { way.tip.clone() }
+                Way { tip: if way.steps > 0 { "$stem~${way.steps}^${k + 1}" } else { "$stem^${k + 1}" }, date: way.date, steps: 0, far: way.far + ASIDE, tag: way.tag }
+            }
+            if best.get_view(p) is .Some(was) { if !better(was, now) { continue } }
+            best.insert(p, now)
+            next.push(p)
+        }
+        // The first parent is looked at first.
+        next.reverse()
+        for p in next { open.push(p) }
+    }
+}

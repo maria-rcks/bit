@@ -207,9 +207,12 @@ pub fn Rules.judge(r: Rules, path: [u8], folder: bool, fold: bool) -> Option<boo
 /// The rules in force for one folder: its own files' and those of the folders above.
 priv struct RuleLevel { rules: Option<Rules>, above: Option<u64> }
 
-priv struct Scan { levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool, empty: bool = false }
+priv struct Scan { levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool, empty: bool = false, bare: bool = false, first: Option<Rules> = .None }
 
 priv fn Scan.ignores(scan: Scan, own: Option<Rules>, above: Option<u64>, path: [u8], folder: bool) -> bool {
+    if scan.first is .Some(rules) && rules.judge(path, folder, scan.fold) is .Some(verdict) { return verdict }
+    // Without the usual rules only those of the command line count.
+    if scan.bare { return false }
     if own is .Some(rules) && rules.judge(path, folder, scan.fold) is .Some(verdict) { return verdict }
     let at: Option<u64> = above
     while at is .Some(i) {
@@ -283,6 +286,23 @@ priv fn enter(mut scan: Scan, path: [u8]) -> (bool, Option<u64>) needs { std.os.
     fail Pass {}
 }
 
+/// Git's warning for a folder it was sent to look in and that isn't one. It keeps silent when not even the first part
+/// of the way is there, or when the rules, if they count, ignore what is.
+pub fn lost_folder(repo: Repo, top: str, rules: bool) -> Option<str> needs { std.sys.Env, std.os.Libc, StatSys } fails { Pass } {
+    let at: u64 = 0
+    while at <= top.len() {
+        at = std.bytes.find_byte(top, at, top.len(), '/')
+        let kind: Kind = look(top[0..at].clone()).kind
+        if !(kind is .Dir) {
+            if !top[0..std.num.min(at, top.len())].contains("/") { return .None }
+            return .Some("warning: could not open directory '$top/': ${if kind is .Missing { "No such file or directory" } else { "Not a directory" }}\n")
+        }
+        if rules && ignored(repo, std.bytes.of_str(top[0..at]), true)? { return .None }
+        at += 1
+    }
+    .None
+}
+
 /// Whether the rules ignore one file or folder.
 pub fn ignored(repo: Repo, path: [u8], folder: bool) -> bool needs { std.sys.Env, std.os.Libc, StatSys } fails { Pass } {
     let scan: Scan = new_scan(repo, true)?
@@ -322,6 +342,19 @@ pub fn plan_hunt(repo: Repo, index: Index, every: bool, start: [u8]) -> Hunt nee
     let memory: Option<Unseen> = if start.len == 0 { read_unseen(repo, index, every) } else { .None }
     let level: Vec<Job> = [Job { folder: std.slice.to_vec(start), above: first, known: if memory.is_some() { .Some(0) } else { .None } }]
     Hunt { scan, memory, level }
+}
+
+/// [[plan_hunt]] with rules of the command line, which come first, and with the usual ones only if `standard`. With `empty`
+/// folders with nothing in them count too.
+pub fn plan_hunt_by(repo: Repo, index: Index, every: bool, start: [u8], standard: bool, typed: Vec<str>, empty: bool) -> Hunt needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let hunt: Hunt = plan_hunt(repo, index, every, b"")?
+    if !standard && start.len > 0 { hunt.level = [Job { folder: std.slice.to_vec(start), above: .None, known: .None }] } else if start.len > 0 { hunt = plan_hunt(repo, index, every, start)? }
+    hunt.memory = .None
+    for job in mut hunt.level { job.known = .None }
+    hunt.scan.bare = !standard
+    hunt.scan.empty = empty
+    if !typed.is_empty() { let all: str = ""; for t in typed { all.push("$t\n") }; hunt.scan.first = .Some(parse_rules(all, b"")) }
+    hunt
 }
 
 /// The search itself. It can run beside other work.
@@ -515,7 +548,7 @@ priv fn look_into(scan: Scan, rows: Rows, d: [u8], folder: [u8], above: Option<u
                         if named("${text(slashed)?}.git") { fail Pass {} }
                         seen.folders.push(slashed)
                     }
-                    else if holds_unknown(scan, slashed, seen.rules, above, [], specs)? { seen.unknown.push(slashed) }
+                    else if holds_unknown(scan, slashed, seen.rules, above, [], specs)? || scan.empty { seen.unknown.push(slashed) }
                 }
                 .File | .Symlink => {
                     if (specs.len() == 0 || covers(specs, path)) && !rows.search(d, path).1 && !scan.ignores(seen.rules, above, path, false) { seen.unknown.push(path) }
@@ -544,7 +577,7 @@ priv fn holds_unknown(scan: Scan, folder: [u8], first: Option<Rules>, above: Opt
         let path: Vec<u8> = std.slice.to_vec(folder)
         path.push_bytes(entry.name)
         let verdict: Option<bool> = .None
-        let k: u64 = deeper.len()
+        let k: u64 = if scan.bare || scan.first.is_some() { 0 } else { deeper.len() }
         while k > 0 && verdict.is_none() {
             k -= 1
             verdict = deeper[k].judge(path, is_folder, scan.fold)

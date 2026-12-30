@@ -1,0 +1,138 @@
+/// The comparisons programs ask for: `diff-tree`, `diff-index` and `diff-files`. They print whole names of objects, look for no
+/// renames unless told to, and take a file whose times changed for a changed one.
+namespace read
+
+fn compare_plain(repo: lib.Repo, words: Vec<str>) -> u8 needs { Small } fails { lib.Pass } {
+    let trees: bool = words[0] == "diff-tree"
+    let shape: Shape = Shape.new(false)
+    shape.style.digits = lib.WHOLE
+    let (deep, root, unnamed, cached, apart): (bool, bool, bool, bool, bool) = (false, false, false, false, false)
+    let (named, paths): (Vec<str>, Vec<str>) = ([], [])
+    let split: bool = false
+    for w in words.view_of()[1..] {
+        if split { paths.push(w.clone()); continue }
+        if w == "--" { split = true; continue }
+        if !w.starts_with("-") { named.push(w.clone()); continue }
+        match w {
+            "-r" => { deep = true },
+            "--root" if trees => { root = true }, "--no-commit-id" if trees => { unnamed = true }, "-m" if trees => { apart = true },
+            "--cached" if words[0] == "diff-index" => { cached = true },
+            "-q" if words[0] == "diff-files" => {},
+            "--abbrev" => { shape.style.digits = lib.PatchStyle { format: .Raw }.digits },
+            "-c" | "--cc" | "-t" | "-v" | "--stdin" | "-0" | "-1" | "-2" | "-3" | "--base" | "--ours" | "--theirs" | "--check" | "--relative" => fail lib.Pass {},
+            _ => { if !shape.take(w)? { fail lib.Pass {} } },
+        }
+    }
+    let silent: bool = shape.none
+    if !shape.any() && !silent { shape.raw = true }
+    shape.finish(false)?
+    if shape.back || shape.within.is_some() || shape.style.blank != .Counts { fail lib.Pass {} }
+    if shape.patch || shape.stat || shape.numbers || shape.short || shape.summary { deep = true }
+    if repo.no_files() && !trees && !cached { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    if lib.replaces(packed)? { fail lib.Pass {} }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let changed: bool = false
+    let r: Result<(), lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let ids: Vec<lib.Oid> = []
+        let specs: Vec<lib.Spec> = []
+        let in_paths: bool = false
+        for w in named {
+            let most: u64 = if trees { 2 } else if words[0] == "diff-index" { 1 } else { 0 }
+            if !in_paths && ids.len() < most {
+                let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, w)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
+                if id is .Some(at) { ids.push(at); continue }
+            }
+            // From here on they are paths, which have to be there.
+            if split { fail lib.Pass {} }
+            if !repo.has(w) { lib.die("fatal: ambiguous argument '$w': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'\n") }
+            in_paths = true
+            specs.push(repo.spec(w)?)
+        }
+        for p in paths { specs.push(repo.spec(p)?) }
+        for s in specs { if s.exclude { fail lib.Pass {} } }
+        let attributes: lib.Attributes = shape.attributes(repo)
+        attributes.check_top()?
+        let c: lib.Changes = lib.Changes.new()
+        let title: str = ""
+        if trees {
+            if ids.is_empty() { fail lib.Pass {} }
+            let (old, new): (Option<lib.Oid>, Option<lib.Oid>) = (.None, .None)
+            if ids.len() == 2 { old = .Some(lib.peel_to_tree(mut store, ids[0])?); new = .Some(lib.peel_to_tree(mut store, ids[1])?) } else {
+                let top: lib.Oid = lib.peel(mut store, ids[0])?
+                if !(lib.read_object(mut store, top)?.kind is .Commit) { fail lib.Pass {} }
+                let one: lib.Commit = lib.read_commit(mut store, top)?
+                if one.parents.len() > 1 { if apart || silent { fail lib.Pass {} } }
+                if one.parents.len() == 1 || (one.parents.len() == 0 && root) {
+                    new = .Some(one.tree)
+                    if one.parents.len() == 1 { old = .Some(lib.read_commit(mut store, one.parents[0])?.tree) }
+                    if !unnamed { title = "${top.hex()}${if shape.style.nul { "\u{0}" } else { "\n" }}" }
+                }
+            }
+            if new.is_some() && old != new {
+                if deep { lib.compare_trees(mut store, old, new, b"", specs, mut c)? } else { lib.compare_tops(mut store, old, new, specs, mut c)? }
+            }
+        } else {
+            let index: lib.Index = lib.open_index("${repo.git_dir}/index")?
+            let done: Result<(), lib.Pass> = try {
+                if index.rows.unmerged || index.rows.marked { fail lib.Pass {} }
+                if cached {
+                    if ids.is_empty() { fail lib.Pass {} }
+                    lib.compare_index(mut store, lib.tree_of(mut store, ids[0])?, index, specs, mut c)?
+                } else if ids.is_empty() {
+                    if words[0] == "diff-index" { fail lib.Pass {} }
+                    lib.disk_by_times(index, specs, mut c)?
+                } else {
+                    let staged: lib.Changes = lib.Changes.new()
+                    lib.compare_index(mut store, lib.tree_of(mut store, ids[0])?, index, specs, mut staged)?
+                    let disk: lib.Changes = lib.Changes.new()
+                    lib.disk_by_times(index, specs, mut disk)?
+                    let (i, j): (u64, u64) = (0, 0)
+                    while i < staged.list.len() || j < disk.list.len() {
+                        let side: std.Ordering = if i >= staged.list.len() { .Greater } else if j >= disk.list.len() { .Less } else { std.bytes.cmp(staged.name(i), disk.name(j)) }
+                        match side {
+                            .Less => c.add(staged.name(i), staged.list[i].old, staged.list[i].new),
+                            .Greater => c.add(disk.name(j), disk.list[j].old, disk.list[j].new),
+                            // Added and then deleted is nothing.
+                            .Equal => { if staged.list[i].old.mode != 0 || disk.list[j].new.mode != 0 { c.add(staged.name(i), staged.list[i].old, disk.list[j].new) } },
+                        }
+                        if !(side is .Greater) { i += 1 }
+                        if !(side is .Less) { j += 1 }
+                    }
+                }
+            }
+            lib.close_index(move index)
+            done?
+            // What only looks changed is in no patch and in no list with numbers.
+            if shape.patch || shape.stat || shape.numbers || shape.short || shape.summary {
+                let names: Set<Vec<u8>> = Set.new()
+                for n in 0..c.list.len() {
+                    let e: lib.Changed = c.list[n]
+                    if !e.new.on_disk || e.old.mode != e.new.mode { continue }
+                    if e.old.mode & 0xF000 != 0x8000 { fail lib.Pass {} }
+                    let .Some(data) = lib.read_small(lib.text(c.name(n))?, 268435456)? else { fail lib.Pass {} }
+                    if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { fail lib.Pass {} }
+                    if lib.hash_blob(data) == e.old.id { let _ = names.insert(std.slice.to_vec(c.name(n))) }
+                }
+                c.leave_out(names)
+            }
+        }
+        let any: bool = c.list.len() > 0
+        if !shape.filter.is_empty() || shape.renames { attributes.check(c.touched()?)?; shape.settle(mut store, mut c)? }
+        changed = c.list.len() > 0
+        if any { out.push_str(title) }
+        if !silent && changed {
+            if shape.needs_attributes(c) { lib.check_raw_attributes(repo)?; c.ask(mut attributes)? }
+            let none: lib.Cooked = lib.Cooked.none()
+            shape.put(mut store, c, mut out, mut none, 0)?
+        }
+    }
+    lib.close_store(move store)
+    r?
+    let status: u8 = say_all(out)?
+    if status != 0 { return status }
+    if changed && (shape.quiet || shape.code) { 1 } else { 0 }
+}

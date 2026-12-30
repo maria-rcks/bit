@@ -39,11 +39,15 @@ One program. It answers a command itself or hands the whole call to the git that
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
 | `branch`, `tag`, `for-each-ref` | lists with `--format`, `--sort`, `--contains`, `--merged`, `--points-at`, `-v`, `-n` | `%(trailers)`, `%(raw)`, `%(describe)`, columns |
 | `config` | every command and option, also the older ones: all scopes, `--type`, `--show-origin`, changes under git's own lock | `edit`, `--get-urlmatch`, sections like `[a.b]` |
-| `ls-files`, `ls-tree`, `cat-file`, `symbolic-ref HEAD` | common forms | `ls-files -m`, `cat-file --batch` |
+| `ls-files` | every list and option, with `--format`, `--error-unmatch`, `-x` and `--directory` | `--with-tree`, `--eol`, `-X`, paths that are left out next to others |
+| `ls-tree`, `cat-file` | every option but these; `--batch`, `--batch-check` and `--batch-command` answer line by line | `cat-file --textconv`, `--filters`, `--follow-symlinks` |
+| `diff-tree`, `diff-index`, `diff-files` | two trees or a commit, `-r`, `-t`, `--root`, with the options for changes below | `--stdin`, merges, files in conflict |
+| `describe`, `name-rev` | every option but these | `describe` of a file, `name-rev --stdin` |
+| `show-ref`, `symbolic-ref`, `count-objects`, `var`, `check-ref-format` | everything that only asks | `symbolic-ref` that writes, `var -l` |
 | `blame` | a file, `-L`, `-s`, `-l`, `-e`, `--date` | `-w`, `--porcelain` |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
-| `describe`, `shortlog`, `show-ref`, `diff-tree`, `diff-index`, `diff-files`, `ls-remote` | | all |
+| `shortlog`, `check-ignore`, `check-attr` | | all |
 
 Options for changes: `-p`, `-U`, `--stat` with all its numbers, `--compact-summary`, `--shortstat`, `--numstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-s`, `-z`, `--full-index`, `--abbrev`, prefixes, `-M`, `--no-renames`, `--diff-filter`, `-w`, `-b`, `--ignore-space-at-eol`, `--minimal`, `--color`.
 

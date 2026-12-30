@@ -45,7 +45,7 @@ def worker(seed):
                 a = command(r, refs); j = subprocess.run([BIT, *a], cwd=d, env=n, capture_output=True); c["commands"] += 1
                 g = subprocess.run(["git", *a], cwd=d, env=e, capture_output=True)
                 if a[:2] == ["log", "--oneline"] and g.stdout: lengths |= {len(l.split(b" ")[0]) for l in g.stdout.split(b"\n") if l}
-                if j.returncode == 97: c["handed over"] += 1; continue
+                if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue
                 c["answered"] += 1
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1
