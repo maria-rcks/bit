@@ -10,6 +10,10 @@ pub struct Repo {
     pub common: str
     /// The starting folder below `root`, ending in `/`, or empty at the top.
     pub prefix: str
+    /// The index file: that of the working tree unless `GIT_INDEX_FILE` names another.
+    pub index: str
+    /// We were started outside of a working tree that was named: git then looks there for some things and here for others.
+    pub outside: bool
     pub config: Config
 }
 
@@ -24,6 +28,8 @@ pub fn open_repo_with(options: Start) -> Repo needs { std.os.Libc, ReadSys, Stat
 pub fn open_any_with(options: Start) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } { find_repo(options, true)? }
 
 priv fn find_repo(options: Start, any: bool) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    if std.os.env_bytes("GIT_DIR") is .Some(raw) { return named_repo(options, any, text(raw)?)? }
+    if std.os.env_bytes("GIT_WORK_TREE").is_some() { fail Pass {} }
     let start: str = cwd()?
     let dir: str = start.clone()
     let me: u32 = ReadSys.geteuid()
@@ -53,8 +59,35 @@ priv fn find_repo(options: Start, any: bool) -> Repo needs { std.os.Libc, ReadSy
     fail Pass {}
 }
 
+/// The repository that `GIT_DIR` names, which `--git-dir` sets. Its working tree is what `GIT_WORK_TREE` says, or else
+/// wherever we are.
+priv fn named_repo(options: Start, any: bool, raw: str) -> Repo needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
+    if raw.is_empty() || std.os.env_bytes("GIT_COMMON_DIR").is_some() { fail Pass {} }
+    let here: str = cwd()?
+    let at: str = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { "$here/$raw" })
+    if look(at).kind is .File { at = std.path.normalize(linked(at[0..last_slash(at)].clone(), at)?) }
+    let tree: str = here.clone()
+    let told: bool = false
+    if std.os.env_bytes("GIT_WORK_TREE") is .Some(v) {
+        let set: str = text(v)?
+        if set.is_empty() { fail Pass {} }
+        tree = std.path.normalize(if set.starts_with("/") { set } else { "$here/$set" })
+        told = true
+    }
+    // A working tree inside of the repository's own folder is for git to sort out.
+    if !(look(tree).kind is .Dir) || (tree.eq(at) && told) || tree.starts_with("$at/") { fail Pass {} }
+    let start: str = if here.starts_with("$tree/") { here } else { tree.clone() }
+    let repo: Repo = checked(tree, at, start, ReadSys.geteuid(), options, true)?
+    // Only the repository's own word on that counts.
+    if !told { for s in repo.config.settings { if !(s.level is .Local) && repo.config.names(s, "core", .None, "bare") { fail Pass {} } } }
+    if !told && repo.config.flag("core", .None, "bare", false)? { repo.root = ""; repo.prefix = ""; if !any { fail Pass {} } }
+    else if tree.eq(at) { fail Pass {} }
+    else { repo.outside = !here.eq(tree) && repo.prefix.is_empty() }
+    repo
+}
+
 /// Whether the current folder is in a repository of any kind, as far as names tell.
-pub fn in_repository() -> bool needs { StatSys, ReadSys, std.os.Libc } fails { Pass } { edge_of_search()?.is_none() }
+pub fn in_repository() -> bool needs { std.sys.Env, StatSys, ReadSys, std.os.Libc } fails { Pass } { std.os.env_bytes("GIT_DIR").is_some() || edge_of_search()?.is_none() }
 
 /// Where the search for a repository ended when there is none, `None` when there is one: at the folder outside of this file system,
 /// or, with an empty answer, at the top of everything.
@@ -173,7 +206,15 @@ priv fn checked(root: str, git_dir: str, start: str, me: u32, options: Start, ba
         let from: u64 = if root.ends_with("/") { root.len() } else { root.len() + 1 }
         "${start[from..]}/"
     }
-    Repo { root: root.clone(), git_dir: git_dir.clone(), common, prefix, config }
+    let index: str = "$git_dir/index"
+    // `commit` asks `status` about an index it hasn't saved yet.
+    for name in ["GIT_INDEX_FILE", "BLOOD_GIT_INDEX"] {
+        let .Some(raw) = std.os.env_bytes(name) else { continue }
+        let set: str = text(raw)?
+        if set.is_empty() || (root.is_empty() && !set.starts_with("/")) { fail Pass {} }
+        index = if set.starts_with("/") { set } else { "$root/$set" }
+    }
+    Repo { root: root.clone(), git_dir: git_dir.clone(), common, prefix, index, outside: false, config }
 }
 
 /// A file that a variable names in place of the usual ones.

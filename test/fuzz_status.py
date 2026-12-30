@@ -77,7 +77,7 @@ def worker(seed):
                     c["WRONG"] += 1
                     if len(bad) < 3:
                         ig = {os.path.relpath(os.path.join(q, ".gitignore"), d): open(os.path.join(q, ".gitignore")).read() for q, _, f in os.walk(d) if ".gitignore" in f}
-                        bad.append((seed, a, g.returncode, j.returncode, j.stderr[:200], "git only", sorted(set(g.stdout.split(b"\n")) - set(j.stdout.split(b"\n")))[:5], "ours only", sorted(set(j.stdout.split(b"\n")) - set(g.stdout.split(b"\n")))[:5], str(ig)[:300]))
+                        bad.append((seed, f, a, w[len(d):], x, g.returncode, j.returncode, j.stderr[:200], "git only", sorted(set(g.stdout.split(b"\n")) - set(j.stdout.split(b"\n")))[:5], "ours only", sorted(set(j.stdout.split(b"\n")) - set(g.stdout.split(b"\n")))[:5], str(ig)[:300]))
         finally: shutil.rmtree(d, ignore_errors=True)
     return c, bad
 if __name__ == "__main__":

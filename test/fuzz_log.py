@@ -75,6 +75,11 @@ def around(r, d):
     if r.random() < .15:
         k = [("core.fsmonitor", "false"), ("user.name", "env"), ("foo.bar", "from env"), ("core.quotePath", "false"), ("remote.zz.url", "u")]; n = r.randrange(4); x["GIT_CONFIG_COUNT"] = r.choice([str(n)] * 5 + ["", "x", "9"])
         for i in range(n): x[f"GIT_CONFIG_KEY_{i}"], x[f"GIT_CONFIG_VALUE_{i}"] = r.choice(k)
+    if r.random() < .08:  # the repository by name, in options or as hooks get it
+        at = w if "-C" not in f else None; o = r.choice([d, git_dir(d)] if at is None else [d, git_dir(d), os.path.relpath(git_dir(d), at)]); o = git_dir(d) if o == d else o
+        if r.random() < .5: f += ["--git-dir=" + o, *r.choice([["--work-tree=" + d], ["--work-tree", d]] + [[]] * (at == d))]
+        else: x["GIT_DIR"] = o; x.update({"GIT_WORK_TREE": d} if at != d or r.random() < .5 else {})
+    if r.random() < .05: x["GIT_INDEX_FILE"] = git_dir(d) + "/index"
     if r.random() < .1: x["GIT_CONFIG_GLOBAL"] = r.choice(["/dev/null", "", d + "/.gitmore", "/nope"])
     if r.random() < .1: x["GIT_CONFIG_NOSYSTEM"] = "1"
     return w, f, x

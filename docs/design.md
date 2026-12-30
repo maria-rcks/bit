@@ -55,6 +55,8 @@ A file whose times changed but not its content is noted in the index on the side
 
 The commands that need no files work in a bare repository and inside of a `.git` too.
 
+`--git-dir`, `--work-tree`, `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are followed, so hooks can ask. Clones, `worktree`, `gc` and everything that talks to a server hand over when one of them is set.
+
 ### Writing
 
 | Command | Answered |
