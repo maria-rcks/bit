@@ -1,7 +1,7 @@
 """fuzz_log.py BIT SECONDS JOBS [SEED]: random log, show, rev-list, rev-parse and merge-base commands over random histories.
 `exit97` stands in for the original, so only our own answers are compared.
-With RANGES=1 it is ranges with paths, and drawings of what a search finds, in one job; RANGES=odd has commits older than their parents."""
-import collections, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
+With RANGES=1 it is ranges with paths, and drawings of what a search finds, in one job; RANGES=odd has commits older than their parents. DATES=1 asks what dates mean."""
+import collections, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time
 BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
 OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path.dirname(os.path.abspath(__file__)), "exit97")}
@@ -35,6 +35,34 @@ def ranges(seed, odd):
                 if bad<=int(os.environ.get('SHOW',2)): print('DIFF',a,x.returncode,y.returncode,x.stderr[-200:],y.stderr[-200:]); print(' git',x.stdout.decode()[:500]); print(' bit',y.stdout.decode()[:500])
             if os.environ.get('KEEP') and bad==1: shutil.copytree(d,os.environ['KEEP']+'/repo',symlinks=True); print(a); return
     shutil.rmtree(B); print(f'ranges with paths: {n} calls, {hand} handed over, {bad} differ')
+def dates(seed):
+    """What dates mean, in words and numbers, in several time zones: `rev-parse --since` tells."""
+    r=random.Random(seed); end=time.time()+SECS; d=tempfile.mkdtemp(prefix="dates-"); G=os.path.join(ENV["PATH"].split(":")[0],"git"); subprocess.run([G,"init","-q",d]); O=BIT
+    W=['yesterday','today','now','noon','midnight','tea','last','ago','friday','mon','tuesday','sunday','jan','february','dec','sept','am','pm','one','three','ten','week','weeks','day','days','month','months','year','years','hour','hours','minute','minutes','second','seconds','never','at','the','of','this','next','foo','fri','utc','eleven','sat']
+    n=bad=0; N=lambda:str(r.choice([0,1,2,3,5,7,11,12,13,24,25,28,31,32,40,59,60,69,70,75,99,100,2023,2024,2026,1999,2099,1700000000,r.randrange(400)]))
+    def one():
+        x=r.random(); u=r.choice(['second','minute','hour','day','week','month','year']); c=r.choice([1,2,3,6,10,14,40]); s=r.choice(['','s'])
+        if x<.2: return r.choice(['{c}.{u}{s}.ago','{c} {u}{s} ago','{c} {u}{s}','{c}{u}{s}','last {u}','{c}.{u}{s}']).format(c=c,u=u,s=s)
+        if x<.4: return time.strftime(r.choice(['%Y-%m-%d','%d.%m.%Y','%m/%d/%Y','%Y/%m/%d','%b %d','%d %b','%b %d %Y','%d %B %Y','%Y-%m-%d %H:%M','%Y-%m-%dT%H:%M:%S','%H:%M','%H:%M:%S','%d.%m.%y','%m/%d','%Y-%m-%d %H:%M:%S +0200','%a, %d %b %Y %H:%M:%S +0000','%Y.%m.%d','%b %d %H:%M','%y-%m-%d','%d-%m-%Y','%A','%Y-%m','%d/%m/%Y']),time.gmtime(time.time()-r.randrange(-15*86400,900*86400)))
+        if x<.6: return r.choice(['{a} {b}','{b} {a}','{n}{ap} {b}','{b} {n}{ap}','{b} at {n}:{m}']).format(a=r.choice(W),b=r.choice(['yesterday','last friday','monday','noon','3 days ago','2.weeks.ago','jan 5','tea']),n=r.randrange(1,13),ap=r.choice(['am','pm']),m='%02d'%r.randrange(60))
+        return r.choice([' ','.',' ','-',', ']).join(r.choice(W) if r.random()<.65 else N() for _ in range(r.randrange(1,5)))
+    C=collections.Counter()
+    while time.time()<end:
+        q=[one() for _ in range(12)]; tz=r.choice(['UTC','Europe/Madrid','America/New_York','Asia/Kolkata','Pacific/Auckland','America/St_Johns']); E={'PATH':'/usr/bin','HOME':d,'TZ':tz,'GIT_CONFIG_NOSYSTEM':'1','BLOOD_GIT_SLOW':'1'}
+        g,o=[subprocess.run([x,'rev-parse',*['--since='+p for p in q]],cwd=d,env=E,capture_output=True) for x in (G,O)]
+        a,b=[re.findall(rb'--max-age=(\d+)',z.stdout) for z in (g,o)]
+        if len(a)!=len(b):
+            for p in q:
+                o=subprocess.run([O,'rev-parse','--since='+p],cwd=d,env=E,capture_output=True)
+                if not o.stdout: bad+=1; C['none']+=1; bad<12 and print('NONE',tz,repr(p),o.stderr[-80:])
+            continue
+        for p,x,y in zip(q,a,b):
+            n+=1
+            # Never and a time, seconds and a month: git makes something of that too.
+            if 'never' in p or '1700000000' in p or int(x)>9e10 or int(x)<40000000: continue
+            if abs(int(x)-int(y))>2: bad+=1; C['diff']+=1; bad<int(os.environ.get('SHOW',14)) and print('DIFF',tz,repr(p),'git',time.strftime('%F %T',time.gmtime(min(int(x),1e11))),'bit',time.strftime('%F %T',time.gmtime(min(int(y),1e11))))
+    print(f'dates: {n} phrases, {bad} differ',dict(C))
+    shutil.rmtree(d)
 def make(r, d):
     """Writes the history through fast-import, so that dates, merges and messages can be anything."""
     t = 1700000000; out = []; marks = []; content = {}
@@ -208,7 +236,8 @@ def worker(seed):
                         bad.append((seed, a, g.returncode, j.returncode, g.stderr[:80], j.stderr[:200], len(x), len(y), x[max(0, i - 2):i + 3], y[max(0, i - 2):i + 3]))
         finally: shutil.rmtree(d)
     return c, bad
-if __name__ == "__main__" and os.environ.get("RANGES"): ranges(int(sys.argv[4]) if len(sys.argv) > 4 else 1, os.environ["RANGES"] == "odd")
+if __name__ == "__main__" and os.environ.get("DATES"): dates(int(sys.argv[4]) if len(sys.argv) > 4 else 1)
+elif __name__ == "__main__" and os.environ.get("RANGES"): ranges(int(sys.argv[4]) if len(sys.argv) > 4 else 1, os.environ["RANGES"] == "odd")
 elif __name__ == "__main__":
     base = int(sys.argv[4]) if len(sys.argv) > 4 else int(time.time())
     with mp.Pool(JOBS) as p: rs = p.map(worker, [base * 100 + i for i in range(JOBS)])

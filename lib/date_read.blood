@@ -112,3 +112,195 @@ pub fn stamp(at: i64, zone: i64) -> str {
     while n.len() < 4 { n = "0$n" }
     "$at ${if zone < 0 { "-" } else { "+" }}$n"
 }
+
+// Dates as people say them: `yesterday`, `3 days ago`, `last friday`, `10am`, `dec 24`.
+
+/// A moment by the calendar and the clock here. What nobody has said yet is -1. `summer`: the clock is set forward. As in git that stays as it is
+/// at present, also for a day in the other half of the year.
+priv struct Moment { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, weekday: i64, summer: bool }
+
+/// What the time zone here is in the winter of a year, and how far clocks are set forward in summer, in minutes.
+priv fn seasons(year: i64) -> Option<(i64, i64)> needs { std.sys.Clock } {
+    let y: u64 = std.num.max(year, 1970).to_u64()
+    let (a, b): (i64, i64) = (here(days_to(y, 1, 1) * 86400)?, here(days_to(y, 7, 1) * 86400)?)
+    .Some((std.num.min(a, b), std.num.max(a, b) - std.num.min(a, b)))
+}
+
+priv const COUNTS: [str; 10] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+priv const SPANS: [(str, i64); 5] = [("seconds", 1), ("minutes", 60), ("hours", 3600), ("days", 86400), ("weeks", 604800)]
+
+priv fn moment(at: i64) -> Option<Moment> needs { std.sys.Clock } {
+    let zone: i64 = here(at)?
+    let wall: i64 = at + zone * 60
+    let days: i64 = if wall >= 0 { wall / 86400 } else { (wall - 86399) / 86400 }
+    let rest: i64 = wall - days * 86400
+    let z: i64 = days + 719468
+    let era: i64 = z / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    .Some(Moment { summer: zone > seasons(year)?.0, year, month, day: doy - (153 * mp + 2) / 5 + 1, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60, weekday: (days + 3) % 7 })
+}
+
+/// Seconds since 1970. A day the month lacks runs into the next one.
+priv fn seconds_of(m: Moment) -> Option<i64> needs { std.sys.Clock } {
+    if m.year < 1970 || m.year > 2200 { return .None }
+    let wall: i64 = (days_to(m.year.to_u64(), m.month.to_u64(), 1) + m.day - 1) * 86400 + m.hour * 3600 + m.minute * 60 + m.second
+    let (winter, more): (i64, i64) = seasons(m.year)?
+    .Some(wall - (winter + (if m.summer { more } else { 0 })) * 60)
+}
+
+/// Fills in what is open from the present, a month that is yet to come from the last year, and goes back by some seconds.
+priv fn Moment.settle(mut m: Moment, now: Moment, back: i64) -> bool needs { std.sys.Clock } {
+    if m.day < 0 { m.day = now.day }
+    if m.month < 0 { m.month = now.month }
+    if m.year < 0 { m.year = if m.month > now.month { now.year - 1 } else { now.year } }
+    let Option.Some(at) = seconds_of(m) else { return false }
+    let Option.Some(then) = moment(at - back) else { return false }
+    m = then
+    true
+}
+
+/// A number that belongs to no word is a day, else a month, else a year.
+priv fn Moment.number(mut m: Moment, mut n: i64) {
+    let v: i64 = n
+    n = 0
+    if v == 0 { return }
+    if m.day < 0 && v < 32 { m.day = v }
+    else if m.month < 0 && v < 13 { m.month = v }
+    else if m.year < 0 { if v > 1969 && v < 2100 { m.year = v } else if v > 69 && v < 100 { m.year = 1900 + v } else if v < 38 { m.year = 2000 + v } }
+}
+
+/// The last time the clock was at this hour.
+priv fn Moment.at_hour(mut m: Moment, now: Moment, hour: i64) -> bool needs { std.sys.Clock } {
+    if m.hour < hour && !m.settle(now, 86400) { return false }
+    m.hour = hour
+    m.minute = 0
+    m.second = 0
+    true
+}
+
+/// How long `w` is as a short form of a name, or 0 when it is none.
+priv fn alike(name: str, w: str) -> u64 { if name.starts_with(w) { w.len() } else { 0 } }
+
+/// Takes a day in one of its orders, unless it is after `limit`. With the year in front it is plain enough to be in any future.
+priv fn Moment.take_day(mut m: Moment, this: i64, limit: i64, year: i64, month: i64, day: i64) -> bool needs { std.sys.Clock } {
+    if month < 1 || month > 12 || day < 1 || day > 31 { return false }
+    let y: i64 = if year < 0 { this } else if year >= 1970 && year < 2100 { year } else if year > 70 && year < 100 { 1900 + year } else if year < 38 { 2000 + year } else { return false }
+    let whole: Moment = Moment { year: y, month, day, hour: m.hour, minute: m.minute, second: m.second, weekday: 0, summer: m.summer }
+    let Option.Some(at) = seconds_of(whole) else { return false }
+    if at > limit { return false }
+    m.month = month
+    m.day = day
+    if year >= 0 { m.year = y }
+    true
+}
+
+/// What somebody means by `typed` at `now`, and whether anything in it was about time. Words nobody knows are passed over, as git does.
+pub fn guess(typed: str, now: i64) -> Option<(i64, bool)> needs { std.sys.Clock } {
+    let text: str = std.text.from_utf8_lossy(lib.lower(typed)).clone()
+    let d: [u8] = std.bytes.of_str(text)
+    if d.len > 0 && d[0] == '@' { let first: str = text[1..std.bytes.find_byte(text, 0, text.len(), ' ')].clone(); if number(first) is .Some(n) { return .Some((n.to_i64(), true)) } }
+    if text.contains(":") { if read(typed) is .Some((at, _)) { return .Some((at, true)) } }
+    let present: Moment = moment(now)?
+    let m: Moment = Moment { year: -1, month: -1, day: -1, hour: present.hour, minute: present.minute, second: present.second, weekday: present.weekday, summer: present.summer }
+    // The year is the one it is in Greenwich.
+    let days: i64 = now / 86400
+    let this: i64 = if days < days_to(present.year.to_u64(), 1, 1) { present.year - 1 } else if days >= days_to(present.year.to_u64() + 1, 1, 1) { present.year + 1 } else { present.year }
+    let n: i64 = 0
+    let k: u64 = 0
+    let known: bool = false
+    while k < d.len {
+        if d[k] >= '0' && d[k] <= '9' {
+            m.number(mut n)
+            known = true
+            let from: u64 = k
+            while k < d.len && d[k] >= '0' && d[k] <= '9' { k += 1 }
+            if k - from > 8 && from == 0 { return .Some((number(text[0..k])?.to_i64(), true)) }
+            if k - from > 9 { return .None }
+            let first: i64 = number(text[from..k])?.to_i64()
+            // Two or three numbers with a sign in between: a time or a day.
+            if k + 1 < d.len && (d[k] == ':' || d[k] == '-' || d[k] == '/' || d[k] == '.') && d[k + 1] >= '0' && d[k + 1] <= '9' {
+                let sign: u8 = d[k]
+                let parts: Vec<i64> = [first]
+                let at: u64 = k
+                while parts.len() < 3 && at + 1 < d.len && d[at] == sign && d[at + 1] >= '0' && d[at + 1] <= '9' {
+                    let begin: u64 = at + 1
+                    at = begin
+                    while at < d.len && d[at] >= '0' && d[at] <= '9' { at += 1 }
+                    if at - begin > 9 { return .None }
+                    parts.push(number(text[begin..at])?.to_i64())
+                }
+                if sign == ':' {
+                    let second: i64 = if parts.len() == 3 { parts[2] } else { 0 }
+                    if first < 25 && parts[1] < 60 && second <= 60 { m.hour = first; m.minute = parts[1]; m.second = second; k = at; continue }
+                } else {
+                    let limit: i64 = now + 864000
+                    let (a, b, c): (i64, i64, i64) = (first, parts[1], if parts.len() == 3 { parts[2] } else { -1 })
+                    let good: bool = (a > 70 && (m.take_day(this, 1i64 << 40, a, b, c) || m.take_day(this, 1i64 << 40, a, c, b)))
+                        || (sign != '.' && m.take_day(this, limit, c, a, b)) || m.take_day(this, limit, c, b, a) || (sign == '.' && m.take_day(this, limit, c, a, b))
+                    if good { k = at; continue }
+                }
+            }
+            // `02` is a day, `0002` nothing.
+            if d[from] != '0' || k - from <= 2 { n = first }
+            continue
+        }
+        if !(d[k] >= 'a' && d[k] <= 'z') { k += 1; continue }
+        let from: u64 = k
+        while k < d.len && d[k] >= 'a' && d[k] <= 'z' { k += 1 }
+        let w: str = text[from..k].clone()
+        let named: Option<u64> = for i in 0..12 { if alike(MONTHS[i], w) >= 3 { break .Some(i) } } else { .None }
+        if named is .Some(i) { m.month = i.to_i64() + 1; known = true; continue }
+        let before: bool = known
+        known = true
+        match w.clone() {
+            "now" => { n = 0; if !m.settle(present, 0) { return .None }; continue },
+            "yesterday" => { n = 0; if !m.settle(present, 86400) { return .None }; continue },
+            "never" => { return .Some((0, true)) },
+            "noon" => { m.number(mut n); if !m.at_hour(present, 12) { return .None }; continue },
+            "midnight" => { m.number(mut n); if !m.at_hour(present, 0) { return .None }; continue },
+            "tea" => { m.number(mut n); if !m.at_hour(present, 17) { return .None }; continue },
+            "am" | "pm" => {
+                if n > 0 { m.hour = n; m.minute = 0; m.second = 0; n = 0 }
+                m.hour = m.hour % 12 + (if w == "pm" { 12 } else { 0 })
+                continue
+            },
+            _ => {},
+        }
+        if n == 0 {
+            if w == "last" { n = 1; continue }
+            let count: Option<u64> = for i in 0..10 { if COUNTS[i] == w { break .Some(i) } } else { .None }
+            if count is .Some(i) { n = i.to_i64() + 1; continue }
+        }
+        let span: Option<i64> = for (name, size) in SPANS { if alike(name, w) >= name.len() - 1 { break .Some(size) } } else { .None }
+        if span is .Some(size) { if n == 0 { continue }; if !m.settle(present, size * n) { return .None }; n = 0; continue }
+        let day: Option<u64> = for i in 0..7 { if alike(DAYS[i], w) >= 3 { break .Some(i) } } else { .None }
+        if day is .Some(i) {
+            // Alone it says nothing: `last friday` does, and `2 fridays ago`.
+            if n == 0 { continue }
+            let ago: i64 = m.weekday - i.to_i64()
+            let weeks: i64 = n - 1 + (if ago <= 0 { 1 } else { 0 })
+            n = 0
+            if !m.settle(present, (ago + 7 * weeks) * 86400) { return .None }
+            continue
+        }
+        if n == 0 && (alike("months", w) >= 5 || alike("years", w) >= 4) { continue }
+        if alike("months", w) >= 5 {
+            if !m.settle(present, 0) { return .None }
+            m.month -= n
+            n = 0
+            while m.month < 1 { m.month += 12; m.year -= 1 }
+        } else if alike("years", w) >= 4 {
+            if !m.settle(present, 0) { return .None }
+            m.year -= n
+            n = 0
+        } else { known = before }
+    }
+    m.number(mut n)
+    if !m.settle(present, 0) { return .None }
+    .Some((seconds_of(m)?, known))
+}
