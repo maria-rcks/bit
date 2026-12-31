@@ -21,6 +21,8 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `terminal.py` BIN SECONDS SEED | reading commands on a terminal: colours, widths, what is paged and how the pager ends; coloured graphs of random histories |
 | `mail.py` BIN SECONDS SEED | `format-patch` with random options over random histories, and `am` with its mails onto branches that have moved on, with every way to go on or give up |
 | `fsck.py` BIN SECONDS SEED | `fsck` on random repositories, whole and damaged in every way: loose objects, packs, refs, reflogs, objects without form |
+| `blame_incremental.py` BIN SECONDS SEED | `blame` with random options over histories with moved, copied and indented lines, renames and merges |
+| `reflog.py` BIN SECONDS SEED | `reflog expire` and `delete` on logs of half a year |
 | `live.sh BIN` | which calls bit answers itself, and which go to git |
 | `race_reads.py` BIN | every reader, and everything that writes commits or moves refs (`merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `stash`, `commit`, `fetch` and more), while a clean-up moves all objects between files and packs, refs are packed and locked for a moment, and branches and worktrees come and go. strace holds each reader up at every file it opens, so the moment that matters always comes |
 | `clone.py`, `fetch.py`, `pull.py` BIN | the network commands over HTTP, from git's own http-backend on this machine (`https_server.py`) |

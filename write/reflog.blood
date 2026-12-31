@@ -1,0 +1,282 @@
+/// `git reflog expire` and `git reflog delete`, by git-reflog(1): takes entries out of the logs of refs.
+namespace bit.write.reflog
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+/// Ends the call. The text goes to standard error.
+struct Stop { text: str, status: u8 }
+
+struct Ask {
+    dry: bool = false, rewrite: bool = false, move_ref: bool = false, wordy: bool = false
+    all: bool = false, alone: bool = false, stale: bool = false
+    /// Entries older than `total` go, and those older than `lost` when the ref no longer leads to them. What the settings say, unless given.
+    total: Option<u64> = .None, lost: Option<u64> = .None
+    names: Vec<str> = []
+}
+
+/// Whether a call of `reflog` changes something.
+pub fn changes(args: Vec<std.bytes.Bytes>, at: u64) -> bool { at < args.len() && (std.bytes.eq(args[at], b"expire") || std.bytes.eq(args[at], b"delete")) }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => .Original,
+    }
+}
+
+priv const EXPIRE: str = "usage: git reflog expire [--expire=<time>] [--expire-unreachable=<time>]\n                         [--rewrite] [--updateref] [--stale-fix]\n                         [--dry-run | -n] [--verbose] [--all [--single-worktree] | <refs>...]\n"
+priv const DELETE: str = "usage: git reflog delete [--rewrite] [--updateref]\n                         [--dry-run | -n] [--verbose] <ref>@{<specifier>}...\n"
+priv const SHARED: str = "    -n, --[no-]dry-run    do not actually prune any entries\n    --[no-]rewrite        rewrite the old SHA1 with the new SHA1 of the entry that now precedes it\n    --[no-]updateref      update the reference to the value of the top reflog entry\n    --[no-]verbose        print extra information on screen\n"
+priv const MORE: str = "    --expire <timestamp>  prune entries older than the specified time\n    --expire-unreachable <timestamp>\n                          prune entries older than <time> that are not reachable from the current tip of the branch\n    --[no-]stale-fix      prune any reflog entries that point to broken commits\n    --[no-]all            process the reflogs of all references\n    --[no-]single-worktree\n                          limits processing to reflogs from the current worktree only\n"
+
+fn parse(args: Vec<std.bytes.Bytes>, expires: bool) -> Ask needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let k: u64 = 2
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if split || !a.starts_with("-") || a == "-" { q.names.push(a); continue }
+        if a == "--" { split = true; continue }
+        if expires && (a.starts_with("--expire") && !a.starts_with("--expire-un") || a.starts_with("--expire-unreachable")) {
+            let name: str = if a.starts_with("--expire-unreachable") { "--expire-unreachable" } else { "--expire" }
+            let value: str = if a.len() > name.len() && a.byte(name.len()) == '=' { a[name.len() + 1..].clone() } else if a == name {
+                if k >= args.len() { fail Stop { text: "error: option `${name[2..]}' requires a value", status: 129 } }
+                k += 1
+                lib.text(args[k - 1])?.clone()
+            } else { fail lib.Pass {} }
+            let when: u64 = limit(value)? ?? { fail Stop { text: "fatal: invalid timestamp '$value' given to '$name'", status: 128 } }
+            if name == "--expire" { q.total = .Some(when) } else { q.lost = .Some(when) }
+            continue
+        }
+        let on: bool = !a.starts_with("--no-")
+        let word: str = if on { a.clone() } else { "--${a[5..]}" }
+        if word == "-n" || word == "--dry-run" { q.dry = on } else if word == "--rewrite" { q.rewrite = on } else if word == "--updateref" { q.move_ref = on } else if word == "--verbose" { q.wordy = on }
+        else if expires && word == "--all" { q.all = on } else if expires && word == "--single-worktree" { q.alone = on } else if expires && word == "--stale-fix" { q.stale = on }
+        else {
+            let usage: str = if expires { "$EXPIRE\n$SHARED$MORE" } else { "$DELETE\n$SHARED" }
+            if a == "-h" { let _ = bit.sys.say("$usage\n"); fail Stop { text: "", status: 129 } }
+            fail Stop { text: "error: unknown ${if a.starts_with("--") { "option `${a[2..]}" } else { "switch `${a[1..2]}" }}'\n$usage", status: 129 }
+        }
+    }
+    q
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// A time as git's settings and options give it: nothing older than `never`, everything for `now`. `None` when it is no time at all.
+fn limit(text: str) -> Option<u64> needs { std.sys.Clock } fails { lib.Pass } {
+    if transport.when.parse(text, now()) is .Some(l) { return .Some(match l { .Never => 0, .Now => 1u64 << 62, .At { secs } => secs }) }
+    let digit: bool = for b in std.bytes.of_str(text) { if b >= '0' && b <= '9' { break true } } else { false }
+    let known: bool = for w in ["yesterday", "noon", "midnight", "tea", "today", "last", "day", "week", "month", "year"] { if text.contains(w) { break true } } else { false }
+    if !digit && !known { return .None }
+    .Some(lib.parse_when(text, now(), (std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => 1 }) == 0)?)
+}
+
+/// One log: the folder it belongs to and the ref.
+struct Log { home: str, name: str }
+
+fn Log.path(l: Log) -> str { "${l.home}/logs/${l.name}" }
+
+/// The log of a ref by its short name, as far as both are there.
+fn log_of(repo: lib.Repo, packed: std.ReadMap, typed: str) -> Option<Log> needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    for full in [typed.clone(), "refs/$typed", "refs/tags/$typed", "refs/heads/$typed", "refs/remotes/$typed", "refs/remotes/$typed/HEAD"] {
+        if !full.starts_with("refs/") && !lib.own_to_worktree(full) || !lib.plain_name(full) { continue }
+        if lib.read_ref(repo, packed, full)?.is_none() { continue }
+        let l: Log = Log { home: if lib.own_to_worktree(full) { repo.git_dir.clone() } else { repo.common.clone() }, name: full.clone() }
+        if lib.look(l.path()).kind is .File { return .Some(l) }
+    }
+    .None
+}
+
+priv fn logs_below(home: str, name: str, mut out: Vec<Log>) needs { std.sys.Fs } {
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list_lossless("$home/logs/$name")?.entries } catch { std.sys.IoError { .. } => return }
+    for e in all { if e.kind is .Dir { logs_below(home, "$name/${e.name}", mut out) } else { out.push(Log { home: home.clone(), name: "$name/${e.name}" }) } }
+}
+
+/// Everything about one entry.
+struct Entry { old: lib.Oid, new: lib.Oid, time: u64, fixed: str, text: str }
+
+/// The entries of a log. Git takes no notice of lines it can't read, and drops them where it writes the log anew.
+fn read(path: str) -> Option<Vec<Entry>> needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(data) = lib.read_small(path, 1 << 30)? else { return .None }
+    let out: Vec<Entry> = []
+    let (d, at): ([u8], u64) = (data.view_of(), 0)
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let line: [u8] = d[at..end]
+        at = end + 1
+        if end >= d.len || line.len < 84 || line[40] != ' ' || line[81] != ' ' || !lib.entry_counts(line) { continue }
+        let tab: u64 = std.bytes.find_byte(line, 0, line.len, '\t')
+        let (old, new): (Option<lib.Oid>, Option<lib.Oid>) = (lib.ref_id(line[0..40]), lib.ref_id(line[41..81]))
+        let who: Result<lib.Person, lib.Pass> = try lib.person(line[82..tab])
+        let .Ok(p) = who else { continue }
+        if old.is_none() || new.is_none() { continue }
+        out.push(Entry { old: old ?? lib.NO_ID, new: new ?? lib.NO_ID, time: p.time, fixed: lib.text(line[82..tab])?.clone(), text: if tab < line.len { lib.text(line[tab + 1..])?.clone() } else { "" } })
+    }
+    .Some(out)
+}
+
+/// Which commits some others lead to.
+fn led_to(mut store: lib.Store, mut h: lib.History, tips: Vec<lib.Oid>, wanted: Set<lib.Oid>) -> Set<lib.Oid> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    let found: Set<lib.Oid> = Set.new()
+    let (seen, open): (Set<u64>, Vec<u64>) = (Set.new(), [])
+    for t in tips { let c: Option<lib.Oid> = try { lib.peel_to_commit(mut store, t)? }; if c is .Some(id) { let i: u64 = h.load(mut store, id)?; if seen.insert(i) { open.push(i) } } }
+    while open.len() > 0 {
+        let i: u64 = open.pop() ?? { break }
+        if wanted.contains(h.commits[i].id) { let _ = found.insert(h.commits[i].id); if found.len() == wanted.len() { break } }
+        for k in 0..h.commits[i].parents.len() { let p: u64 = h.parent(mut store, i, k)?; if seen.insert(p) { open.push(p) } }
+    }
+    found
+}
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let expires: bool = std.bytes.eq(args[1], b"expire")
+    let q: Ask = parse(args, expires)?
+    let repo: lib.Repo = bit.env.open_bare()?
+    if !expires && q.names.is_empty() { fail Stop { text: "error: no reflog specified to delete", status: 255 } }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
+    let done: Result<Result<u8, Stop>, lib.Pass> = try { try { .Ok(if expires { expire(q, repo, packed, mut store)? } else { delete(q, repo, packed)? }) } catch { Stop { text, status } => .Err(Stop { text, status }), _ => ? } }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    match done? { .Ok(status) => status, .Err(s) => fail Stop { text: s.text.clone(), status: s.status } }
+}
+
+fn expire(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    // `gc.PATTERN.reflogExpire` is for some refs only.
+    for s in repo.config.settings { if s.has_sub && std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "gc") { fail lib.Pass {} } }
+    let of: (u64, u64) = (usual(repo, "reflogexpire", 90)?, usual(repo, "reflogexpireunreachable", 30)?)
+    let logs: Vec<Log> = []
+    let status: u8 = 0
+    if q.all {
+        let trees: Vec<str> = if q.alone { [repo.git_dir.clone()] } else {
+            let names: Vec<str> = try { [e.name.clone() for e in std.sys.Fs.list_lossless("${repo.common}/worktrees")?.entries] } catch { std.sys.IoError { .. } => [] }
+            names.sort()
+            let all: Vec<str> = [repo.common.clone()]
+            for n in names { all.push("${repo.common}/worktrees/$n") }
+            all
+        }
+        for t in trees {
+            if lib.look("$t/logs/HEAD").kind is .File { logs.push(Log { home: t.clone(), name: "HEAD" }) }
+            if t != repo.git_dir { continue }
+            let below: Vec<Log> = []
+            logs_below(repo.common, "refs", mut below)
+            if repo.git_dir != repo.common { logs_below(repo.git_dir, "refs", mut below) }
+            below.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+            for l in below { logs.push(Log { home: l.home.clone(), name: l.name.clone() }) }
+        }
+    }
+    if q.stale && q.wordy { let _ = bit.sys.say("Marking reachable objects...\n") }
+    let h: lib.History = lib.open_history(repo)
+    for n in q.names { if log_of(repo, packed, n)? is .Some(l) { logs.push(l) } else { std.sys.Stdio.eprintln("error: $n points nowhere!"); status = 255 } }
+    for l in logs {
+        // The stash stays for good unless somebody says when.
+        let stash: bool = l.name == "refs/stash"
+        let (total, lost): (u64, u64) = (q.total ?? (if stash { 0 } else { of.0 }), q.lost ?? (if stash { 0 } else { of.1 }))
+        let .Some(all) = read(l.path())? else { continue }
+        // Who is judged by whether the ref still leads there.
+        let wanted: Set<lib.Oid> = Set.new()
+        for e in all { if e.time >= total && e.time < lost { for id in [e.old, e.new] { if id != lib.NO_ID && lib.is_here(mut store, id)? { if lib.read_object(mut store, id)?.kind is .Commit { let _ = wanted.insert(id) } } } } }
+        let (always, found): (bool, Set<lib.Oid>) = (false, Set.new())
+        if lost > total && for e in all { if e.time >= total && e.time < lost { break true } } else { false } {
+            let tips: Vec<lib.Oid> = []
+            if l.name == "HEAD" {
+                let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+                for i in 0..refs.list.len() { tips.push(refs.list[i].id) }
+            } else if lib.read_ref(repo, packed, l.name)? is .Some(id) {
+                let c: Option<lib.Oid> = try { lib.peel_to_commit(mut store, id)? }
+                if c is .Some(i) { tips.push(i) } else { always = true }
+            } else { always = true }
+            if wanted.len() > 0 && !always { found = led_to(mut store, mut h, tips, wanted)? }
+        }
+        let goes: Vec<bool> = []
+        let last: lib.Oid = lib.NO_ID
+        for e in all {
+            // With `--rewrite` an entry follows the last one that stays, and is judged by that.
+            let old: lib.Oid = if q.rewrite { last } else { e.old }
+            let gone: bool = e.time < total || e.time < lost && (always || for id in [old, e.new] { if wanted.contains(id) && !found.contains(id) { break true } } else { false })
+            if !gone && q.stale { gone = for id in [old, e.new] { if id != lib.NO_ID && !transport.whole.connected(repo, mut store, [id], [], false) { break true } } else { false } }
+            goes.push(gone)
+            if !gone { last = e.new }
+        }
+        // Git says "would" only where it chose the log itself.
+        keep(q, repo, l, all, goes, q.dry && q.all)?
+    }
+    status
+}
+
+/// What the settings say, or so many days.
+fn usual(repo: lib.Repo, key: str, days: u64) -> u64 needs { std.sys.Clock } fails { lib.Pass, Stop } {
+    let .Some(raw) = repo.config.text("gc", .None, key)? else { return now() - days * 86_400 }
+    let value: str = lib.text(raw)?.clone()
+    limit(value)? ?? { fail Stop { text: "error: '$value' for 'gc.$key' is not a valid timestamp", status: 128 } }
+}
+
+fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let status: u8 = 0
+    for spec in q.names {
+        let cut: u64 = std.bytes.find(spec, 0, spec.len(), "@{")
+        if cut == spec.len() { std.sys.Stdio.eprintln("error: not a reflog: $spec"); status = 255; continue }
+        let log: Option<Log> = if cut == 0 { .None } else { log_of(repo, packed, spec[0..cut].clone())? }
+        let .Some(l) = log else { std.sys.Stdio.eprintln("error: no reflog for '$spec'"); status = 255; continue }
+        let .Some(all) = read(l.path())? else { continue }
+        let inner: str = spec[cut + 2..].clone()
+        let digits: u64 = 0
+        while digits < inner.len() && inner.byte(digits) >= '0' && inner.byte(digits) <= '9' { digits += 1 }
+        let goes: Vec<bool> = Vec.filled(all.len(), false)
+        if digits < inner.len() && inner.byte(digits) == '}' {
+            let n: u64 = if digits == 0 { 0 } else { std.num.parse_u64(inner[0..digits].clone()) catch { _ => fail lib.Pass {} } }
+            if n < all.len() { goes[all.len() - 1 - n] = true }
+        } else {
+            // The last one from before that time.
+            let when: u64 = limit(if inner.ends_with("}") { inner[0..inner.len() - 1].clone() } else { inner })? ?? now()
+            let before: u64 = 0
+            for e in all { if e.time < when { before += 1 } }
+            if before > 0 { goes[before - 1] = true }
+        }
+        keep(q, repo, l, all, goes, q.dry)?
+    }
+    status
+}
+
+/// Writes a log without the entries that go. `would` says so instead.
+fn keep(q: Ask, repo: lib.Repo, l: Log, all: Vec<Entry>, goes: Vec<bool>, would: bool) needs { Sys } fails { lib.Pass, Stop } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let said: str = ""
+    let last: lib.Oid = lib.NO_ID
+    for k in 0..all.len() {
+        let e: Entry = all[k].clone()
+        if q.wordy { said.push("${if !goes[k] { "keep" } else if would { "would prune" } else { "prune" }} ${e.text}\n") }
+        if goes[k] { continue }
+        out.push_str("${(if q.rewrite { last } else { e.old }).hex()} ${e.new.hex()} ${e.fixed}\t${e.text}\n")
+        last = e.new
+    }
+    if !said.is_empty() { let _ = bit.sys.say(said) }
+    if q.dry { return }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let ref: str = "${l.home}/${l.name}"
+    // A packed ref may have no folder of its own.
+    if l.name.starts_with("refs/") { try { std.sys.Fs.make_dir_all(std.path.parent(ref)?)? } catch { std.sys.IoError { .. } => fail lib.Pass {}, std.NotFound { .. } => fail lib.Pass {} } }
+    let held: bit.lock.Lock = keeper.take(ref, 0o666u32, false) catch { e => fail Stop { text: "error: cannot lock ref '${l.name}': ${e.text()}", status: 255 } }
+    let wrote: Result<bool, lib.Pass> = try {
+        // Somebody may have added an entry before the lock was ours.
+        let now: Option<Vec<Entry>> = read(l.path())?
+        if now is .Some(there) { for k in all.len()..there.len() { out.push_str("${there[k].old.hex()} ${there[k].new.hex()} ${there[k].fixed}\t${there[k].text}\n") } }
+        let file: bit.lock.Lock = keeper.take(l.path(), 0o666u32, false) catch { _ => fail lib.Pass {} }
+        let fine: bool = (try file.write(out)) is .Ok(_)
+        if fine { (try keeper.commit(move file, false)) is .Ok(_) } else { keeper.abandon(move file); false }
+    }
+    // The ref takes the value of its last entry through the same lock. One that stands for another isn't touched.
+    let link: Option<std.bytes.Bytes> = try { lib.read_small(ref, 4096)? } catch { lib.Pass {} => .None }
+    let stands: bool = if link is .Some(d) { lib.starts(d, b"ref:") } else { false }
+    let moved: bool = q.move_ref && last != lib.NO_ID && !stands && wrote is .Ok(true)
+    let fine: bool = true
+    if moved {
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        text.push_str("${last.hex()}\n")
+        fine = (try held.write(text)) is .Ok(_)
+        if fine { fine = (try keeper.commit(move held, false)) is .Ok(_) } else { keeper.abandon(move held) }
+    } else { keeper.abandon(move held) }
+    if !wrote? || !fine { fail Stop { text: "error: cannot update the ref '${l.name}'", status: 255 } }
+}

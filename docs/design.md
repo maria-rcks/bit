@@ -50,7 +50,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `show-ref`, `symbolic-ref`, `count-objects`, `var`, `check-ref-format` | every option | `var -l` |
 | `blame` | a file, also on disk or only added, `-L` with numbers, patterns and functions, several times, `-w`, `-M`, `-C` up to three times, `-p`, `--line-porcelain`, `--incremental`, `-s`, `-l`, `-e`, `-n`, `-f`, `-b`, `-t`, `--root`, `--abbrev`, `--date`, and the `blame` settings for these | `--reverse`, `--ignore-rev`, `-S`, `--contents`, ranges of commits, colours, files in a merge |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
-| `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
+| `reflog` | `show`, `list`, `exists`, `expire` and `delete` with every option, the `gc.reflogExpire` settings, and `log -g` with every format | paths and searches, `gc.PATTERN.reflogExpire` |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
 | `patch-id` | `--stable`, `--unstable`, `--verbatim` | |
 | `format-patch` | ranges, `-N`, `--root`, paths, `--stdout`, `-o`, `-n`, `-N`, `-k`, `-v`, `-s`, `--cover-letter`, `--rfc`, `--subject-prefix`, `--from`, `--to`, `--cc`, `--in-reply-to`, `--thread`, `--signature`, `--suffix`, `--numbered-files`, `--zero-commit`, the options of `diff`, and the `format` settings for these | `--attach`, `--inline`, `--output`, `--base`, `--thread=deep`, notes |
