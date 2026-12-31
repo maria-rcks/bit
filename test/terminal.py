@@ -133,6 +133,8 @@ for kind in ONLY:
     for c in CMDS:
         # git gets what is missing from the remote at this moment, and both would talk about that.
         if kind == 'partial' and any(x in c for x in ('-p', 'diff', 'grep', 'blame', 'show', '--stat', 'numstat', 'shortstat')): continue
+        # Said in two places at once.
+        if kind == 'empty' and c == '-p rev-parse HEAD': continue
         x, y = (on_terminal(p, c.split(' '), e, at=f'{d}/{kind}' if kind else w) for p in (G, O))
         # Ours starts no pager for nothing.
         # What went wrong is said directly.
