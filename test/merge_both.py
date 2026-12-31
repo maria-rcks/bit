@@ -115,7 +115,7 @@ def walk(seed):
         else:
             a = r.choice([[]] * 6 + [['-i']] * 6 + [['-q'], ['-f'], ['--autostash'], ['--autosquash'], ['-i', '--autosquash'], ['-X', 'ours'], ['-X', 'theirs'], ['--empty=keep'], ['--empty=drop'], ['--no-ff'], ['-x', 'true'], ['-x', 'test ! -e a'], ['--keep-base'], ['-i', '--autostash'], ['--reapply-cherry-picks'], ['--fork-point']]) + r.choice([[other]] * 5 + [['HEAD~2'], ['HEAD~1'], ['other'], ['--onto', other, 'HEAD~1'], ['--onto', 'other', 'HEAD~2'], [other, there], ['note']])
             if '-i' in a: e['GIT_SEQUENCE_EDITOR'] = r.choice(LISTS)
-        after = [(r.choice([[], ['add', '-A'], ['add', '-A'], ['add', '-A'], ['checkout', '-q', 'HEAD', '--', '.']]), r.choice([[kind, '--continue']] * 5 + [[kind, '--skip']] * 2 + [[kind, '--abort']] * 2 + [[kind, '--quit'], ['commit', '-qm', 'by hand'], ['commit', '--amend', '--no-edit'], ['commit', '--no-edit'], ['status'], ['reset', '-q', '--hard'], [kind, other]])) for _ in range(4)]
+        after = [(r.choice([[], ['add', '-A'], ['add', '-A'], ['add', '-A'], ['checkout', '-q', 'HEAD', '--', '.']]), r.choice([[kind, '--continue']] * 4 + [[kind, '--continue', *(['--no-edit'] if kind != 'rebase' else [])]] * 2 + [[kind, '--skip']] * 2 + [[kind, '--abort']] * 2 + [[kind, '--quit'], ['commit', '-qm', 'by hand'], ['commit', '--amend', '--no-edit'], ['commit', '--no-edit'], ['status'], ['reset', '-q', '--hard'], [kind, other]])) for _ in range(4)]
         got = []
         for exe, k in ((R, 'r'), (O, 'o')):
             t = f'{w}/{k}'; shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True); run(R, 'update-index', '-q', '--refresh', cwd=t); hand = {**e, 'HANDOFF': w + '/hand'}; open(w + '/hand', 'w').close()
