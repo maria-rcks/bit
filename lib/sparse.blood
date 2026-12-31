@@ -1,0 +1,82 @@
+/// Sparse checkouts for commands that write: which files belong in the working tree, by `info/sparse-checkout`.
+namespace bit.sparse
+
+/// The patterns. They are read like those of an ignore file, but say what is there.
+pub struct Rules { list: lib.Rules }
+
+/// The rules in force, or `None` where every file is there. Raises `Pass` for a file git has something to say about.
+pub fn of(repo: lib.Repo) -> Option<Rules> needs { std.os.Libc } fails { lib.Pass } {
+    if !repo.config.flag("core", .None, "sparsecheckout", false)? { return .None }
+    // Without its file git leaves everything as it is.
+    let .Some(data) = lib.read_small("${repo.git_dir}/info/sparse-checkout", 16_777_216)? else { return .None }
+    .Some(read(data, repo.config.flag("core", .None, "sparsecheckoutcone", false)?)?)
+}
+
+/// The rules in a text. Raises `Pass` for what git has something to say about.
+pub fn read(d: [u8], cone: bool) -> Rules fails { lib.Pass } {
+    if std.bytes.find_byte(d, 0, d.len, 0) < d.len || std.bytes.find_byte(d, 0, d.len, '\r') < d.len { fail lib.Pass {} }
+    if cone { for l in lib.text(d)?.lines() { if !l.is_empty() && !is_cone(l) { fail lib.Pass {} } } }
+    Rules { list: lib.parse_rules(d, b"") }
+}
+
+/// Whether a line is one of those that `--cone` writes: `/*`, `!/*/`, `/DIR/` or `!/DIR/*/`. git warns about others.
+pub fn is_cone(l: str) -> bool {
+    if l == "/*" || l == "!/*/" || l.starts_with("#") { return true }
+    let plain: str = if l.starts_with("!") { if !l.ends_with("/*/") { return false }; l[1..l.len() - 2].clone() } else { l.clone() }
+    plain.starts_with("/") && plain.ends_with("/") && plain.len() > 2 && !lib.has_wildcards(plain)
+}
+
+/// Whether a file belongs in the working tree. What no pattern names goes with the folder it is in.
+pub fn Rules.takes(r: Rules, path: [u8]) -> bool {
+    if r.list.judge(path, false, false) is .Some(yes) { return yes }
+    let end: u64 = path.len
+    while end > 0 {
+        end -= 1
+        if path[end] == '/' { if r.list.judge(path[0..end], true, false) is .Some(yes) { return yes } }
+    }
+    false
+}
+
+/// A file that is there although it was left out counts like any other from now on, as in git.
+pub fn settle(repo: lib.Repo, mut ix: bit.index.Index) needs { std.os.Libc } fails { lib.Pass } {
+    if repo.is_sparse()? { find_there(mut ix) }
+}
+
+/// [[settle]], whatever the settings are.
+pub fn find_there(mut ix: bit.index.Index) needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..ix.entries.len() {
+        if (ix.entries[i].ext & bit.index.SKIP_WORKTREE) == 0 { continue }
+        if std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 { ix.entries[i].ext = ix.entries[i].ext & ~bit.index.SKIP_WORKTREE }
+    }
+}
+
+pub fn skips(e: bit.index.Entry) -> bool { (e.ext & bit.index.SKIP_WORKTREE) != 0 }
+
+/// Whether an entry has a mark that nothing here deals with.
+pub fn odd(e: bit.index.Entry, on: bool) -> bool { (e.ext & (if on { ~bit.index.SKIP_WORKTREE } else { 0xffffu16 })) != 0 }
+
+/// Marks the entries of `next` by the rules. Answers which of them have to be written although nothing in them changed, and which files
+/// have to go although git still tracks them. `was` is the index before, settled. Files in `clashing` are there in any case.
+pub fn Rules.mark(r: Rules, was: bit.index.Index, mut next: bit.index.Index, clashing: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (come, go): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    let k: u64 = 0
+    for i in 0..next.entries.len() {
+        let name: Vec<u8> = next.path(next.entries[i]).to_vec()
+        while k < was.entries.len() && std.bytes.cmp(was.path(was.entries[k]), name) is .Less { k += 1 }
+        let there: bool = k < was.entries.len() && std.bytes.eq(was.path(was.entries[k]), name)
+        let takes: bool = r.takes(name) || clashing.contains(name)
+        if there { if takes && skips(was.entries[k]) { come.push(name.clone()) } else if !takes && !skips(was.entries[k]) { go.push(name.clone()) } }
+        next.entries[i].ext = if takes { next.entries[i].ext & ~bit.index.SKIP_WORKTREE } else { next.entries[i].ext | bit.index.SKIP_WORKTREE }
+    }
+    (move come, move go)
+}
+
+/// For an index that changes without the files: `puts` stay out when they were, or when they are new and don't belong there.
+pub fn Rules.keep_out(r: Rules, was: bit.index.Index, mut ix: bit.index.Index, puts: Vec<bit.index.Put>) {
+    for p in puts {
+        let .Some(i) = ix.at(p.path) else { continue }
+        let out: bool = if was.at(p.path) is .Some(k) { skips(was.entries[k]) } else { !r.takes(p.path) }
+        if out { ix.entries[i].ext = ix.entries[i].ext | bit.index.SKIP_WORKTREE }
+    }
+}

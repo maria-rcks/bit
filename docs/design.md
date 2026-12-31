@@ -69,7 +69,8 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |
 | `reset` | `--hard`, `--soft`, `--mixed`, `--merge`, `--keep`, `-q`, and paths from `HEAD` or another tree |
-| `rm`, `mv` | all their options but `--sparse` and `--pathspec-from-file` |
+| `rm`, `mv` | all their options but `--pathspec-from-file` and `mv --sparse` |
+| `sparse-checkout` | `init`, `set`, `add`, `list`, `reapply`, `disable` and `check-rules`, with folders or `--no-cone` patterns. Folders with wildcards in their names, `--sparse-index` and `--rules-file` go to git. The other commands know which files are left out; `update-index`, `apply` to the index and `stash` with paths that lead there go to git |
 | `merge-tree` | the merge as a tree, with `--merge-base`, `-X ours`, `-X theirs`, `--name-only`, `--[no-]messages`, `-z`, `--stdin` and `--allow-unrelated-histories`, also in a bare repository. The old form with three trees goes to git |
 | `update-index` | `--cacheinfo`, `--index-info`, `--stdin`, files by name with `--add`, `--remove`, `--replace` and `--force-remove`, `--chmod`, `--refresh`, `--[no-]assume-unchanged`, `--[no-]skip-worktree`. An index in which nothing changes is left alone; git writes it again |
 | `archive` | tar files byte for byte like git's, of a commit or tree, of the folder one is in and of paths, with `--prefix`, `-o`, `-v`, `export-ignore` and `tar.umask`. `.tar.gz` too, compressed in bit's own way. `zip`, `export-subst`, `--remote`, `--add-file` and `--mtime` go to git |
@@ -84,7 +85,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `cherry-pick`, `revert` | commits and ranges, `-n`, `-x`, `-s`, `-e`, `-m`, `-X`, `--ff`, `--allow-empty`, `--empty`, and `--continue`, `--skip`, `--abort`, `--quit`. No signing or `--cleanup` |
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
 | `stash` | `push` with paths, `-u`, `-a`, `-k`, `-S`, `-m` and `-q`, `save`, `create`, `store`, `pop`, `apply`, `branch`, `drop`, `list`, `show`, `clear`. `-p`, `show -u`, `-S` for a file that changed again since, and `--index` on another commit go to git |
-| `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`, sparse checkouts or settings of single worktrees |
+| `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair` |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object` | common forms |
 | `update-ref` | one ref, or with `--stdin`, `-z` too, any number at once: all are locked and checked before the first one changes. `prepare` keeps the locks until `commit` or `abort`. `symref-*` commands go to git |
 
@@ -124,6 +125,11 @@ Proxies, client certificates, `git://`, signed pushes and submodules that go alo
 
 ### Known differences
 
+- **Sparse checkouts** cost git some work that bit keeps:
+  - A switch or merge that brings a file where an untracked one is: git writes over it, and warns that it didn't. bit refuses, as both do elsewhere.
+  - `stash pop` of a change to a file that is left out: git can drop the stash without bringing the change back. bit writes the file.
+  - `sparse-checkout` with folders: git deletes a folder that has only ignored files left. bit leaves them.
+  - `sparse-checkout set` with a path git turns down: git has switched the checkout to sparse by then, with no patterns. bit changes nothing.
 - **`rm` of a file seen through a link:** where a tracked folder has become a link, git deletes the files in the folder the link leads to. bit only takes them out of the index.
 - **`mv` that fails halfway:** git leaves what it moved so far in the new place, with an index that doesn't know. bit moves it back.
 - **`stash push -- PATH` of a file whose mode changed:** git can leave a mode that was staged by itself as it is, or give up with "No valid patches in input". bit takes it back to the last commit like the rest. Git also speaks up about spaces at line ends then.

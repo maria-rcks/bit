@@ -70,6 +70,12 @@ def again(seed):
     CALM = True
     try: return case(seed)
     finally: CALM = False
+def rare(seed, git, names, **more):
+    """Now and then a sparse checkout: files left out by patterns or by folders. SPARSE=1 makes it every time."""
+    r = random.Random(f'sparse {seed}'); tops = sorted({n.split('/')[0] for n in names if '/' in n})
+    if r.random() > float(os.environ.get('SPARSE', .08)): return
+    if tops and r.random() < .3: git('sparse-checkout', 'set', '--cone', '--skip-checks', *r.sample(tops, r.randrange(min(3, len(tops) + 1))), **more)
+    else: git('sparse-checkout', 'set', '--no-cone', *r.choice([[], ['/*']]), *['/' + n for n in r.sample([n for n in names if '\n' not in n], r.randrange(5))], *r.choice([[], [], ['!/' + r.choice([n for n in names if '\n' not in n])], ['.git*']]), **more)
 def case(seed):
     r = random.Random(seed); w = f'{d}/{seed}'; m, g, o = w + '/m', w + '/g', w + '/o'; os.makedirs(m); git('init', '-q', '-b', 'main', cwd=m); open(m + '/.git/info/exclude', 'w').write('MSG\n'); open(m + '/MSG', 'w').write('from a file\n\nbody\n'); out = []
     if r.random() < .15: git('config', *r.choice([('core.logAllRefUpdates', 'always'), ('core.quotepath', 'false'), ('core.fsync', 'all'), ('commit.gpgsign', 'false'), ('diff.renames', 'false'), ('core.abbrev', '12'), ('gc.auto', '0'), ('commit.cleanup', 'verbatim'), ('core.hooksPath', '.none'), ('maintenance.auto', 'false')]), cwd=m)
@@ -87,7 +93,8 @@ def case(seed):
         elif y < .15: git('checkout', '-q', '-B', f'n{step}/x', cwd=m)
         elif y < .2: git('gc', '-q', cwd=m)
         elif y < .24: git('update-index', r.choice(['--assume-unchanged', '--skip-worktree']), r.choice(NAMES), cwd=m)
-        elif y < .28: git('commit', '-qm', 'side', '--allow-empty', cwd=m); git('branch', '-f', 'side', cwd=m); git('reset', '-q', '--hard', 'HEAD~', cwd=m); git('merge', '--no-commit', '--no-ff', 'side', cwd=m)
+        if step == 1: rare(seed, git, NAMES, cwd=m)
+        if .24 <= y < .28: git('commit', '-qm', 'side', '--allow-empty', cwd=m); git('branch', '-f', 'side', cwd=m); git('reset', '-q', '--hard', 'HEAD~', cwd=m); git('merge', '--no-commit', '--no-ff', 'side', cwd=m)
         # A clone made shallow later: older commits are still there, but git no longer knows them for parents.
         if r.random() < .12: x = git('rev-parse', '-q', '--verify', r.choice(['HEAD', 'HEAD', 'HEAD~1']), cwd=m); x[0] or open(m + '/.git/shallow', 'wb').write(x[1])
         fresh = r.random() < .5; a = typing(r, m) if EDIT else options(r); sub = r.random() < .15 and os.path.isdir(m + '/s')

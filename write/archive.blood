@@ -85,20 +85,6 @@ priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 ne
     }
     let whole: bit.index.Index = bit.index.Index.new(.Sha1)
     bit.trees.read(mut whole, mut store, tree)?
-    let ix: bit.index.Index = bit.index.Index.new(.Sha1)
-    // From a folder only that folder is taken, with names that begin there.
-    let nothing: bool = false
-    if repo.prefix.len() > 0 {
-        let inner: str = repo.prefix[0..repo.prefix.len() - 1].clone()
-        let parts: Vec<str> = [p.clone() for p in inner.split("/")]
-        for part in parts {
-            let next: Option<lib.Oid> = .None
-            let o: lib.Object = lib.read_object(mut store, tree)?
-            if lib.try_path(mut store, o, std.bytes.of_str(part))? is .Some(e) { if e.mode == 0o040000u32 { next = .Some(e.id) } }
-            if next is .Some(t) { tree = t } else { nothing = true; break }
-        }
-    }
-    if !nothing { bit.trees.read(mut ix, mut store, tree)? }
     let specs: Vec<lib.Spec> = []
     let inside: [u8] = std.bytes.of_str(repo.prefix)
     for w in q.words[1..] {
@@ -117,20 +103,26 @@ priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 ne
         }
         if !some { fail Stop { text: "fatal: pathspec '$w' did not match any files", status: 128 } }
     }
-    let left: Left = left_out(repo, mut store, ix)?
+    let left: Left = left_out(repo, mut store, whole)?
     let list: Vec<bit.index.Entry> = []
     let paths: Vec<Vec<u8>> = []
-    for e in ix.entries {
-        let name: [u8] = ix.path(e)
-        if !specs.is_empty() { let full: Vec<u8> = inside.to_vec(); full.push_bytes(name); if !lib.covers(specs, full) { continue } }
-        if left.has(name) { continue }
-        list.push(e)
-        paths.push(name.to_vec())
+    for e in whole.entries {
+        // From a folder only that folder is taken, with names that begin there.
+        let name: [u8] = whole.path(e)
+        if !lib.starts(name, inside) { continue }
+        let picked: bool = specs.is_empty() || lib.covers(specs, name)
+        if picked && !left.has(name) { list.push(e); paths.push(name.to_vec()); continue }
+        // A folder comes even when nothing in it does, unless paths were named or it is left out itself.
+        if !specs.is_empty() { continue }
+        if for k in 0..inside.len { if name[k] == '/' && left.says(name[0..k], true) { break true } } else { false } { continue }
+        let end: u64 = inside.len
+        for k in inside.len..name.len { if name[k] == '/' { if left.says(name[0..k], true) { break }; end = k + 1 } }
+        if end > inside.len { list.push(e); paths.push(name[0..end].to_vec()) }
     }
     // Attributes come from the tree alone.
     let folders: Set<Vec<u8>> = Set.new()
     for p in paths { let _ = folders.insert(b".gitattributes".to_vec()); for k in 0..p.len() { if p[k] == '/' { let f: Vec<u8> = p.view_of()[0..k + 1].to_vec(); f.push_str(".gitattributes"); let _ = folders.insert(f) } } }
-    let crlf: Vec<bool> = bit.outgoing.check(repo, ix, mut store, paths, [f.clone() for f in folders.items()])?
+    let crlf: Vec<bool> = bit.outgoing.check(repo, whole, mut store, paths, [f.clone() for f in folders.items()])?
     let out: Out = Out { fd: 1, squeeze: q.format != "tar", level: q.level, held: std.bytes.Bytes.new() }
     if !q.output.is_empty() {
         out.fd = std.os.Libc.open(q.output, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666) catch { std.os.Errno { code } => fail Stop { text: "fatal: could not create archive file '${q.output}': ${std.sys.io_of(code, "").kind.message()}", status: 128 } }
@@ -151,17 +143,18 @@ priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 ne
     let known: Vec<u8> = []
     for n in 0..list.len() {
         let e: bit.index.Entry = list[n]
-        let name: [u8] = paths[n]
+        let name: [u8] = paths[n].view_of()[inside.len..]
         // Folders on the way that haven't come yet.
         for k in 0..name.len {
             if name[k] != '/' || (known.len() > k && std.bytes.eq(known.view_of()[0..k + 1], name[0..k + 1])) { continue }
             let full: Vec<u8> = base.clone()
             full.push_bytes(name[0..k + 1])
             if q.wordy { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(full)) }
-            let folder: lib.Oid = if full.len() > 100 { folder_id(mut store, tree, name[0..k])? } else { tree }
+            let folder: lib.Oid = if full.len() > 100 { folder_id(mut store, tree, paths[n].view_of()[0..inside.len + k])? } else { tree }
             entry(full, 0o040000u32, folder.hex(), b"", when, umask, mut out)
         }
         known = name.to_vec()
+        if name[name.len - 1] == '/' { continue }
         let full: Vec<u8> = base.clone()
         full.push_bytes(name)
         let id: lib.Oid = bit.trees.short(e.id)?

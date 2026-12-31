@@ -72,6 +72,12 @@ def again(seed):
     try: return case(seed)
     finally: CALM = False
 EVERYWHERE = [b'* text=auto\n', b'* text\n', b'* eol=lf\n', b'*.txt text eol=crlf\n', b'\xef\xbb\xbf[attr]mine text\n* mine\n', b'a b@d text\n', b'* -text\n']
+def rare(seed, git, names, **more):
+    """Now and then a sparse checkout: files left out by patterns or by folders. SPARSE=1 makes it every time."""
+    r = random.Random(f'sparse {seed}'); tops = sorted({n.split('/')[0] for n in names if '/' in n})
+    if r.random() > float(os.environ.get('SPARSE', .08)): return
+    if tops and r.random() < .3: git('sparse-checkout', 'set', '--cone', '--skip-checks', *r.sample(tops, r.randrange(min(3, len(tops) + 1))), **more)
+    else: git('sparse-checkout', 'set', '--no-cone', *r.choice([[], ['/*']]), *['/' + n for n in r.sample([n for n in names if '\n' not in n], r.randrange(5))], *r.choice([[], [], ['!/' + r.choice([n for n in names if '\n' not in n])], ['.git*']]), **more)
 def case(seed):
     r = random.Random(seed); w = f'{d}/{seed}'; m, g, o = w + '/m', w + '/g', w + '/o'; os.makedirs(m); e = {}
     # The user's own attributes, from each place they can come from.
@@ -79,6 +85,7 @@ def case(seed):
     git('init', '-q', cwd=m); scramble(r, m, r.randint(0, 25))
     if r.random() < .8: git('add', '-A', cwd=m); git('commit', '-qm', 'x', '--allow-empty', cwd=m)
     if r.random() < .3: git('gc', '-q', cwd=m)
+    rare(seed, git, NAMES + ['a/b', 'c/a'], cwd=m)
     # Among more than 32 packs objects are looked up in another way.
     if r.random() < .06: [subprocess.run([R, 'pack-objects', '-q', '.git/objects/pack/pack'], cwd=m, env=base, input=(lambda l: l[k % len(l)][:40])(git('rev-list', '--objects', '--all', cwd=m)[1].split(b'\n')) + b'\n' + subprocess.run([R, 'hash-object', '-w', '--stdin'], cwd=m, env=base, input=b'litter %d' % k, capture_output=True).stdout, capture_output=True) for k in range(36)]
     # Rules that come later than the files they name, so ignored folders have tracked files.

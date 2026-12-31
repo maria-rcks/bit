@@ -93,7 +93,7 @@ def worker(seed):
     while time.time() < end:
         d = tempfile.mkdtemp(prefix="dfuzz."); e = {**ENV, "HOME": d}; n = {**OURS, "HOME": d}
         try:
-            make(r, d)
+            make(r, d); fuzz_log.sparse(r, d, e)
             for _ in range(60):
                 a = command(r); w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue

@@ -154,8 +154,8 @@ priv fn wild(p: [u8], s: [u8]) -> bool {
     i == p.len
 }
 
-/// Reads the plain files the index lists, in its order.
-pub fn index_files(index: std.ReadMap, specs: Vec<Spec>) -> Files fails { Pass } {
+/// Reads the plain files the index lists, in its order. `left_out` answers whether one that a sparse checkout may leave out isn't there.
+pub fn index_files(index: std.ReadMap, specs: Vec<Spec>, left_out: |[u8]| -> bool) -> Files fails { Pass } {
     let d: [u8] = index.view_of()
     if d.len < 32 || !std.bytes.eq(d[0..4], b"DIRC") { fail Pass {} }
     let version: u64 = be32(d, 4)?
@@ -168,13 +168,14 @@ pub fn index_files(index: std.ReadMap, specs: Vec<Spec>) -> Files fails { Pass }
         if at + 62 > d.len { fail Pass {} }
         let mode: u64 = be32(d, at + 24)?
         let flags: u64 = d[at + 60].to_u64() * 256 + d[at + 61].to_u64()
-        // Assumed unchanged, extended flags (skipped or not yet added), or in conflict.
-        if flags & 0xF000 != 0 { fail Pass {} }
-        let from: u64 = at + 62
+        // Assumed unchanged, not yet added, or in conflict.
+        if flags & 0xB000 != 0 || (flags & 0x4000 != 0 && d[at + 62] & 0x20 != 0) { fail Pass {} }
+        let from: u64 = at + 62 + (if flags & 0x4000 != 0 { 2 } else { 0 })
+        let skip: bool = flags & 0x4000 != 0 && d[at + 62] & 0x40 != 0
         let id: Oid = Oid.at(d, at + 40)?
         if version == 4 {
             at = next_name(d, from, d.len - 20, mut path)?
-            if mode & 0xF000 == 0x8000 && covers(specs, path) {
+            if mode & 0xF000 == 0x8000 && covers(specs, path) && !(skip && left_out(path)) {
                 let start: u64 = files.names.len()
                 files.names.push_bytes(path)
                 files.list.push(File { at: start, to: files.names.len(), id, rev: 0 })
@@ -183,12 +184,12 @@ pub fn index_files(index: std.ReadMap, specs: Vec<Spec>) -> Files fails { Pass }
         }
         let end: u64 = std.bytes.find_byte(d, from, d.len, 0)
         if end + 8 >= d.len { fail Pass {} }
-        if mode & 0xF000 == 0x8000 && covers(specs, d[from..end]) {
+        if mode & 0xF000 == 0x8000 && covers(specs, d[from..end]) && !(skip && left_out(d[from..end])) {
             let start: u64 = files.names.len()
             files.names.push_bytes(d[from..end])
             files.list.push(File { at: start, to: files.names.len(), id, rev: 0 })
         }
-        at += (62 + (end - from) + 8) / 8 * 8
+        at += (end - at + 8) / 8 * 8
     }
     check_extensions(d, at)?
     files

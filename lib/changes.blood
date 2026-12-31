@@ -114,7 +114,7 @@ pub fn Changes.enter(mut c: Changes, folder: [u8]) {
 
 /// Every name that takes part, for asking about attributes.
 /// Asks for the attributes of all files, and notes what they mean for each.
-pub fn Changes.ask(mut c: Changes, mut attributes: Attributes) needs { std.sys.Env, std.os.Libc } fails { Pass } {
+pub fn Changes.ask(mut c: Changes, mut attributes: Attributes) needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { Pass } {
     attributes.check(c.touched()?)?
     for i in 0..c.list.len() {
         c.list[i].language = attributes.language(c.name(i))
@@ -327,7 +327,7 @@ priv const EQUAL: u8 = 7
 /// compared by content.
 /// `out.looked` gets the names of those.
 pub fn disk_states(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) -> Vec<u8> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    if index.rows.marked || index.rows.unmerged { fail Pass {} }
+    if index.rows.odd() || index.rows.unmerged { fail Pass {} }
     settle_states(repo, index, look_at_disk(index.rows, index.bytes(), specs), mut out)?
 }
 
@@ -344,6 +344,7 @@ pub fn look_at_disk(rows: Rows, d: [u8], specs: Vec<Spec>) -> Vec<u8> needs { st
 
 /// Whether every file is as the index has it, whatever its times say. Raises [[Pass]] where only git can tell.
 pub fn same_on_disk(index: Index) -> bool needs { std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
+    if index.rows.skips && index.rows.sparse.is_none() { fail Pass {} }
     let all: bool = true
     for s in look_at_disk(index.rows, index.bytes(), []) {
         if s == DOUBT || s == DIRECTORY { fail Pass {} }
@@ -369,6 +370,8 @@ pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Ch
 priv fn settle_doubt(repo: Repo, index: Index, mut states: Vec<u8>) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let ix: bit.index.Index = bit.index.parse(.Sha1, index.bytes()) catch { _ => fail Pass {} }
     if ix.entries.len() != states.len() { fail Pass {} }
+    // A file that is there although it was left out counts like any other.
+    if index.rows.skips { for i in 0..states.len() { if states[i] == DOUBT && index.entry(i).skip { ix.entries[i].ext = ix.entries[i].ext & ~bit.index.SKIP_WORKTREE } } }
     // Without the time of the index an entry of the same second would pass for unchanged.
     ix.stamp_s = (index.mtime & 0xFFFFFFFF).to_u32()
     ix.stamp_ns = index.mtime_ns.to_u32()
@@ -398,7 +401,9 @@ priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: st
     if e.stage != 0 { return SAME }
     let path: str = try { text(name)? } catch { Pass {} => return DOUBT }
     let st: std.sys.CStat = std.sys.zero_stat()
+    if e.skip && rows.sparse != .Some(true) { return SAME }
     if StatSys.lstat(c_path(path), mut st) != 0 {
+        if e.skip { return SAME }
         // Any other reason than a missing file is an error to report.
         return if named(path) { DOUBT } else { GONE }
     }

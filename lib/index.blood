@@ -11,6 +11,8 @@ pub struct IndexEntry {
     /// 0, or 1 to 3 for the sides of a conflict.
     pub stage: u8
     pub intent_to_add: bool
+    /// Left out of the working tree by a sparse checkout, or by hand.
+    pub skip: bool
     /// Where the entry starts in the map.
     row: u64
 }
@@ -28,8 +30,12 @@ pub struct Rows {
     /// Version 4 stores each name as its difference from the one before. Here are all in full, and where each ends.
     names: Vec<u8>
     ends: Vec<u32>
-    /// Whether an entry has a mark: assume it valid, leave it out of the working tree, add it later.
+    /// Whether an entry has a mark: assume it valid, add it later.
     pub marked: bool
+    /// Whether an entry is left out of the working tree, and `sparse` whether that is so by the rules of a sparse checkout: one that is
+    /// there all the same counts like any other then. `None` until somebody has looked at the settings.
+    pub skips: bool
+    pub sparse: Option<bool>
     /// Whether an entry is a side of a conflict.
     pub unmerged: bool
     pub extensions: Vec<Extension>
@@ -63,6 +69,56 @@ pub fn open_index(path: str) -> Index needs { std.os.Libc, ReadSys, StatSys } fa
             fail Pass {}
         }
     }
+}
+
+/// [[open_index]] for the repository's own index, and with an eye to its settings.
+pub fn open_index_of(repo: Repo) -> Index needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let on: bool = repo.is_sparse()?
+    let index: Index = open_index(repo.index)?
+    index.rows.sparse = .Some(on)
+    index
+}
+
+/// Whether files outside of a sparse checkout are left out here, and count again once they are there.
+pub fn Repo.is_sparse(repo: Repo) -> bool fails { Pass } { repo.config.flag("core", .None, "sparsecheckout", false)? && !repo.config.flag("sparse", .None, "expectfilesoutsideofpatterns", false)? }
+
+/// Whether an entry has a mark that nobody has taken into account.
+pub fn Rows.odd(rows: Rows) -> bool { rows.marked || (rows.skips && rows.sparse.is_none()) }
+
+/// Whether an entry is left out of the working tree, and really isn't there.
+pub fn Index.absent(index: Index, i: u64) -> bool needs { StatSys } {
+    if !index.rows.skips || !index.entry(i).skip { return false }
+    if index.rows.sparse != .Some(true) { return true }
+    let name: str = text(index.name(i)) catch { Pass {} => return false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    StatSys.lstat(c_path(name), mut st) != 0
+}
+
+/// The files with one of git's own names that a sparse checkout left out, by their paths: git reads them from the index then.
+pub fn left_out(repo: Repo, name: str) -> Map<str, Vec<u8>> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    if !repo.is_sparse()? || repo.no_files() { return Map.new() }
+    let index: Index = open_index_of(repo)?
+    let r: Result<Map<str, Vec<u8>>, Pass> = try left_out_of(repo, index, name)
+    close_index(move index)
+    r?
+}
+
+/// [[left_out]] for an index that is open. Files can also be left out by hand.
+pub fn left_out_of(repo: Repo, index: Index, name: str) -> Map<str, Vec<u8>> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    if !index.rows.skips { return out }
+    let found: Vec<(str, Oid)> = []
+    for i in 0..index.count() {
+        let n: [u8] = index.name(i)
+        if n.len < name.len() || !std.bytes.eq(n[n.len - name.len()..], name) || (n.len > name.len() && n[n.len - name.len() - 1] != '/') || !index.absent(i) || named(text(n)?) { continue }
+        found.push((text(n)?.clone(), index.entry(i).id))
+    }
+    if found.is_empty() { return out }
+    let store: Store = open_store(repo.common)?
+    let read: Result<(), Pass> = try { for (path, id) in found { out.insert(path.clone(), read_object(mut store, id)?.data.view_of().to_vec()) } }
+    close_store(move store)
+    read?
+    out
 }
 
 pub fn close_index(move index: Index) {
@@ -123,7 +179,7 @@ pub fn Index.settled(index: Index, sides: Vec<u8>) -> Index fails { Pass } {
 
 /// Reads index bytes, which end in their SHA-1. Fuzz this one.
 pub fn parse_index(d: [u8]) -> Rows fails { Pass } {
-    let r: Rows = Rows { version: 2, starts: [], names: [], ends: [], marked: false, unmerged: false, extensions: [], mtime: 0 }
+    let r: Rows = Rows { version: 2, starts: [], names: [], ends: [], marked: false, skips: false, sparse: .None, unmerged: false, extensions: [], mtime: 0 }
     if d.len == 0 { return r }
     if d.len < 32 || d.len > 0x7FFFFFFF || !std.bytes.eq(d[0..4], b"DIRC") { fail Pass {} }
     r.version = be32(d, 4)?
@@ -148,7 +204,8 @@ pub fn parse_index(d: [u8]) -> Rows fails { Pass } {
         if stage != 0 { r.unmerged = true }
         if flags & 0x4000 != 0 {
             if r.version < 3 || from + 2 > end { fail Pass {} }
-            if d[from] & 0x60 != 0 { r.marked = true }
+            if d[from] & 0x20 != 0 { r.marked = true }
+            if d[from] & 0x40 != 0 { r.skips = true }
             from += 2
         }
         if r.version == 4 {
@@ -200,7 +257,7 @@ pub fn Rows.entry(rows: Rows, d: [u8], i: u64) -> IndexEntry {
     let flags: u8 = d[row + 60]
     IndexEntry {
         mode: std.bytes.load_u32_be(d, row + 24), id: Oid.at(d, row + 40) catch { Pass {} => Oid { raw: [0; 20] } },
-        stage: (flags >> 4) & 3, intent_to_add: flags & 0x40 != 0 && d[row + 62] & 0x20 != 0, row,
+        stage: (flags >> 4) & 3, intent_to_add: flags & 0x40 != 0 && d[row + 62] & 0x20 != 0, skip: flags & 0x40 != 0 && d[row + 62] & 0x40 != 0, row,
     }
 }
 

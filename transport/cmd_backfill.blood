@@ -83,9 +83,37 @@ pub fn supply(repo: lib.Repo, from: Option<lib.Oid>, to: lib.Oid, quiet: bool) -
     try {
         if !bit.settings.partial(repo.config)? { return true }
         let store: lib.Store = lib.open_store(repo.common)?
-        let r: Result<Vec<lib.Oid>, lib.Pass> = try between(mut store, from, to)
+        let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo) catch { lib.Pass {} => .None }
+        let r: Result<Vec<lib.Oid>, lib.Pass> = if rules is .Some(by) { try there(mut store, to, by) } else { try between(mut store, from, to) }
         lib.close_store(move store)
-        let ids: Vec<lib.Oid> = r?
+        gather(repo, r?, quiet)
+    } catch { lib.Pass {} => false }
+}
+
+/// The files of a commit that a sparse checkout has and that aren't here.
+fn there(mut store: lib.Store, to: lib.Oid, by: bit.sparse.Rules) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let ix: bit.index.Index = bit.index.Index.new(.Sha1)
+    let t: lib.Oid = lib.peel_to_tree(mut store, to)?
+    bit.trees.read(mut ix, mut store, t)?
+    wanted(mut store, ix, .Some(by.clone()))?
+}
+
+/// The files of an index that belong in the working tree by `by`, or all of them without it, and aren't here.
+pub fn wanted(mut store: lib.Store, ix: bit.index.Index, by: Option<bit.sparse.Rules>) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let seen: Set<lib.Oid> = Set.new()
+    let files: Vec<lib.Oid> = []
+    for e in ix.entries {
+        if (e.mode & 0o170000u32) == 0o160000u32 || (if by is .Some(r) { !r.takes(ix.path(e)) } else { false }) { continue }
+        let id: lib.Oid = bit.trees.short(e.id)?
+        if seen.insert(id) { files.push(id) }
+    }
+    let here: Vec<bool> = transport.whole.here(mut store, files)?
+    [files[i] for i in 0..files.len() if !here[i]]
+}
+
+/// Fetches objects that a partial clone doesn't have yet. False when that didn't work.
+pub fn gather(repo: lib.Repo, ids: Vec<lib.Oid>, quiet: bool) -> bool needs { Sys } {
+    try {
         if ids.is_empty() { return true }
         let source: Source = promisor(repo)?
         let at: transport.reach.Place = transport.reach.place(source.url)?

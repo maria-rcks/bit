@@ -3,6 +3,8 @@
 namespace bit.clone
 
 struct Ask {
+    /// `--sparse`: only the files at the top.
+    sparse: bool = false
     url: str
     folder: str
     quiet: bool = false
@@ -64,6 +66,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
             "--no-tags" => { q.tags = false },
             "--filter=blob:none" => { q.lazy = true },
             "-n" | "--no-checkout" => { q.checkout = false },
+            "--sparse" => { q.sparse = true }, "--no-sparse" => { q.sparse = false },
             "--bare" => { q.bare = true },
             "--mirror" => { q.bare = true; q.mirror = true },
             "-o" | "--origin" => { q.remote = value ?? ""; if !lib.plain_name(q.remote) || q.remote.contains("/") { fail lib.Pass {} } },
@@ -77,6 +80,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
     }
     // The new repository is made with commands that would follow it.
     bit.env.only_here()?
+    if q.sparse && q.bare { fail lib.Pass {} }
     if free.is_empty() { fail lib.Pass {} }
     while free.len() == 2 && free[1].len() > 1 && free[1].ends_with("/") { free[1] = free[1][0..free[1].len() - 1].clone() }
     q.url = free[0].clone()
@@ -193,6 +197,7 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
             if m.lost && q.checkout && !q.bare { std.sys.Stdio.eprintln("warning: remote HEAD refers to nonexistent ref, unable to checkout") }
             let advice: bool = c.flag("advice", .None, "detachedhead", true) catch { lib.Pass {} => true }
             if !m.away.is_empty() && !q.bare && q.checkout && advice { std.sys.Stdio.eprintln(bit.write.checkout.detached_words(m.away)) }
+            if q.sparse { let first: u8 = thin(top); if first != 0 { return first } }
             if !m.full || !q.checkout || q.bare { 0 } else { fill(top, q.lazy, q.quiet) }
         },
     }
@@ -400,6 +405,12 @@ fn link_all(from: str, home: str, wanted: Vec<str>) needs { Sys } fails { Stop, 
     let whole: bool = transport.whole.all_here(mut store, ids) catch { lib.Pass {} => false }
     lib.close_store(move store)
     if !whole { fail Stop.Failed { text: "the repository changed while it was cloned" } }
+}
+
+/// Leaves out everything but the files at the top, before there are any.
+fn thin(top: str) -> u8 needs { Sys } {
+    lib.ReadSys.chdir(lib.c_path(top)) catch { std.os.Errno { .. } => return 128 }
+    match bit.write.sparse_checkout.run(bit.sys.words(["sparse-checkout", "init"])) { .Done { status } => status, .Original => { std.sys.Stdio.eprintln("fatal: failed to initialize sparse-checkout"); 128 } }
 }
 
 /// The files. What ours can't write, submodules and filters, the original does; it needs no network for it.

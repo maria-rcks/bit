@@ -4,10 +4,10 @@ namespace read
 /// A rule with the place it comes from.
 priv struct Source { file: str, line: u64, text: Vec<u8>, rules: lib.Rules }
 
-priv struct IgnoreAsk { wordy: bool = false, quiet: bool = false, all: bool = false, nul: bool = false, stdin: bool = false, tracked: bool = true, high: bool = true }
+priv struct IgnoreAsk { wordy: bool = false, quiet: bool = false, all: bool = false, nul: bool = false, stdin: bool = false, tracked: bool = true, high: bool = true, left: Map<str, Vec<u8>> }
 
 fn check_ignore(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
-    let q: IgnoreAsk = IgnoreAsk {}
+    let q: IgnoreAsk = IgnoreAsk { left: Map.new() }
     let paths: Vec<str> = []
     let split: bool = false
     for w in words.view_of()[1..] {
@@ -31,10 +31,12 @@ fn check_ignore(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Sm
     let own: str = "${repo.common}/info/exclude"
     for file in [lib.users_rules(repo)?, own] {
         // Git names it as seen from the top.
-        if !file.is_empty() { sources(file, if file == "${repo.root}/.git/info/exclude" { ".git/info/exclude" } else { file.clone() }, b"", mut shared)? }
+        if !file.is_empty() { sources(file, if file == "${repo.root}/.git/info/exclude" { ".git/info/exclude" } else { file.clone() }, b"", q.left, mut shared)? }
     }
     let kept: Map<str, Vec<Source>> = Map.new()
-    let index: lib.Index = lib.open_index(repo.index)?
+    let index: lib.Index = lib.open_index_of(repo)?
+    let left: Result<Map<str, Vec<u8>>, lib.Pass> = try lib.left_out_of(repo, index, ".gitignore")
+    match left { .Ok(l) => { if q.tracked { q.left = l.clone() } }, .Err(_) => { lib.close_index(move index); fail lib.Pass {} } }
     let any: bool = false
     let status: u8 = 0
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -61,8 +63,8 @@ fn check_ignore(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Sm
 }
 
 /// Puts the rules of a file, each by itself, at the end of `all`.
-priv fn sources(file: str, shown: str, base: [u8], mut all: Vec<Source>) needs { std.os.Libc } fails { lib.Pass } {
-    let .Some(data) = lib.read_small(file, 16777216)? else { return }
+priv fn sources(file: str, shown: str, base: [u8], left: Map<str, Vec<u8>>, mut all: Vec<Source>) needs { std.os.Libc } fails { lib.Pass } {
+    let data: Vec<u8> = if lib.read_small(file, 16777216)? is .Some(b) { b.into_vec() } else { left.lookup(file) ?? { return } }
     let d: [u8] = data.view_of()
     if std.bytes.find_byte(d, 0, d.len, 0) < d.len { fail lib.Pass {} }
     let at: u64 = if lib.starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
@@ -127,7 +129,7 @@ priv fn IgnoreAsk.judge(q: IgnoreAsk, repo: lib.Repo, index: lib.Index, typed: V
                 let base: str = lib.text(part[0..from])?
                 if !kept.contains(base) {
                     let list: Vec<Source> = []
-                    sources("$base.gitignore", "$base.gitignore", base, mut list)?
+                    sources("$base.gitignore", "$base.gitignore", base, q.left, mut list)?
                     kept.insert(base.clone(), list)
                 }
                 if kept.get_view(base) is .Some(list) { if deciding(list, part, folder) is .Some((k, verdict)) { found = .Some(list[k].clone()); ignored = verdict; break } }

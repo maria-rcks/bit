@@ -142,8 +142,14 @@ def trees(r, w, m, seed, n):
         n['trees'] += 1; n['trees given away'] += os.path.getsize(w + '/hand') > 0
         if got[0] != got[1]: bad.append(f'DIFF seed {seed} step -1 merge-tree {a} {sides} in {at!r}: said {got[0][0]} / {got[1][0]}')
     return bad
+def rare(seed, git, names, **more):
+    """Now and then a sparse checkout: files left out by patterns or by folders. SPARSE=1 makes it every time."""
+    r = random.Random(f'sparse {seed}'); tops = sorted({n.split('/')[0] for n in names if '/' in n})
+    if r.random() > float(os.environ.get('SPARSE', .08)): return
+    if tops and r.random() < .3: git('sparse-checkout', 'set', '--cone', '--skip-checks', *r.sample(tops, r.randrange(min(3, len(tops) + 1))), **more)
+    else: git('sparse-checkout', 'set', '--no-cone', *r.choice([[], ['/*']]), *['/' + n for n in r.sample([n for n in names if '\n' not in n], r.randrange(5))], *r.choice([[], [], ['!/' + r.choice([n for n in names if '\n' not in n])], ['.git*']]), **more)
 def case(seed):
-    r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); grow(r, m, git); bad += trees(random.Random(f'trees {seed}'), w, m, seed, n)
+    r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); grow(r, m, git); rare(seed, git, NAMES); bad += trees(random.Random(f'trees {seed}'), w, m, seed, n)
     for step in range(3):
         git('checkout', '-qf', 'main'); git('clean', '-fdqx')
         if r.random() < .25: edit(r, m, 1); r.random() < .2 and git('add', '-A')

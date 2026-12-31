@@ -18,6 +18,8 @@ struct Ask {
     /// Only the index forgets the files.
     cached: bool = false
     lenient: bool = false
+    /// `--sparse`: also what a sparse checkout leaves out.
+    beyond: bool = false
     /// `-k` of `mv`.
     skips: bool = false
     loud: bool = false
@@ -30,7 +32,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
         let moves: bool = std.bytes.eq(args[0], b"mv")
         let q: Ask = parse(args, moves)?
         let repo: lib.Repo = bit.env.open_shared()?
-        bit.env.plain_index(repo)?
+        bit.env.plain_index(repo, true)?
         bit.settings.files(repo.config)?
         // Paths are seen from the top from here on.
         lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
@@ -56,6 +58,7 @@ fn parse(args: Vec<std.bytes.Bytes>, moves: bool) -> Ask fails { lib.Pass } {
                 "q" | "--quiet" if !moves => { q.quiet = true },
                 "r" if !moves => { q.deep = true },
                 "--cached" if !moves => { q.cached = true },
+                "--sparse" if !moves => { q.beyond = true },
                 "--ignore-unmatch" if !moves => { q.lenient = true },
                 "k" if moves => { q.skips = true },
                 "v" | "--verbose" if moves => { q.loud = true },
@@ -71,7 +74,9 @@ fn open(repo: lib.Repo, path: str) -> bit.index.Index needs { Sys } fails { lib.
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
-    for e in ix.entries { if (e.flags & 0x8000) != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let sparse: bool = repo.is_sparse()?
+    bit.sparse.settle(repo, mut ix)?
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, sparse) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
     ix
 }
 
@@ -100,14 +105,19 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
     let said: str = ""
     let gone: Vec<Vec<u8>> = []
+    // Paths that name only what a sparse checkout leaves out.
+    let unmet: Vec<str> = []
     let plan: Result<bit.index.Index, lib.Pass> = try {
         let ix: bit.index.Index = open(repo, path)?
         let hit: Vec<bool> = [lib.covers(specs, ix.path(e)) for e in ix.entries]
+        if !q.beyond { if bit.sparse.of(repo)? is .Some(r) { for i in 0..hit.len() { if hit[i] && (bit.sparse.skips(ix.entries[i]) || !r.takes(ix.path(ix.entries[i]))) { hit[i] = false } } } }
         for k in 0..specs.len() {
             let one: Vec<lib.Spec> = [specs[k].clone()]
             let (any, whole): (bool, bool) = (false, false)
-            for e in ix.entries { if lib.covers(one, ix.path(e)) { any = true; if std.bytes.eq(ix.path(e), specs[k].text) || specs[k].fixed < specs[k].text.len() { whole = true } } }
+            let out: bool = false
+            for i in 0..ix.entries.len() { let e: bit.index.Entry = ix.entries[i]; if lib.covers(one, ix.path(e)) { if !hit[i] { out = true; continue }; any = true; if std.bytes.eq(ix.path(e), specs[k].text) || specs[k].fixed < specs[k].text.len() { whole = true } } }
             let shown: str = std.text.from_utf8_lossy(q.words[k]).clone()
+            if !any && out { if !q.lenient { unmet.push(shown) }; continue }
             if !any { if q.lenient { continue }; said = "fatal: pathspec '$shown' did not match any files"; break }
             if !whole && !q.deep { said = "fatal: not removing '${if shown.is_empty() { "." } else { shown }}' recursively without -r"; break }
         }
@@ -120,17 +130,19 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
         .Ok(ix) => {
             if !said.is_empty() { keeper.abandon(move l); fail Stop { text: if said.ends_with("\n") { said[0..said.len() - 1].clone() } else { said }, status: if said.starts_with("fatal") { 128 } else { 1 } } }
-            if gone.is_empty() { keeper.abandon(move l); return 0 }
+            let _ = try bit.write.add.advise(repo, unmet)
+            let status: u8 = if unmet.is_empty() { 0 } else { 1 }
+            if gone.is_empty() { keeper.abandon(move l); return status }
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             if !q.quiet { for g in gone { out.push_str("rm '"); out.push_bytes(g); out.push_str("'\n") } }
-            if q.dry { keeper.abandon(move l); let _ = bit.sys.say(out); return 0 }
+            if q.dry { keeper.abandon(move l); let _ = bit.sys.say(out); return status }
             let bad: Vec<str> = if q.cached { [] } else { bit.files.remove(gone, std.bytes.of_str(repo.prefix)) }
             let _ = bit.sys.say(out)
             // As long as nothing is gone, nothing has happened.
             if bad.len() == gone.len() { keeper.abandon(move l); fail Stop { text: bad[0].replace("warning: unable to unlink ", "fatal: git rm: ").clone(), status: 128 } }
             for b in bad { std.sys.Stdio.eprintln(b) }
             save(repo, keeper, move l, mut ix)?
-            0
+            status
         },
     }
 }
@@ -205,6 +217,7 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop
     let plan: Result<bit.index.Index, lib.Pass> = try {
         let ix: bit.index.Index = open(repo, path)?
         let taken: Set<str> = Set.new<str>()
+        let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
         let st: std.sys.CStat = std.sys.zero_stat()
         for k in 0..n {
             let from: str = place(repo, q.words[k])?
@@ -213,13 +226,20 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop
             let goal: str = if into { if to.is_empty() { from[cut..].clone() } else { "$to/${from[cut..]}" } } else { to.clone() }
             if from.is_empty() { fail lib.Pass {} }
             if q.dry { out.push("Checking rename of '$from' to '$goal'\n") }
+            // Files that a sparse checkout leaves out move without being there.
+            if rules is .Some(r) {
+                if !r.takes(std.bytes.of_str(goal)) && lib.named(from) { fail lib.Pass {} }
+                for e in ix.entries { let p: [u8] = ix.path(e); if (std.bytes.eq(p, std.bytes.of_str(from)) || lib.starts(p, std.bytes.of_str("$from/"))) && (bit.sparse.skips(e) || !r.takes(p)) { fail lib.Pass {} } }
+            }
             let step: Step = Step { from: from.clone(), to: goal.clone(), entries: [] }
             let folder: bool = is_folder(from)
+            // A tracked file that isn't there keeps its whole folder from moving.
+            let absent: str = ""
             let why: str = if std.os.lstat_code(from, mut st) != 0 { "bad source" }
                 else if goal == from || goal.starts_with("$from/") { "can not move directory into itself" }
                 else if folder {
                     if std.os.lstat_code(goal, mut st) == 0 { "destination already exists" } else {
-                        for i in 0..ix.entries.len() { let p: [u8] = ix.path(ix.entries[i]); if lib.starts(p, std.bytes.of_str("$from/")) { let new: Vec<u8> = std.bytes.of_str(goal); for b in p[from.len()..] { new.push(b) }; if ix.entries[i].stage() != 0 { fail lib.Pass {} }; step.entries.push((i, new)) } }
+                        for i in 0..ix.entries.len() { let p: [u8] = ix.path(ix.entries[i]); if lib.starts(p, std.bytes.of_str("$from/")) { let new: Vec<u8> = std.bytes.of_str(goal); for b in p[from.len()..] { new.push(b) }; if ix.entries[i].stage() != 0 { fail lib.Pass {} }; if absent.is_empty() && std.os.lstat_bytes_code(p, mut st) != 0 { absent = "bad source, source=${lib.text(p)?}, destination=${lib.text(new)?}" }; step.entries.push((i, new)) } }
                         if step.entries.is_empty() { "source directory is empty" } else { "" }
                     }
                 }
@@ -232,11 +252,14 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop
                         else if slash && !into { "destination directory does not exist" } else { "" }
                     }
                 } else { "not under version control" }
+            if why.is_empty() && !absent.is_empty() { if q.skips { fail lib.Pass {} }; refused = absent; break }
             if !why.is_empty() {
                 if q.skips { continue }
+                if rules.is_some() && why == "bad source" && (for e in ix.entries { if std.bytes.eq(ix.path(e), std.bytes.of_str(from)) || lib.starts(ix.path(e), std.bytes.of_str("$from/")) { break true } } else { false }) { fail lib.Pass {} }
                 refused = "$why, source=$from, destination=$goal"
                 break
             }
+            if rules is .Some(r) { for (_, new) in step.entries { if !r.takes(new) { fail lib.Pass {} } } }
             let _ = taken.insert(goal.clone())
             steps.push(step)
         }

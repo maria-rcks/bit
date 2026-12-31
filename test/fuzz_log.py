@@ -87,6 +87,21 @@ def note(c, d, w, f, x):
     """Counts what an answer of ours had around it."""
     top = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=w, env={**ENV, "HOME": "/nope"}, capture_output=True).stdout.strip() if w != d else b""
     for k, v in (("in a folder", top), ("with -C", "-C" in f), ("with -c", "-c" in f), ("with GIT_CONFIG_*", x), ("in a worktree", "/wt" in w)): c["~" + k] += bool(v)
+def sparse(r, d, e):
+    """Now and then a checkout that leaves files out: by patterns or by folders, with some of the files back in place, or by hand."""
+    if r.random() > float(os.environ.get("SPARSE", .15)): return
+    run = lambda *a: subprocess.run(["git", *a], cwd=d, env=e, capture_output=True)
+    names = run("ls-files", "-z").stdout.decode(errors="surrogateescape").split("\0")[:-1]
+    if not names: return
+    tops = sorted({n.split("/")[0] for n in names if "/" in n} | {n.rsplit("/", 1)[0] for n in names if "/" in n}); wild = [c for c in "*?[]\\#! " ]
+    if r.random() < .3 and tops: run("sparse-checkout", "set", "--cone", "--skip-checks", *r.sample(tops, r.randrange(1, min(3, len(tops)) + 1)))
+    else: run("sparse-checkout", "set", "--no-cone", *r.choice([[], ["/*"]]), *["/" + n for n in r.sample(names + tops, min(len(names), r.randrange(1, 5))) if n[-1:] != " "], *r.choice([[], [], ["*.md"], ["!/" + r.choice(names)], [".git*"]]))
+    if r.random() < .3:
+        n = r.choice(names)
+        try: os.makedirs(os.path.dirname(f"{d}/{n}"), exist_ok=True); open(f"{d}/{n}", "ab").write(r.choice([b"back\n", b"", b"with\r\n"]))
+        except OSError: pass
+    if r.random() < .15: run("config", *r.choice([["--worktree", "core.sparseCheckout", "false"], ["sparse.expectFilesOutsideOfPatterns", "true"]]))
+    if r.random() < .5: run("status")
 def git_dir(d): return d + "/.git" if os.path.isdir(d + "/.git") else open(d + "/.git").read().strip()[8:]
 def includes(r, d, home):
     """Now and then, files that include others, on conditions too."""
@@ -134,7 +149,7 @@ def worker(seed):
     while time.time() < end:
         d = tempfile.mkdtemp(prefix="lfuzz."); e = {**ENV, "HOME": d}; n = {**OURS, "HOME": d}
         try:
-            ids, refs = make(r, d)
+            ids, refs = make(r, d); sparse(r, d, {**ENV, "HOME": d})
             for _ in range(80):
                 a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True, stdin=subprocess.DEVNULL); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; continue

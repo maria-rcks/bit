@@ -27,7 +27,7 @@ def files(g):
     return sorted(out)
 def shape(g):
     f = files(g); logs = {os.path.join(p, x)[len(g):]: read(os.path.join(p, x)) for p, _, fs in os.walk(g + '/.git/logs') for x in fs}
-    return {'files': f, 'index': entries(g), 'HEAD': (os.path.islink(g + '/.git/HEAD'), read(g + '/.git/HEAD')), 'refs': git('for-each-ref', cwd=g)[1], 'logs': logs, 'status': git('status', '--porcelain', cwd=g), 'config': read(g + '/.git/config'),
+    return {'files': f, 'index': entries(g), 'HEAD': (os.path.islink(g + '/.git/HEAD'), read(g + '/.git/HEAD')), 'refs': git('for-each-ref', cwd=g)[1], 'logs': logs, 'status': git('status', '--porcelain', cwd=g), 'config': (read(g + '/.git/config'), read(g + '/.git/config.worktree'), read(g + '/.git/info/sparse-checkout')),
             'fsck': [l for l in git('fsck', '--strict', cwd=g)[1].splitlines() if not l.startswith((b'dangling', b'notice'))], 'left': [f for _, _, fs in os.walk(g + '/.git') for f in fs if 'lock' in f]}
 def tell(label, x, y, s, t):
     out = [label]
@@ -67,6 +67,10 @@ def command(r):
         ['clean', '-f' + r.choice(['', 'd', 'x', 'X', 'dx', 'dX', 'q', 'n', 'nd', 'fd'])], ['clean', '-fd', *p], ['clean', '-n', *p], ['clean', '-fd', '-e', r.choice(['b', '*.txt', 'ign'])],
         ['reset', *q, '--hard', at], ['reset', '--hard', *q], ['reset', *q, '--soft', at], ['reset', '-q', at], ['reset', '-q'], ['reset', '-q', '--mixed', at], ['reset', *q, *p],
         ['switch', *q, at], ['switch', *q, *f, '--detach', at], ['switch', *q, '-c', new], ['switch', '-c', new, at], ['switch', *q, '-C', new, at], ['switch', '--discard-changes', at], ['restore', *p], ['restore', *q, '--', *p], ['restore', '--worktree', '--', *p], ['restore', f'--source={at}', '--', *p], ['restore', '--source', at, '--staged', '--worktree', *p], ['restore', '--staged', *p], ['restore', '-SW', '-s', at, *p], ['restore', '--source', at, '--staged', '--', *p]])
+def sparse(r, g):
+    """A checkout that leaves files out, by patterns or by folders."""
+    if r.random() < .3: git('sparse-checkout', 'set', '--cone', '--skip-checks', *r.sample(['d', 'e', 'e/f'], r.choice([0, 1, 1, 2])), cwd=g)
+    else: git('sparse-checkout', 'set', '--no-cone', *r.choice([[], ['/*']]), *['/' + n for n in r.sample(NAMES, r.randrange(4))], *r.choice([[], [], ['*.txt'], ['!/' + r.choice(NAMES)], ['!/d/'], ['.git*']]), cwd=g)
 CALM = False
 def calm():
     """Facts about files count in whole seconds. In a repeat, both copies are made early in the same one."""
@@ -88,6 +92,8 @@ def case(seed):
         # A submodule that only some commits have.
         if k == 2 and r.random() < .08: git('update-index', '--add', '--cacheinfo', '160000,' + git('rev-parse', 'HEAD', cwd=m)[1].decode().strip() + ',' + r.choice(['sub', 'e/sub', 'd']), cwd=m); git('commit', '-qm', 'submodule', cwd=m); git('tag', '-f', 'v2', cwd=m)
         if k == 2 and r.random() < .5: git('checkout', '-q', '-b', 'side/x', 'v0', cwd=m)
+    rare = r.random() < float(os.environ.get('SPARSE', .1))
+    if rare: sparse(r, m)
     git('branch', 'two', 'v2', cwd=m); git('update-ref', 'refs/remotes/origin/far', 'v1', cwd=m); git('config', 'remote.origin.url', 'x', cwd=m); git('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*', cwd=m)
     if r.random() < .2: git('branch', '--set-upstream-to=origin/far', 'one', cwd=m)
     if r.random() < .15: git('worktree', 'add', '-q', w + '/wt', 'two', cwd=m); r.random() < .5 and git('update-ref', '-d', 'refs/heads/two', cwd=m)
@@ -100,6 +106,8 @@ def case(seed):
         elif x < .15: git('checkout', '-q', '--detach', cwd=m); git('commit', '-qm', 'lost', '--allow-empty', cwd=m)
         elif x < .17: git('update-index', r.choice(['--skip-worktree', '--assume-unchanged']), 'a', cwd=m)
         elif x < .19: git('merge', '--no-commit', '--no-ff', 'one', cwd=m)
+        # As after a clone without a checkout.
+        elif x < .2 and os.path.exists(m + '/.git/index'): os.unlink(m + '/.git/index')
         # Rules nobody has committed: paths that are named go by these, a switch goes by the commit's.
         rules = seed % 5 == 0 and r.random() < .5
         if rules: open(m + '/.gitattributes', 'wb').write(r.choice([b'* text eol=crlf\n', b'* ident\n', b'* -text\n', b'\xef\xbb\xbf[attr]mine text eol=crlf\n* mine\n', b'# none\n'])); r.random() < .3 and git('add', '.gitattributes', cwd=m)
@@ -115,6 +123,9 @@ def case(seed):
             shutil.rmtree(t, ignore_errors=True); shutil.copytree(m, t, symlinks=True)
             if fresh: git('update-index', '-q', '--refresh', cwd=t)
         x_, y_ = git(*a, cwd=g, env=e, one=step % 2), git(*a, cwd=o, exe=O, env=e, one=step % 2); s, t = shape(g), shape(o)
+        # In a sparse checkout git writes over untracked files, or leaves out what they are in the way of. Ours refuses.
+        said = y_[1] + (y_[2] or b''); sees = lambda g: [f for f in files(g) if f[1][3:5] != '40']
+        if rare and x_ != y_ and y_[0] and (b'untracked working tree files would be overwritten' in said or b'would lose untracked files' in said or b'Untracked working tree file' in said) and sees(o) == sees(m): s, x_ = t, y_
         if x_ != y_ or s != t: out.append(tell(f'DIFF seed {seed} step {step} {a} fresh {fresh}:', x_, y_, s, t))
         elif os.environ.get('WHY'): out.append('WHY ' + ('error ' if x_[0] else 'ok ') + ('handed ' if git(*a, cwd=m, exe=O, env={**e, 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': '/bin/false'})[0] else 'ours ') + ' '.join(k if k.startswith('-') or k in ('checkout', 'switch', 'restore', 'reset') else 'X' for k in a))
         shutil.rmtree(m); os.rename(g, m); os.path.exists(m + '/.git/MERGE_HEAD') and git('merge', '--abort', cwd=m)

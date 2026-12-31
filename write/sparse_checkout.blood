@@ -1,0 +1,292 @@
+/// `git sparse-checkout`, by git-sparse-checkout(1): a working tree with only some of the files.
+///
+/// Files are deleted only when they are as the index has them. Everything is looked at before the first setting changes. A
+/// path that git turns down after it has switched the settings changes nothing here.
+namespace bit.write.sparse_checkout
+
+bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+struct Ask {
+    deed: str
+    /// `--cone` or `--no-cone`.
+    cone: Option<bool> = .None
+    unchecked: bool = false
+    piped: bool = false
+    nul: bool = false
+    words: Vec<str> = []
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_shared()?
+        bit.env.plain_index(repo, true)?
+        bit.settings.files(repo.config)?
+        lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        .Done { status: answer(q, repo)? }
+    } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    if args.len() < 2 { fail lib.Pass {} }
+    let q: Ask = Ask { deed: lib.text(args[1])?.clone() }
+    if for one in ["list", "set", "add", "init", "reapply", "disable", "check-rules"] { if q.deed == one { break false } } else { true } { fail lib.Pass {} }
+    let adds: bool = q.deed == "set" || q.deed == "add"
+    let split: bool = false
+    for k in 2..args.len() {
+        let a: str = lib.text(args[k])?
+        if split || !a.starts_with("-") { if !adds { fail lib.Pass {} }; q.words.push(a.clone()); continue }
+        match a {
+            "--" if adds => { split = true },
+            "--cone" | "--no-cone" if q.deed == "set" || q.deed == "init" || q.deed == "reapply" => { q.cone = .Some(a == "--cone") },
+            "--skip-checks" if adds => { q.unchecked = true },
+            "--stdin" if adds => { q.piped = true },
+            "-z" if q.deed == "check-rules" => { q.nul = true },
+            _ => fail lib.Pass {},
+        }
+    }
+    // What stands beside `--stdin` doesn't count, and `fail` can't take back what was read.
+    if q.piped && q.words.len() > 0 { fail lib.Pass {} }
+    q
+}
+
+/// Everything on standard input.
+fn typed() -> str needs { Sys } fails { Stop } {
+    let all: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1 << 30) catch { std.sys.IoError { .. } => fail fatal("could not read standard input") }
+    std.text.from_utf8_lossy(all).clone()
+}
+
+fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let on: bool = repo.is_sparse()?
+    let cone: bool = repo.config.flag("core", .None, "sparsecheckoutcone", false)?
+    let old: Option<std.bytes.Bytes> = lib.read_small("${repo.git_dir}/info/sparse-checkout", 16_777_216)?
+    match q.deed {
+        "list" => {
+            if !on { fail fatal("this worktree is not sparse") }
+            let .Some(d) = old else { std.sys.Stdio.eprintln("warning: this worktree is not sparse (sparse-checkout file may not exist)"); return 0 }
+            let _ = bit.sparse.read(d, cone)?
+            let out: str = ""
+            if cone { for f in folders(lib.text(d)?) { if f.contains("\"") || (for b in std.bytes.of_str(f) { if b >= 128 || b < 32 { break true } } else { false }) { fail lib.Pass {} }; out.push("$f\n") } }
+            else { for l in kept_lines(lib.text(d)?)? { out.push("$l\n") } }
+            if !out.is_empty() { let _ = bit.sys.say(out) }
+            return 0
+        },
+        "check-rules" => {
+            if !on { fail lib.Pass {} }
+            let .Some(r) = bit.sparse.of(repo)? else { fail lib.Pass {} }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let end: str = if q.nul { "\0" } else { "\n" }
+            for l in typed()?.split(end) { let name: str = l.clone(); if !name.is_empty() && r.takes(std.bytes.of_str(name)) { out.push_str(name); out.push_str(end) } }
+            if out.len() > 0 { let _ = bit.sys.say(out) }
+            return 0
+        },
+        "add" => { if !on { fail fatal("no sparse-checkout to add to") }; if old.is_none() { fail fatal("unable to load existing sparse-checkout patterns") } },
+        "reapply" => { if !on { fail fatal("must be in a sparse-checkout to reapply sparsity patterns") }; if old.is_none() { fail lib.Pass {} } },
+        _ => {},
+    }
+    // Moving these settings to where only this working tree sees them is git's.
+    for key in ["worktree", "bare"] { if repo.config.find("core", .None, key) is .Some(_) { if key == "worktree" || repo.config.flag("core", .None, key, false)? { fail lib.Pass {} } } }
+    let index: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    if q.deed == "disable" { return switch_to(repo, .None, .None, ["core.sparseCheckout=false", "core.sparseCheckoutCone=false", "index.sparse=false"], index)? }
+    let by_folder: bool = q.cone ?? (if on { cone } else { true })
+    let settings: Vec<str> = if on && q.cone.is_none() { [] } else { ["core.sparseCheckout=true", "core.sparseCheckoutCone=$by_folder"] }
+    if q.deed == "init" || q.deed == "reapply" {
+        let text: str = if old is .Some(d) { lib.text(d)?.clone() } else { "/*\n!/*/\n" }
+        return switch_to(repo, .Some(bit.sparse.read(std.bytes.of_str(text), by_folder)?), if old.is_some() { .None } else { .Some(text) }, settings, index)?
+    }
+    if !by_folder && !repo.prefix.is_empty() { if q.piped || q.words.is_empty() { fail lib.Pass {} }; fail fatal("please run from the toplevel directory in non-cone mode") }
+    let words: Vec<str> = q.words.clone()
+    if !q.unchecked && !q.piped { check(repo, words, by_folder, index)? }
+    if old is .Some(d) { if q.deed == "add" { let _ = bit.sparse.read(d, by_folder)? } }
+    if q.piped {
+        words = []
+        let raw: str = typed()?
+        for l in lines(raw) { words.push(if by_folder && l.starts_with("\"") { plain(l) ?? { fail late(q)? } } else { l.clone() }) }
+    }
+    let text: str = ""
+    if by_folder {
+        let all: Vec<str> = if q.deed == "add" { folders(lib.text(old ?? std.bytes.Bytes.new())?) } else { [] }
+        for w in words {
+            // Those with wildcards in their names are written in another way.
+            if lib.has_wildcards(w) || w.contains("\\") { fail late(q)? }
+            let full: str = "/${repo.prefix}$w"
+            let depth: i64 = 0
+            for part in full.split("/") { if part == ".." { depth -= 1; if depth < 0 { fail fatal("could not normalize path $w") } } else if part != "." && !part.is_empty() { depth += 1 } }
+            all.push(std.path.normalize(full).clone())
+        }
+        text = cone_text(all)
+    } else {
+        if q.deed == "add" { for l in kept_lines(lib.text(old ?? std.bytes.Bytes.new())?)? { text.push("$l\n") } }
+        for w in words { if w.contains("\n") { fail late(q)? }; text.push("$w\n") }
+        if q.deed == "set" && !q.piped && words.is_empty() { text = "/*\n!/*/\n" }
+    }
+    let rules: bit.sparse.Rules = bit.sparse.read(std.bytes.of_str(text), by_folder) catch { lib.Pass {} => fail late(q)? }
+    try { switch_to(repo, .Some(rules), .Some(text), settings, index)? } catch { lib.Pass {} => fail late(q)?, Stop { text: said, status } => fail Stop { text: said, status } }
+}
+
+/// A name that stands in quotes.
+fn plain(l: str) -> Option<str> { let r: Result<str, lib.Pass> = try { lib.text(bit.write.update_index.bare(std.bytes.of_str(l))?)?.clone() }; if r is .Ok(t) { .Some(t) } else { .None } }
+
+/// What stops a command that can't be handed over any more, once standard input is read.
+fn late(q: Ask) -> Stop fails { lib.Pass } { if !q.piped { fail lib.Pass {} }; fatal("sparse-checkout ${q.deed}: this can't be done here") }
+
+fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = [l.clone() for l in text.split("\n")]
+    if out.len() > 0 && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+/// The patterns in a file as git writes them again: without comments and empty lines.
+fn kept_lines(text: str) -> Vec<str> fails { lib.Pass } {
+    let out: Vec<str> = []
+    for line in lines(text) {
+        let l: str = line.clone()
+        if l.is_empty() || l.starts_with("#") { continue }
+        // Spaces at the end are dropped, unless there is a backslash.
+        if l.ends_with(" ") { if l.contains("\\") { fail lib.Pass {} }; l = l.trim_end().clone(); if l.is_empty() { continue } }
+        out.push(l.clone())
+    }
+    out
+}
+
+/// The folders that are there as a whole, in the order git lists them.
+fn folders(text: str) -> Vec<str> {
+    let all: Vec<str> = [l.clone() for l in lines(text)]
+    let out: Vec<str> = []
+    for l in all {
+        if !l.starts_with("/") || !l.ends_with("/") || l.len() < 3 { continue }
+        // With a line of its own that takes its folders out, it only leads to others.
+        let opened: str = "!$l*/"
+        if !all.contains(opened) { out.push(l[1..l.len() - 1].clone()) }
+    }
+    out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) }
+    out
+}
+
+/// The file for some folders: the files at the top, those on the way to each folder, and the folders with all that is in them.
+fn cone_text(typed: Vec<str>) -> str {
+    let whole: Vec<str> = []
+    for t in typed { let f: str = t.clone(); while f.starts_with("/") { f = f[1..].clone() }; while f.ends_with("/") { f = f[0..f.len() - 1].clone() }; if !f.is_empty() && f != "." && !whole.contains(f) { whole.push(f) } }
+    whole = [f.clone() for f in whole if (for g in whole { if f.starts_with("$g/") { break false } } else { true })]
+    let above: Vec<str> = []
+    for f in whole { for i in 1..f.len() { if f.byte(i) == '/' { let up: str = f[0..i].clone(); if !above.contains(up) { above.push(up) } } } }
+    whole.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) }
+    above.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) }
+    let out: str = "/*\n!/*/\n"
+    for a in above { out.push("/$a/\n!/$a/*/\n") }
+    for f in whole { out.push("/$f/\n") }
+    out
+}
+
+/// What git finds wrong with typed paths.
+fn check(repo: lib.Repo, words: Vec<str>, by_folder: bool, index: bit.index.Index) needs { Sys } fails { Stop } {
+    if by_folder {
+        for w in words {
+            if w.starts_with("/") { fail fatal("specify directories rather than patterns (no leading slash)") }
+            if w.starts_with("!") { fail fatal("specify directories rather than patterns.  If your directory starts with a '!', pass --skip-checks") }
+            if lib.has_wildcards(w) && (w.contains("*") || w.contains("?") || w.contains("[") || w.contains("]")) { fail fatal("specify directories rather than patterns.  If your directory really has any of '*?[]\\' in it, pass --skip-checks") }
+        }
+    }
+    for w in words {
+        let full: str = std.path.normalize("${repo.prefix}$w").clone()
+        if index.at(std.bytes.of_str(if by_folder { full } else { w })).is_none() { continue }
+        if by_folder { fail fatal("'${if repo.prefix.is_empty() { w } else { full }}' is not a directory; to treat it as a directory anyway, rerun with --skip-checks") }
+        std.sys.Stdio.eprintln("warning: pass a leading slash before paths such as '$w' if you want a single file (see NON-CONE PROBLEMS in the git-sparse-checkout manual).")
+    }
+}
+
+/// Changes settings, files, index and patterns. `text` is what the file with the patterns gets, when it changes.
+fn switch_to(repo: lib.Repo, rules: Option<bit.sparse.Rules>, text: Option<str>, settings: Vec<str>, index: bit.index.Index) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    // A partial clone may not have the files that come.
+    if bit.settings.partial(repo.config)? {
+        let early: lib.Store = lib.open_store(repo.common)?
+        let ids: Result<Vec<lib.Oid>, lib.Pass> = try bit.fetch.wanted(mut early, index, rules)
+        lib.close_store(move early)
+        let _ = bit.fetch.gather(repo, ids?, false)
+    }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u8, Stop> = try { .Ok(switch_in(repo, mut store, rules, text, settings)?) } catch { Stop { text: said, status } => .Err(Stop { text: said, status }), lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } }
+    lib.close_store(move store)
+    match r { .Ok(status) => { if status == 0 { if rules is .Some(by) { if repo.config.flag("core", .None, "sparsecheckoutcone", false)? || settings.contains("core.sparseCheckoutCone=true") { warn(repo, by) } } }; status }, .Err(e) => fail e }
+}
+
+fn switch_in(repo: lib.Repo, mut store: lib.Store, rules: Option<bit.sparse.Rules>, text: Option<str>, settings: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (left, torn): (Vec<str>, Vec<str>) = ([], [])
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let _ = bit.write.checkout.thin(repo, mut keeper, mut store, rules, true, mut left, mut torn)?
+    left = []
+    torn = []
+    if text is .Some(t) {
+        let info: str = "${repo.git_dir}/info"
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        bytes.push_str(t)
+        if !lib.named(info) { std.os.mkdir_bytes(info, 0o777u32) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+        let l: bit.lock.Lock = keeper.take("$info/sparse-checkout", 0o666u32) catch { _ => fail lib.Pass {} }
+        l.write(bytes) catch { _ => { keeper.abandon(move l); fail lib.Pass {} } }
+        let set: bool = change(repo, settings)
+        let status: Result<u8, lib.Pass> = if set { try bit.write.checkout.thin(repo, mut keeper, mut store, rules, false, mut left, mut torn) } else { .Err(lib.Pass {}) }
+        let .Ok(code) = status else { keeper.abandon(move l); fail fatal("could not update the working tree") }
+        keeper.commit(move l, false) catch { _ => fail fatal("unable to write $info/sparse-checkout") }
+        tell(left, torn)
+        return code
+    }
+    if !change(repo, settings) { fail fatal("could not update the settings") }
+    let code: u8 = bit.write.checkout.thin(repo, mut keeper, mut store, rules, false, mut left, mut torn) catch { lib.Pass {} => fail fatal("could not update the working tree") }
+    tell(left, torn)
+    code
+}
+
+fn tell(left: Vec<str>, torn: Vec<str>) needs { std.sys.Stdio } {
+    for (names, what) in [(left.clone(), "not up to date"), (torn.clone(), "unmerged")] {
+        if names.is_empty() { continue }
+        let list: str = ""
+        for n in names { list.push("\t$n\n") }
+        std.sys.Stdio.eprintln("warning: The following paths are $what and were left despite sparse patterns:\n$list\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.")
+    }
+}
+
+/// Writes settings for this working tree alone.
+fn change(repo: lib.Repo, settings: Vec<str>) -> bool needs { Sys } {
+    if settings.is_empty() { return true }
+    let apart: bool = repo.config.flag("extensions", .None, "worktreeconfig", false) ?? false
+    if !apart { if !put(["config", "extensions.worktreeConfig", "true"]) { return false } }
+    for s in settings { let at: u64 = std.bytes.find_byte(s, 0, s.len(), '='); if !put(["config", "--worktree", s[0..at].clone(), s[at + 1..].clone()]) { return false } }
+    true
+}
+
+fn put(words: Vec<str>) -> bool needs { Sys } { match bit.write.config.run(bit.sys.words(words)) { .Done { status } => status == 0, .Original => false } }
+
+/// Names folders outside the patterns that still hold files git doesn't know. Ignored files stay too, without a word.
+fn warn(repo: lib.Repo, rules: bit.sparse.Rules) needs { Sys } {
+    let names: Result<Vec<str>, lib.Pass> = try {
+        let index: lib.Index = lib.open_index(bit.env.index_of(repo)?)?
+        index.rows.sparse = .Some(true)
+        let found: Result<Vec<str>, lib.Pass> = try {
+            let out: Vec<str> = []
+            for n in lib.untracked(repo, index, true)? {
+                let name: str = lib.text(n)?.clone()
+                for i in 1..name.len() {
+                    if name.byte(i) != '/' || rules.takes(std.bytes.of_str("${name[0..i]}/x")) { continue }
+                    let dir: str = name[0..i + 1].clone()
+                    // It has to be one that the index knows, with nothing left in it.
+                    let (any, all): (bool, bool) = (false, true)
+                    for k in 0..index.count() { if lib.starts(index.name(k), std.bytes.of_str(dir)) { any = true; if !index.absent(k) { all = false } } }
+                    if !any { break }
+                    if all { if !out.contains(dir) { out.push(dir) }; break }
+                }
+            }
+            out
+        }
+        lib.close_index(move index)
+        found?
+    }
+    if names is .Ok(list) { for n in list { std.sys.Stdio.eprintln("warning: directory '$n' contains untracked files, but is not in the sparse-checkout cone") } }
+}

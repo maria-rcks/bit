@@ -66,6 +66,7 @@ def worker(seed):
         try:
             try: make(r, d)
             except OSError: continue
+            fuzz_log.sparse(r, d, e)
             names = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=d, env=e, capture_output=True).stdout.decode().split("\0")[:-1]
             chosen = r.sample(names, min(2, len(names))) or ["."]
             for a in (["--short"], [], ["-sb"], ["--porcelain"], ["-uno"], ["-s", "-uall"], ["-sb", "-uno"],

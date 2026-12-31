@@ -46,12 +46,19 @@ def call(r, some):
     if r.random() < .5: return ['stash', *r.choice([['push'], ['push'], ['push', '-m', 'words'], []]), *r.sample(['-u', '-k', '-a', '-q', '-S', '--no-keep-index'], r.choice([0, 0, 1, 1, 2])), *r.choice([[], ['--', name()], ['--', name()], ['--', name(), name()]])]
     return r.choice([['stash']] * 3 + [['stash', 'push', *q], ['stash', 'push', '-u', *q], ['stash', '-u'], ['stash', 'push', '-m', 'my words', *q], ['stash', 'push', '-um', 'both'], ['stash', 'push', '-k'], ['stash', 'save', 'old words'], ['stash', 'push', '-a'], ['stash', 'push', '--', 'a'], ['stash', 'push', '--staged']]
         + [['stash', 'pop', *q]] * 4 + [['stash', 'pop', *n], ['stash', 'pop', '--index'], ['stash', 'apply', *q, *n], ['stash', 'apply', *n], ['stash', 'drop', *q, *n], ['stash', 'drop', *n], ['stash', 'clear'], ['stash', 'list'], ['stash', 'show', *n], ['stash', 'create'], ['stash', 'create', 'some', 'words'], ['stash', 'store', 'stash@{1}'], ['stash', 'store', '-m', 'again', 'HEAD'], ['stash', 'branch', 'from', *n], ['stash', 'branch', 'from'], ['stash', 'branch', 'main']])
+def rare(seed, git, names, **more):
+    """Now and then a sparse checkout: files left out by patterns or by folders. SPARSE=1 makes it every time."""
+    r = random.Random(f'sparse {seed}'); tops = sorted({n.split('/')[0] for n in names if '/' in n})
+    if r.random() > float(os.environ.get('SPARSE', .08)): return
+    if tops and r.random() < .3: git('sparse-checkout', 'set', '--cone', '--skip-checks', *r.sample(tops, r.randrange(min(3, len(tops) + 1))), **more)
+    else: git('sparse-checkout', 'set', '--no-cone', *r.choice([[], ['/*']]), *['/' + n for n in r.sample([n for n in names if '\n' not in n], r.randrange(5))], *r.choice([[], [], ['!/' + r.choice([n for n in names if '\n' not in n])], ['.git*']]), **more)
 def case(seed):
     r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); bad = []; n = collections.Counter(); git = lambda *a: run(R, *a, cwd=m); git('init', '-q', '-b', 'main')
     if r.random() < .5: open(m + '/.gitignore', 'w').write('ign\n')
     if r.random() < .15: open(m + '/.gitattributes', 'w').write(r.choice(['* text=auto eol=lf\n*.bat text eol=crlf\n', '* text=auto\n', 'a filter=no\n']))
     if r.random() < .96: edit(r, m, 9); git('add', '-A'); git('commit', '-qm', 'one\n\nbody', '--allow-empty'); edit(r, m, 3); git('commit', '-qam', 'two', '--allow-empty')
     if r.random() < .15: git('checkout', '-q', '--detach')
+    rare(seed, git, NAMES)
     if r.random() < .15: git('config', *r.choice([('stash.showIncludeUntracked', 'true'), ('core.abbrev', '9'), ('merge.conflictStyle', 'diff3'), ('status.short', 'true'), ('core.logAllRefUpdates', 'false'), ('core.logAllRefUpdates', 'always'), ('core.commentChar', ';')]))
     if r.random() < .15: git('config', 'color.ui', 'false')
     # A clone made shallow later: the commits beyond are still there, but git no longer knows of them.
@@ -70,6 +77,8 @@ def case(seed):
             # With paths git goes through `apply`, which speaks up about spaces at line ends. Ours doesn't.
             got.append(((*x[:2], re.sub(rb'(<stdin>:\d+: [^\n]*\n[^\n]*\n)|(warning: (squelched \d+ whitespace errors?|\d+ lines? (adds?|applied) [^\n]*)\n)', b'', x[2]).replace(t.encode(), b'TOP')), shape(t)))
         what = a[1] if len(a) > 1 and a[1] in ('pop', 'apply', 'drop') else 'push' if a[-1] not in ('clear', 'list', 'create') and (len(a) == 1 or a[1] in ('push', '-u')) else 'other'; theirs = any(l.split()[:1] == ['stash'] for l in open(w + '/hand')); n[what] += got[0][0][0] == 0; n[what + ' ours'] += got[0][0][0] == 0 and not theirs; n['calls'] += 1; n['conflicts'] += b'CONFLICT' in got[0][0][1]; n['conflicts ours'] += b'CONFLICT' in got[0][0][1] and not theirs
+        # In a sparse checkout git leaves the empty folder of files that are left out.
+        if os.path.exists(m + '/.git/info/sparse-checkout'): [g.pop(k) for _, g in got for k in [k for k, v in g.items() if isinstance(v, tuple) and v[0] == '0o40755' and v[1] == '']]
         if got[0] != got[1]: x, y = got[0][1], got[1][1]; bad.append(f'DIFF seed {seed} step {step} in {at!r} {a}: said {got[0][0]} / {got[1][0]} | ' + str([(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3])[:900])
         shutil.rmtree(m); os.rename(f'{w}/r', m); strange and subprocess.run(['chmod', '-R', 'u+r', m])
         if any(s for s in run(R, 'ls-files', '-u', cwd=m)[1:2] if s): r.random() < .7 and (git('checkout', '-qf', 'HEAD') or 1) and git('reset', '-q', '--hard')

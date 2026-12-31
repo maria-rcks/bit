@@ -60,6 +60,7 @@ def worker(seed):
             if r.random() < .3: subprocess.run(["git", "checkout", "-q", "--detach"], cwd=d, env=e)
             if r.random() < .3: subprocess.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD", r.choice(["refs/heads/main", "refs/heads/zz"])], cwd=d, env=e)
             fuzz_status.rules(d, r); [fuzz_status.write(d, fuzz_status.path(r), r) for _ in range(6)]
+            fuzz_log.sparse(r, d, e)
             for _ in range(80):
                 a = command(r, ids, refs, fuzz_log.FILES); w, f, x = fuzz_log.around(r, d)
                 j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1

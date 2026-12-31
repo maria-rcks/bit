@@ -52,6 +52,8 @@ struct Ask {
     clashes: Vec<bit.index.Clash> = []
     /// Entries that go back to what they were once the files are there: their changes stay unstaged.
     unstaged: Vec<bit.index.Put> = []
+    /// Whatever changes gets its file, also where a sparse checkout has none.
+    shows: bool = false
     hands_over: bool = false
     /// Any local change to a tracked file is one too many.
     spotless: bool = false
@@ -179,7 +181,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
 
 /// Settings, hooks and states that make this a call for the original.
 priv fn check(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
-    bit.env.plain_index(repo)?
+    bit.env.plain_index(repo, true)?
     bit.settings.files(repo.config)?
     bit.settings.objects(repo.config)?
     let _ = bit.settings.sync_of(repo.config)?
@@ -444,7 +446,7 @@ priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid
 }
 
 /// What restoring files takes: the new index, files to write and files to delete.
-struct Restore { ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64>, modules: Vec<u64> = [], refusal: str = "", missed: Vec<u64> = [], torn: Vec<str> = [], staged: Vec<(Vec<u8>, u8)> = [] }
+struct Restore { ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64>, modules: Vec<u64> = [], refusal: str = "", missed: Vec<u64> = [], notes: Vec<str> = [], torn: Vec<str> = [], staged: Vec<(Vec<u8>, u8)> = [] }
 
 /// Saving compares files changed right before the index was written, byte by byte. Where a filter or
 /// line endings come in between that isn't enough, and it has to be known before files change.
@@ -479,9 +481,11 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+    bit.sparse.settle(repo, mut ix)?
     for e in ix.entries {
         if !lib.covers(specs, ix.path(e)) { continue }
-        if (e.flags & 0x8000) != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+        if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
     }
     let gone: Vec<Vec<u8>> = []
     let missed: Vec<u64> = []
@@ -497,6 +501,8 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
             // An equal entry stays, with what it knows about its file.
             if ix.at(name) is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
+            // From a tree git also changes what is left out, in ways of its own.
+            if ix.at(name) is .Some(i) { if bit.sparse.skips(ix.entries[i]) { fail lib.Pass {} } } else if rules is .Some(r) { if !r.takes(name) { fail lib.Pass {} } }
             puts.push(bit.index.Put { path: name.to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() })
         }
         let drop: Vec<bool> = Vec.filled(ix.entries.len(), false)
@@ -510,13 +516,14 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             // `restore` makes the files equal the tree; `checkout` leaves others alone.
             if q.command is .Restore {
                 if ix.entries[i].stage() != 0 { if q.over { fail lib.Pass {} }; if open.is_empty() || open[open.len() - 1] != "path '${lib.text(name)?}' is unmerged" { open.push("path '${lib.text(name)?}' is unmerged") }; continue }
+                if bit.sparse.skips(ix.entries[i]) { fail lib.Pass {} }
                 drop[i] = true
                 if gone.len() == 0 || !std.bytes.eq(gone[gone.len() - 1], name) { gone.push(name.to_vec()) }
             }
         }
         for s in 0..specs.len() {
             let one: Vec<lib.Spec> = [specs[s].clone()]
-            for e in from.entries { if lib.covers(one, from.path(e)) { hits[s] = true; break } }
+            for e in from.entries { if lib.covers(one, from.path(e)) && !(if ix.at(from.path(e)) is .Some(i) { bit.sparse.skips(ix.entries[i]) } else { false }) { hits[s] = true; break } }
             if q.command is .Restore && !hits[s] { for e in ix.entries { if e.stage() != 0 && lib.covers(one, ix.path(e)) { hits[s] = true; break } } }
             if !hits[s] { for g in gone { if lib.covers(one, g) { hits[s] = true; break } } }
             if !hits[s] { missed.push(s) }
@@ -524,15 +531,15 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         if !missed.is_empty() { return Restore { ix: move ix, writes: [], places: [], gone: [], fresh: [], missed } }
         if !open.is_empty() { return Restore { ix: move ix, writes: [], places: [], gone: [], fresh: [], torn: move open } }
         if !ix.merge(drop, puts) { fail lib.Pass {} }
-        if to_disk { for e in ix.entries { chosen.push(lib.covers(specs, ix.path(e)) && from.at(ix.path(e)).is_some()) } }
+        if to_disk { for e in ix.entries { chosen.push(!bit.sparse.skips(e) && lib.covers(specs, ix.path(e)) && from.at(ix.path(e)).is_some()) } }
     } else {
         for k in 0..specs.len() {
             let one: Vec<lib.Spec> = [specs[k].clone()]
-            let hit: bool = for e in ix.entries { if lib.covers(one, ix.path(e)) { break true } } else { false }
+            let hit: bool = for e in ix.entries { if !bit.sparse.skips(e) && lib.covers(one, ix.path(e)) { break true } } else { false }
             if !hit { missed.push(k) }
         }
         if !missed.is_empty() { return Restore { ix: move ix, writes: [], places: [], gone: [], fresh: [], missed } }
-        for e in ix.entries { chosen.push(lib.covers(specs, ix.path(e))) }
+        for e in ix.entries { chosen.push(!bit.sparse.skips(e) && lib.covers(specs, ix.path(e))) }
     }
     let writes: Vec<bit.files.Write> = []
     let fresh: Vec<u64> = []
@@ -1147,7 +1154,10 @@ priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typ
         let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
         bit.settings.facts(repo.config, mut ix)?
         for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
-        for e in ix.entries { if (e.flags & 0x8000) != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+        bit.sparse.settle(repo, mut ix)?
+        let was: bit.index.Index = if rules.is_some() { ix.clone() } else { bit.index.Index.new(.Sha1) }
+        for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
         let from: bit.index.Index = bit.index.Index.new(.Sha1)
         let whole: bool = for s in specs { if s.text.len() == 0 || s.fixed < s.text.len() { break true } } else { false }
         if tree != no_tree() { if whole { bit.trees.read_beside(mut from, mut store, tree, ix)? } else { bit.trees.read_covered(mut from, mut store, tree, specs)? } }
@@ -1161,6 +1171,7 @@ priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typ
         }
         let gone: Vec<bool> = [lib.covers(specs, ix.path(e)) && (e.stage() != 0 || from.at(ix.path(e)).is_none()) for e in ix.entries]
         if puts.len() > 0 || gone.contains(true) { if !ix.merge(gone, puts) { fail lib.Pass {} } }
+        if rules is .Some(r) { r.keep_out(was, mut ix, puts) }
         let _ = ix.refresh(repo)?
         judge_racy(repo, ix)?
         ix
@@ -1234,7 +1245,7 @@ pub fn enter(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, 
 {
     let old: Old = Old { branch: .None, id: .Some(head), tree: .Some(before) }
     let next: Target = Target { name: "HEAD", id: head, tree, branch: .None }
-    move_files(Ask { command: .Switch, quiet: true, merging: true, hands_over, clashes: [bit.index.Clash { path: c.path.clone(), old: c.old, ours: c.ours, theirs: c.theirs } for c in clashes], unstaged: [bit.index.Put { path: u.path.clone(), mode: u.mode, id: u.id, st: u.st } for u in unstaged] }, repo, mut keeper, mut store, old, next)?
+    move_files(Ask { command: .Switch, quiet: true, merging: true, hands_over, clashes: [bit.index.Clash { path: c.path.clone(), old: c.old, ours: c.ours, theirs: c.theirs } for c in clashes], unstaged: [bit.index.Put { path: u.path.clone(), mode: u.mode, id: u.id, st: u.st } for u in unstaged], shows: clashes.is_empty() }, repo, mut keeper, mut store, old, next)?
 }
 
 /// [[enter]] for callers that go on by themselves: when local work is in the way, git's words are said and the answer is
@@ -1252,6 +1263,71 @@ pub fn force_to(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Stor
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     move_files(Ask { command: .Reset, force: true, quiet: true }, repo, mut keeper, mut store, Old { branch: .None, id: .Some(id), tree: .None }, Target { name: "HEAD", id, tree, branch: .None })?
+}
+
+/// Makes files come and go by the patterns of a sparse checkout, or all of them come back without `rules`. The current folder
+/// is the top one. Files with local work stay, and so do those in conflict: they are listed in `left` and `torn`. With `dry`
+/// nothing happens beyond a look at whether all of it can be done. Raises `Pass` with nothing changed.
+pub fn thin(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, rules: Option<bit.sparse.Rules>, dry: bool, mut left: Vec<str>, mut torn: Vec<str>) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let sync: bool = bit.settings.sync_of(repo.config)?.index
+    let path: str = bit.env.index_of(repo)?
+    // Before the first checkout there is nothing to do.
+    if !lib.named(path) { return 0 }
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let plan: Result<Restore, lib.Pass> = try { plan_thin(repo, mut store, rules, path, mut left, mut torn)? }
+    match move plan {
+        .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
+        .Ok(p) => {
+            if dry { keeper.abandon(move l); return 0 }
+            let errors: Vec<str> = bit.files.remove(p.gone, std.bytes.of_str(repo.prefix))
+            let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
+            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
+            for e in w.errors { errors.push(e.clone()) }
+            for e in errors { std.sys.Stdio.eprintln(e) }
+            save(repo, keeper, move l, mut p.ix, p.fresh, sync, w.errors.len() > 0, [])
+        },
+    }
+}
+
+priv fn plan_thin(repo: lib.Repo, mut store: lib.Store, rules: Option<bit.sparse.Rules>, path: str, mut left: Vec<str>, mut torn: Vec<str>) -> Restore
+    needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    bit.sparse.find_there(mut ix)
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, true) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let before: bit.index.Index = ix.clone()
+    let _ = ix.refresh(repo)?
+    let gone: Vec<Vec<u8>> = []
+    let writes: Vec<bit.files.Write> = []
+    let known: std.bytes.Bytes = std.bytes.Bytes.new()
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..ix.entries.len() {
+        let name: Vec<u8> = ix.path(ix.entries[i]).to_vec()
+        if ix.entries[i].stage() != 0 { let t: str = lib.text(name)?.clone(); if torn.is_empty() || torn[torn.len() - 1] != t { torn.push(t) }; continue }
+        let takes: bool = if rules is .Some(r) { r.takes(name) } else { true }
+        if takes == !bit.sparse.skips(ix.entries[i]) { continue }
+        if takes {
+            clear_way(name, mut known, Set.new())?
+            ix.entries[i].ext = ix.entries[i].ext & ~bit.index.SKIP_WORKTREE
+            writes.push(bit.files.Write { path: name.clone(), mode: ix.entries[i].mode, id: bit.trees.short(ix.entries[i].id)? })
+            continue
+        }
+        let there: bool = std.os.lstat_bytes_code(name, mut st) == 0
+        // git goes by what it has noted about the file, so one that was only touched stays too.
+        if there && !(ix.fresh[i] && before.same_facts(before.entries[i], st)) || bit.write.add.through_link(name, mut known) { left.push(lib.text(name)?.clone()); continue }
+        if there { gone.push(name.clone()) }
+        ix.entries[i].ext = ix.entries[i].ext | bit.index.SKIP_WORKTREE
+    }
+    mark_ends(repo, ix, mut store, mut writes, gone)?
+    judge_racy(repo, ix)?
+    bit.files.open_to(gone)?
+    bit.files.open_to([w.path.clone() for w in writes])?
+    let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
+    Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: [] }
 }
 
 /// Takes index and files from the commit `head`, with the tree `before`, to another tree, for which nothing may be changed
@@ -1309,10 +1385,14 @@ priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.
         bit.settings.facts(repo.config, mut ix)?
         for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
         let _ = drop_torn(mut ix)?
-        for e in ix.entries { if e.flags != 0 || (e.ext & ~bit.index.INTENT_TO_ADD) != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+        bit.sparse.settle(repo, mut ix)?
+        let was: bit.index.Index = if rules.is_some() { ix.clone() } else { bit.index.Index.new(.Sha1) }
+        for e in ix.entries { if e.flags != 0 || (e.ext & ~bit.index.INTENT_TO_ADD & (if rules.is_some() { ~bit.index.SKIP_WORKTREE } else { 0xffffu16 })) != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
         let (gone, puts): (Vec<bool>, Vec<bit.index.Put>) = if to.tree == no_tree() { (Vec.filled(ix.entries.len(), true), []) } else { bit.trees.changes(ix, mut store, to.tree)? }
         for p in puts { if (p.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
         if puts.len() > 0 || gone.contains(true) { if !ix.merge(gone, puts) { fail lib.Pass {} } }
+        if rules is .Some(r) { r.keep_out(was, mut ix, puts) }
         let _ = ix.refresh(repo)?
         judge_racy(repo, ix)?
         ix
@@ -1340,7 +1420,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
-    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over, q.spotless, q.reach is .Keep)? } }
+    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over, q.spotless, q.reach is .Keep, [c.path.clone() for c in q.clashes], q.shows)? } }
     match move plan {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
         .Ok(p) => {
@@ -1355,7 +1435,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
             if p.refusal.len() > 0 && q.hands_over { keeper.abandon(move l); fail lib.Pass {} }
             if p.refusal.len() > 0 && q.opening.len() > 0 { let _ = bit.sys.say(q.opening) }
             if p.refusal.len() > 0 { keeper.abandon(move l); std.sys.Stdio.eprintln(p.refusal); return REFUSED }
-            let errors: Vec<str> = []
+            let errors: Vec<str> = p.notes.clone()
             for e in bit.files.remove(p.gone, std.bytes.of_str(repo.prefix)) { errors.push(e.clone()) }
             let failed: bool = false
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
@@ -1439,7 +1519,7 @@ priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index, staged: Vec<(Vec<u8>, 
     let named: Set<Vec<u8>> = Set.new()
     for (name, _) in staged { let _ = named.insert(name.clone()) }
     for i in 0..ix.entries.len() {
-        if ix.fresh[i] { continue }
+        if ix.fresh[i] || bit.sparse.skips(ix.entries[i]) { continue }
         let name: [u8] = ix.path(ix.entries[i])
         let gone: bool = std.os.lstat_bytes_code(name, mut st) != 0 || bit.write.add.through_link(name, mut known)
         if named.contains(name.to_vec()) { if gone { for r in mut rows { if std.bytes.eq(r.0, name) { r.1 = if r.1 == 'A' { ' ' } else { 'D' } } } }; continue }
@@ -1499,12 +1579,14 @@ priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec
 
 /// A switch that keeps local changes: only files that differ between the two commits move, and each
 /// of them has to be as the old commit left it.
-priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool) -> Restore
+priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool, clashing: Vec<Vec<u8>>, shows: bool) -> Restore
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+    bit.sparse.settle(repo, mut ix)?
     // Only a reset has no old tree: the index is what it starts from, without what is in conflict.
     let torn: Vec<Vec<u8>> = if old.tree is .None { drop_torn(mut ix)? } else { [] }
     if !merging && !saves && old.tree.is_some() {
@@ -1512,15 +1594,17 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         for e in ix.entries { if e.stage() != 0 { let name: str = lib.text(ix.path(e))?; if open.is_empty() || open[open.len() - 1] != name { open.push(name.clone()) } } }
         if open.len() > 0 { return Restore { ix: move ix, writes: [], places: [], gone: [], fresh: [], torn: move open } }
     }
-    for e in ix.entries { if e.flags != 0 || e.ext != 0 { fail lib.Pass {} } }
+    for e in ix.entries { if e.flags != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} } }
     // git reads every ignore file on its way, and warns about one it can't read.
-    for e in ix.entries { let p: [u8] = ix.path(e); if p.len >= 10 && std.bytes.eq(p[p.len - 10..], b".gitignore") && !bit.files.readable(p) { fail lib.Pass {} } }
+    for e in ix.entries { if bit.sparse.skips(e) { continue }; let p: [u8] = ix.path(e); if p.len >= 10 && std.bytes.eq(p[p.len - 10..], b".gitignore") && !bit.files.readable(p) { fail lib.Pass {} } }
     // It also leaves the times of files it doesn't touch as they are noted, right or wrong.
     let noted: Option<bit.index.Index> = if old.tree is .None { .Some(ix.clone()) } else { .None }
     let stale: Option<bit.index.Index> = if keeps { .Some(ix.clone()) } else { .None }
     let _ = ix.refresh(repo)?
     if spotless { for good in ix.fresh { if !good { fail lib.Pass {} } } }
-    let from: lib.Oid = old.tree ?? bit.trees.short(bit.trees.plan(ix).root)?
+    // Without an index nothing has been checked out yet, and every file is a new one.
+    let first: bool = old.tree.is_some() && !merging && !saves && !lib.named(path)
+    let from: lib.Oid = if first { no_tree() } else { old.tree ?? bit.trees.short(bit.trees.plan(ix).root)? }
     let next: bit.index.Index = bit.index.Index.new(.Sha1)
     next.expect(ix.entries.len() + 64)
     read_whole(mut next, mut store, to.tree, ix)?
@@ -1530,6 +1614,11 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     let changed: Vec<Vec<u8>> = []
     let lost: Vec<Vec<u8>> = []
     let staged: Vec<(Vec<u8>, u8)> = []
+    if first { if old.tree is .Some(t) {
+        let was: bit.index.Index = bit.index.Index.new(.Sha1)
+        read_whole(mut was, mut store, t, ix)?
+        for e in was.entries { if next.at(was.path(e)).is_none() { if left_over(repo, was.path(e))? { lost.push(was.path(e).to_vec()) } } }
+    } }
     if bit.trees.short(bit.trees.plan(ix).root)?.raw != from.raw {
         if merging || old.tree is .None { fail lib.Pass {} }
         // Staged changes come along where both commits agree on the file, and don't matter where the new one has it like that already.
@@ -1550,6 +1639,12 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     for e in next.entries { if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
     if !next.inherit(ix) { fail lib.Pass {} }
     if noted is .Some(before) { next.take_facts(before) }
+    // What a sparse checkout leaves out isn't written. Files whose place the patterns have changed come or go.
+    let come: Vec<Vec<u8>> = []
+    let go: Vec<Vec<u8>> = []
+    let shown: Vec<Vec<u8>> = [c.clone() for c in clashing]
+    if shows && rules.is_some() { for name in differing(ix, next) { if next.at(name).is_some() { shown.push(name.clone()) } } }
+    if rules is .Some(r) { let (c, g): (Vec<Vec<u8>>, Vec<Vec<u8>>) = r.mark(ix, mut next, shown); come = c; go = g }
     // A file changed to another kind has a letter of its own in the list of changes.
     let st: std.sys.CStat = std.sys.zero_stat()
     let changed_here: Vec<Vec<u8>> = []
@@ -1569,7 +1664,12 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     let strange: Vec<Vec<u8>> = []
     let full: Vec<Vec<u8>> = []
     for name in torn_away(torn, next)? { gone.push(name.clone()); leaving.insert(name.clone()) }
-    if from.raw != to.tree.raw {
+    for name in go {
+        // Local work stays, with a warning.
+        if ix.at(name) is .Some(i) { if !ix.fresh[i] { fail lib.Pass {} } }
+        if !leaving.contains(name) { gone.push(name.clone()); let _ = leaving.insert(name.clone()) }
+    }
+    if from.raw != to.tree.raw || come.len() > 0 {
         let known: std.bytes.Bytes = std.bytes.Bytes.new()
         let k: u64 = 0
         for i in 0..ix.entries.len() {
@@ -1590,10 +1690,11 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         }
         let m: u64 = 0
         for e in next.entries {
+            if bit.sparse.skips(e) { continue }
             let name: [u8] = next.path(e)
             while m < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[m]), name) is .Less { m += 1 }
             let was: Option<u64> = if m < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[m]), name) { .Some(m) } else { .None }
-            if was is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
+            if was is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id && !(bit.sparse.skips(ix.entries[i]) && come.contains(name.to_vec())) { continue } }
             clear_way(name, mut known, leaving)?
             if was.is_none() && std.os.lstat_bytes_code(name, mut st) == 0 && !torn.contains(name.to_vec()) {
                 // Seen through a link that may be leaving itself, it isn't really there. git sorts that out.
@@ -1624,11 +1725,19 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         }
         let kept: bit.index.Index = only.clone()
         if !kept.inherit(ix) { fail lib.Pass {} }
+        // Files are left out as the switch before it did. What comes back only in the index isn't.
+        for i in 0..kept.entries.len() {
+            let same: Option<u64> = next.at(kept.path(kept.entries[i]))
+            let out: bool = if same is .Some(k) { next.entries[k].mode == kept.entries[i].mode && next.entries[k].id == kept.entries[i].id && bit.sparse.skips(next.entries[k]) } else { false }
+            kept.entries[i].ext = if out { kept.entries[i].ext | bit.index.SKIP_WORKTREE } else { kept.entries[i].ext & ~bit.index.SKIP_WORKTREE }
+        }
         // It doesn't note times either.
         if stale is .Some(before) { kept.take_facts(before) }
         next = kept
     }
-    let refusal: str = refuse(repo, merging, overwritten, changed, strange, lost, full)?
+    // In a sparse checkout git looks for untracked files in the way only after everything else, and then writes over them. Here they stay.
+    let late: bool = rules.is_some() && changed.len() + lost.len() > 0
+    let refusal: str = refuse(repo, merging, overwritten, changed, if late { [] } else { strange }, lost, if late { [] } else { full })?
     Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: [], refusal, staged }
 }
 
@@ -1639,7 +1748,9 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
-    for e in ix.entries { if (e.flags & 0x8000) != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+    bit.sparse.settle(repo, mut ix)?
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
     let torn: Vec<Vec<u8>> = drop_torn(mut ix)?
     let next: bit.index.Index = bit.index.Index.new(.Sha1)
     next.expect(ix.entries.len() + 64)
@@ -1648,7 +1759,19 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     let gone: Vec<Vec<u8>> = []
     let leaving: Set<Vec<u8>> = Set.new()
     for e in ix.entries { if next.at(ix.path(e)).is_none() { gone.push(ix.path(e).to_vec()); leaving.insert(ix.path(e).to_vec()) } }
+    // git says that it leaves a file that goes from where no files belong, and deletes it all the same.
+    let notes: Vec<str> = []
+    if rules is .Some(r) {
+        let now: std.sys.CStat = std.sys.zero_stat()
+        for e in ix.entries { if !bit.sparse.skips(e) && next.at(ix.path(e)).is_none() && !r.takes(ix.path(e)) && std.os.lstat_bytes_code(ix.path(e), mut now) == 0 { notes.push("error: Path '${lib.text(ix.path(e))?}' not uptodate; will not remove from working tree.") } }
+    }
     for name in torn_away(torn, next)? { gone.push(name.clone()); leaving.insert(name.clone()) }
+    if rules is .Some(r) {
+        for name in r.mark(ix, mut next, []).1 {
+            gone.push(name.clone())
+            let _ = leaving.insert(name.clone())
+        }
+    }
     let good: Vec<bool> = Vec.filled(next.entries.len(), false)
     std.tasks.par_for_chunks_mut(mut good, 512) { part, mut chunk =>
         let st: std.sys.CStat = std.sys.zero_stat()
@@ -1665,6 +1788,7 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     let st: std.sys.CStat = std.sys.zero_stat()
     for i in 0..next.entries.len() {
         let e: bit.index.Entry = next.entries[i]
+        if bit.sparse.skips(e) { continue }
         clear_way(next.path(e), mut known, leaving)?
         if (e.mode & 0o170000u32) == 0o160000u32 {
             // A new clone has an empty folder for it. Anywhere else there may be a repository inside.
@@ -1683,5 +1807,5 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
-    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: move fresh, modules: move modules }
+    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: move fresh, modules: move modules, notes: move notes }
 }

@@ -272,7 +272,7 @@ priv fn head_in(repo: lib.Repo, file: str) -> Option<lib.Oid> needs { std.os.Lib
 /// Everything that makes this a commit for the original.
 priv fn check(repo: lib.Repo, q: Ask) -> bit.settings.Sync needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     bit.commits.check(repo)?
-    bit.env.plain_index(repo)?
+    bit.env.plain_index(repo, true)?
     bit.settings.files(repo.config)?
     if repo.config.flag("commit", .None, "gpgsign", false)? { fail lib.Pass {} }
     // How lines are counted and names shown in the summary.
@@ -392,6 +392,8 @@ priv fn stage(q: Ask, repo: lib.Repo, base: Base, path: str, specs: Vec<lib.Spec
     let ix: bit.index.Index = try { if q.amend { bit.index.load_sure(.Sha1, path)? } else { bit.index.load(.Sha1, path)? } } catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+    bit.sparse.settle(repo, mut ix)?
     // `-a` takes files in conflict as they are now.
     let torn: Vec<Vec<u8>> = if q.all { ix.settle([])? } else { [] }
     for e in ix.entries { if e.stage() != 0 { fail unmerged(ix)? } }
@@ -414,7 +416,8 @@ priv fn stage(q: Ask, repo: lib.Repo, base: Base, path: str, specs: Vec<lib.Spec
     if q.all || specs.len() > 0 {
         let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
         let items: Vec<bit.write.add.Item> = []
-        bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items)?
+        // Files that `-a` and `-i` find don't count where a sparse checkout has none. Those of a commit of its own do.
+        bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items, if old.is_some() { .None } else { rules.clone() }, rules.is_some())?
         bit.write.add.put_settled(repo, torn, mut items)?
         // A path named by hand is entered as whatever is there now: a folder, or a file seen through a link.
         if specs.len() > 0 {
@@ -447,12 +450,16 @@ priv fn stage(q: Ask, repo: lib.Repo, base: Base, path: str, specs: Vec<lib.Spec
         // Only the named paths move on from the last commit; the rest of the index waits.
         let only: bit.index.Index = from.clone()
         let gone: Vec<bool> = []
-        for e in only.entries { gone.push(lib.covers(specs, only.path(e))) }
+        // What a sparse checkout leaves out stays as the last commit has it, whatever is staged.
+        let out: Set<Vec<u8>> = Set.new()
+        for e in ix.entries { if rules.is_some() && bit.sparse.skips(e) { let _ = out.insert(ix.path(e).to_vec()) } }
+        for e in only.entries { gone.push(lib.covers(specs, only.path(e)) && !out.contains(only.path(e).to_vec())) }
         let puts: Vec<bit.index.Put> = []
-        for e in ix.entries { if lib.covers(specs, ix.path(e)) { puts.push(bit.index.Put { path: ix.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() }) } }
+        for e in ix.entries { if lib.covers(specs, ix.path(e)) && !out.contains(ix.path(e).to_vec()) { puts.push(bit.index.Put { path: ix.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() }) } }
         if !only.merge(gone, puts) { fail lib.Pass {} }
         tree = bit.trees.store_shared(mut only, mut store, mut w)?
         count = only.entries.len()
+        if rules.is_some() { for i in 0..only.entries.len() { if ix.at(only.path(only.entries[i])) is .Some(k) { if bit.sparse.skips(ix.entries[k]) { only.entries[i].ext = only.entries[i].ext | bit.index.SKIP_WORKTREE } } } }
         side = .Some(only.to_bytes())
     }
     Staged { tree: bit.trees.short(tree)?, bytes: move bytes, count, side: move side }

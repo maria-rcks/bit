@@ -58,7 +58,7 @@ def worker(seed):
     while time.time() < end:
         d = tempfile.mkdtemp(prefix="gfuzz."); e = {**ENV, "HOME": d}; n = {**NEW, "HOME": d}
         try:
-            sha = make(r, d)
+            sha = make(r, d); fuzz_log.sparse(r, d, {**ENV, "HOME": d})
             for _ in range(250):
                 a = command(r, sha); w, f, x = fuzz_log.around(r, d)
                 j = subprocess.run([JUDGE, *f, *a], cwd=w, env={**n, **x}, capture_output=True)

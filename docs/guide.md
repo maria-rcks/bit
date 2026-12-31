@@ -26,7 +26,7 @@ bit looks for the original git in the usual folders and on `PATH`, or at the abs
 Before it writes or prints anything, bit decides whether it covers a call. If not, the process becomes the original, with the same arguments.
 
 - **Reading:** `status`, `diff`, `log`, `show`, `grep`, `blame`, `rev-parse`, `rev-list`, `merge-base`, `shortlog`, `describe`, `name-rev`, `ls-files`, `ls-tree`, `cat-file`, `diff-tree`, `diff-index`, `diff-files`, `for-each-ref`, `show-ref`, `config --get`, `remote -v`, and lists of branches and tags
-- **Writing:** `add`, `commit`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick`, `revert`, `stash`, `restore`, `reset`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `update-index`, `merge-tree`, `archive`, `bundle`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`
+- **Writing:** `add`, `commit`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick`, `revert`, `stash`, `restore`, `reset`, `branch NAME`, `tag NAME`, `apply`, `init`, `worktree add`, `update-ref`, `update-index`, `merge-tree`, `archive`, `bundle`, `sparse-checkout`, `read-tree`, `write-tree`, `commit-tree` and `hash-object`
 - **Servers:** `clone`, `fetch`, `pull`, `push` and `ls-remote`, over HTTP with or without a login, through `ssh`, and with folders
 - **Clean-up:** `gc` and `maintenance run`, also for partial clones and many worktrees
 
@@ -35,7 +35,7 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 - proxies, `git://` and signed pushes
 - `bisect`, `rebase -r`
 - `log -L`
-- signing, filters, submodules, sparse checkouts, shallow clones in `gc`, SHA-256 and reftable
+- signing, filters, submodules, shallow clones in `gc`, SHA-256 and reftable
 - rare options of the commands above
 
 [docs/design.md](design.md) has the full list. It also says where bit is more careful than git: its `gc` stops when a ref, a reflog or an index is damaged, where git often goes on and deletes the work that hung on it.

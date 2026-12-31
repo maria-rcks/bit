@@ -31,7 +31,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
         if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
         bit.write.checkout.able(repo)?
         bit.commits.check(repo)?
-        bit.env.plain_index(repo)?
+        bit.env.plain_index(repo, true)?
         for key in ["algorithm"] { if repo.config.find("diff", .None, key).is_some() { fail lib.Pass {} } }
         if repo.config.find("merge", .None, "renormalize").is_some() || lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
         if bit.refs.linked("${repo.common}/refs/stash") || lib.named("${repo.common}/refs/stash.lock") { fail lib.Pass {} }
@@ -188,8 +188,13 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     if ix.extras.len() > 0 { fail lib.Pass {} }
+    let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+    bit.sparse.settle(repo, mut ix)?
+    // Paths that lead to what is left out, git finds in some steps and misses in others.
+    if rules.is_some() && (q.keep || (!specs.is_empty() && (q.untracked || q.ignored || (for s in specs { if s.exclude { break true } } else { false })))) { fail lib.Pass {} }
+    if rules is .Some(r) { if !specs.is_empty() { for e in ix.entries { if lib.covers(specs, ix.path(e)) && (bit.sparse.skips(e) || !r.takes(ix.path(e))) { fail lib.Pass {} } } } }
     for e in ix.entries {
-        if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+        if e.stage() != 0 || e.flags != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
         if lib.text(ix.path(e))?.ends_with(".gitattributes") && !lib.named(lib.text(ix.path(e))?) { fail lib.Pass {} }
     }
     let head: lib.Oid = bit.names.one(repo, mut store, "HEAD")?
@@ -201,7 +206,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
         let bad: str = unknown(repo, q, specs, [ix.path(e).to_vec() for e in ix.entries])?
         if !bad.is_empty() { std.sys.Stdio.eprintln("${bad}Did you forget to 'git add'?"); return 1 }
     }
-    bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items)?
+    bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items, .None, rules.is_some())?
     // git gives up on a file behind a link, and doesn't take one for deleted where an empty folder is.
     let behind: std.bytes.Bytes = std.bytes.Bytes.new()
     let folder: std.sys.CStat = std.sys.zero_stat()
@@ -499,7 +504,8 @@ priv fn apply(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
     }
     let head: lib.Oid = bit.names.one(repo, mut store, "HEAD")?
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
-    for e in ix.entries { if e.stage() != 0 || e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    let sparse: bool = repo.is_sparse()?
+    for e in ix.entries { if e.stage() != 0 || e.flags != 0 || bit.sparse.odd(e, sparse) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = bit.settings.sync_of(repo.config)?.loose
     let now: lib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
