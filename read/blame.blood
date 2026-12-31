@@ -27,15 +27,34 @@ pub struct BlameQuery {
     dated: bool = false
     /// `-t`: seconds, whatever else was said about dates.
     stamp: bool = false
+    /// `-c` and `annotate`: the older form, with tabs.
+    old_form: bool = false
+    annotates: bool = false
+    since: Option<str> = .None
+    /// From where on lines are followed forward instead of back.
+    back: bool = false
+    /// `--contents`: this file stands for the one on disk.
+    instead: Option<str> = .None
+    /// Colours for lines of the same commit as the one above, and by age.
+    repeats: bool = false
+    /// Commits to pass over, and files that list some.
+    skips: Vec<str> = []
+    skip_files: Vec<str> = []
+    /// Whether lines say so, and whether those do that couldn't be passed on.
+    tells: bool = false
+    fails: bool = false
+    ages: bool = false
 }
 
 /// Nothing stands for the usual score.
 priv fn score_or(n: u64, usual: u64) -> u64 { if n == 0 { usual } else { n } }
 
-pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { lib.Pass } {
+pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64, old_form: bool = false) -> BlameQuery fails { lib.Pass } {
     let q: BlameQuery = BlameQuery {
         words: [], path: .None, asked: [], incremental: false, whole: false, bare: false, mail: false, numbers: false, named: false, root: false, dates: .Iso, pattern: "", how: lib.Blaming {},
     }
+    q.old_form = old_form
+    q.annotates = old_form
     let k: u64 = from
     while k < args.len() {
         let a: str = lib.text(args[k])?
@@ -64,6 +83,22 @@ pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { 
         else if a.eq("-w") { q.how.blank = true }
         else if a.eq("-b") { q.blank_root = true }
         else if a.eq("-t") { q.stamp = true }
+        else if a.eq("-c") { q.old_form = true }
+        else if a.eq("--first-parent") { q.how.first = true }
+        else if a.eq("--reverse") { q.back = true }
+        else if a.starts_with("--ignore-rev=") { q.skips.push(a[13..].clone()) }
+        else if a.starts_with("--ignore-revs-file=") { q.skip_files.push(a[19..].clone()) }
+        else if a.eq("--ignore-rev") || a.eq("--ignore-revs-file") {
+            if k >= args.len() { fail lib.Pass {} }
+            k += 1
+            if a.eq("--ignore-rev") { q.skips.push(lib.text(args[k - 1])?.clone()) } else { q.skip_files.push(lib.text(args[k - 1])?.clone()) }
+        }
+        else if a.eq("--color-lines") { q.repeats = true }
+        else if a.eq("--color-by-age") { q.ages = true }
+        else if a.eq("--no-progress") || a.eq("--minimal") && false { }
+        else if a.starts_with("--since=") || a.starts_with("--after=") { q.since = .Some(a[8..].clone()) }
+        else if a.starts_with("--contents=") { q.instead = .Some(a[11..].clone()) }
+        else if a.eq("--contents") { if k >= args.len() { fail lib.Pass {} }; k += 1; q.instead = .Some(lib.text(args[k - 1])?.clone()) }
         else if a.eq("--no-abbrev") { q.size = .Some(40) }
         else if a.starts_with("--abbrev=") { let n: u64 = number(a[9..].clone())?; q.size = .Some(std.num.min(40, std.num.max(4, n) + 1)) }
         else if a.starts_with("-M") { q.how.moves = .Some(if a.len() > 2 { score_or(number(a[2..].clone())?, 20) } else { 20 }) }
@@ -77,21 +112,41 @@ pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64) -> BlameQuery fails { 
         else if a.starts_with("-") || a.len() == 0 { fail lib.Pass {} }
         else { q.words.push(a) }
     }
-    if q.words.len() > 2 || (q.words.len() == 0 && q.path.is_none()) { fail lib.Pass {} }
+    if q.words.len() == 0 && q.path.is_none() { fail lib.Pass {} }
     q
+}
+
+/// Who wrote what no commit has, and its mail.
+priv fn BlameQuery.nobody(q: BlameQuery) -> (str, str) { if q.instead.is_some() { ("External file (--contents)", "external.file") } else { ("Not Committed Yet", "not.committed.yet") } }
+
+/// The time zone here, as git writes it: 130 is an hour and a half.
+priv fn zone_here(time: u64) -> i64 needs { std.sys.Clock } fails { lib.Pass } {
+    let minutes: i64 = (std.sys.Clock.zone_offset(std.time.Timestamp { ns: time.to_i64() * 1000000000 }) catch { std.sys.IoError { .. } => fail lib.Pass {} }) / 60
+    minutes / 60 * 100 + minutes % 60
 }
 
 pub fn blame(move q: BlameQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_anywhere(start)?
     repo.config.plain("disk mailmap i18n diff.algorithm short")?
     repo.config.plain_disk()?
-    // Which commits to leave out. Settings on how lines behind such a commit are marked matter only with one.
-    if repo.config.text("blame", .None, "ignorerevsfile")? is .Some(file) { if file.len() > 0 { fail lib.Pass {} } }
+    // The files of the settings come first. An empty name takes back those before it.
+    let named: Vec<str> = []
+    for s in repo.config.settings { if repo.config.names(s, "blame", .None, "ignorerevsfile") { let to: str = lib.text(repo.config.value(s) ?? { fail lib.Pass {} })?.clone(); named.push(if to.starts_with("~/") && repo.config.home.len() > 0 { "${repo.config.home}/${to[2..]}" } else { to }) } }
+    for f in q.skip_files { named.push(f.clone()) }
+    q.skip_files = named
+    q.tells = repo.config.flag("blame", .None, "markignoredlines", false)?
+    q.fails = repo.config.flag("blame", .None, "markunblamablelines", false)?
     if repo.config.flag("blame", .None, "showemail", false)? { q.mail = true }
     if repo.config.flag("blame", .None, "blankboundary", false)? { q.blank_root = true }
     if repo.config.flag("blame", .None, "showroot", false)? { q.root = true }
     if repo.config.text("blame", .None, "date")? is .Some(form) { if !q.dated { q.dates = lib.parse_dates(lib.text(form)?.clone(), mut q.pattern)? } }
     if q.stamp { q.dates = .Raw }
+    if !q.repeats && !q.ages && !q.old_form { if repo.config.text("blame", .None, "coloring")? is .Some(how) { match lib.text(how)?.clone() { "repeatedLines" => { q.repeats = true }, "highlightRecent" => { q.ages = true }, "none" => {}, _ => fail lib.Pass {} } } }
+    if q.old_form { q.repeats = false; q.ages = false }
+    if q.annotates && !q.stamp { q.dates = .Iso }
+    if q.back && q.instead.is_some() { return lib.complain("fatal: --contents and --reverse do not blend well.\n") }
+    // In which order lines that moved are found is git's own. Without it any order does.
+    if q.incremental && q.how.moves.is_some() && !lib.is_alone() { fail lib.Pass {} }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
@@ -113,11 +168,11 @@ priv fn print_blame(mut q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut 
     store.kept.on = true
     let history: lib.History = lib.open_history(repo)
     // A file, or a commit and a file. Git also takes them the other way round.
-    let rev: Option<str> = .None
+    let clock: u64 = now()
+    let revs: Vec<str> = []
     let typed: str = ""
     if q.path is .Some(p) {
-        if q.words.len() > 1 { fail lib.Pass {} }
-        if q.words.len() == 1 { rev = .Some(q.words[0].clone()) }
+        revs = q.words.clone()
         typed = p.clone()
     } else {
         typed = q.words[q.words.len() - 1].clone()
@@ -125,42 +180,102 @@ priv fn print_blame(mut q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut 
             let last: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut history, q.words[1])?.id) } catch { _ => .None }
             let turned: bool = !repo.has(q.words[1]) && (repo.has(q.words[0]) || last.is_some())
             if turned { typed = q.words[0].clone() }
-            rev = .Some(q.words[if turned { 1 } else { 0 }].clone())
-        }
+            revs.push(q.words[if turned { 1 } else { 0 }].clone())
+        } else { for w in q.words[0..q.words.len() - 1] { revs.push(w.clone()) } }
     }
     let spec: lib.Spec = repo.spec(typed)?
     if spec.exclude || spec.folder || spec.text.len() == 0 || spec.fixed < spec.text.len() { fail lib.Pass {} }
     let path: str = lib.text(spec.text)?
-    if rev is .Some(word) && !lib.only_names(word) && (word.contains("..") || word.starts_with("^")) { fail lib.Pass {} }
-    let start: str = rev ?? "HEAD"
-    let named: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut history, start)?.id } catch { lib.NoName { .. } => return lib.complain("fatal: bad revision '$start'\n"), _ => ? }
-    let id: lib.Oid = lib.peel_to_commit(mut store, named)?
+    for w in revs { check_rev(repo, packed, mut store, mut history, w)? }
+    // What is to be ignored has to be there before anything else is looked at.
+    q.how.alone = lib.is_alone()
+    for f in q.skip_files {
+        if f.is_empty() { q.how.ignored.clear(); continue }
+        let from: str = if f.starts_with("/") || repo.prefix.is_empty() { f.clone() } else { "${repo.root}/${repo.prefix}$f" }
+        let .Some(d) = lib.read_small(from, 268435456)? else { return lib.complain("fatal: could not open object name list: $f\n") }
+        for line in lib.text(d)?.lines() {
+            let word: str = line[0..std.bytes.find_byte(line, 0, line.len(), '#')].trim().clone()
+            if word.is_empty() { continue }
+            let .Some(one) = lib.Oid.from_hex(word) else { return lib.complain("fatal: invalid object name: $word\n") }
+            // What isn't there can't be in the way.
+            let known: Result<lib.Oid, lib.Pass> = try lib.peel_to_commit(mut store, one)
+            if known is .Ok(id) { q.how.ignored.push(id) }
+        }
+    }
+    for w in q.skips {
+        let one: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut history, w)?.id } catch { lib.NoName { .. } => return lib.complain("fatal: cannot find revision $w to ignore\n"), _ => ? }
+        q.how.ignored.push(lib.peel_to_commit(mut store, one)?)
+    }
+    // One name alone is where it starts, and `HEAD` where it ends.
+    let from: Option<str> = if q.back && revs.len() == 1 && !revs[0].starts_with("^") && !revs[0].contains("..") { .Some(revs[0].clone()) } else { .None }
+    if from is .Some(one) { revs[0] = "$one..HEAD" }
+    // A plain name, or limits as `log` takes them.
+    let ranged: bool = q.back || revs.len() > 1 || (for w in revs { if !lib.only_names(w) && (w.contains("..") || w.starts_with("^") || w.starts_with("--")) { break true } } else { false })
+    let list: Vec<u64> = []
+    let tip: Option<(str, lib.Oid)> = .None
+    if ranged {
+        tip = if from is .Some(one) { .Some((one, try { lib.name_rev(repo, packed, mut store, mut history, one)?.id } catch { lib.NoName { .. } => return lib.complain("fatal: bad revision '$one'\n"), _ => ? })) } else { tip_of(revs, if q.back { .Reverse } else { .Blame }, repo, packed, mut store, mut history)? }
+        let walk: lib.Walk = lib.Walk.new()
+        walk.first_parent = q.how.first
+        walk.alone = true
+        let words: Vec<str> = revs.clone()
+        if tip.is_none() { words.push("HEAD") }
+        let _ = read_words(repo, packed, mut store, mut history, words, [], true, [], mut walk)?
+        list = walk.whole(mut store, mut history)?
+    } else if revs.len() == 1 {
+        let named: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut history, revs[0])?.id } catch { lib.NoName { .. } => return lib.complain("fatal: bad revision '${revs[0]}'\n"), _ => ? }
+        tip = .Some((revs[0].clone(), named))
+    }
+    let start: (str, lib.Oid) = tip ?? ("HEAD", try { lib.name_rev(repo, packed, mut store, mut history, "HEAD")?.id } catch { lib.NoName { .. } => return lib.complain("fatal: bad revision 'HEAD'\n"), _ => ? })
+    // The file on disk, or one that stands for it, comes after a commit only where none was named.
+    let on_disk: bool = tip.is_none() || q.instead.is_some()
+    let id: lib.Oid = lib.peel_to_commit(mut store, start.1)?
     let head: u64 = history.load(mut store, id)?
+    if q.back && q.how.first {
+        let .Some((_, latest)) = tip_of(revs, .Blame, repo, packed, mut store, mut history)? else { return lib.complain("fatal: --reverse and --first-parent together require specified latest commit\n") }
+        let last: lib.Oid = lib.peel_to_commit(mut store, latest)?
+        let at: u64 = history.load(mut store, last)?
+        while at != head { if history.commits[at].parents.is_empty() { return lib.complain("fatal: --reverse --first-parent together require range along first-parent chain\n") }; at = history.parent(mut store, at, 0)? }
+    }
+    let starts: Vec<u64> = [head]
     let entry: Option<lib.Entry> = lib.path_entry(mut store, history.commits[head].tree, path)?
     if entry is .Some(e) { if e.mode == 0x4000 { entry = .None } }
+    if tip.is_none() {
+        // The other sides of a merge are parents of the file on disk too.
+        if lib.read_small("${repo.git_dir}/MERGE_HEAD", 65536)? is .Some(d) {
+            for line in lib.text(d)?.lines() { starts.push(history.load(mut store, lib.Oid.from_hex(line.trim()) ?? { fail lib.Pass {} })?) }
+        }
+    }
     if entry.is_none() {
-        if rev is .Some(word) { return lib.complain("fatal: no such path $path in $word\n") }
+        if !on_disk { return lib.complain("fatal: no such path $path in ${start.0}\n") }
         // A file that was only added counts as well.
         let index: lib.Index = lib.open_index_of(repo)?
         let added: bool = index.search(std.bytes.of_str(path)).1
         lib.close_index(move index)
         if !added { return lib.complain("fatal: no such path '$path' in HEAD\n") }
     }
-    if rev.is_none() && !lib.named("${repo.root}/$path") { return lib.complain("fatal: Cannot lstat '$path': No such file or directory\n") }
+    if tip.is_none() && q.instead.is_none() && !lib.named("${repo.root}/$path") { return lib.complain("fatal: Cannot lstat '$path': No such file or directory\n") }
     let now: Vec<u8> = if entry is .Some(e) { lib.read_object(mut store, e.id)?.data } else { [] }
     let disk: Option<Vec<u8>> = .None
-    if rev.is_none() {
-        // The other sides of a merge are parents of the file on disk too.
-        if lib.named("${repo.git_dir}/MERGE_HEAD") { fail lib.Pass {} }
+    if on_disk && !q.back {
         let attributes: lib.Attributes = lib.Attributes.of_content(repo)
         attributes.check([path.clone()])?
-        let .Some(data) = lib.read_small("${repo.root}/$path", 268435456)? else { fail lib.Pass {} }
-        if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { fail lib.Pass {} }
+        let data: std.bytes.Bytes = if q.instead is .Some(file) {
+            if file == "-" { lib.read_small("/dev/stdin", 268435456)? ?? { fail lib.Pass {} } } else {
+                // As typed, from the folder the command was started in.
+                let from: str = if file.starts_with("/") || repo.prefix.is_empty() { file.clone() } else { "${repo.root}/${repo.prefix}$file" }
+                lib.read_small(from, 268435456)? ?? { return lib.complain("fatal: Cannot stat '$file': No such file or directory\n") }
+            }
+        } else { lib.read_small("${repo.root}/$path", 268435456)? ?? { fail lib.Pass {} } }
+        // Line ends could need another form first.
+        if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() && !(repo.config.text("core", .None, "autocrlf")? is .None) { fail lib.Pass {} }
         if !std.bytes.eq(data, now) || entry.is_none() {
             now = std.bytes.Bytes.into_vec(move data)
             disk = .Some(now.clone())
         }
     }
+    if q.since is .Some(text) { q.how.oldest = lib.parse_when(text, clock, is_utc()?)? }
+    if q.back { q.how.back = true; history.turn(list, head, q.how.first) }
     let ends: Vec<u64> = [0]
     let at: u64 = 0
     while at < now.len() {
@@ -175,22 +290,26 @@ priv fn print_blame(mut q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut 
     }
     if total == 0 { return 0 }
     for (from, count) in ranges { for n in from..from + count { q.rows.push(n) } }
-    let found: lib.Blame = lib.find_blame(mut store, mut history, head, path, disk, ranges, q.incremental, q.how, repo)?
+    let found: lib.Blame = lib.find_blame(mut store, mut history, starts, path, disk, ranges, q.incremental, q.how, repo)?
     // Git asks for the attributes of each file it reads, in old commits too.
     lib.check_raw_attributes(repo)?
     let attributes: lib.Attributes = lib.Attributes.new(repo, false, false)
     attributes.check(found.paths)?
     attributes.check(found.asked)?
-    if q.incremental { return put_incremental(q, repo, packed, mut store, mut history, found)? }
+    if q.incremental { return put_incremental(q, repo, packed, mut store, mut history, found, path)? }
     if q.facts { return put_facts(q, repo, packed, mut store, mut history, found, now, ends, path)? }
     put_blame(q, repo, packed, mut store, mut history, found, now, ends)?
 }
 
 /// Everything there is to say about a commit, for `--incremental` and `--porcelain`.
-priv fn put_commit(q: BlameQuery, mut store: lib.Store, mut history: lib.History, at: u64, look: lib.Look, path: str, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { lib.Pass } {
+priv fn put_commit(q: BlameQuery, mut store: lib.Store, mut history: lib.History, at: u64, look: lib.Look, path: str, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.os.Libc } fails { lib.Pass } {
     if at == lib.ON_DISK {
-        for kind in ["author", "committer"] { out.push_str("$kind Not Committed Yet\n$kind-mail <not.committed.yet>\n$kind-time ${look.now}\n$kind-tz +0000\n") }
-        out.push_str("summary Version of $path from $path\n")
+        let (name, mail): (str, str) = q.nobody()
+        let zone: i64 = zone_here(look.now)?
+        let far: str = "${if zone < 0 { -zone } else { zone }}"
+        while far.len() < 4 { far = "0$far" }
+        for kind in ["author", "committer"] { out.push_str("$kind $name\n$kind-mail <$mail>\n$kind-time ${look.now}\n$kind-tz ${if zone < 0 { "-" } else { "+" }}$far\n") }
+        out.push_str("summary Version of $path from ${if q.instead is .Some(f) { if f == "-" { "standard input" } else { f } } else { path }}\n")
         return
     }
     let c: lib.Commit = history.whole(mut store, at)?
@@ -205,7 +324,7 @@ priv fn put_commit(q: BlameQuery, mut store: lib.Store, mut history: lib.History
     out.push_str("summary ")
     out.push_bytes(msg[0..end])
     out.push_byte('\n')
-    if !q.root && c.parents.len() == 0 { out.push_str("boundary\n") }
+    if !q.root && c.parents.len() == 0 || !history.is_open(at) { out.push_str("boundary\n") }
 }
 
 /// `--porcelain`: lines that belong together share a head, and a commit is described where it comes first.
@@ -222,7 +341,6 @@ priv fn put_facts(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
     for k in 0..found.lines.len() {
         let one: lib.Blamed = found.lines[k]
         let disk: bool = one.commit == lib.ON_DISK
-        if disk && !is_utc()? { fail lib.Pass {} }
         let hex: str = if disk { lib.NO_ID.hex() } else { history.commits[one.commit].id.hex() }
         out.push_str("$hex ${one.line + 1} ${q.rows[k] + 1}")
         let begins: bool = left == 0
@@ -261,16 +379,16 @@ priv fn put_identity(kind: str, line: [u8], look: lib.Look, mut out: std.bytes.B
 }
 
 /// Buffer until the last check: a Pass must leave stdout untouched for git.
-priv fn put_incremental(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: .Raw, pattern: "", now: 0, marks: .None }
+priv fn put_incremental(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame, path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: .Raw, pattern: "", now: now(), marks: .None }
     let high: bool = repo.config.flag("core", .None, "quotepath", true)?
     let seen: Set<u64> = Set.new()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for r in found.runs {
-        let hex: str = history.commits[r.commit].id.hex()
+        let hex: str = if r.commit == lib.ON_DISK { lib.NO_ID.hex() } else { history.commits[r.commit].id.hex() }
         out.push_str("$hex ${r.first + 1} ${q.rows[r.final] + 1} ${r.count}\n")
         if seen.insert(r.commit) {
-            put_commit(q, mut store, mut history, r.commit, look, "", mut out)?
+            put_commit(q, mut store, mut history, r.commit, look, path, mut out)?
         }
         if r.previous is .Some(pair) {
             out.push_str("previous ${history.commits[pair.0].id.hex()} ")
@@ -284,13 +402,28 @@ priv fn put_incremental(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut 
     lib.write_out(out)?
 }
 
+/// The colours of `--color-by-age`, each with the time up to which it counts.
+priv fn ages_of(c: lib.Config, now: u64) -> Vec<(str, u64)> needs { std.sys.Clock } fails { lib.Pass } {
+    let said: str = if c.text("color", .Some("blame"), "highlightrecent")? is .Some(own) { lib.text(own)?.clone() } else { "blue,12 month ago,white,1 month ago,red" }
+    let words: Vec<str> = [w.trim().clone() for w in said.split(",")]
+    if words.len() % 2 == 0 { fail lib.Pass {} }
+    let out: Vec<(str, u64)> = []
+    for k in 0..words.len() { if k % 2 == 0 { out.push((lib.colour(words[k])?, if k + 1 < words.len() { lib.parse_when(words[k + 1].clone(), now, is_utc()?)? } else { std.u64.MAX })) } }
+    out
+}
+
+priv fn hue_at(ages: Vec<(str, u64)>, time: u64) -> str { for (hue, until) in ages { if time <= until { return hue.clone() } }; "" }
+
 /// What is shown of one commit.
-priv struct Shown { name: str, wide: u64, time: std.bytes.Bytes, root: bool }
+priv struct Shown { name: str, wide: u64, time: std.bytes.Bytes, root: bool, hue: str = "" }
 
 priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame, file: [u8], ends: Vec<u64>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let time: u64 = now()
     let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: q.dates, pattern: q.pattern.clone(), now: time, marks: .None }
     let shown: Map<u64, Shown> = Map.new()
+    let ages: Vec<(str, u64)> = if q.ages { ages_of(repo.config, time)? } else { [] }
+    let again: str = if q.repeats { lib.colour(if repo.config.text("color", .Some("blame"), "repeatedlines")? is .Some(c) { lib.text(c)?.clone() } else { "cyan" })? } else { "" }
+    let left: u64 = 0
     let digits: u64 = 0
     let named: bool = q.named
     let wide: u64 = 0
@@ -308,18 +441,19 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
         path_wide = std.num.max(path_wide, found.paths[one.path].len())
         most = std.num.max(most, one.line + 1)
         if shown.contains(one.commit) { continue }
-        let s: Shown = Shown { name: "Not Committed Yet", wide: 17, time: std.bytes.Bytes.new(), root: false }
+        let s: Shown = Shown { name: q.nobody().0, wide: 17, time: std.bytes.Bytes.new(), root: false }
         if one.commit == lib.ON_DISK {
-            if !is_utc()? { fail lib.Pass {} }
-            if q.mail { s.name = "<not.committed.yet>" }
-            look.put_time(look.now, 0, mut s.time)?
+            if q.mail { s.name = "<${q.nobody().1}>" }
+            look.put_time(look.now, zone_here(look.now)?, mut s.time)?
+            s.hue = hue_at(ages, look.now)
         } else {
             let c: lib.Commit = history.whole(mut store, one.commit)?
             if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
             let .Some(line) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
             let (name, mail, time, zone) = look.author(line)?
             s.name = if q.mail { "<$mail>" } else { name }
-            s.root = c.parents.len() == 0 && !q.root
+            s.root = c.parents.len() == 0 && !q.root || !history.is_open(one.commit)
+            s.hue = hue_at(ages, time)
             look.put_time(time, zone, mut s.time)?
             digits = std.num.max(digits, store.short_length(c.id)?)
         }
@@ -336,10 +470,29 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
     for k in 0..found.lines.len() {
         let one: lib.Blamed = found.lines[k]
         let .Some(s) = shown.get_view(one.commit) else { fail lib.Pass {} }
+        // Lines that belong together have the colour of repetition from the second one on.
+        let hue: str = if q.repeats && left > 0 { again } else { s.hue }
+        if left == 0 { while k + left < found.lines.len() && found.lines[k + left].commit == one.commit && found.lines[k + left].path == one.path && found.lines[k + left].line == one.line + left && q.rows[k + left] == q.rows[k] + left { left += 1 } }
+        left -= 1
+        out.push_str(hue)
         let hex: str = if one.commit == lib.ON_DISK { "0000000000000000000000000000000000000000" } else { history.commits[one.commit].id.hex() }
         if s.root && q.blank_root { for _ in 0..size { out.push_byte(' ') } } else {
-            if s.root { out.push_byte('^') }
-            out.push_str(hex[0..if s.root { size - 1 } else { size }])
+            let marked: bool = s.root && !q.old_form
+            if marked { out.push_byte('^') }
+            let how: u8 = found.marks.lookup(k) ?? 0
+            let sign: str = if how == 2 && q.fails { "*" } else if how == 1 && q.tells { "?" } else { "" }
+            out.push_str(sign)
+            out.push_str(hex[0..size - sign.len() - (if marked { 1u64 } else { 0u64 })])
+        }
+        if q.old_form {
+            out.push_str("\t(")
+            put_right(s.name, 10, mut out)
+            out.push_byte('\t')
+            out.push_bytes(s.time)
+            for _n in s.time.len()..long { out.push_byte(' ') }
+            out.push_str("\t${q.rows[k] + 1})")
+            out.push_bytes(file[ends[q.rows[k]]..ends[q.rows[k] + 1]])
+            continue
         }
         if named {
             let p: str = found.paths[one.path].clone()
@@ -363,6 +516,7 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
         out.push_byte(' ')
         put_right("${q.rows[k] + 1}", place, mut out)
         out.push_str(") ")
+        if !hue.is_empty() { out.push_str("\x1b[m") }
         out.push_bytes(file[ends[q.rows[k]]..ends[q.rows[k] + 1]])
     }
     if out.byte(out.len() - 1) != '\n' { out.push_byte('\n') }

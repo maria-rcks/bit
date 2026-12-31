@@ -48,6 +48,8 @@ def snap(w, base):
     return out
 OPTS = [[], ['-q'], ['--depth', '1'], ['--depth=3', '-q'], ['--depth', '2', '--no-single-branch'], ['--single-branch'], ['--no-tags'], ['-n'], ['--depth', '1', '--no-tags', '-q'], ['--single-branch', '--no-tags'], ['--depth', '100'], ['--filter=blob:none'], ['--filter=blob:none', '-n'], ['--filter=blob:none', '--depth', '1'], ['--filter=blob:none', '--no-tags', '-q'], ['--filter=blob:none', '--single-branch']]
 todo = [(n, o, '') for n in ('name-lock', 'name-byte') for o in ([], ['--depth', '1'], ['--single-branch'], ['--filter=blob:none'])] + [(name, o, how) for name in ('one', 'few', 'many', 'odd', 'attr', 'module', 'detached', 'empty') for o in OPTS for how in [r.choice(['', '', 'slow'])]] + [('many', o, how) for how in ('move', 'login', 'html', 'cut', 'flip') for o in ([], ['--depth', '2'])] + [('many', ['-b', b, *o], '') for b in git('branch', '--format=%(refname:short)', cwd=d + '/srv/many').split()[:4] + ['nope', 'v3'] for o in ([], ['--depth', '1'])] + [('many', ['--depth', '1', '--no-single-branch', *o], '') for o in ([], ['-q'])] + [('modes', o, '') for o in ([], ['--depth', '1'], ['-n'])] + [('detached', ['-b', 'main', *o], '') for o in ([], ['--depth', '1'], ['-q'])] + [('many', o, how) for how in ('noend', 'extra') for o in ([], ['--depth', '2'])] + [('few', ['+slash'], ''), ('nosuch', [], ''), ('few/', [], ''), ('few/.git', [], '')]
+# How far it is only shows where writing the files takes more than two seconds.
+timeless = lambda said: ''.join(l for l in said.replace('\r', '\n').splitlines(True) if not l.startswith('Updating files:'))
 def case(x):
     k, (name, o, how) = x; got = []
     for n, exe in (('r', G), ('o', O)):
@@ -57,7 +59,7 @@ def case(x):
         p = run(exe, 'clone', *[x for x in o if x != '+slash'], url, *more, cwd=b, HANDOFF=b + '.hand', GIT_NO_LAZY_FETCH='0'); got.append((p.returncode, p.stderr.replace(b, 'BASE'), {t: snap(b + '/' + t, b) for t in os.listdir(b)}))
     hand = os.path.exists(f'{d}/{k}o.hand') and open(f'{d}/{k}o.hand').read().split(); hand = bool(hand and hand[0] == 'clone'); a, b = got; why = []
     if a[0] != b[0]: why.append(('status', a[0], b[0], b[1][-300:]))
-    if how not in ('cut', 'flip') and a[1] != b[1]: why.append(('says', a[1][-200:], b[1][-200:]))
+    if how not in ('cut', 'flip') and timeless(a[1]) != timeless(b[1]): why.append(('says', a[1][-200:], b[1][-200:]))
     if a[2] != b[2]: why.append(('files', [(t, q, str(a[2].get(t, {}).get(q))[:300], str(b[2].get(t, {}).get(q))[:300]) for t in {**a[2], **b[2]} for q in {**a[2].get(t, {}), **b[2].get(t, {})} if a[2].get(t, {}).get(q) != b[2].get(t, {}).get(q)][:5]))
     return (name, o, how, why) if why else None, hand
 with cf.ThreadPoolExecutor(8) as pool: res = list(pool.map(case, enumerate(todo)))

@@ -9,8 +9,9 @@ def g(*a, cwd=w): return subprocess.run([G, *a], cwd=cwd, env=env, check=True, c
 def on_terminal(exe, args, env, keys=b'', secs=8, cols=70, at=None):
     """Status and output of one command on a terminal. Each key is typed when nothing has come for a while."""
     pid, fd = pty.fork()
-    if pid == 0: time.sleep(.03); os.chdir(at or w); os.execve(exe, ['git', *args], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, cols, 0, 0)); out = b''; end = time.time() + secs
+    # The size is there before the program is, however busy the machine.
+    if pid == 0: fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, cols, 0, 0)); os.chdir(at or w); os.execve(exe, ['git', *args], env)
+    out = b''; end = time.time() + secs
     while time.time() < end:
         if select.select([fd], [], [], .3)[0]:
             try: x = os.read(fd, 65536)
@@ -162,8 +163,8 @@ for name, a, e, keys in [('less', ['log', '-1'], env, b''), ('less, some keys', 
 check('no pager on this machine', on_terminal(G, ['--no-pager', 'log', '--oneline', '--graph'], bare), on_terminal(O, ['log', '--oneline', '--graph'], bare))
 # Ctrl-c is for the command. `less` goes on, and the shell must not come back before it.
 pid, fd = pty.fork()
-if pid == 0: os.chdir(w); os.execve(O, ['git', 'log', '-p'], env)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0)); time.sleep(.7); os.read(fd, 99999); os.write(fd, b'\x03'); time.sleep(.4); stays = os.waitpid(pid, os.WNOHANG) == (0, 0); os.write(fd, b'q'); end = time.time() + 5; status = None
+if pid == 0: fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0)); os.chdir(w); os.execve(O, ['git', 'log', '-p'], env)
+time.sleep(.7); os.read(fd, 99999); os.write(fd, b'\x03'); time.sleep(.4); stays = os.waitpid(pid, os.WNOHANG) == (0, 0); os.write(fd, b'q'); end = time.time() + 5; status = None
 while time.time() < end and status is None:
     if select.select([fd], [], [], .1)[0]:
         try: os.read(fd, 99999)

@@ -394,8 +394,12 @@ priv fn is_utc() -> bool needs { std.sys.Clock } fails { lib.Pass } {
     true
 }
 
-/// The one commit that `-L` can start from.
-priv fn only_tip(words: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History) -> lib.Oid needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+/// Who asks for a starting point: git has words of its own for each.
+@derive(Copy, Eq)
+enum Digger { Lines, Blame, Reverse }
+
+/// The one commit that `-L` or `blame` can start from, with its name. With `Reverse` it is the one that hides others. Only `blame` can do without.
+fn tip_of(words: Vec<str>, who: Digger, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History) -> Option<(str, lib.Oid)> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     // Each by the name git calls it, with what it is for a word behind `^`.
     let all: Vec<(str, str, bool)> = []
     let against: bool = false
@@ -426,11 +430,13 @@ priv fn only_tip(words: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store
     if words.len() == 1 && words[0].contains("...") && ids.len() == 2 { let other: lib.History = lib.open_history(repo); for b in lib.merge_bases(mut store, mut other, ids[0], ids[1])? { hidden.insert(b) } }
     let found: Option<u64> = .None
     for k in 0..all.len() {
-        if hidden.contains(ids[k]) { continue }
-        if found is .Some(one) { lib.die("fatal: More than one commit to dig from: ${all[k].0} and ${all[one].0}?\n") }
+        if hidden.contains(ids[k]) != (who == .Reverse) { continue }
+        if found is .Some(one) { lib.die("fatal: More than one commit to dig ${match who { .Lines => "from:", .Blame => "from", .Reverse => "up from," }} ${all[k].0} and ${all[one].0}?\n") }
         found = .Some(k)
     }
-    ids[found ?? { lib.die("fatal: No commit specified?\n"); 0 }]
+    if found is .Some(k) { return .Some((all[k].0.clone(), ids[k])) }
+    if who != .Blame { lib.die(if who == .Lines { "fatal: No commit specified?\n" } else { "fatal: No commit to dig up from?\n" }) }
+    .None
 }
 
 /// Sorts words into starting points, things to leave out, and paths.
@@ -884,7 +890,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if q.order != 0 { let all: Vec<u64> = [i for i in walk.whole(mut store, mut history)? if late || !q.lines.is_empty() || history.commits[i].date <= ready.until]; walk.reorder(sorted(q.order, all, flows && q.first_parent, mut store, mut history)?) }
         if !q.lines.is_empty() {
             // The lines are those of one commit, from which everything else follows.
-            let start: lib.Oid = only_tip(q.words, repo, packed, mut store, mut history)?
+            let .Some((_, start)) = tip_of(q.words, .Lines, repo, packed, mut store, mut history)? else { fail lib.Pass {} }
             let at: u64 = history.load(mut store, start)?
             let kinds: lib.Attributes = lib.Attributes.new(repo)
             let lines: Vec<Stretch> = asked_lines(q.lines, repo, history.commits[at].tree, mut store, mut kinds)?

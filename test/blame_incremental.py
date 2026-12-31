@@ -89,6 +89,18 @@ while time.time() < end:
         for _ in range(r.choice([0, 0, 0, 0, 1, 1, 2]) if size else 0): i = r.randrange(1, size + 1); a += ["-L", r.choice([f"{i},{r.randrange(1, size + 2)}", f"{i}", f"{i},+3", f"{i},-2", f",{i}", "/line/,+2", "/line [0-9]*5/", "/comment/,/}/", "^/x/,+1", ":fn", ":l", ":line [0-9]", str(size + 3), "0,1"])]
         a += [r.choice(["HEAD", "HEAD", "main", "HEAD~1"]), "--", n] if r.random() < .5 else [n]
         if r.random() < .05: a = a[:-3] + [r.choice(["HEAD", "zz", "HEAD~40"]), n] if "--" in a else [*a, "HEAD"]
+        # Limits, other forms, colours, and the way forward.
+        x = r.random(); revs = lambda: r.choice(["HEAD", "HEAD~1", "HEAD~2", "HEAD~4", "main"]); cut = a.index("--") - 1 if "--" in a and a[-2] == "--" and a[a.index("--") - 1] in ("HEAD", "main", "HEAD~1") else None
+        if x < .35:
+            if cut is not None: del a[cut]
+            elif a and a[-1] == n: a[-1:] = ["--", n]
+            if len(a) > 1 and a[-2] == "--": a[-2:-2] = r.choice([[f"{revs()}..{revs()}"], [f"{revs()}..HEAD"], [f"{revs()}..HEAD"], [f"^{revs()}", "HEAD"], [f"^{revs()}"], [f"--since={when - 90000}", "HEAD"], [f"--since={when - 90000}"], [f"{revs()}...{revs()}"], [revs(), revs()], ["--reverse", f"{revs()}..HEAD"], ["--reverse", f"{revs()}..{revs()}"], ["--reverse", revs()], ["--reverse", "HEAD~3..HEAD"]])
+        if r.random() < .3: a[:0] = r.choice([["-c"], ["-c", "-e"], ["--color-lines"], ["--color-by-age"], ["--color-lines", "--color-by-age"], ["-c", "--color-lines"], ["--first-parent"], ["--first-parent"], ["--incremental"], ["--incremental"], ["--contents", r.choice(files)], ["--contents=" + r.choice(files)]])
+        # Without a commit in the way both say the same. Where one is, git has rules of its own.
+        if r.random() < .15:
+            open(path(".ignore"), "w").write("# style\n" + "".join(git_run("rev-parse", "-q", "--verify", r.choice(["HEAD", "HEAD~1", "HEAD~3", "HEAD~7"]) + "^{commit}").stdout.decode() for _ in range(2)))
+            a[:0] = r.choice([["--ignore-rev", revs()], ["--ignore-rev=" + revs()], ["--ignore-revs-file", ".ignore"], ["--ignore-revs-file=.ignore"], ["--ignore-revs-file=", "--ignore-rev", revs()], ["--ignore-rev", "zz"], ["--ignore-revs-file", "nope"]])
+        name = "annotate" if r.random() < .05 else "blame"
         # `log -L` takes the same ranges, of several files at once.
         lines = r.random() < .4 and size > 0
         if lines:
@@ -99,19 +111,21 @@ while time.time() < end:
             a += r.choice([[], [], [], ["-w"], ["-b", "--ignore-blank-lines"], ["--word-diff"], ["--color-words"], ["-W"], ["--patience"], ["--no-merges"], ["--merges"], ["--grep=1"], ["--author=nobody"], ["--until=1700005000"], ["--all"], ["main", "HEAD~1"], ["--branches"], ["--graph", "--reverse"], ["zz"]])
         # The time of day is in what isn't committed yet.
         for again in range(3):
-            x, y = [subprocess.run([exe, "log" if lines else "blame", *a], cwd=d, env=env, capture_output=True) for exe in (git, bit)]
+            x, y = [subprocess.run([exe, "log" if lines else name, *a], cwd=d, env=env, capture_output=True) for exe in (git, bit)]
             if x.stdout == y.stdout: break
+        # Of two mistakes at once either can be named.
+        if x.returncode == y.returncode == 128 and '--reverse' in a and any(o.startswith('--contents') for o in a): continue
         # Git itself fails on some stretches that meet each other.
         if x.returncode < 0: continue
         calls += 1; logs += lines
         if y.returncode == 97:
             handed += 1
-            if os.environ.get("HANDS") and x.returncode == 0: (print("HAND", "log" if lines else "blame", a), os.environ.get("KEEP") and handed < 40 and shutil.copytree(d, f"{os.environ['KEEP']}/h{handed}", symlinks=True))
+            if os.environ.get("HANDS") and x.returncode == 0: (print("HAND", "log" if lines else name, a), os.environ.get("KEEP") and handed < 40 and shutil.copytree(d, f"{os.environ['KEEP']}/h{handed}", symlinks=True))
         elif (x.returncode, x.stdout, x.stderr) != (y.returncode, y.stdout, y.stderr):
             wrong += 1
             if wrong <= int(os.environ.get("SHOW", 3)):
                 A, B = x.stdout.decode("utf8", "replace").split("\n"), y.stdout.decode("utf8", "replace").split("\n"); i = next((i for i in range(min(len(A), len(B))) if A[i] != B[i]), min(len(A), len(B)))
-                print("DIFF", "log" if lines else "blame", a, x.returncode, y.returncode, x.stderr[:200], y.stderr[:200]); print("  git ", A[max(0, i - 2):i + 4]); print("  ours", B[max(0, i - 2):i + 4])
+                print("DIFF", "log" if lines else name, a, x.returncode, y.returncode, x.stderr[:200], y.stderr[:200]); print("  git ", A[max(0, i - 2):i + 4]); print("  ours", B[max(0, i - 2):i + 4])
                 if os.environ.get("KEEP"): shutil.copytree(d, f"{os.environ['KEEP']}/{wrong}", symlinks=True)
     shutil.rmtree(d)
 print(f"blame: {calls} calls, {logs} of them log -L, {handed} handed over, {wrong} differ")

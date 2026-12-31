@@ -48,7 +48,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `diff-tree`, `diff-index`, `diff-files` | two trees or a commit, `-r`, `-t`, `--root`, with the options for changes below | `--stdin`, merges, files in conflict |
 | `describe`, `name-rev` | every option but these | `describe` of a file, `name-rev --stdin` |
 | `show-ref`, `symbolic-ref`, `count-objects`, `var`, `check-ref-format` | every option | `var -l` |
-| `blame` | a file, also on disk or only added, `-L` with numbers, patterns and functions, several times, `-w`, `-M`, `-C` up to three times, `-p`, `--line-porcelain`, `--incremental`, `-s`, `-l`, `-e`, `-n`, `-f`, `-b`, `-t`, `--root`, `--abbrev`, `--date`, and the `blame` settings for these | `--reverse`, `--ignore-rev`, `-S`, `--contents`, ranges of commits, colours, files in a merge |
+| `blame`, `annotate` | a file, also on disk, only added, renamed or in the middle of a merge, ranges of commits, `--since`, `--first-parent`, `--reverse`, `--contents`, `-L` with numbers, patterns and functions, several times, `-w`, `-M`, `-C` up to three times, `-p`, `--line-porcelain`, `--incremental`, `-c`, `-s`, `-l`, `-e`, `-n`, `-f`, `-b`, `-t`, `--root`, `--abbrev`, `--date`, `--color-lines`, `--color-by-age`, `--ignore-rev`, `--ignore-revs-file`, and the `blame` settings | `-S`, `--score-debug`, `--show-stats`, and lines that a commit to be ignored has changed |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `reflog` | `show`, `list`, `exists`, `expire` and `delete` with every option, the `gc.reflogExpire` settings, and `log -g` with every format | paths and searches, `gc.PATTERN.reflogExpire` |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
@@ -151,6 +151,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`stash push -- PATH` of a file whose mode changed:** git can leave a mode that was staged by itself as it is, or give up with "No valid patches in input". bit takes it back to the last commit like the rest. Git also speaks up about spaces at line ends then.
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
 - **`--word-diff` of a line with a NUL byte:** git cuts the line off there, with its mark. bit shows all of it.
+- **`blame --ignore-rev`, without a git to ask:** which older line a changed one came from is a guess, in git too. bit takes the most similar one near by, in order. That agrees with git where code was only laid out anew. A line that was replaced by something else stays with the ignored commit, where git often finds it some neighbour.
 - **`bisect skip A..B`:** for the one step that follows, git takes everything that leads to `A` for good, and can then name a wrong commit. bit only skips.
 - **A merge git gives up on:** it takes your changes away and puts them back, which costs you folders with nothing in them. bit looks before it touches anything. It also gets out of some conflicts with `merge --abort` where git says that an entry isn't up to date.
 - **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.
