@@ -269,6 +269,23 @@ priv fn head_in(repo: lib.Repo, file: str) -> Option<lib.Oid> needs { std.os.Lib
     .Some(id)
 }
 
+/// What `status` said, with the untracked files of a later answer.
+priv fn with_untracked(before: std.bytes.Bytes, after: std.bytes.Bytes) -> std.bytes.Bytes {
+    let mark: [u8] = b"Untracked files:\n"
+    let (from, to): (u64, u64) = (std.bytes.find(before, 0, before.len(), mark), std.bytes.find(after, 0, after.len(), mark))
+    if from == before.len() && to == after.len() { return before.clone() }
+    let some: bool = to < after.len()
+    let held: bool = std.bytes.find(before, 0, before.len(), b"Changes not staged for commit:") < before.len() || std.bytes.find(before, 0, before.len(), b"Unmerged paths:") < before.len()
+    let staged: bool = std.bytes.find(before, 0, before.len(), b"Changes to be committed:") < before.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let end: u64 = from
+    for last in ["no changes added to commit", "nothing to commit", "nothing added to commit"] { end = std.num.min(end, std.bytes.find(before, 0, before.len(), last)) }
+    out.push_bytes(before.view_range(0, end))
+    if some { let stop: u64 = std.bytes.find(after, to, after.len(), "\n\n"); out.push_bytes(after.view_range(to, std.num.min(stop + 2, after.len()))) }
+    if !staged { out.push_str(if held { "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n" } else if some { "nothing added to commit but untracked files present (use \"git add\" to track)\n" } else { "nothing to commit, working tree clean\n" }) }
+    out
+}
+
 /// Everything that makes this a commit for the original.
 priv fn check(repo: lib.Repo, q: Ask) -> bit.settings.Sync needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     bit.commits.check(repo)?
@@ -619,10 +636,25 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     let file: str = "${repo.git_dir}/COMMIT_EDITMSG"
     let short: str = if repo.git_dir == "${repo.root}/.git" { ".git/COMMIT_EDITMSG" } else { file.clone() }
     let hooked: bool = !q.no_verify && bit.env.has_hook(repo, "pre-commit")?
+    // What is staged is told as it was before the hook, also when that stages more.
+    let (told_now, told_loud, told_changes): (Option<std.bytes.Bytes>, Option<std.bytes.Bytes>, Option<std.bytes.Bytes>) = (.None, .None, .None)
+    let old_index: str = "${repo.git_dir}/index.${bit.sys.pid()}.before"
     if hooked {
+        if q.typed || !changes && !q.empty { if lib.read_small(at.at, 1 << 30)? is .Some(d) { bit.sys.write_file(old_index, d.view_of().to_vec()) catch { std.os.Errno { .. } => {} } } }
+        if q.typed { told_now = .Some(bit.write.edit.status(repo, elsewhere, against, [], false)?); if q.verbose { told_changes = .Some(bit.write.edit.changes(repo, elsewhere, against)?) } }
+        if !changes && !q.empty { told_loud = .Some(bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?)?) }
         if q.file is .Some(name) { if name == "-" { ran = true } }
         ran = true
-        if bit.hooks.run_with(repo, "pre-commit", [], [], false, env)? != 0 { return .Err(1) }
+        if bit.hooks.run_with(repo, "pre-commit", [], [], false, env)? != 0 { std.os.unlink_bytes_quiet(old_index); return .Err(1) }
+        // Files nobody tracks are looked for afterwards. With paths everything on disk is.
+        if lib.named(old_index) {
+            // Without a second look the first one has to do.
+            let _ = try {
+                if told_now is .Some(t) { let later: std.bytes.Bytes = bit.write.edit.status(repo, .Some(old_index.clone()), against, [], false)?; told_now = .Some(if q.paths.is_empty() { with_untracked(t, later) } else { later }) }
+                if told_loud is .Some(t) { let later: std.bytes.Bytes = bit.write.edit.status(repo, .Some(old_index.clone()), against, [], colored(repo)?)?; told_loud = .Some(if q.paths.is_empty() { with_untracked(t, later) } else { later }) }
+            }
+            std.os.unlink_bytes_quiet(old_index)
+        }
     }
     let (message, source): (std.bytes.Bytes, Vec<str>) = compose(q, repo, base, text, mut store, mut kept)?
     // The template, to see later whether anybody has touched it.
@@ -637,14 +669,14 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
         }
         let date: str = ""
         if q.dated { let p: lib.Person = lib.person(author)?; let d: std.bytes.Bytes = std.bytes.Bytes.new(); lib.put_date(p.time, p.zone, mut d)?; date = lib.text(d)?.clone() }
-        let now: std.bytes.Bytes = bit.write.edit.status(repo, elsewhere, against, [], false)?
+        let now: std.bytes.Bytes = told_now ?? bit.write.edit.status(repo, elsewhere, against, [], false)?
         message.push_bytes(bit.write.edit.template(if q.amend && !changes { unchanged(now) } else { now }, who(author), who(committer), date, q.empty_message, q.cleanup != "strip"))
-        if q.verbose { message.push_bytes(bit.write.edit.below(bit.write.edit.changes(repo, elsewhere, against)?)) }
+        if q.verbose { message.push_bytes(bit.write.edit.below(told_changes ?? bit.write.edit.changes(repo, elsewhere, against)?)) }
     }
     bit.sys.write_file(file, message.view_of().to_vec()) catch { std.os.Errno { .. } => fail fatal("could not open '$short'") }
     if !changes && !q.empty {
         // git has written the message down by now. Then it says what `status` says, and ends with 1.
-        let said: std.bytes.Bytes = bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?)?
+        let said: std.bytes.Bytes = told_loud ?? bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?)?
         if q.amend { std.sys.Stdio.eprintln("You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".") }
         if q.picked.is_some() { std.sys.Stdio.eprintln("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'") }
         if !bit.sys.say(if q.amend { unchanged(said) } else { said }) { return .Err(128) }
@@ -838,7 +870,7 @@ priv fn finish(q: Ask, repo: lib.Repo, base: Base, made: Result<lib.Oid, u8>, s:
     // What these two answer changes nothing any more.
     let _ = try bit.hooks.run_with(repo, "post-commit", [], [], false, env)
     env = [(e.0.clone(), e.1.clone()) for e in env if e.0 != "GIT_INDEX_FILE"]
-    if q.amend { if base.head is .Some(old) { let _ = try bit.hooks.run_with(repo, "post-rewrite", ["amend"], std.bytes.of_str("${old.hex()} ${id.hex()}\n"), false, env) } }
+    if q.amend { if base.head is .Some(old) { let _ = try bit.hooks.run_with(repo, "post-rewrite", ["amend"], std.bytes.of_str("${old.hex()} ${id.hex()}\n"), false, [e.clone() for e in env if e.0 != "GIT_EDITOR"]) } }
     if q.quiet { bit.write.merge.unstash(repo, false); return .Done { status: 0 } }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let ours: Result<bool, lib.Pass> = try summary(q, repo, base, id, s, committer, mut out)

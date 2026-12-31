@@ -3,7 +3,7 @@ After the merge everything git leaves has to be the same: files with their marke
 index, MERGE_HEAD, MERGE_MSG, MERGE_MODE, AUTO_MERGE, ORIG_HEAD, refs, reflogs, the merge commit, words, exit status.
 Then both go on, with --abort, --continue or a commit, and are compared again.
 `walk` does the same with cherry-pick, revert and rebase, with up to four steps after a stop and what they keep in
-.git/sequencer and .git/rebase-merge. Only the help below a list to edit is in our own words.
+.git/sequencer and .git/rebase-merge.
 SPOIL=NAME puts an altered git in our place. The test has to find each of them, or it proves nothing."""
 import collections, concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='mb-', dir='/dev/shm')
@@ -93,11 +93,11 @@ def grow(r, m, git):
     # A clone made shallow later: the commits beyond are still there, but git no longer knows of them.
     if r.random() < .3: open(m + '/.git/shallow', 'wb').write(b''.join(sorted({git('rev-parse', x)[1] for x in r.sample(['main', 'main~1', 'far', 'far~1', 'main~2', 'far~2'], r.choice([1, 1, 2])) if not git('rev-parse', '-q', '--verify', x)[0]})))
 def state(g):
-    """What a stopped cherry-pick, revert or rebase leaves, without the help git writes into a list and the diff that is only there to look at."""
+    """What a stopped cherry-pick, revert or rebase leaves."""
     out = {}
-    for f in ('sequencer', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD'):
+    for f in ('sequencer', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE'):
         for q in [f'{g}/.git/{f}'] if os.path.isfile(f'{g}/.git/{f}') else [f'{p}/{x}' for p, _, fs in os.walk(f'{g}/.git/{f}') for x in fs]:
-            b = open(q, 'rb').read(); out[q[len(g):]] = b'' if q.endswith('/patch') else b''.join(l for l in b.splitlines(True) if l[:1] != b'#').strip() if 'todo' in q else b
+            b = open(q, 'rb').read(); out[q[len(g):]] = b
     return out
 # What an editor makes of the list of commits.
 LISTS = ['true', 'sed -i 2s/^pick/squash/', 'sed -i 2s/^pick/fixup/', 'sed -i -e 2s/^pick/fixup/ -e 3s/^pick/squash/', 'sed -i 1s/^pick/edit/', 'sed -i 1s/^pick/drop/', "sed -i '1{h;d};2{G}'", 'sed -i 2s/^pick/reword/', "sed -i '1a exec test ! -e nofile'", "sed -i '1a exec false'", "sed -i '1a break'", 'sed -i 1d', 'sed -i 1s/^pick/fixup/', 'false', "sed -i 1s/^pick/nonsense/", "sed -i '1,/^$/d'"]

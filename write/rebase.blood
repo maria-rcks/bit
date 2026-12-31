@@ -242,7 +242,20 @@ fn verb() -> str needs { std.sys.Env } {
 
 // The start
 
-const EXPLAIN: str = "#\n# One command a line, from top to bottom:\n# pick COMMIT      take the commit (p)\n# reword COMMIT    take it and edit its message (r)\n# edit COMMIT      take it and stop, so that it can be amended (e)\n# squash COMMIT    make it a part of the one before, and join the messages (s)\n# fixup COMMIT     the same, without its message (f)\n# exec COMMAND     run a command in the shell (x)\n# break            stop here; 'git rebase --continue' goes on (b)\n# drop COMMIT      leave it out (d)\n#\n# A commit whose line you delete is LOST. With no line left nothing is rebased.\n#"
+/// The help below a list, word for word as git has it: other programs read the file, and people know it.
+const COMMANDS: str = "#\n# Commands:\n# p, pick <commit> = use commit\n# r, reword <commit> = use commit, but edit the commit message\n# e, edit <commit> = use commit, but stop for amending\n# s, squash <commit> = use commit, but meld into previous commit\n# f, fixup [-C | -c] <commit> = like \"squash\" but keep only the previous\n#                    commit's log message, unless -C is used, in which case\n#                    keep only this commit's message; -c is same as -C but\n#                    opens the editor\n# x, exec <command> = run command (the rest of the line) using shell\n# b, break = stop here (continue rebase later with 'git rebase --continue')\n# d, drop <commit> = remove commit\n# l, label <label> = label current HEAD with a name\n# t, reset <label> = reset HEAD to a label\n# m, merge [-C <commit> | -c <commit>] <label> [# <oneline>]\n#         create a merge commit using the original merge commit's\n#         message (or the oneline, if no original merge commit was\n#         specified); use -c <commit> to reword the commit message\n# u, update-ref <ref> = track a placeholder for the <ref> to be updated\n#                       to this position in the new commits. The <ref> is\n#                       updated at the end of the rebase\n#\n# These lines can be re-ordered; they are executed from top to bottom.\n#\n"
+
+fn State.help(s: State, under_way: bool) -> str fails { lib.Pass } {
+    let strict: bool = if s.repo.config.text("rebase", .None, "missingcommitscheck")? is .Some(v) { std.bytes.eq(lib.lower(v), b"error") } else { false }
+    let warning: str = if strict { "# Do not remove any line. Use 'drop' explicitly to remove a commit.\n" } else { "# If you remove a line here THAT COMMIT WILL BE LOST.\n" }
+    "$COMMANDS$warning${if under_way { "#\n# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n" } else { "#\n# However, if you remove everything, the rebase will be aborted.\n#\n" }}"
+}
+
+/// What stands below the list of a new rebase.
+fn State.notes(s: State, upstream: lib.Oid) -> str needs { Sys } fails { lib.Pass } {
+    let n: u64 = s.todo.len()
+    "\n# Rebase ${bit.write.pick.short_of(s.repo, upstream)?}..${bit.write.pick.short_of(s.repo, s.orig)?} onto ${bit.write.pick.short_of(s.repo, s.onto)?} ($n command${if n == 1 { "" } else { "s" }})\n${s.help(false)?}"
+}
 
 fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let q: Ask = asked.clone()
@@ -357,6 +370,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
                 if go_to(repo, mut keeper, head, s.orig, who)? != 0 { return 1 }
                 leave_at(s, mut keeper, "${verb()}: checkout ${q.words[1]}", who)?
             }
+            std.os.unlink_bytes_quiet("${repo.git_dir}/AUTO_MERGE")
             if !q.quiet { let _ = bit.sys.say("$shown is up to date.\n") }
             if !s.stash.is_empty() { keep_stash(s, false)? }
             return 0
@@ -371,6 +385,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
     make_list(mut s, list, upstream)?
     if q.typing {
         folder(s)?
+        s.keep_list(upstream)?
         let chosen: Option<Vec<Item>> = .None
         let stop: Option<bit.write.pick.Stop> = .None
         try { chosen = .Some(let_edit(mut s, upstream)?) } catch { bit.write.pick.Stop { text, status } => { stop = .Some(bit.write.pick.Stop { text, status }) }, lib.Pass {} => { unmake(s); fail lib.Pass {} } }
@@ -388,7 +403,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
         }
         s.todo = chosen ?? { fail lib.Pass {} }
         if s.todo.is_empty() { unmake(s); fail error("nothing to do") }
-    } else { folder(s)? }
+    } else { folder(s)?; s.keep_list(upstream)? }
     // What already stands where it should is taken as it is.
     let to: lib.Oid = s.onto
     if !q.force {
@@ -580,14 +595,16 @@ fn sequence_editor(repo: lib.Repo) -> Option<str> needs { std.sys.Env } fails { 
     .None
 }
 
-/// Opens the editor on the list and reads what comes back.
-fn let_edit(mut s: State, upstream: lib.Oid) -> Vec<Item> needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
-    let n: u64 = s.todo.len()
+/// Writes down the list as it was at first.
+fn State.keep_list(s: State, upstream: lib.Oid) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let plain: str = ""
     for i in s.todo { plain.push("${i.line()}\n") }
-    let words: str = "\n# Rebase ${bit.write.pick.short_of(s.repo, upstream)?}..${bit.write.pick.short_of(s.repo, s.orig)?} onto ${bit.write.pick.short_of(s.repo, s.onto)?} ($n command${if n == 1 { "" } else { "s" }})\n$EXPLAIN\n"
-    s.put("git-rebase-todo.backup", "$plain$words")?
-    s.put("git-rebase-todo", "${s.shown()?}$words")?
+    s.put("git-rebase-todo.backup", "$plain${s.notes(upstream)?}")?
+}
+
+/// Opens the editor on the list and reads what comes back.
+fn let_edit(mut s: State, upstream: lib.Oid) -> Vec<Item> needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    s.put("git-rebase-todo", "${s.shown()?}${s.notes(upstream)?}")?
     edited(s)?
 }
 
@@ -619,7 +636,7 @@ fn edited(s: State) -> Vec<Item> needs { Sys } fails { lib.Pass, bit.write.pick.
 
 fn edit_todo(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let now: str = if s.todo.is_empty() { s.get("git-rebase-todo")? ?? "" } else { s.shown()? }
-    s.put("git-rebase-todo", "$now$EXPLAIN\n# This is the list of a rebase under way. 'git rebase --continue' goes on with it.\n#\n")?
+    s.put("git-rebase-todo", "$now${s.help(true)?}")?
     let list: Vec<Item> = edited(s)?
     let out: str = ""
     for i in list { out.push("${i.line()}\n") }
@@ -628,13 +645,6 @@ fn edit_todo(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop
 }
 
 fn write_state(s: State) needs { Sys } fails { bit.write.pick.Stop } {
-    let backup: bool = lib.named("${s.dir}/git-rebase-todo.backup")
-    if !backup {
-        let all: str = ""
-        for l in s.done { all.push("$l\n") }
-        for i in s.todo { all.push("${i.line()}\n") }
-        s.put("git-rebase-todo.backup", all)?
-    }
     s.put("head-name", "${s.branch}\n")?
     s.put("onto", "${s.onto.hex()}\n")?
     s.put("orig-head", "${s.orig.hex()}\n")?
@@ -910,8 +920,19 @@ fn State.leave(s: State, c: lib.Commit, broken: bool) needs { Sys } fails { lib.
     if broken && left is .Some(t) { s.put("message", lib.text(t)?)? } else { let own: str = lib.text(bit.messages.body_of(lib.message_of(c)))?.clone(); s.put("message", if own.ends_with("\n") && bit.write.pick.head_of(s.repo)? != c.id { own } else { "$own\n" })? }
     s.put("stopped-sha", "${c.id.hex()}\n")?
     let _ = try bit.sys.write_file("${s.repo.git_dir}/REBASE_HEAD", std.bytes.of_str("${c.id.hex()}\n"))
-    let patch: str = perhaps(["diff", "${c.id.hex()}^1", c.id.hex().clone()])
-    s.put("patch", patch)?
+    s.put("patch", s.top_patch(c))?
+}
+
+/// The change as a patch. Git writes down only the files of the top folder.
+fn State.top_patch(s: State, c: lib.Commit) -> str needs { Sys } {
+    let ends: (str, str) = ("${c.id.hex()}^1", c.id.hex().clone())
+    let names: Vec<str> = [n.clone() for n in perhaps(["diff", "--no-renames", "--name-only", "-z", ends.0.clone(), ends.1.clone()]).split("\u{0}") if !n.is_empty() && !n.contains("/")]
+    if names.is_empty() { return "" }
+    let ask: Vec<str> = ["diff", ends.0, ends.1, "--"]
+    for n in names { ask.push(":(top,literal)$n") }
+    // A file can stand where a folder was.
+    ask.push(":(exclude,top,glob)*/**")
+    perhaps(ask)
 }
 
 /// The same where only the new message is missing.
@@ -941,7 +962,7 @@ fn finish(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } 
     if !list.is_empty() { let _ = try bit.hooks.run(s.repo, "post-rewrite", ["rebase"], std.bytes.of_str(list), false) }
     if !s.stash.is_empty() { keep_stash(s, false)? }
     close(s)
-    for file in ["MERGE_MSG", "CHERRY_PICK_HEAD"] { std.os.unlink_bytes_quiet("${s.repo.git_dir}/$file") }
+    std.os.unlink_bytes_quiet("${s.repo.git_dir}/CHERRY_PICK_HEAD")
     if !s.q.quiet { std.sys.Stdio.eprintln("Successfully rebased and updated ${if s.branch.starts_with("refs/heads/") { s.branch.clone() } else { "detached HEAD" }}.") }
     bit.write.commit.maintain(s.repo, s.q.quiet)
     0

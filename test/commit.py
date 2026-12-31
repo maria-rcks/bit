@@ -115,7 +115,7 @@ def special(part, of):
     say = '#!/bin/sh\necho "$(basename $0) $# $(basename "$GIT_INDEX_FILE" | tr -d 0-9) $GIT_EDITOR" >>.git/heard\n'; n = 0
     hooks = {h: say for h in ('pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-rewrite', 'post-index-change', 'reference-transaction')}
     setups = [({h: t}, (), {}) for h, t in hooks.items()] + [({h: say + 'echo no >&2; exit 1\n'}, (), {}) for h in ('pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit')]
-    setups += [({'commit-msg': say + 'echo changed >"$1"\n'}, (), {}), ({'pre-commit': say + 'git add a\n'}, (), {}), ({'prepare-commit-msg': say + 'echo added >>"$1"\n'}, (), {}), ({'pre-commit': say + 'kill -9 $PPID\n'}, (), {}),
+    setups += [({'commit-msg': say + 'echo changed >"$1"\n'}, (), {}), ({'pre-commit': say + 'git add a\n'}, (), {}), ({'pre-commit': say + 'echo new >new; touch -d @1700000000 new; git add new\n'}, (), {}), ({'pre-commit': say + 'echo more >>a; touch -d @1700000001 a\n'}, (), {}), ({'pre-commit': say + 'git reset -q\n'}, (), {}), ({'prepare-commit-msg': say + 'echo added >>"$1"\n'}, (), {}), ({'pre-commit': say + 'kill -9 $PPID\n'}, (), {}),
         ({}, ('commit.gpgsign', 'true'), {}), ({}, ('gpg.program', 'false'), {}), ({}, ('commit.template', 'tpl'), {}), ({}, ('commit.template', 'tpl'), {'GIT_EDITOR': 'echo edited >>'}), ({}, (), {'GIT_EDITOR': 'true'}), ({}, (), {'GIT_EDITOR': 'echo typed >'}), ({}, (), {'GIT_EDITOR': 'sh -c "kill -9 $$"'}), ({}, (), {'GIT_EDITOR': 'sh -c "kill -TERM $$"'}), ({}, (), {'GIT_EDITOR': '/nonexistent'})]
     keep = "sed -i 's/^#/./'"; setups += [({}, (), {'GIT_INDEX_FILE': 'alt', 'GIT_EDITOR': keep}), ({}, (), {'GIT_INDEX_FILE': '.git/alt', 'GIT_EDITOR': keep})]
     for files, conf, e in setups[part::of]:
@@ -130,6 +130,8 @@ def special(part, of):
                   for h, text in files.items(): open(f'{t}/.git/hooks/{h}', 'w').write(text); os.chmod(f'{t}/.git/hooks/{h}', 0o755)
                   r = git('commit', *a, cwd=t, exe=exe, env=e); r = (r[0], r[1], b'\n'.join(l for l in r[2].splitlines() if b'gpg: ' not in l)); got.append((r, shape(t)))
               if got[0] == got[1]: break
+            # A commit that was killed leaves git's lock behind, and then nothing works until somebody deletes it. Ours goes with the process.
+            if got[0][0][0] < 0: [x[1].pop('left') for x in got]
             if got[0] != got[1]: bad.append(tell(f'DIFF special {list(files)} {conf} {e} commit {a}:', got[0][0], got[1][0], got[0][1], got[1][1]))
     return n, bad
 if __name__ == '__main__':
