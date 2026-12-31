@@ -67,6 +67,9 @@ pub struct Index {
     /// `core.trustctime` and `core.checkStat`: which facts tell that a file changed.
     pub by_ctime: bool = true
     pub by_owner: bool = true
+    /// `core.fileMode`: whether the disk is trusted with who may run a file. If not, what was in conflict keeps a mode of one of its sides here.
+    pub by_mode: bool = true
+    pub torn: Map<Vec<u8>, u32> = Map.new()
 }
 
 pub fn Index.new(fmt: git.ObjectFormat) -> Index {
@@ -545,11 +548,21 @@ pub fn Entry.note(mut e: Entry, st: std.sys.CStat) {
 /// within the instant the index was written.
 pub fn Index.settled(ix: Index, e: Entry, st: std.sys.CStat) -> bool { ix.same_facts(e, st) && !ix.doubtful(e) }
 
+/// The mode a file gets here: its own, or where the disk isn't trusted with it the one it had, and that of an ordinary file when it is new.
+pub fn Index.mode_for(ix: Index, path: [u8], st: std.sys.CStat) -> u32 {
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    if (mode & 0o170000u32) == 0o120000u32 { return 0o120000u32 }
+    if (mode & 0o170000u32) != 0o100000u32 { return 0 }
+    if ix.by_mode { return if (mode & 0o100u32) != 0 { 0o100755u32 } else { 0o100644u32 } }
+    let was: u32 = if ix.at(path) is .Some(i) { ix.entries[i].mode } else { ix.torn.lookup(std.slice.to_vec(path)) ?? 0 }
+    if (was & 0o170000u32) == 0o100000u32 { was } else { 0o100644u32 }
+}
+
 /// Whether a file's kind, mode, times, owner and size are the recorded ones.
 pub fn Index.same_facts(ix: Index, e: Entry, st: std.sys.CStat) -> bool {
     let mode: u32 = std.sys.stat_mode(st).to_u32()
     if (mode & 0o170000u32) != (e.mode & 0o170000u32) { return false }
-    if (mode & 0o170000u32) == 0o100000u32 && ((mode ^ e.mode) & 0o100u32) != 0 { return false }
+    if ix.by_mode && (mode & 0o170000u32) == 0o100000u32 && ((mode ^ e.mode) & 0o100u32) != 0 { return false }
     let now: Entry = e
     now.note(st)
     if now.mtime_s != e.mtime_s || now.size != e.size { return false }
@@ -578,6 +591,8 @@ pub fn Index.settle(mut ix: Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> fails {
         if torn.len() == 0 || torn[torn.len() - 1] != name { torn.push(name.clone()) }
         let sides: [(u32, git.Oid); 3] = known.lookup(name) ?? [none, none, none]
         sides[e.stage().to_u64() - 1] = (e.mode, e.id)
+        // Ours counts first, then the lowest.
+        if e.stage() == 2 || !ix.torn.contains(name) { ix.torn.insert(name.clone(), e.mode) }
         known.insert(name, sides)
     }
     if torn.len() == 0 { return torn }
@@ -670,6 +685,7 @@ pub fn Index.inherit(mut ix: Index, old: Index) -> bool {
     ix.stamp_ns = old.stamp_ns
     ix.by_ctime = old.by_ctime
     ix.by_owner = old.by_owner
+    ix.by_mode = old.by_mode
     ix.fresh = move fresh
     true
 }

@@ -218,7 +218,7 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { bit.
         for k in 0..ix.entries.len() {
             let name: [u8] = ix.path(ix.entries[k])
             if gone[k] { said.push("remove '${lib.text(name)?}'\n") }
-            if n < old && std.bytes.eq(items[n].path, name) { if q.intent || !is_same(repo, ix.entries[k], items[n])? { said.push("add '${lib.text(name)?}'\n") }; n += 1 }
+            if n < old && std.bytes.eq(items[n].path, name) { if q.intent || !is_same(repo, ix, ix.entries[k], items[n])? { said.push("add '${lib.text(name)?}'\n") }; n += 1 }
         }
         for name in fresh { said.push("add '${lib.text(name)?}'\n") }
     }
@@ -234,7 +234,7 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { bit.
         if fresh.len() + old > 0 { keep_empty(repo, sync)? }
     }
     let puts: Vec<bit.index.Put> = if items.len() > 0 { store(repo, ix, items, sync)? } else { [] }
-    if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: mode_of(st), id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
+    if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: ix.mode_for(name, st), id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
     puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     // Before the merge, so only files that weren't just read are looked at again.
     unconverted(repo, ix.smudge_racy(repo.root, puts))?
@@ -273,8 +273,8 @@ priv fn keep_empty(repo: lib.Repo, sync: bool) needs { std.sys.Fs, std.os.Libc, 
 }
 
 /// Whether a file whose facts changed still has the content and mode the index knows.
-priv fn is_same(repo: lib.Repo, e: bit.index.Entry, i: Item) -> bool needs { lib.ReadSys, std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
-    if mode_of(i.st) != e.mode || (e.ext & bit.index.INTENT_TO_ADD) != 0 { return false }
+priv fn is_same(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, i: Item) -> bool needs { lib.ReadSys, std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    if ix.mode_for(i.path, i.st) != e.mode || (e.ext & bit.index.INTENT_TO_ADD) != 0 { return false }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let link: Option<std.bytes.Bytes> = if e.mode == 0o120000u32 { .Some(bit.sys.read_link(i.path) catch { std.os.Errno { .. } => fail lib.Pass {} }) } else { .None }
     if link is .Some(to) { return git.Oid.hash_object(.Sha1, .Blob, to) == e.id }
@@ -327,8 +327,6 @@ priv fn unnamed(repo: lib.Repo, q: Ask, ix: bit.index.Index, items: Vec<Item>, f
 /// Lists the files of settled conflicts as they are now. One that is gone is settled by being gone.
 pub fn put_settled(repo: lib.Repo, torn: Vec<Vec<u8>>, mut items: Vec<Item>) needs { std.os.Libc } fails { lib.Pass } {
     if torn.len() == 0 { return }
-    // git then takes the mode from one of the sides.
-    if !repo.config.flag("core", .None, "filemode", true)? { fail lib.Pass {} }
     let behind: std.bytes.Bytes = std.bytes.Bytes.new()
     for name in torn {
         let st: std.sys.CStat = std.sys.zero_stat()
@@ -541,7 +539,7 @@ priv fn name_some(ix: bit.index.Index, items: Vec<Item>, links: Map<u64, std.byt
         let from: u64 = next.fetch_add(8, .Relaxed)
         if from >= items.len() { break }
         for k in from..std.num.min(from + 8, items.len()) {
-            let n: Named = Named { at: k, id: git.Oid.zero(.Sha1), mode: mode_of(items[k].st), known: false, returns: false, bad: true }
+            let n: Named = Named { at: k, id: git.Oid.zero(.Sha1), mode: ix.mode_for(items[k].path, items[k].st), known: false, returns: false, bad: true }
             if load(items[k].path, items[k].st, links.get_view(k), mut raw) {
                 let body: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
                 n.id = git.Oid.from_sha1(std.crypto.sha1(raw))
@@ -580,15 +578,6 @@ priv fn store_some(
             if r.is_err() { return false }
             last = named[k].id
         }
-    }
-}
-
-priv fn mode_of(st: std.sys.CStat) -> u32 {
-    let mode: u32 = std.sys.stat_mode(st).to_u32()
-    match mode & 0o170000u32 {
-        0o120000u32 => 0o120000u32,
-        0o100000u32 => if (mode & 0o100u32) != 0 { 0o100755u32 } else { 0o100644u32 },
-        _ => 0,
     }
 }
 

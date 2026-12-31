@@ -1,5 +1,45 @@
 """add: ours against real git on random working trees. `speed` times it on 20,000 files."""
 import collections, concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile, time
+def modes(O, secs, seed):
+    """core.fileMode=false: files that anybody may run or nobody, whatever the index says, and everything that reads or writes it."""
+    import random, time
+    G=os.environ.get('GIT','/usr/bin/git'); end=time.time()+secs; r=random.Random(seed); n=hand=bad=0
+    B=tempfile.mkdtemp(prefix='fm-'); E={'PATH':'/usr/bin:/bin','HOME':B,'GIT_CONFIG_NOSYSTEM':'1','BLOOD_GIT_SLOW':'1','BLOOD_GIT_ORIGINAL':os.path.join(os.path.dirname(os.path.abspath(__file__)),'exit97'),'GIT_EDITOR':'true',**{f'GIT_{w}_{k}':v for w in('AUTHOR','COMMITTER') for k,v in(('NAME','a'),('EMAIL','a@b'),('DATE','1700000000 +0000'))}}
+    def run(x,*a,d): return subprocess.run([x,*a],cwd=d,env=E,capture_output=True)
+    F=['a','b.sh','d/c','d/e.sh','n1','d/n2']
+    def state(d): 
+        s={k:run(G,*k.split(),d=d).stdout for k in ('ls-files -s','status --porcelain=v2','rev-parse HEAD HEAD^{tree}','stash list','diff')}
+        for f in F:
+            p=f'{d}/{f}'; s[f]=open(p,'rb').read() if os.path.isfile(p) else None
+        return s
+    while time.time()<end:
+        m=B+'/m'; shutil.rmtree(m,ignore_errors=True); os.makedirs(m+'/d'); g=lambda *a:run(G,*a,d=m); g('init','-q','-b','main'); val=lambda:''.join(r.choice('xyz')+'\n' for _ in range(r.choice([3,9])))
+        for f in F[:4]: open(m+'/'+f,'w').write(val()); f.endswith('.sh') and os.chmod(m+'/'+f,0o755)
+        g('add','-A'); g('commit','-qm','one'); g('checkout','-qb','side'); f=r.choice(F[:4]); open(m+'/'+f,'a').write('side\n'); g('update-index','--chmod='+r.choice('+-')+'x',r.choice(F[:4])) if r.random()<.4 else 0; g('commit','-qam','side'); g('checkout','-qf','main'); open(m+'/'+r.choice([f,f,r.choice(F[:4])]),'a').write('main\n'); g('commit','-qam','two')
+        g('config','core.fileMode','false')
+        for _ in range(r.randrange(1,5)):
+            f=r.choice(F); p=m+'/'+f; x=r.random()
+            if x<.6 and os.path.exists(p): os.chmod(p,os.stat(p).st_mode^0o111)
+            else: open(p,'a').write(r.choice(['new\n','line\n'])); r.random()<.4 and os.chmod(p,0o755)
+        open(B+'/p','wb').write(g('diff','main','side').stdout); time.sleep(.01) if r.random()<.5 else 0
+        for q in 'go': shutil.rmtree(f'{B}/{q}',ignore_errors=True); shutil.copytree(m,f'{B}/{q}',symlinks=True)
+        log=[]
+        for _ in range(r.randrange(1,6)):
+            f=r.choice(F); a=r.choice([['add','-A'],['add',f],['add','-u'],['add','-N',f],['commit','-am','c'],['commit','-m','c','--',f],['stash'],['stash','pop'],['stash','-u'],['checkout','side'],['checkout','-f','side'],['checkout','--',f],['reset','--hard'],['reset','-q','HEAD~1'],['merge','side'],['merge','--abort'],['merge','side','-Xours'],['rm',f],['rm','--cached',f],['mv',f,'moved'],['update-index','--add',f],['update-index','--chmod=+x',f],['add','--chmod=+x',f],['apply','../p'],['apply','--index','../p'],['apply','--cached','../p'],['apply','-3','../p'],['status'],['status','-s'],['status','--porcelain=v2'],['diff'],['diff','HEAD'],['diff','--raw'],['diff','--cached'],['diff','--stat','HEAD'],['cherry-pick','side'],['rebase','side'],['revert','--no-edit','HEAD'],['restore','--staged',f],['restore','--source=side',f],['switch','main'],['diff-files'],['diff-index','HEAD'],['ls-files','-m'],['clean','-fd'],['update-index','--refresh'],['read-tree','-m','-u','HEAD']]); got=[]; log.append(' '.join(a))
+            for q,x in (('g',G),('o',O)): z=run(x,*a,d=f'{B}/{q}'); got.append((z.returncode,z.stdout.replace(b'/g',b'/T'),z.stderr.replace(f'/{q}/'.encode(),b'/T/'),state(f'{B}/{q}')))
+            n+=1; X,Y=got
+            if Y[0]==97: hand+=1; os.environ.get('HANDS') and print('HAND',a); break
+            if (X[0],X[3])!=(Y[0],Y[3]) or X[1:3]!=Y[1:3]:
+                bad+=1
+                if bad<=int(os.environ.get('SHOW',4)):
+                    print('DIFF',log,X[0],Y[0])
+                    for w,i in(('out',1),('err',2)):
+                        if X[i]!=Y[i]: print('  ',w,X[i][-250:],'|',Y[i][-250:])
+                    for k in X[3]:
+                        if X[3][k]!=Y[3][k]: print('  ',k,str(X[3][k])[-330:],'\n     |',str(Y[3][k])[-330:])
+                break
+    shutil.rmtree(B); print(f'fileMode=false: {n} commands, {hand} handed over, {bad} differ')
+if os.environ.get('MODES'): modes(os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])); sys.exit()
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
 d = tempfile.mkdtemp(prefix='add-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
 base = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand,

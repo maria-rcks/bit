@@ -41,6 +41,8 @@ pub struct Rows {
     pub extensions: Vec<Extension>
     /// When the file was last written, in seconds, for [[Rows.unchanged]].
     pub mtime: u64
+    /// Whether the disk is trusted with who may run a file, as `core.fileMode` says.
+    pub modes: bool = true
 }
 
 pub linear struct Index {
@@ -74,8 +76,10 @@ pub fn open_index(path: str) -> Index needs { std.os.Libc, ReadSys, StatSys } fa
 /// [[open_index]] for the repository's own index, and with an eye to its settings.
 pub fn open_index_of(repo: Repo) -> Index needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let on: bool = repo.is_sparse()?
+    let trusts: bool = repo.config.flag("core", .None, "filemode", true)?
     let index: Index = open_index(repo.index)?
     index.rows.sparse = .Some(on)
+    index.rows.modes = trusts
     index
 }
 
@@ -174,6 +178,7 @@ pub fn Index.settled(index: Index, sides: Vec<u8>) -> Index fails { Pass } {
     for _k in 0..20 { out.push_byte(0) }
     let rows: Rows = parse_index(out)?
     rows.mtime = index.rows.mtime
+    rows.modes = index.rows.modes
     Index { map: std.ReadMap.empty(), own: out, rows, mtime: index.mtime, mtime_ns: index.mtime_ns }
 }
 
@@ -302,6 +307,9 @@ pub fn Rows.same_seconds(rows: Rows, d: [u8], e: IndexEntry, st: std.sys.CStat) 
         && std.sys.stat_size(st).to_u64() & mask == rows.fact(d, e, 36)
 }
 
+/// Whether a file can be run. Where nobody trusts the disk with that, it is what the index says.
+pub fn Rows.runs(rows: Rows, e: IndexEntry, st: std.sys.CStat) -> bool { if rows.modes { std.sys.stat_mode(st) & 0x40 != 0 } else { e.mode & 0xF000 == 0x8000 && e.mode & 0x40 != 0 } }
+
 /// Whether a file's facts equal the entry's.
 pub fn Rows.same_facts(rows: Rows, d: [u8], e: IndexEntry, st: std.sys.CStat) -> bool {
     let m: std.os.Timespec = std.sys.stat_mtime(st)
@@ -309,7 +317,7 @@ pub fn Rows.same_facts(rows: Rows, d: [u8], e: IndexEntry, st: std.sys.CStat) ->
     let mask: u64 = 0xFFFFFFFF
     let mode: u32 = std.sys.stat_mode(st).to_u32()
     let same_kind: bool = if e.mode == 0o120000 { mode & 0xF000 == 0xA000 }
-        else { mode & 0xF000 == 0x8000 && (mode & 0o100 != 0) == (e.mode & 0o100 != 0) }
+        else { mode & 0xF000 == 0x8000 && (!rows.modes || (mode & 0o100 != 0) == (e.mode & 0o100 != 0)) }
     same_kind
         && m.sec.to_u64() & mask == rows.fact(d, e, 8) && m.nsec.to_u64() == rows.fact(d, e, 12)
         && c.sec.to_u64() & mask == rows.fact(d, e, 0) && c.nsec.to_u64() == rows.fact(d, e, 4)
