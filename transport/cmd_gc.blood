@@ -365,11 +365,13 @@ pub fn is_it(args: Vec<std.bytes.Bytes>) -> bool needs { lib.ReadSys } {
     at < args.len() && (std.bytes.eq(args[at], b"gc") || std.bytes.eq(args[at], b"maintenance"))
 }
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+/// `inside` says that another command runs it and goes on afterwards. Then a clean-up in the background is a program of its
+/// own: a copy of this process would go on with that command too, and merge a second time after a `pull`.
+pub fn run(args: Vec<std.bytes.Bytes>, inside: bool = false) -> bit.Outcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
     let before: bool = std.sys.Env.var("GIT_NO_LAZY_FETCH").is_some()
-    let out: bit.Outcome = start(args)
+    let out: bit.Outcome = start(args, inside)
     // `commit` and `pull` go on in this process, and may need what the clean-up must not fetch.
     if !before && !(out is .Original) { may_fetch() }
     out
@@ -378,7 +380,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
 /// Takes back what a clean-up forbids the programs it starts.
 pub fn may_fetch() needs { bit.sys.ProcSys } { let _ = bit.sys.ProcSys.unsetenv("GIT_NO_LAZY_FETCH\0") }
 
-priv fn start(args: Vec<std.bytes.Bytes>) -> bit.Outcome
+priv fn start(args: Vec<std.bytes.Bytes>, inside: bool) -> bit.Outcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
     let f = try { lib.read_start(args)? } catch { lib.Pass {} => return passed("an option before the command") }
@@ -386,7 +388,7 @@ priv fn start(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     // Whoever does the work: a clean-up never fetches what a partial clone lacks.
     if cleans(args.view_of()[f.at..]) { let _ = lib.ReadSys.setenv("GIT_NO_LAZY_FETCH\0", "1\0", 1) }
     let old: i32 = try { transport.front.enter(f)? } catch { lib.Pass {} => return passed("a folder of -C") }
-    let out: bit.Outcome = work(f, p)
+    let out: bit.Outcome = work(f, p, inside)
     // The original starts over with the same arguments, so it has to start where we did.
     if !(out is .Original) { return out }
     if !transport.front.back(old) { return .Done { status: 128 } }
@@ -416,7 +418,7 @@ priv fn passed(why: str) -> bit.Outcome needs { std.sys.Env, std.sys.Stdio } {
     .Original
 }
 
-priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
+priv fn work(f: lib.Start, p: Plan, inside: bool) -> bit.Outcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys }
 {
     let at: str = "a GIT_ variable in the environment that changes what gc does"
@@ -468,6 +470,7 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
         std.sys.Stdio.eprintln("See \"git help gc\" for manual housekeeping.")
     }
     if behind && !p.maintenance && failed_lately(common, seconds(failure, now)) { return passed("gc.log says that the last automatic gc failed") }
+    if behind && inside { apart(); return .Done { status: 0 } }
     if behind {
         let child: bool = try { transport.sys.detach()? } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => return .Done { status: 0 } }
         if !child { return .Done { status: 0 } }
@@ -487,6 +490,18 @@ priv fn work(f: lib.Start, p: Plan) -> bit.Outcome
         return .Done { status: 1 }
     }
     out
+}
+
+/// Starts this program for the clean-up. It goes to the background by itself, so nobody waits for long. When it can't be
+/// started, the next command finds the same work.
+priv fn apart() needs { std.sys.Process } {
+    try {
+        let c: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+        for a in ["maintenance", "run", "--auto", "--quiet", "--detach"] { std.sys.arg(mut c, a) }
+        c.stdout = .Null
+        c.stderr = .Null
+        let _ = std.sys.Process.run_status(c)?
+    } catch { std.sys.IoError { .. } => {} }
 }
 
 /// The collection itself, under `gc.pid`. `log` says to leave what went wrong in `gc.log`.
