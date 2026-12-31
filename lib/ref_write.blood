@@ -347,6 +347,83 @@ pub fn point(repo: lib.Repo, mut keeper: bit.lock.Keeper, name: str, to: str, me
     }
 }
 
+/// Several changes at once: all of them, or none when one can't be made. `keep` marks those that only want to know that a ref is as
+/// `old` says, and `faults` those whose new value can't be there. [[hold_all]] raises `Pass` with nothing changed, or `Unfit` for the
+/// first change that can't be made: its number, the ref it is about in the end, and whether that is because of its new value.
+pub struct Unfit { pub at: u64, pub name: str, pub value: bool }
+
+/// Changes that can be made: every ref they are about is locked and as it should be. One of [[Held.go]] and [[Held.drop]] has to follow.
+pub linear struct Held { all: Vec<Change>, keep: Vec<bool>, plans: Vec<Vec<Step>>, locks: Vec<bit.lock.Lock>, starts: Vec<u64>, away: Vec<str>, packed: Option<std.bytes.Bytes> }
+
+pub fn hold_all(repo: lib.Repo, mut keeper: bit.lock.Keeper, all: Vec<Change>, keep: Vec<bool>, faults: Vec<bool>) -> Held needs { std.sys.Env, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Unfit, Broken } {
+    check(repo)?
+    let plans: Vec<Vec<Step>> = []
+    let names: Set<str> = Set.new()
+    for c in all {
+        if !lib.plain_name(c.name) || !(c.name == "HEAD" || c.name == "ORIG_HEAD" || c.name.starts_with("refs/")) { fail lib.Pass {} }
+        let steps: Vec<Step> = plan(repo, c)?
+        if !names.insert(value_name(steps)) { fail Broken { text: "multiple updates for ref '${value_name(steps)}' not allowed" } }
+        plans.push(steps)
+    }
+    // One name can't be a folder of another, whatever becomes of either.
+    let sorted: Vec<str> = names.items()
+    sorted.sort()
+    for name in sorted { for i in 0..name.len() { if name.byte(i) == '/' && names.contains(name[0..i].clone()) { fail Broken { text: "cannot lock ref '$name': cannot process '${name[0..i]}' and '$name' at the same time" } } } }
+    let locks: Vec<bit.lock.Lock> = Vec.new_linear<bit.lock.Lock>()
+    let starts: Vec<u64> = Vec.filled(all.len(), 0u64)
+    let bad: Option<(u64, bool)> = .None
+    let away: Vec<str> = []
+    // git comes to the refs behind symbolic ones last.
+    let order: Vec<u64> = [n for n in 0..all.len() if plans[n][0].value]
+    for n in 0..all.len() { if !plans[n][0].value { order.push(n) } }
+    for n in order {
+        starts[n] = locks.len()
+        let ready: Result<(), lib.Pass> = try hold_values(repo, all[n], mut plans[n], mut keeper, mut locks)
+        if ready is .Err(_) { bad = .Some((n, false)); break }
+        if faults[n] { bad = .Some((n, true)); break }
+        if all[n].new.is_none() && !keep[n] { away.push(value_name(plans[n])) }
+    }
+    let packed: Option<std.bytes.Bytes> = .None
+    let pass: bool = false
+    if bad.is_none() && away.len() > 0 {
+        let cut: Result<Option<std.bytes.Bytes>, lib.Pass> = try {
+            locks.push_linear(lock_packed(repo, mut keeper)?)
+            let now: std.bytes.Bytes = lib.read_small("${repo.common}/packed-refs", 1 << 30)? ?? std.bytes.Bytes.new()
+            let left: Option<std.bytes.Bytes> = .None
+            if now.len() > 0 { for name in away { if without(if left is .Some(l) { l.view_of() } else { now.view_of() }, name)? is .Some(next) { left = .Some(next) } } }
+            left
+        }
+        match move cut { .Ok(p) => { packed = p }, .Err(_) => { pass = true } }
+    }
+    if bad.is_some() || pass {
+        Vec.drain_with(move locks) { move l => keeper.abandon(move l) }
+        for steps in plans { for s in steps { if s.value { drop_parents(folder(repo, s.name), s.name) } } }
+        if bad is .Some((at, value)) { fail Unfit { at, name: value_name(plans[at]), value } }
+        fail lib.Pass {}
+    }
+    Held { all: all.clone(), keep: keep.clone(), plans: move plans, locks: move locks, starts: move starts, away: move away, packed: move packed }
+}
+
+/// Makes the changes. `Broken` when that broke off halfway.
+pub fn Held.go(move h: Held, repo: lib.Repo, keeper: bit.lock.Keeper, who: [u8]) needs { std.os.Libc } fails { Broken } {
+    let Held { all, keep, plans, locks, starts, away, packed } = move h
+    let done: Result<(), Broken> = try {
+        for n in 0..all.len() { if all[n].new.is_some() { put_new(repo, all[n], plans[n], keeper, who, mut locks, starts[n])? } }
+        for n in 0..all.len() { if all[n].new.is_none() && !keep[n] { note_gone(all[n], plans[n], who)? } }
+        if away.len() > 0 { take_away(repo, away, keeper, packed)? }
+    }
+    Vec.drain_with(move locks) { move l => keeper.abandon(move l) }
+    for n in 0..plans.len() { for s in plans[n] { if s.value && all[n].new.is_none() { drop_parents(folder(repo, s.name), s.name) } } }
+    done?
+}
+
+/// Leaves everything as it is.
+pub fn Held.drop(move h: Held, repo: lib.Repo, keeper: bit.lock.Keeper) needs { std.os.Libc } {
+    let Held { plans, locks, .. } = move h
+    Vec.drain_with(move locks) { move l => keeper.abandon(move l) }
+    for steps in plans { for s in steps { if s.value { drop_parents(folder(repo, s.name), s.name) } } }
+}
+
 /// Which refs are locked, in git's order.
 priv fn plan(repo: lib.Repo, c: Change) -> Vec<Step> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let steps: Vec<Step> = []
@@ -373,11 +450,7 @@ priv fn plan(repo: lib.Repo, c: Change) -> Vec<Step> needs { std.os.Libc, lib.Re
 priv fn hold(repo: lib.Repo, c: Change, mut steps: Vec<Step>, mut keeper: bit.lock.Keeper, mut locks: Vec<bit.lock.Lock>) -> Option<std.bytes.Bytes>
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
 {
-    for i in 0..steps.len() {
-        let path: str = "${folder(repo, steps[i].name)}/${steps[i].name}"
-        make_parents(path)?
-        locks.push_linear(try { keeper.take(path, 0o666u32)? } catch { _ => fail lib.Pass {} })
-    }
+    lock_steps(repo, steps, mut keeper, mut locks)?
     // Only now can nobody else change them.
     let .Some(map) = lib.map_file("${repo.common}/packed-refs")? else {
         check_values(repo, c, mut steps, b"")?
@@ -397,6 +470,23 @@ priv fn hold(repo: lib.Repo, c: Change, mut steps: Vec<Step>, mut keeper: bit.lo
     let cut: Result<Option<std.bytes.Bytes>, lib.Pass> = try without(now.view_of(), value_name(steps))
     lib.unmap(move now)
     cut?
+}
+
+priv fn lock_steps(repo: lib.Repo, steps: Vec<Step>, mut keeper: bit.lock.Keeper, mut locks: Vec<bit.lock.Lock>) needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc } fails { lib.Pass } {
+    for i in 0..steps.len() {
+        let path: str = "${folder(repo, steps[i].name)}/${steps[i].name}"
+        make_parents(path)?
+        locks.push_linear(try { keeper.take(path, 0o666u32)? } catch { _ => fail lib.Pass {} })
+    }
+}
+
+/// [[hold]] for one of several changes: the refs alone, without `packed-refs`.
+priv fn hold_values(repo: lib.Repo, c: Change, mut steps: Vec<Step>, mut keeper: bit.lock.Keeper, mut locks: Vec<bit.lock.Lock>) needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    lock_steps(repo, steps, mut keeper, mut locks)?
+    let .Some(map) = lib.map_file("${repo.common}/packed-refs")? else { check_values(repo, c, mut steps, b"")?; return }
+    let got: Result<(), lib.Pass> = try check_values(repo, c, mut steps, map.view_of())
+    lib.unmap(move map)
+    got?
 }
 
 priv fn value_name(steps: Vec<Step>) -> str { for s in steps { if s.value { return s.name.clone() } }; "" }
@@ -508,31 +598,52 @@ priv fn append_log(path: str, before: lib.Oid, after: lib.Oid, who: [u8], messag
 priv fn finish(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Keeper, packed: Option<std.bytes.Bytes>, who: [u8], mut locks: Vec<bit.lock.Lock>)
     needs { std.os.Libc } fails { Broken }
 {
+    if c.new.is_some() { put_new(repo, c, steps, keeper, who, mut locks, 0)?; return }
+    note_gone(c, steps, who)?
+    take_away(repo, [value_name(steps)], keeper, packed)?
+}
+
+/// `HEAD` and other refs that stand for a deleted one keep their reflogs, and say there that it is gone.
+priv fn note_gone(c: Change, steps: Vec<Step>, who: [u8]) needs { std.os.Libc } fails { Broken } {
+    for s in steps { if !s.value && s.write && !is_zero(s.before) { if s.log is .Some(path) { append_log(path, s.before, ZERO, who, c.message) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } } } } }
+}
+
+priv fn syncs(repo: lib.Repo) -> bool { (bit.settings.sync_of(repo.config) ?? bit.settings.Sync { loose: false, index: false, refs: true }).refs }
+
+/// Writes the new value and the reflogs. The locks of `steps` begin at `from`.
+priv fn put_new(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Keeper, who: [u8], mut locks: Vec<bit.lock.Lock>, from: u64) needs { std.os.Libc } fails { Broken } {
     let after: lib.Oid = c.new ?? ZERO
     let name: str = value_name(steps)
-    let sync: bool = (bit.settings.sync_of(repo.config) ?? bit.settings.Sync { loose: false, index: false, refs: true }).refs
+    let sync: bool = syncs(repo)
     for i in 0..steps.len() {
         let s: view Step = steps[i]
-        if s.value && c.new.is_none() { continue }
         if !s.write { continue }
         if s.log is .Some(path) {
             append_log(path, s.before, after, who, c.message) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } }
         }
         if !s.value { continue }
-        locks[i].write("${after.hex()}\n") catch { _ => fail Broken { text: "couldn't write '$name'" } }
-        if sync { locks[i].flush() catch { _ => fail Broken { text: "couldn't write '$name'" } } }
-        keeper.publish(mut locks[i]) catch { _ => fail Broken { text: "couldn't set '$name'" } }
+        locks[from + i].write("${after.hex()}\n") catch { _ => fail Broken { text: "couldn't write '$name'" } }
+        if sync { locks[from + i].flush() catch { _ => fail Broken { text: "couldn't write '$name'" } } }
+        keeper.publish(mut locks[from + i]) catch { _ => fail Broken { text: "couldn't set '$name'" } }
     }
-    if c.new.is_some() { return }
-    let base: str = folder(repo, name)
+}
+
+/// Deletes refs whose locks we have. `packed` is `packed-refs` without them, when it had one.
+priv fn take_away(repo: lib.Repo, names: Vec<str>, keeper: bit.lock.Keeper, packed: Option<std.bytes.Bytes>) needs { std.os.Libc } fails { Broken } {
     // The reflog goes first: a ref without one is a smaller fault than one without a ref.
-    std.os.unlink_bytes_quiet("$base/logs/$name")
-    drop_parents("$base/logs", name)
+    for name in names {
+        let base: str = folder(repo, name)
+        std.os.unlink_bytes_quiet("$base/logs/$name")
+        drop_parents("$base/logs", name)
+    }
     if packed is .Some(bytes) {
-        keeper.replace("${repo.common}/packed-refs", "${repo.common}/packed-refs.new", bytes, sync) catch {
+        keeper.replace("${repo.common}/packed-refs", "${repo.common}/packed-refs.new", bytes, syncs(repo)) catch {
             std.os.Errno { code } => fail Broken { text: "unable to write packed-refs: ${std.sys.io_of(code, "").kind.message()}" },
         }
     }
-    let gone: Result<(), std.os.Errno> = try std.os.unlink_bytes("$base/$name")
-    if gone is .Err(e) { if e.code != std.os.ENOENT { fail Broken { text: "unable to unlink '$base/$name': ${std.sys.io_of(e.code, "").kind.message()}" } } }
+    for name in names {
+        let base: str = folder(repo, name)
+        let gone: Result<(), std.os.Errno> = try std.os.unlink_bytes("$base/$name")
+        if gone is .Err(e) { if e.code != std.os.ENOENT { fail Broken { text: "unable to unlink '$base/$name': ${std.sys.io_of(e.code, "").kind.message()}" } } }
+    }
 }

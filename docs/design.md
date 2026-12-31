@@ -85,7 +85,8 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
 | `stash` | `push` with paths, `-u`, `-a`, `-k`, `-S`, `-m` and `-q`, `save`, `create`, `store`, `pop`, `apply`, `branch`, `drop`, `list`, `show`, `clear`. `-p`, `show -u`, `-S` for a file that changed again since, and `--index` on another commit go to git |
 | `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`, sparse checkouts or settings of single worktrees |
-| `write-tree`, `read-tree`, `commit-tree`, `hash-object`, `update-ref` | common forms |
+| `write-tree`, `read-tree`, `commit-tree`, `hash-object` | common forms |
+| `update-ref` | one ref, or with `--stdin`, `-z` too, any number at once: all are locked and checked before the first one changes. `prepare` keeps the locks until `commit` or `abort`. `symref-*` commands go to git |
 
 Submodules, filters, line ends that need converting, SHA-256 and reftable go to the original.
 

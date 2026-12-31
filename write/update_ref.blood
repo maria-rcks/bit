@@ -1,14 +1,255 @@
-/// `git update-ref [-m MSG] [--no-deref] [--create-reflog] REF NEW [OLD]` and `-d REF [OLD]`.
+/// `git update-ref [-m MSG] [--no-deref] [--create-reflog] REF NEW [OLD]`, `-d REF [OLD]`, and `--stdin [-z]` for many at once.
 namespace bit.write.update_ref
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
-{
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DetachSys }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    for k in 1..args.len() { if std.bytes.eq(args[k], b"--stdin") { return listed(args) } }
     try { answer(args)? } catch { lib.Pass {} => .Original }
 }
 
+// Many at once
+
+struct Stop { text: str }
+
+/// What has been read of standard input. `zeros`: its parts end in a zero byte.
+struct Input { held: std.bytes.Bytes, at: u64 = 0, over: bool = false, zeros: bool = false }
+
+/// The transaction that is being put together. `state` is `o` until somebody says `start`, then `s`, and `c` behind a `commit` or `abort`.
+struct Deal { changes: Vec<bit.refs.Change> = [], keep: Vec<bool> = [], itself: bool = false, state: u8 = 'o' }
+
+priv fn listed(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let i: Input = Input { held: std.bytes.Bytes.new() }
+    let said: bool = false
+    try { follow(args, mut i, mut said)?; .Done { status: 0 } } catch {
+        Stop { text } => { std.sys.Stdio.eprintln("fatal: $text"); .Done { status: 128 } },
+        lib.Pass {} => {
+            // Nothing has changed, and the original gets to read all of it again.
+            if said { std.sys.Stdio.eprintln("fatal: this can't be done in one go with what came before"); return .Done { status: 128 } }
+            while i.more() {}
+            if !bit.write.apply.hand_back(i.held) { std.sys.Stdio.eprintln("fatal: could not pass the list on"); return .Done { status: 128 } }
+            .Original
+        },
+    }
+}
+
+/// Reads on. False at the end.
+priv fn Input.more(mut i: Input) -> bool needs { std.os.Libc } {
+    if i.over { return false }
+    let chunk: Vec<u8> = Vec.filled(65_536, 0u8)
+    let n: i64 = std.os.Libc.read(0i32, mut chunk) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true }; -1 } }
+    if n <= 0 { i.over = true; return false }
+    i.held.push_bytes(chunk.view_of()[0..n.to_u64()])
+    true
+}
+
+/// The next line, or the next part, with whether it had its end. Whoever writes it may wait for an answer first.
+priv fn Input.next(mut i: Input) -> Option<(str, bool)> needs { std.os.Libc } fails { lib.Pass } {
+    let end: u8 = if i.zeros { 0 } else { '\n' }
+    let to: u64 = std.bytes.find_byte(i.held, i.at, i.held.len(), end)
+    while to >= i.held.len() && i.more() { to = std.bytes.find_byte(i.held, i.at, i.held.len(), end) }
+    if to >= i.held.len() {
+        if i.at >= i.held.len() { return .None }
+        let rest: str = lib.text(i.held.view_range(i.at, i.held.len()))?.clone()
+        i.at = i.held.len()
+        return .Some((rest, false))
+    }
+    let l: str = lib.text(i.held.view_range(i.at, to))?.clone()
+    i.at = to + 1
+    .Some((l, true))
+}
+
+priv fn follow(args: Vec<std.bytes.Bytes>, mut i: Input, mut said: bool) needs { Sys } fails { lib.Pass, Stop } {
+    let (message, itself, start_log): (Vec<u8>, bool, bool) = ([], false, false)
+    let k: u64 = 1
+    while k < args.len() {
+        match lib.text(args[k])? {
+            "--stdin" => {}, "-z" => { i.zeros = true }, "--no-deref" => { itself = true }, "--create-reflog" => { start_log = true },
+            "-m" => { k += 1; if k >= args.len() || args[k].len() == 0 { fail lib.Pass {} }; message = args[k].view_of().to_vec() },
+            _ => fail lib.Pass {},
+        }
+        k += 1
+    }
+    let repo: lib.Repo = bit.env.open_bare()?
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    let deal: Deal = Deal { itself }
+    while i.next()? is .Some((line, whole)) {
+        if line.is_empty() { fail Stop { text: "empty command in input" } }
+        if line.starts_with(" ") || line.starts_with("\t") { fail Stop { text: "whitespace before command: $line${if whole && !i.zeros { "\n" } else { "" }}" } }
+        let cut: u64 = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let word: str = line[0..cut].clone()
+        let rest: str = if cut < line.len() { line[cut + 1..].clone() } else { "" }
+        let end: str = if whole && !i.zeros { "\n" } else { "" }
+        match word {
+            "start" | "prepare" | "commit" | "abort" => {
+                if cut < line.len() { fail lib.Pass {} }
+                if word == "prepare" {
+                    if deal.state == 'c' { fail Stop { text: "transaction is closed" } }
+                    let made: bool = carry_out(repo, deal, who, mut i, "prepare", mut said)?
+                    if i.over && !made && i.at >= i.held.len() && !ends_in_abort(i) { return }
+                    deal = Deal { itself, state: 'c' }
+                    let _ = bit.sys.say(if made { "commit: ok\n" } else { "abort: ok\n" })
+                    continue
+                }
+                if deal.state == 'c' && word != "start" { fail Stop { text: "transaction is closed" } }
+                if word == "start" {
+                    if deal.state == 's' { fail Stop { text: "cannot restart ongoing transaction" } }
+                    deal = Deal { itself, state: 's' }
+                } else {
+                    if word == "commit" { let _ = carry_out(repo, deal, who, mut i, "commit", mut said)? }
+                    deal = Deal { itself, state: 'c' }
+                }
+                let _ = bit.sys.say("$word: ok\n")
+                said = true
+            },
+            "option" => {
+                if deal.state == 'c' { fail Stop { text: "transaction is closed" } }
+                if rest != "no-deref" { fail Stop { text: "option unknown: $rest$end" } }
+                deal.itself = true
+            },
+            "update" | "create" | "delete" | "verify" if cut < line.len() => {
+                if deal.state == 'c' { fail Stop { text: "transaction is closed" } }
+                add(repo, word, rest, whole, mut i, mut deal)?
+                let n: u64 = deal.changes.len() - 1
+                deal.changes[n].message = message.clone()
+                deal.changes[n].start_log = start_log
+                deal.itself = itself
+            },
+            _ => { if word.starts_with("symref-") { fail lib.Pass {} }; fail Stop { text: "unknown command: $line$end" } },
+        }
+    }
+    // One that was started has to be ended too.
+    if deal.state == 'o' { let _ = carry_out(repo, deal, who, mut i, "", mut said)? }
+}
+
+priv fn ends_in_abort(i: Input) -> bool { let d: [u8] = i.held; let end: [u8] = if i.zeros { b"abort\x00" } else { b"abort\n" }; d.len >= end.len && std.bytes.eq(d[d.len - end.len..], end) }
+
+/// One line for a ref, or in the other form its first part, with the values in the parts after it.
+priv fn add(repo: lib.Repo, word: str, rest: str, whole: bool, mut i: Input, mut deal: Deal) needs { Sys } fails { lib.Pass, Stop } {
+    let name: str = ""
+    let values: Vec<str> = []
+    let most: u64 = if word == "update" { 2 } else { 1 }
+    if i.zeros {
+        name = rest.clone()
+        if !whole { fail lib.Pass {} }
+    } else {
+        let at: u64 = 0
+        if rest.starts_with("\"") {
+            while at + 1 < rest.len() && (at == 0 || rest.byte(at) != '"') { at += if rest.byte(at) == '\\' && at > 0 { 2 } else { 1 } }
+            let .Some(plain) = lib.unquoted(rest[0..at + 1]) else { fail Stop { text: "badly quoted argument: $rest" } }
+            name = lib.text(plain)?.clone()
+            at += 1
+        } else { at = std.bytes.find_byte(rest, 0, rest.len(), ' '); name = rest[0..at].clone() }
+        let left: str = if at < rest.len() { rest[at + 1..].clone() } else { "" }
+        while !left.is_empty() && values.len() < most {
+            if left.starts_with("\"") { fail lib.Pass {} }
+            let to: u64 = std.bytes.find_byte(left, 0, left.len(), ' ')
+            values.push(left[0..to].clone())
+            left = if to < left.len() { left[to + 1..].clone() } else { "" }
+        }
+        if !left.is_empty() { fail Stop { text: "$word $name: extra input:  $left${if whole { "\n" } else { "" }}" } }
+    }
+    if name.is_empty() { fail Stop { text: "$word: missing <ref>" } }
+    if !lib.plain_name(name) { fail Stop { text: "invalid ref format: $name" } }
+    if name.contains("..") || !(name == "HEAD" || name == "ORIG_HEAD" || name.starts_with("refs/")) { fail lib.Pass {} }
+    if i.zeros {
+        for _ in 0..most {
+            let .Some((v, ended)) = i.next()? else { fail Stop { text: "$word $name: unexpected end of input when reading ${if values.is_empty() && (word == "update" || word == "create") { "<new-oid>" } else { "<old-oid>" }}" } }
+            if !ended { fail lib.Pass {} }
+            values.push(v)
+        }
+    } else if !whole { fail Stop { text: "$word $name: unexpected end of input when reading ${if values.is_empty() && (word == "update" || word == "create") { "<new-oid>" } else { "<old-oid>" }}" } }
+    let c: bit.refs.Change = bit.refs.Change { name: name.clone(), new: .None, itself: deal.itself }
+    if word == "update" || word == "create" {
+        if values.is_empty() || (values[0].is_empty() && !(word == "update" && (i.zeros || values.len() > 1))) { fail Stop { text: "$word $name: missing <new-oid>" } }
+        let id: lib.Oid = if values[0].is_empty() { bit.refs.ZERO } else { known(repo, word, name, values[0], "<new-oid>")? }
+        if id.raw == bit.refs.ZERO.raw { if word == "create" { fail Stop { text: "create $name: zero <new-oid>" } } } else { c.new = .Some(id) }
+        if word == "create" { c.old = .Some(bit.refs.ZERO) }
+        else if values.len() > 1 { if !values[1].is_empty() { c.old = .Some(known(repo, word, name, values[1], "<old-oid>")?) } else if !i.zeros { c.old = .Some(bit.refs.ZERO) } }
+    } else if !values.is_empty() && !values[0].is_empty() {
+        let id: lib.Oid = known(repo, word, name, values[0], "<old-oid>")?
+        if word == "delete" && id.raw == bit.refs.ZERO.raw { fail Stop { text: "delete $name: zero <old-oid>" } }
+        c.old = .Some(id)
+    } else if word == "verify" { c.old = .Some(bit.refs.ZERO) }
+    deal.changes.push(c)
+    deal.keep.push(word == "verify")
+}
+
+priv fn known(repo: lib.Repo, word: str, name: str, value: str, what: str) -> lib.Oid needs { std.os.Libc, std.tasks.Tasks, lib.ReadSys, lib.StatSys } fails { lib.Pass, Stop } {
+    if value.len() == 40 { if lib.Oid.from_hex(value) is .Some(id) { return id } }
+    if !value.starts_with("@") && bit.names.doubtful(repo, value)? { fail lib.Pass {} }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<Option<lib.Oid>, lib.Pass> = try {
+        let store: lib.Store = lib.open_store(repo.common)?
+        let h: lib.History = lib.open_history(repo)
+        let one: Result<Option<lib.Oid>, lib.Pass> = try { .Ok(.Some(lib.name_rev(repo, packed, mut store, mut h, value)?.id)) } catch { lib.NoName { .. } => .Ok(.None), lib.Pass {} => .Err(lib.Pass {}) }
+        lib.close_store(move store)
+        one?
+    }
+    lib.unmap(move packed)
+    r? ?? { fail Stop { text: "$word $name: invalid $what: $value" } }
+}
+
+/// Makes the changes, all of them or none. `how` is the word that asked for it. After `prepare` git answers once every ref is locked, and what is said next
+/// decides. Answers whether they were made.
+priv fn carry_out(repo: lib.Repo, deal: Deal, who: [u8], mut i: Input, how: str, mut said: bool) -> bool needs { Sys } fails { lib.Pass, Stop } {
+    let waits: bool = how == "prepare"
+    if deal.changes.is_empty() && !waits { return true }
+    let asked: str = if how.is_empty() { "" } else { "$how: " }
+    // Why a new value can't be there, for each change.
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<Vec<str>, lib.Pass> = try {
+        let out: Vec<str> = []
+        for c in deal.changes {
+            let why: str = ""
+            if c.new is .Some(id) {
+                if !lib.is_here(mut store, id)? { why = "nonexistent" } else {
+                    let o: lib.Object = lib.read_object(mut store, id)?
+                    if !(o.kind is .Commit) { why = "non-commit" }
+                }
+            }
+            // Only branches have to hold commits.
+            if why == "non-commit" && !(c.name == "HEAD" || c.name.starts_with("refs/heads/")) { why = "" }
+            out.push(why)
+        }
+        out
+    }
+    lib.close_store(move store)
+    let faults: Vec<str> = r?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let h: bit.refs.Held = bit.refs.hold_all(repo, mut keeper, deal.changes, deal.keep, [!f.is_empty() for f in faults]) catch {
+        bit.refs.Unfit { at, name, value } => {
+            let c: bit.refs.Change = deal.changes[at].clone()
+            if value {
+                let hex: str = (c.new ?? bit.refs.ZERO).hex()
+                fail Stop { text: "${asked}cannot update ref '$name': ${if faults[at] == "nonexistent" { "trying to write ref '$name' with nonexistent object $hex" } else { "trying to write non-commit object $hex to branch '$name'" }}" }
+            }
+            let text: str = bit.refs.trouble(repo, c)
+            if text == "cannot lock ref '${c.name}'" { fail lib.Pass {} }
+            fail Stop { text: "$asked$text" }
+        },
+        bit.refs.Broken { text } => fail Stop { text: "$asked$text" },
+        lib.Pass {} => fail lib.Pass {},
+    }
+    if waits {
+        let _ = bit.sys.say("prepare: ok\n")
+        said = true
+        let next: Result<Option<(str, bool)>, lib.Pass> = try i.next()
+        let word: str = if next is .Ok(line) { if line is .Some((l, _)) { l.clone() } else { "" } } else { "" }
+        if word != "commit" {
+            h.drop(repo, keeper)
+            if word.is_empty() || word == "abort" { return false }
+            fail Stop { text: "prepared transactions can only be closed" }
+        }
+    }
+    h.go(repo, keeper, who) catch { bit.refs.Broken { text } => fail Stop { text } }
+    true
+}
+
+// One
+
 priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+    needs { Sys } fails { lib.Pass }
 {
     let words: Vec<str> = []
     let gone: bool = false

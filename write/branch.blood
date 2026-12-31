@@ -170,6 +170,8 @@ fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, who
     if q.words.is_empty() { fail fatal("branch name required") }
     let current: Option<str> = lib.current_branch(repo)?
     let bad: bool = false
+    // Said once it is certain that the original isn't needed.
+    let said: Vec<str> = []
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     let h: lib.History = lib.open_history(repo)
     let gone: Vec<(str, lib.Oid)> = []
@@ -180,11 +182,11 @@ fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, who
         let full: str = if q.far { "refs/remotes/$name" } else { "refs/heads/$name" }
         if !q.far {
             let at: str = place_of(repo, current, name)?
-            if !at.is_empty() { std.sys.Stdio.eprintln("error: cannot delete branch '$name' used by worktree at '$at'"); bad = true; continue }
+            if !at.is_empty() { said.push("error: cannot delete branch '$name' used by worktree at '$at'"); bad = true; continue }
         }
         let found: Option<lib.Oid> = if lib.plain_name(full) { lib.read_ref(repo, packed, full)? } else { .None }
         let .Some(id) = found else {
-            std.sys.Stdio.eprintln(if q.far { "error: remote-tracking branch '$name' not found" } else { "error: branch '$name' not found" })
+            said.push(if q.far { "error: remote-tracking branch '$name' not found" } else { "error: branch '$name' not found" })
             bad = true
             continue
         }
@@ -197,10 +199,10 @@ fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, who
             let there: bool = if measure is .Some(b) { b == id || lib.leads_to(mut store, mut h, b, id)? } else { false }
             if base.is_some() && head is .Some(b) {
                 let here: bool = b == id || lib.leads_to(mut store, mut h, b, id)?
-                if here != there { std.sys.Stdio.eprintln(if there { "warning: deleting branch '$name' that has been merged to\n         '${up ?? ""}', but not yet merged to HEAD" } else { "warning: not deleting branch '$name' that is not yet merged to\n         '${up ?? ""}', even though it is merged to HEAD" }) }
+                if here != there { said.push(if there { "warning: deleting branch '$name' that has been merged to\n         '${up ?? ""}', but not yet merged to HEAD" } else { "warning: not deleting branch '$name' that is not yet merged to\n         '${up ?? ""}', even though it is merged to HEAD" }) }
             }
             if !there {
-                std.sys.Stdio.eprintln("error: the branch '$name' is not fully merged${if repo.config.flag("advice", .None, "forcedeletebranch", true)? { "\nhint: If you are sure you want to delete it, run 'git branch -D $name'\nhint: Disable this message with \"git config advice.forceDeleteBranch false\"" } else { "" }}")
+                said.push("error: the branch '$name' is not fully merged${if repo.config.flag("advice", .None, "forcedeletebranch", true)? { "\nhint: If you are sure you want to delete it, run 'git branch -D $name'\nhint: Disable this message with \"git config advice.forceDeleteBranch false\"" } else { "" }}")
                 bad = true
                 continue
             }
@@ -213,10 +215,12 @@ fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, who
         if lib.read_small("${repo.common}/$full", 8192)? is .Some(d) { let t: str = lib.text(d)?.trim().clone(); if t.starts_with("ref: ") { link = .Some(t[5..].clone()) } }
         let short: str = if link is .Some(t) { t } else { id.hex()[0..store.unique_length(id, least)?].clone() }
         let done: Result<(), Stop> = try change(repo, mut keeper, bit.refs.Change { name: full, new: .None, old: if link.is_some() { .None } else { .Some(id) }, itself: true }, who)
+        for t in std.mem.take(mut said) { std.sys.Stdio.eprintln(t) }
         if done is .Err(e) { std.sys.Stdio.eprintln("error: ${if e.text.starts_with("fatal: ") { e.text[7..].clone() } else { e.text.clone() }}"); bad = true; continue }
         if !q.far { forget(repo, name) }
         if !q.quiet { let _ = bit.sys.say("Deleted ${if q.far { "remote-tracking " } else { "" }}branch $name (was $short).\n") }
     }
+    for t in said { std.sys.Stdio.eprintln(t) }
     if bad { 1 } else { 0 }
 }
 
