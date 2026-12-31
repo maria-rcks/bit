@@ -47,12 +47,22 @@ for k, steps in WRITES.items(): at = d + '/m0'; ready(at, 'm0', G); [edit(at) if
 for k, steps in WRITES.items():
     at = d + '/m1'; quiet = ready(at, 'm1') + [run(*[y.replace('NAME', 'm1') for y in x], exe=O, cwd=at) for x in steps if x or edit(at)]
     for x in quiet: x.returncode and print('NOT OURS', k, x.args[1:], x.returncode, x.stderr[-200:])
+# Half-finished files of a clean-up are counted like git does, and don't make a command give up.
+left = [f'{w}/.git/objects/{f}' for f in ('pack/tmp_pack_x', 'pack/.tmp-1-pack-x.pack', 'pack/pack-' + '1' * 40 + '.pack', 'pack/pack-' + '2' * 40 + '.rev', 'pack/pack-' + '3' * 40 + '.idx', 'ab/tmp_obj_x')]
+os.makedirs(w + '/.git/objects/ab', exist_ok=True); [open(f, 'wb').write(b'x' * 999) for f in left]
+for at in (w, d + '/m1'):
+    for a in (['count-objects'], ['count-objects', '-v'], ['count-objects', '-vH']):
+        x, y = run(*a, cwd=at), run(*a, exe=O, cwd=at); s = lambda p: (p.returncode, p.stdout, sorted(p.stderr.splitlines())); s(x) == s(y) or print('NOT THE SAME', a, at, s(x), s(y))
+[os.unlink(f) for f in left]
 def locks():
     """What packing refs and trimming reflogs does to others: refs change their place, and every lock is taken for a moment."""
     q = random.Random(5); g = w + '/.git'
     while not over.is_set():
         x = q.random()
         if x < .3: run('pack-refs', '--all', '--prune')
+        elif x < .36:
+            # Files that a clean-up hasn't finished.
+            os.makedirs(g + '/objects/ab', exist_ok=True); [open(f, 'wb').write(b'x' * 999) for f in left]; time.sleep(q.choice([.01, .05, .2])); [os.unlink(f) for f in left]
         elif x < .5: [run('update-ref', *y) for y in (['refs/heads/brief', 'start'], ['-d', 'refs/heads/brief'])]
         elif x < .6: run('worktree', 'add', '-q', '--detach', d + '/brief', 'start'); run('worktree', 'remove', '--force', d + '/brief')
         else:
