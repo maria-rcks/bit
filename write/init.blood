@@ -75,7 +75,7 @@ priv fn answer(q: Ask) -> u8
 priv fn again(q: Ask, home: str) -> u8
     needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys } fails { lib.Pass }
 {
-    if q.branch.is_some() || exists("$home/commondir") { fail lib.Pass {} }
+    if exists("$home/commondir") { fail lib.Pass {} }
     let st: std.sys.CStat = std.sys.zero_stat()
     for (name, kind) in [("", 0o040000u32), ("/objects", 0o040000u32), ("/refs", 0o040000u32), ("/HEAD", 0o100000u32), ("/config", 0o100000u32)] {
         if std.os.lstat_bytes_code("$home$name", mut st) != 0 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) != kind { fail lib.Pass {} }
@@ -93,6 +93,7 @@ priv fn again(q: Ask, home: str) -> u8
     let low: str = std.text.lower(text)
     for word in ["repositoryformatversion", "filemode", "bare", "logallrefupdates"] { if low.split(word).len() != 2 { fail lib.Pass {} } }
     for word in ["sharedrepository", "worktree", "[extensions", "[init", "[include"] { if low.contains(word) { fail lib.Pass {} } }
+    if q.branch is .Some(b) { std.sys.Stdio.eprintln("warning: re-init: ignored --initial-branch=$b") }
     let t: Templates = templates()?
     let probe: str = "$home/tmp-mode-${bit.sys.pid()}"
     if exists(probe) || trusts_modes(probe) != text.starts_with("${first}true") { fail lib.Pass {} }
@@ -113,19 +114,41 @@ pub fn create(home: str, bare: bool, branch: str) needs { bit.sys.ProcSys, std.s
 }
 
 /// The folder typed, as a full path without links.
-priv fn place(here: str, typed: str) -> str needs { std.os.Libc, std.sys.Fs } fails { lib.Pass } {
+priv fn place(here: str, typed: str) -> str needs { std.os.Libc, std.sys.Fs, lib.ReadSys } fails { lib.Pass } {
     let full: str = if typed.starts_with("/") { typed.clone() } else if here == "/" { "/$typed" } else { "$here/$typed" }
-    while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
-    for part in full.split("/") { if part == ".." || part == "." { if typed == "." { return here.clone() }; fail lib.Pass {} } }
-    if full.contains("//") { fail lib.Pass {} }
-    // Every folder on the way that exists has to be a real one.
+    // As the system goes there: a folder up from a link is a folder up from where that leads.
+    let todo: Vec<str> = [p.clone() for p in full.split("/")]
+    todo.reverse()
+    let at: str = ""
+    let (links, missing): (u64, bool) = (0, false)
     let st: std.sys.CStat = std.sys.zero_stat()
-    for k in 1..full.len() + 1 {
-        if k < full.len() && full.byte(k) != '/' { continue }
-        if std.os.lstat_bytes_code(full[0..k], mut st) != 0 { break }
-        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { fail lib.Pass {} }
+    while todo.len() > 0 {
+        let part: str = todo.pop() ?? ""
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if missing { fail lib.Pass {} }
+            let cut: u64 = at.len()
+            while cut > 0 && at.byte(cut - 1) != '/' { cut -= 1 }
+            at = if cut == 0 { "" } else { at[0..cut - 1].clone() }
+            continue
+        }
+        let next: str = "$at/$part"
+        if missing || std.os.lstat_bytes_code(next, mut st) != 0 { missing = true; at = next; continue }
+        let form: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+        if form == 0o120000u32 {
+            links += 1
+            if links > 40 { fail lib.Pass {} }
+            let to: str = lib.text(bit.sys.read_link(next) catch { std.os.Errno { .. } => fail lib.Pass {} })?.clone()
+            if to.starts_with("/") { at = "" }
+            let parts: Vec<str> = [p.clone() for p in to.split("/")]
+            parts.reverse()
+            for p in parts { todo.push(p.clone()) }
+            continue
+        }
+        if form != 0o040000u32 { fail lib.Pass {} }
+        at = next
     }
-    full
+    if at.is_empty() { "/" } else { at }
 }
 
 priv fn exists(path: str) -> bool needs { std.os.Libc } { let st: std.sys.CStat = std.sys.zero_stat(); std.os.lstat_bytes_code(path, mut st) == 0 }
