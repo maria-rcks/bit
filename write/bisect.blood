@@ -1,0 +1,692 @@
+/// `git bisect`, by its manual page and `git-bisect-lk2009`: finds the commit that brought a change by asking about the one that halves
+/// what is left. All it knows is in files of `.git` and in `refs/bisect`, as git keeps them, so either can go on with what the other began.
+namespace bit.write.bisect
+
+bundle Sys = { bit.write.pick.Sys }
+
+struct Stop { text: str, status: u8 }
+
+const USAGE: str = "usage: git bisect start [--term-(new|bad)=<term> --term-(old|good)=<term>]    [--no-checkout] [--first-parent] [<bad> [<good>...]] [--]    [<pathspec>...]\n   or: git bisect (good|bad) [<rev>...]\n   or: git bisect terms [--term-good | --term-bad]\n   or: git bisect skip [(<rev>|<range>)...]\n   or: git bisect next\n   or: git bisect reset [<commit>]\n   or: git bisect visualize\n   or: git bisect replay <logfile>\n   or: git bisect log\n   or: git bisect run <cmd> [<arg>...]\n"
+
+/// The words for the two states. Empty until something is said about a commit.
+struct Terms { bad: str, good: str }
+
+/// The commits something is known about.
+struct Known { bad: Option<lib.Oid>, good: Vec<lib.Oid>, skipped: Vec<lib.Oid> }
+
+/// One bisection.
+struct Work {
+    repo: lib.Repo
+    dir: str
+    terms: Terms
+    keeper: bit.lock.Keeper
+    who: std.bytes.Bytes
+    /// What was said about the last step, for `BISECT_RUN`.
+    heard: Option<str> = .None
+    /// The search came to its end.
+    done: bool = false
+}
+
+fn error(text: str) -> Stop { Stop { text: "error: $text", status: 1 } }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let words: Vec<str> = []
+    for k in 1..args.len() { words.push(lib.text(args[k])?.clone()) }
+    if words.is_empty() { fail Stop { text: "fatal: need a command\n\n$USAGE", status: 129 } }
+    if words[0] == "-h" || words[0] == "--help-all" { let _ = bit.sys.say("$USAGE\n"); return 129 }
+    if words[0].starts_with("-") { fail lib.Pass {} }
+    let repo: lib.Repo = bit.env.open_shared()?
+    if repo.no_files() || std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
+    let w: Work = Work { dir: repo.git_dir.clone(), terms: Terms { bad: "", good: "" }, keeper: bit.lock.Keeper.new(), who: bit.ident.logged(repo.config)?, repo }
+    // Whatever fails later must not go to git halfway.
+    bit.refs.movable(w.repo)?
+    w.read_terms()?
+    // Everything happens in the top folder, and paths count from there too.
+    lib.ReadSys.chdir(lib.c_path(w.repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    w.repo.prefix = ""
+    let rest: Vec<str> = [words[k].clone() for k in 1..words.len()]
+    try { w.act(words[0].clone(), rest)? } catch { bit.write.pick.Stop { text, status } => fail Stop { text: text.clone(), status }, _ => ? }
+}
+
+fn Work.act(mut w: Work, name: str, rest: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    match name {
+        "start" => w.start(rest)?,
+        "reset" => { if rest.len() > 1 { fail error("'git bisect reset' requires either no argument or a commit") }; w.reset(if rest.is_empty() { .None } else { .Some(rest[0].clone()) })?; 0 },
+        "terms" => w.tell_terms(rest)?,
+        "next" => {
+            if !rest.is_empty() { fail error("'git bisect next' requires 0 arguments") }
+            w.begun()?
+            if !w.ready(true, true)? { return 1 }
+            w.settle(w.next()?)?
+        },
+        "log" => {
+            let t: str = w.get("BISECT_LOG")? ?? ""
+            if t.is_empty() { fail error("We are not bisecting.") }
+            if bit.sys.say(t) { 0 } else { 128 }
+        },
+        "replay" => { if rest.len() != 1 { fail error("no logfile given") }; w.replay(rest[0].clone())? },
+        "skip" => w.skip(rest)?,
+        "visualize" | "view" => w.view(rest)?,
+        "run" => { if rest.is_empty() { fail error("'git bisect run' failed: no command provided.") }; w.try_all(rest)? },
+        _ => {
+            w.fit(name)?
+            w.begun()?
+            if w.terms.bad.is_empty() { return 1 }
+            w.mark(name, rest)?
+        },
+    }
+}
+
+/// Says something about a step.
+fn Work.say(mut w: Work, text: str) needs { Sys } { let _ = bit.sys.say(text); if w.heard is .Some(old) { w.heard = .Some("$old$text") } }
+
+fn Work.has(w: Work, file: str) -> bool needs { Sys } { lib.named("${w.dir}/$file") }
+
+fn Work.get(w: Work, file: str) -> Option<str> needs { Sys } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("${w.dir}/$file", 1 << 28)? else { return .None }
+    .Some(lib.text(d)?.clone())
+}
+
+fn Work.put(w: Work, file: str, text: str) needs { Sys } fails { Stop } {
+    bit.sys.write_file("${w.dir}/$file", std.bytes.of_str(text)) catch { std.os.Errno { .. } => fail error("could not write to file '${w.dir}/$file'") }
+}
+
+fn Work.note(w: Work, text: str) needs { Sys } fails { lib.Pass, Stop } { let old: str = w.get("BISECT_LOG")? ?? ""; w.put("BISECT_LOG", "$old$text")? }
+
+fn Work.read_terms(mut w: Work) needs { Sys } fails { lib.Pass } {
+    let .Some(t) = w.get("BISECT_TERMS")? else { return }
+    let l: Vec<str> = [x.clone() for x in t.lines()]
+    if l.len() >= 2 { w.terms = Terms { bad: l[0].clone(), good: l[1].clone() } }
+}
+
+/// What everything but `start` needs. On a terminal git offers to start.
+fn Work.begun(w: Work) needs { Sys } fails { lib.Pass, Stop } {
+    if (w.get("BISECT_START")? ?? "").len() > 0 { return }
+    if lib.ReadSys.isatty(0) != 0 { fail lib.Pass {} }
+    fail Stop { text: "You need to start by \"git bisect start\"\n", status: 1 }
+}
+
+fn quoted(words: Vec<str>) -> str { let out: str = ""; for w in words { out.push(" ${transport.address.quoted(w)}") }; out }
+
+/// Takes apart what [[quoted]] made.
+fn unquoted(text: str) -> Vec<str> fails { lib.Pass } {
+    let out: Vec<str> = []
+    let (now, open, any): (std.bytes.Bytes, bool, bool) = (std.bytes.Bytes.new(), false, false)
+    let k: u64 = 0
+    while k < text.len() {
+        let b: u8 = text.byte(k)
+        k += 1
+        if open { if b == '\'' { open = false } else { now.push_byte(b) }; continue }
+        if b == '\'' { open = true; any = true; continue }
+        if b == '\\' { if k >= text.len() { fail lib.Pass {} }; now.push_byte(text.byte(k)); k += 1; continue }
+        if b == ' ' || b == '\n' { if any { out.push(lib.text(now)?.clone()); now = std.bytes.Bytes.new(); any = false }; continue }
+        now.push_byte(b)
+        any = true
+    }
+    if open { fail lib.Pass {} }
+    if any { out.push(lib.text(now)?.clone()) }
+    out
+}
+
+/// The commit a word stands for.
+fn Work.commit(w: Work, word: str) -> Option<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let said: str = bit.write.pick.ask(["rev-parse", "--verify", "-q", "$word^{commit}"]) catch { bit.write.pick.Stop { .. } => return .None, _ => ? }
+    lib.Oid.from_hex(said.trim())
+}
+
+fn Work.title(w: Work, id: lib.Oid) -> str needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(w.repo.common)?
+    let r: Result<str, lib.Pass> = try { bit.write.pick.subject(lib.read_commit(mut store, id)?)? }
+    lib.close_store(move store)
+    r?
+}
+
+/// Another command of ours, on our streams.
+fn own(words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass } {
+    try {
+        let c: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+        for a in words { std.sys.arg(mut c, a) }
+        c.stdout = .Inherit
+        c.stderr = .Inherit
+        let r: std.sys.Output = std.sys.Process.run_status(c)?
+        if r.status is .Code(code) { code } else { 128 }
+    } catch { std.sys.IoError { .. } => fail lib.Pass {} }
+}
+
+fn Work.refer(mut w: Work, name: str, id: Option<lib.Oid>) needs { Sys } fails { Stop } {
+    let c: bit.refs.Change = bit.refs.Change { name: name.clone(), new: id, itself: true }
+    bit.refs.apply(w.repo, mut w.keeper, c, w.who) catch { bit.refs.Broken { text } => fail error(text), lib.Pass {} => fail error("couldn't update the ref '$name'") }
+}
+
+/// `refs/bisect`, sorted by name.
+fn Work.refs(w: Work) -> Vec<(str, lib.Oid)> needs { Sys } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${w.repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<lib.Refs, lib.Pass> = try lib.list_refs(w.repo, packed, "refs/bisect/")
+    lib.unmap(move packed)
+    let all: lib.Refs = r?
+    let out: Vec<(str, lib.Oid)> = []
+    for i in 0..all.list.len() { out.push((lib.text(all.name(i))?.clone(), all.list[i].id)) }
+    out
+}
+
+fn Work.known(w: Work) -> Known needs { Sys } fails { lib.Pass } {
+    let k: Known = Known { bad: .None, good: [], skipped: [] }
+    let (bad, good): (str, str) = if w.terms.bad.is_empty() { ("bad", "good") } else { (w.terms.bad.clone(), w.terms.good.clone()) }
+    for (name, id) in w.refs()? {
+        let n: str = name[12..].clone()
+        if n == bad { k.bad = .Some(id) } else if n.starts_with("$good-") { k.good.push(id) } else if n.starts_with("skip-") { k.skipped.push(id) }
+    }
+    k
+}
+
+/// Forgets all about it.
+fn Work.clear(mut w: Work) needs { Sys } fails { lib.Pass, Stop } {
+    for (name, _) in w.refs()? { w.refer(name, .None)? }
+    for f in ["BISECT_HEAD", "BISECT_EXPECTED_REV", "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_START"] { std.os.unlink_bytes_quiet("${w.dir}/$f") }
+    w.terms = Terms { bad: "", good: "" }
+}
+
+// Starting and ending
+
+fn term(text: str, back: bool) fails { Stop } {
+    if text.is_empty() || !lib.plain_name("refs/bisect/$text") { fail error("'$text' is not a valid term") }
+    for one in ["help", "start", "skip", "next", "reset", "visualize", "view", "replay", "log", "run", "terms"] { if text == one { fail error("can't use the builtin command '$text' as a term") } }
+    for one in if back { ["bad", "new"] } else { ["good", "old"] } { if text == one { fail error("can't change the meaning of the term '$text'") } }
+}
+
+fn Work.write_terms(mut w: Work, bad: str, good: str) needs { Sys } fails { Stop } {
+    if bad == good { fail error("please use two different terms") }
+    term(bad, false)?
+    term(good, true)?
+    w.terms = Terms { bad: bad.clone(), good: good.clone() }
+    w.put("BISECT_TERMS", "$bad\n$good\n")?
+}
+
+fn Work.start(mut w: Work, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    let ends: bool = for a in words { if a == "--" { break true } } else { false }
+    let (still, first, named): (bool, bool, bool) = (false, false, false)
+    let (bad, good): (str, str) = ("bad", "good")
+    let revs: Vec<lib.Oid> = []
+    let k: u64 = 0
+    while k < words.len() {
+        let a: str = words[k].clone()
+        if a == "--" { break }
+        let cut: u64 = std.bytes.find_byte(a, 0, a.len(), '=')
+        let (name, value): (str, Option<str>) = (a[0..cut].clone(), if cut < a.len() { .Some(a[cut + 1..].clone()) } else { .None })
+        if a == "--no-checkout" { still = true }
+        else if a == "--first-parent" { first = true }
+        else if name == "--term-good" || name == "--term-old" || name == "--term-bad" || name == "--term-new" {
+            if value.is_none() { k += 1; value = .Some(if k < words.len() { words[k].clone() } else { fail error("'' is not a valid term") }) }
+            named = true
+            if name == "--term-good" || name == "--term-old" { good = value ?? "" } else { bad = value ?? "" }
+        }
+        else if a.starts_with("--") { fail error("unrecognized option: '$a'") }
+        else if w.commit(a)? is .Some(id) { revs.push(id) }
+        else if ends { fail Stop { text: "fatal: '$a' does not appear to be a valid revision", status: 128 } }
+        else { break }
+        k += 1
+    }
+    // A single path without the `--` is forgotten, as in git.
+    let paths: Vec<str> = if k + 1 < words.len() { [words[i].clone() for i in k..words.len()] } else { [] }
+    let .Some(head) = bit.write.pick.head_if_any(w.repo)? else { fail error("bad HEAD - I need a HEAD") }
+    let from: str = (w.get("BISECT_START")? ?? "").trim().clone()
+    if !from.is_empty() {
+        if !still { if own(["checkout", from.clone(), "--"])? != 0 { fail error("checking out '$from' failed. Try 'git bisect start <valid-branch>'.") } }
+        head = bit.write.pick.head_of(w.repo)?
+    } else {
+        from = match lib.current_branch(w.repo)? { .Some(b) => b, .None => head.hex().clone() }
+    }
+    w.clear()?
+    w.put("BISECT_START", "$from\n")?
+    if first { w.put("BISECT_FIRST_PARENT", "\n")? }
+    if still { w.put("BISECT_HEAD", "${head.hex()}\n")? }
+    w.terms = Terms { bad: bad.clone(), good: good.clone() }
+    for i in 0..revs.len() { w.say_state(if i == 0 { bad } else { good }, revs[i], true)? }
+    w.put("BISECT_NAMES", "${quoted(paths)}\n")?
+    if !revs.is_empty() || named { w.write_terms(bad, good)? } else { w.terms = Terms { bad: "", good: "" } }
+    w.note("git bisect start${quoted(words)}\n")?
+    let r: u8 = w.go_on()?
+    // One that can't begin leaves nothing behind.
+    if r != 0 { w.clear()? }
+    r
+}
+
+fn Work.reset(mut w: Work, to: Option<str>) needs { Sys } fails { lib.Pass, Stop } {
+    let from: str = (w.get("BISECT_START")? ?? "").trim().clone()
+    if to is .Some(word) {
+        if w.commit(word)?.is_none() { fail error("'$word' is not a valid commit") }
+        from = word.clone()
+    }
+    if !w.has("BISECT_HEAD") && !from.is_empty() { if own(["checkout", from.clone(), "--"])? != 0 { fail error("could not check out original HEAD '$from'. Try 'git bisect reset <commit>'.") } }
+    w.clear()?
+}
+
+fn Work.tell_terms(w: Work, rest: Vec<str>) -> u8 needs { Sys } fails { Stop } {
+    if rest.len() > 1 { fail error("'git bisect terms' requires 0 or 1 argument") }
+    if w.terms.bad.is_empty() { fail error("no terms defined") }
+    if rest.is_empty() { let _ = bit.sys.say("Your current terms are ${w.terms.good} for the old state\nand ${w.terms.bad} for the new state.\n"); return 0 }
+    match rest[0] {
+        "--term-good" | "--term-old" => { let _ = bit.sys.say("${w.terms.good}\n") },
+        "--term-bad" | "--term-new" => { let _ = bit.sys.say("${w.terms.bad}\n") },
+        _ => fail error("invalid argument ${rest[0]} for 'git bisect terms'.\nSupported options are: --term-good|--term-old and --term-bad|--term-new."),
+    }
+    0
+}
+
+// What is said about commits
+
+/// The words of the first state that is told choose the pair.
+fn Work.fit(mut w: Work, name: str) needs { Sys } fails { Stop } {
+    if w.terms.bad.is_empty() {
+        match name {
+            "bad" | "good" => w.write_terms("bad", "good")?,
+            "new" | "old" => w.write_terms("new", "old")?,
+            _ => {},
+        }
+        return
+    }
+    if name != w.terms.bad && name != w.terms.good { fail Stop { text: "error: Invalid command: you're currently in a ${w.terms.bad}/${w.terms.good} bisect\nfatal: unknown command: '$name'\n\n$USAGE", status: 129 } }
+}
+
+/// Writes down one state, with `quiet` only as a comment in the log.
+fn Work.say_state(mut w: Work, state: str, id: lib.Oid, quiet: bool) needs { Sys } fails { lib.Pass, Stop } {
+    w.refer(if state == w.terms.bad { "refs/bisect/$state" } else { "refs/bisect/$state-${id.hex()}" }, .Some(id))?
+    w.note("# $state: [${id.hex()}] ${w.title(id)?}\n${if quiet { "" } else { "git bisect $state ${id.hex()}\n" }}")?
+}
+
+/// Where the search stands: `BISECT_HEAD` when no files are checked out.
+fn Work.here(w: Work) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    if w.get("BISECT_HEAD")? is .Some(t) { return lib.Oid.from_hex(t.trim()) ?? { fail lib.Pass {} } }
+    bit.write.pick.head_if_any(w.repo)? ?? { fail error("Bad rev input: HEAD") }
+}
+
+/// Several at once. Where another commit is among them than the one that was handed out, what was known about the ancestors has to be looked
+/// at again.
+fn Work.say_all(mut w: Work, state: str, ids: Vec<lib.Oid>) needs { Sys } fails { lib.Pass, Stop } {
+    let hoped: Option<lib.Oid> = lib.Oid.from_hex((w.get("BISECT_EXPECTED_REV")? ?? "").trim())
+    for id in ids { w.say_state(state, id, false)? }
+    if hoped is .Some(h) { for id in ids { if id != h { for f in ["BISECT_ANCESTORS_OK", "BISECT_EXPECTED_REV"] { std.os.unlink_bytes_quiet("${w.dir}/$f") } } } }
+}
+
+fn Work.mark(mut w: Work, state: str, rest: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    if state == w.terms.bad && rest.len() > 1 { fail error("'git bisect ${w.terms.bad}' can take only one argument.") }
+    let ids: Vec<lib.Oid> = []
+    if rest.is_empty() { ids.push(w.here()?) } else { for r in rest { ids.push(w.commit(r)? ?? { fail error("Bad rev input: $r") }) } }
+    w.say_all(state, ids)?
+    w.go_on()?
+}
+
+fn Work.skip(mut w: Work, rest: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    w.begun()?
+    let ids: Vec<lib.Oid> = []
+    for r in rest {
+        if r.contains("..") {
+            for l in bit.write.pick.ask(["rev-list", r.clone()])?.lines() { ids.push(lib.Oid.from_hex(l) ?? { fail lib.Pass {} }) }
+        } else { ids.push(w.commit(r)? ?? { fail error("Bad rev input: $r") }) }
+    }
+    if rest.is_empty() { ids.push(w.here()?) }
+    w.say_all("skip", ids)?
+    w.go_on()?
+}
+
+/// Whether both ends are known. Without `loud` nobody hears why not.
+fn Work.ready(w: Work, loud: bool, lone: bool) -> bool needs { Sys } fails { lib.Pass, Stop } {
+    if w.terms.bad.is_empty() { return false }
+    let k: Known = w.known()?
+    if k.bad.is_some() && !k.good.is_empty() { return true }
+    if !loud { return false }
+    if lone && k.bad.is_some() {
+        std.sys.Stdio.eprintln("warning: bisecting only with a ${w.terms.bad} commit")
+        if lib.ReadSys.isatty(0) != 0 { fail lib.Pass {} }
+        return true
+    }
+    let need: str = "You need to give me at least one bad|new and good|old revision.\nYou can use \"git bisect bad|new\" and \"git bisect good|old\" for that."
+    fail error(if w.has("BISECT_START") { need } else { "You need to start by \"git bisect start\".\nYou then need ${need[9..]}" })
+}
+
+/// Goes on to the next commit, or says what is missing.
+fn Work.go_on(mut w: Work) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    if w.ready(false, false)? { return w.settle(w.next()?)? }
+    let k: Known = w.known()?
+    let n: u64 = k.good.len()
+    let text: str = if k.bad.is_some() { "status: waiting for good commit(s), bad commit known" } else if n > 0 { "status: waiting for bad commit, $n good commit${if n == 1 { "" } else { "s" }} known" } else { "status: waiting for both good and bad commits" }
+    let _ = bit.sys.say("$text\n")
+    w.note("# $text\n")?
+    0
+}
+
+// The search
+
+/// How a step ended: with another commit to try, at the end, or not at all.
+@derive(Copy, Eq)
+enum Step { More, Found, Skips, Over { status: u8 } }
+
+/// Writes the end of a search into the log.
+fn Work.settle(w: Work, s: Step) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    if s is .Over { status } { return status }
+    if s == .More { return 0 }
+    let k: Known = w.known()?
+    let .Some(bad) = k.bad else { return 0 }
+    if s == .Found { w.note("# first ${w.terms.bad} commit: [${bad.hex()}] ${w.title(bad)?}\n")?; return 0 }
+    let out: str = "# only skipped commits left to test\n"
+    for id in w.left(k, bad)? { out.push("# possible first ${w.terms.bad} commit: [${id.hex()}] ${w.title(id)?}\n") }
+    w.note(out)?
+    2
+}
+
+fn hexes(ids: Vec<lib.Oid>) -> str { let out: str = ""; for i in ids { out.push("${if out.is_empty() { "" } else { " " }}${i.hex()}") }; out }
+
+fn Work.next(mut w: Work) -> Step needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    let k: Known = w.known()?
+    let .Some(bad) = k.bad else { fail Stop { text: "fatal: a ${w.terms.bad} revision is needed", status: 128 } }
+    if !w.has("BISECT_ANCESTORS_OK") && !k.good.is_empty() {
+        if w.stray(k, bad)? is .Some(s) { return s }
+        w.put("BISECT_ANCESTORS_OK", "")?
+    }
+    let paths: Vec<str> = unquoted(w.get("BISECT_NAMES")? ?? "")?
+    let found: Halves = w.halve(k, bad, paths)?
+    if found.list.is_empty() {
+        if !found.tried.is_empty() { return w.only_skipped(found.tried, .None) }
+        w.say("${bad.hex()} was both ${w.terms.good} and ${w.terms.bad}\n")
+        return .Over { status: 1 }
+    }
+    if found.all == 0 { std.sys.Stdio.eprintln("No testable commit found.\nMaybe you started with bad path arguments?"); return .Over { status: 4 } }
+    let id: lib.Oid = found.list[0]
+    if id == bad {
+        if !found.tried.is_empty() { return w.only_skipped(found.tried, .Some(bad)) }
+        w.say("${bad.hex()} is the first ${w.terms.bad} commit\n")
+        let show: Vec<str> = ["--no-pager", "show", "--stat", "--summary", "--no-abbrev-commit", "--diff-merges=first-parent", bad.hex().clone()]
+        if w.heard.is_some() { w.say(bit.write.pick.ask(show)?) } else { let _ = own(show)? }
+        w.done = true
+        return .Found
+    }
+    let left: i64 = found.all.to_i64() - found.reaches.to_i64() - 1
+    let steps: u64 = rounds(found.all)
+    w.say("Bisecting: $left revision${if left == 1 { "" } else { "s" }} left to test after this (roughly $steps step${if steps == 1 { "" } else { "s" }})\n")
+    w.go_to(id)?
+}
+
+fn Work.only_skipped(mut w: Work, tried: Vec<lib.Oid>, bad: Option<lib.Oid>) -> Step needs { Sys } {
+    let out: str = "There are only 'skip'ped commits left to test.\nThe first ${w.terms.bad} commit could be any of:\n"
+    for t in tried { out.push("${t.hex()}\n") }
+    if bad is .Some(b) { out.push("${b.hex()}\n") }
+    w.say("${out}We cannot bisect more!\n")
+    .Skips
+}
+
+fn Work.go_to(mut w: Work, id: lib.Oid) -> Step needs { Sys } fails { lib.Pass, Stop } {
+    w.put("BISECT_EXPECTED_REV", "${id.hex()}\n")?
+    if w.has("BISECT_HEAD") { w.put("BISECT_HEAD", "${id.hex()}\n")? } else {
+        let r: u8 = own(["checkout", "-q", id.hex().clone(), "--"])?
+        if r != 0 { return .Over { status: r } }
+    }
+    w.say("[${id.hex()}] ${w.title(id)?}\n")
+    .More
+}
+
+/// What to do when some good commit doesn't lead to the bad one: the places where they parted have to be good too.
+fn Work.stray(mut w: Work, k: Known, bad: lib.Oid) -> Option<Step> needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    let ask: Vec<str> = ["rev-list", "-1"]
+    for g in k.good { ask.push(g.hex().clone()) }
+    ask.push("^${bad.hex()}")
+    if bit.write.pick.ask(ask)?.trim().is_empty() { return .None }
+    let (b, g): (str, str) = (w.terms.bad.clone(), w.terms.good.clone())
+    for base in w.partings(k, bad)? {
+        if base == bad {
+            let hoped: str = (w.get("BISECT_EXPECTED_REV")? ?? "").trim().clone()
+            if hoped == bad.hex() {
+                let goods: str = hexes(k.good)
+                std.sys.Stdio.eprintln(if b == "bad" && g == "good" { "The merge base ${bad.hex()} is bad.\nThis means the bug has been fixed between ${bad.hex()} and [$goods]." }
+                    else if b == "new" && g == "old" { "The merge base ${bad.hex()} is new.\nThe property has changed between ${bad.hex()} and [$goods]." }
+                    else { "The merge base ${bad.hex()} is $b.\nThis means the first '$g' commit is between ${bad.hex()} and [$goods]." })
+                return .Some(.Over { status: 3 })
+            }
+            std.sys.Stdio.eprintln("Some $g revs are not ancestors of the $b rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook $g and $b revs?")
+            return .Some(.Over { status: 1 })
+        }
+        if k.good.contains(base) { continue }
+        if k.skipped.contains(base) {
+            std.sys.Stdio.eprintln("warning: the merge base between ${bad.hex()} and [${hexes(k.good)}] must be skipped.\nSo we cannot be sure the first $b commit is between ${base.hex()} and ${bad.hex()}.\nWe continue anyway.")
+            continue
+        }
+        w.say("Bisecting: a merge base must be tested\n")
+        return .Some(w.go_to(base)?)
+    }
+    .None
+}
+
+/// The merge bases of the bad commit and all good ones together: of those with each of them the ones that lead to no other.
+fn Work.partings(w: Work, k: Known, bad: lib.Oid) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(w.repo.common)?
+    let r: Result<Vec<lib.Oid>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(w.repo)
+        let all: Vec<(u64, lib.Oid)> = []
+        for g in k.good { for b in lib.merge_bases(mut store, mut h, bad, g)? { if !(for a in all { if a.1 == b { break true } } else { false }) { let i: u64 = h.load(mut store, b)?; all.push((h.commits[i].date, b)) } } }
+        let out: Vec<(u64, lib.Oid)> = []
+        for a in all { if !(for b in all { if a.1 != b.1 && lib.leads_to(mut store, mut h, b.1, a.1)? { break true } } else { false }) { out.push(a) } }
+        out.sort_by { a, b => std.Ord.cmp(b.0, a.0) }
+        [o.1 for o in out]
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// About how many more tests it takes for so many commits.
+fn rounds(all: u64) -> u64 {
+    if all < 3 { return 0 }
+    let n: u64 = 0
+    while (2u64 << n) <= all { n += 1 }
+    let e: u64 = 1u64 << n
+    if e < 3 * (all - e) { n } else { n - 1 }
+}
+
+/// The best commits to try, how many there are in all, and how many the first of them leads to.
+struct Halves { list: Vec<lib.Oid>, tried: Vec<lib.Oid>, all: u64, reaches: u64 }
+
+fn Work.halve(w: Work, k: Known, bad: lib.Oid, paths: Vec<str>) -> Halves needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(w.repo.common)?
+    let r: Result<Halves, lib.Pass> = try {
+        let h: lib.History = lib.open_history(w.repo)
+        let list: Vec<u64> = w.between(k, bad, paths, mut store, mut h)?
+        // The oldest first: what a commit leads to is counted before the commit itself.
+        list.reverse()
+        weigh(k, bad, w.has("BISECT_FIRST_PARENT"), list, h)
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// What leads to the bad commit and to no good one, the newest first, also what doesn't change the paths.
+fn Work.between(w: Work, k: Known, bad: lib.Oid, paths: Vec<str>, mut store: lib.Store, mut h: lib.History) -> Vec<u64> needs { Sys } fails { lib.Pass } {
+    let walk: lib.Walk = lib.Walk.new()
+    walk.first_parent = w.has("BISECT_FIRST_PARENT")
+    walk.alone = true
+    for p in paths { if p != "--" { walk.specs.push(w.repo.spec(p)?) } }
+    walk.start(mut store, mut h, bad, false)?
+    for g in k.good { walk.start(mut store, mut h, g, true)? }
+    walk.whole(mut store, mut h)?
+}
+
+/// The commits that are still in question.
+fn Work.left(w: Work, k: Known, bad: lib.Oid) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(w.repo.common)?
+    let r: Result<Vec<lib.Oid>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(w.repo)
+        [h.commits[i].id for i in w.between(k, bad, unquoted(w.get("BISECT_NAMES")? ?? "")?, mut store, mut h)?]
+    }
+    lib.close_store(move store)
+    r?
+}
+
+/// Good enough is as good as the middle.
+fn is_half(x: u64, all: u64) -> bool { let d: u64 = if 2 * x > all { 2 * x - all } else { all - 2 * x }; d <= 1 || d < all / 1024 }
+
+fn weigh(k: Known, bad: lib.Oid, first: bool, list: Vec<u64>, h: lib.History) -> Halves {
+    let none: u64 = std.u64.MAX
+    let at: Map<u64, u64> = Map.new()
+    for n in 0..list.len() { at.insert(list[n], n) }
+    let up: Vec<Vec<u64>> = []
+    let counts: Vec<bool> = []
+    let all: u64 = 0
+    for i in list {
+        let ps: Vec<u64> = []
+        for id in h.commits[i].parents { if first && !ps.is_empty() { break }; if h.number(id) is .Some(p) { if at.lookup(p) is .Some(n) { ps.push(n) } }; if first { break } }
+        up.push(ps)
+        let here: bool = h.is_shown(i)
+        counts.push(here)
+        if here { all += 1 }
+    }
+    let whole: bool = !k.skipped.is_empty()
+    let weight: Vec<u64> = Vec.filled(list.len(), none)
+    let pick: Option<u64> = .None
+    // One after another is easy to count. Where histories join, all that is behind has to be looked at.
+    for n in 0..list.len() { if up[n].is_empty() { weight[n] = if counts[n] { 1 } else { 0 } } }
+    let seen: Vec<u64> = Vec.filled(list.len(), none)
+    for n in 0..list.len() {
+        if up[n].len() < 2 { continue }
+        let (left, x): (Vec<u64>, u64) = ([n], 0)
+        seen[n] = n
+        while !left.is_empty() {
+            let c: u64 = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            if counts[c] { x += 1 }
+            for p in up[c] { if seen[p] != n { seen[p] = n; left.push(p) } }
+        }
+        weight[n] = x
+        if !whole && counts[n] && is_half(x, all) { pick = .Some(n); break }
+    }
+    let open: bool = pick.is_none()
+    while open {
+        open = false
+        for n in 0..list.len() {
+            if weight[n] != none { continue }
+            let x: u64 = weight[up[n][0]]
+            if x == none { open = true; continue }
+            weight[n] = x + if counts[n] { 1 } else { 0 }
+            if !whole && counts[n] && is_half(weight[n], all) { pick = .Some(n); open = false; break }
+        }
+    }
+    let gains: Vec<u64> = [if x == none { 0 } else { std.num.min(x, all - std.num.min(x, all)) } for x in weight]
+    if list.is_empty() { return Halves { list: [], tried: [], all, reaches: 0 } }
+    if !whole {
+        if pick is .None { let best: u64 = 0; let most: Option<u64> = .None; for n in 0..list.len() { if !counts[n] { continue }; if most is .None || gains[n] > (most ?? 0) { best = n; most = .Some(gains[n]) } }; pick = .Some(best) }
+        let n: u64 = pick ?? 0
+        return Halves { list: [h.commits[list[n]].id], tried: [], all, reaches: weight[n] }
+    }
+    let order: Vec<u64> = [n for n in 0..list.len() if counts[n]]
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => if gains[a] != gains[b] { std.Ord.cmp(gains[b], gains[a]) } else { std.bytes.cmp(h.commits[list[a]].id.raw, h.commits[list[b]].id.raw) } })
+    if order.is_empty() { return if list.len() == 1 && k.skipped.contains(bad) { Halves { list: [], tried: [bad], all, reaches: 0 } } else { Halves { list: [bad], tried: [], all, reaches: 0 } } }
+    let reaches: u64 = weight[order[0]]
+    let (fresh, tried): (Vec<lib.Oid>, Vec<lib.Oid>) = ([], [])
+    for n in order { let id: lib.Oid = h.commits[list[n]].id; if k.skipped.contains(id) { tried.push(id) } else { fresh.push(id) } }
+    if !k.skipped.contains(h.commits[list[order[0]]].id) { return Halves { list: fresh, tried: [], all, reaches } }
+    if fresh.is_empty() { return Halves { list: [], tried, all, reaches } }
+    Halves { list: [away(fresh, bad)], tried, all, reaches }
+}
+
+/// Another commit than the best, which can't be tested: often its neighbours can't be either. A number that only depends on how many
+/// there are, and rather small than large, says how far away.
+fn away(list: Vec<lib.Oid>, bad: lib.Oid) -> lib.Oid {
+    let count: u64 = list.len()
+    let prn: u64 = ((count * 1103515245 + 12345) & 0xFFFFFFFF) / 65536 % 32768
+    let root: u64 = 0
+    while (root + 1) * (root + 1) <= prn { root += 1 }
+    let index: u64 = count * prn / 32768 * root / 181
+    for i in 0..count { if i == index { return if list[i] != bad { list[i] } else if i > 0 { list[i - 1] } else { list[0] } } }
+    list[0]
+}
+
+// The rest
+
+/// What is left, by `log` or another command. As in git, the paths of the search don't limit it.
+fn Work.view(w: Work, rest: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if !w.ready(false, false)? { return 1 }
+    if std.os.env_bytes("DISPLAY").is_some() && rest.is_empty() && bit.sys.has_original() { fail lib.Pass {} }
+    let words: Vec<str> = if rest.is_empty() || rest[0].starts_with("-") { ["log"] } else { [] }
+    for r in rest { words.push(r.clone()) }
+    let k: Known = w.known()?
+    if k.bad is .Some(b) { words.push(b.hex().clone()) }
+    for g in k.good { words.push("^${g.hex()}") }
+    words.push("--")
+    own(words)?
+}
+
+fn Work.replay(mut w: Work, file: str) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    let d: Option<std.bytes.Bytes> = lib.read_small(file, 1 << 28) catch { lib.Pass {} => .None }
+    let text: str = if d is .Some(b) { lib.text(b)?.clone() } else { "" }
+    if text.is_empty() { fail error("cannot read file '$file' for replaying") }
+    w.reset(.None)?
+    for line in text.lines() {
+        let l: str = if line.trim().starts_with("git-bisect ") { "git bisect ${line.trim()[11..]}" } else { line.trim().clone() }
+        if !l.starts_with("git bisect ") { continue }
+        let said: Vec<str> = [x.clone() for x in l[11..].trim().split(" ")]
+        let name: str = said[0].clone()
+        let rest: str = l[11..].trim()[name.len()..].trim().clone()
+        if name == "start" { let s: u8 = w.start(unquoted(rest)?)?; if s != 0 || w.done { return std.num.max(s, 1) }; continue }
+        if name == "terms" { let _ = w.tell_terms(if rest.is_empty() { [] } else { [rest] })?; continue }
+        if name != "skip" { if w.terms.bad.is_empty() || name == w.terms.bad || name == w.terms.good { w.fit(name)? } else { fail error("?? what are you talking about?") } }
+        let .Some(id) = w.commit(rest)? else { fail error("couldn't get the oid of the rev '$rest'") }
+        w.say_state(name, id, false)?
+    }
+    w.go_on()?
+}
+
+/// `bisect run`: a command says for each commit whether it is good.
+fn Work.try_all(mut w: Work, words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop, bit.write.pick.Stop } {
+    if !w.ready(false, false)? { return 1 }
+    let line: str = quoted(words).trim_start().clone()
+    let fresh: bool = true
+    loop {
+        let r: u8 = tried(line)?
+        // Such a command may not have been found. Then it says the same about a good commit.
+        if fresh && (r == 126 || r == 127) {
+            let old: lib.Oid = w.here()?
+            let k: Known = w.known()?
+            if k.good.is_empty() { fail lib.Pass {} }
+            if w.go_aside(k.good[0])? != 0 { fail error("unable to verify $line on good revision") }
+            let again: u8 = tried(line)?
+            if w.go_aside(old)? != 0 { fail error("unable to verify $line on good revision") }
+            if again == r { fail error("bogus exit code $r for good revision") }
+        }
+        fresh = false
+        if r >= 128 { fail Stop { text: "error: bisect run failed: exit code $r from $line is < 0 or >= 128", status: (256u64 - r.to_u64()).to_u8() } }
+        let state: str = if r == 125 { "skip" } else if r == 0 { w.terms.good.clone() } else { w.terms.bad.clone() }
+        w.say_all(state, [w.here()?])?
+        w.heard = .Some("")
+        let s: Step = w.next()?
+        w.put("BISECT_RUN", w.heard ?? "")?
+        w.heard = .None
+        let status: u8 = w.settle(s)?
+        match s {
+            .More => {},
+            .Found => { let _ = bit.sys.say("bisect found first bad commit\n"); return 0 },
+            .Skips => { std.sys.Stdio.eprintln("error: bisect run cannot continue any more"); return status },
+            .Over { status: n } => { std.sys.Stdio.eprintln("error: bisect run failed: 'git bisect $state' exited with error code -$n"); return n },
+        }
+    }
+    0
+}
+
+/// Goes to a commit for a moment.
+fn Work.go_aside(mut w: Work, id: lib.Oid) -> u8 needs { Sys } fails { lib.Pass, Stop } { if w.go_to(id)? is .Over { status } { status } else { 0 } }
+
+fn tried(line: str) -> u8 needs { Sys } fails { lib.Pass } {
+    let _ = bit.sys.say("running $line\n")
+    try {
+        let c: std.sys.Command = std.sys.command("/bin/sh")
+        // The shell says its own name in complaints, which is the command here.
+        for a in ["-c", line.clone(), line.clone()] { std.sys.arg(mut c, a) }
+        c.stdout = .Inherit
+        c.stderr = .Inherit
+        let r: std.sys.Output = std.sys.Process.run_status(c)?
+        if r.status is .Code(code) { code } else { 255 }
+    } catch { std.sys.IoError { .. } => fail lib.Pass {} }
+}

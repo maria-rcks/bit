@@ -13,7 +13,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 
 | Script | Looks at |
 |---|---|
-| `fuzz_{read,diff,log,status,lists,short,merges,remote}.py` | random commands in random repositories; `merges` also in the middle of conflicts |
+| `fuzz_{read,diff,log,status,lists,short,merges,remote}.py` | random commands in random repositories; `merges` also in the middle of conflicts. `RANGES=1 fuzz_log.py` does ranges with paths only |
 | `edge.py`, `shallow_write.py` | reading and writing where the history ends early: shallow clones of every depth, replaced and grafted parents |
 | `add.py`, `commit.py`, `checkout.py`, `read_tree.py`, `commit_tree.py`, `hash_object.sh`, `write_tree.sh`, `update_ref.sh`, `index.sh` | one command each: files, index, refs, reflogs, output, status |
 | `front.py`, `hooks.py`, `fsync.py`, `renew.py`, `partial.py`, `links.py` | `-C` and `-c`, hooks, what is flushed, old objects used again, partial clones, refs that are links |
@@ -22,7 +22,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `mail.py` BIN SECONDS SEED | `format-patch` with random options over random histories, and `am` with its mails onto branches that have moved on, with every way to go on or give up |
 | `fsck.py` BIN SECONDS SEED | `fsck` on random repositories, whole and damaged in every way: loose objects, packs, refs, reflogs, objects without form |
 | `blame_incremental.py` BIN SECONDS SEED | `blame` and `log -L` with random options over histories with moved, copied and indented lines, renames and merges |
-| `reflog.py` BIN SECONDS SEED | `reflog expire` and `delete` on logs of half a year |
+| `reflog.py` BIN SECONDS SEED | `reflog expire` and `delete` on logs of half a year; `BISECT=1 reflog.py` does `bisect` instead, with every file it keeps in `.git` |
 | `settings.py` BIN [read or write] [PART/PARTS] | every setting that `git help --config` lists, one at a time, against 43 commands that read or 27 that write: which make a command hand over, and which change its output in another way than git's. All parts together take a while: 6 for `read` and 60 for `write` are about a minute each or less |
 | `live.sh BIN` | which calls bit answers itself, and which go to git |
 | `partial_cut.py` BIN | commands in a partial clone whose remote is gone, has lost an object, or is cut off after any number of bytes: a message, a status, nothing changed, and it works again afterwards |

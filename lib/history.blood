@@ -234,6 +234,8 @@ pub struct Walk {
     pub strict: bool
     /// There is no git to ask in such a case. Then the walk goes on until what is hidden is certain.
     pub alone: bool
+    /// The commits that were named as hidden. They still decide where a merge came from, unlike what lies behind them.
+    ends: Vec<u64>
     /// With a commit graph, whether to follow what is hidden for as long as it could lead to a commit that is shown, whatever
     /// the dates say. Git finds out when it looks for the common ancestors of `A...B`.
     pub exact: bool
@@ -272,7 +274,7 @@ priv const ALONE: u64 = 2000
 /// Set for commits the front has passed. Finding common ancestors uses the same bit, but never during a walk.
 priv const FORESEEN: u8 = 16
 
-pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, alone: false, exact: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 }, names: Map.new() } }
+pub fn Walk.new() -> Walk { Walk { queue: [], limited: false, ready: [], next: 0, specs: [], first_parent: false, strict: false, alone: false, ends: [], exact: false, oldest: 0, keys: .None, begun: false, far: Foresight { front: [], said: Map.new(), asked: 0, merges: 0 }, names: Map.new() } }
 
 fn Walk.insert(mut w: Walk, h: History, i: u64) {
     let date: u64 = h.commits[i].date
@@ -298,6 +300,7 @@ pub fn Walk.start(mut w: Walk, mut store: Store, mut h: History, id: Oid, hide: 
     if hide {
         w.limited = true
         h.flags[i] = h.flags[i] | HIDDEN
+        w.ends.push(i)
         hide_parents(mut h, i)
     }
     if h.flags[i] & SEEN == 0 {
@@ -453,18 +456,24 @@ priv fn Walk.visit(mut w: Walk, mut store: Store, mut h: History, i: u64) needs 
         if to == 0 {
             if same_paths(mut store, .None, h.commits[i].tree, w.specs)? { h.flags[i] = h.flags[i] | DULL }
         }
+        // Of hidden parents only the ones named as such decide where a merge came from. The others count when there is nothing else.
+        let (open, changed, moved): (bool, bool, bool) = (false, false, to == 0)
         for k in 0..to {
             let p: u64 = h.parent(mut store, i, k)?
-            if w.first_parent && k > 0 { break }
-            if w.same_file(mut store, mut h, i, k, p)? {
-                // A hidden parent doesn't decide where a merge came from.
-                if to > 1 && h.flags[p] & HIDDEN != 0 { fail Pass {} }
+            // Seen by its first parents only, a merge still counts as coming from the second one when just that one is open.
+            if w.first_parent && k > 0 { open = open || k == 1 && (h.flags[p] & HIDDEN == 0 || w.ends.contains(p)); break }
+            let same: bool = w.same_file(mut store, mut h, i, k, p)?
+            if h.flags[p] & HIDDEN != 0 && !w.ends.contains(p) { moved = moved || !same; continue }
+            open = true
+            if same {
                 h.flags[i] = h.flags[i] | DULL
                 from = k
                 to = k + 1
                 break
             }
+            changed = true
         }
+        if !(if open { changed } else { moved }) { h.flags[i] = h.flags[i] | DULL }
     }
     for k in from..to {
         let p: u64 = h.parent(mut store, i, k)?

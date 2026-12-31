@@ -1,5 +1,6 @@
 """fuzz_log.py BIT SECONDS JOBS [SEED]: random log, show, rev-list, rev-parse and merge-base commands over random histories.
-`exit97` stands in for the original, so only our own answers are compared."""
+`exit97` stands in for the original, so only our own answers are compared.
+With RANGES=1 it is ranges with paths only, in one job; RANGES=odd has commits older than their parents."""
 import collections, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
 BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
@@ -7,6 +8,30 @@ OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path
 MSG = ["fix: a thing", "feat(x): add y\n\nBody line one\nline two\n\n- item\n", "\n\n  leading blank\n\nbody", "two line\nsubject\n\nbody\n\n\n", "tab\tin subject\n\n\tindented\tbody", "é naïve — 日本\n\nmore é", "trailing spaces   \n\n  body  \n   \nend  ", "x", "long " * 40, "a\r\n\r\nb\r\n", "", "#hash\n\nSigned-off-by: A B <a@b.c>", "%s %H\n\n100%"]
 PEOPLE = [("Ann", "ann@x.org"), ("Bo de Vries", "bo@y.org"), ("Zoë", "z@z"), ("O'Neil Jr.", "o@n.com"), ("a", "")]
 FILES = ["a.txt", "src/b.txt", "src/lib/c.txt", "docs/d.md", "e f.txt"]
+def ranges(seed, odd):
+    """Ranges with paths: which side of a merge is followed, and which merges are shown, beside hidden parents."""
+    G=os.path.join(os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")), "git"); r=random.Random(seed); end=time.time()+SECS; n=hand=bad=0; B=tempfile.mkdtemp(prefix="ranges-"); d=B+"/m"; E={**OURS,"HOME":B,"GIT_CONFIG_NOSYSTEM":"1"}
+    def run(x,*a,i=None): return subprocess.run([x,*a],cwd=d,env=E,input=i,capture_output=True)
+    while time.time()<end:
+        shutil.rmtree(d,ignore_errors=True); os.makedirs(d); run(G,'init','-q','-b','main'); N=r.choice([6,15,40]); t=1700000000; out=[]; trees=[]; files={}
+        for k in range(N):
+            t+=r.choice([1,60,3600]) if not odd else r.choice([0,1,60,-90]); ps=sorted(set(r.choice(range(max(0,k-6),k)) for _ in range(r.choice([1,1,1,2,2,3]))),reverse=True) if k else []
+            if k and r.random()<.04: ps=[]
+            r.shuffle(ps); f=dict(trees[r.choice(ps)]) if ps else {}
+            if r.random()<.6: f[r.choice('abc')]=str(r.randrange(4))
+            trees.append(f); out.append(f'commit refs/heads/b{k}\nmark :{k+1}\ncommitter a <a@b> {t} +0000\ndata 2\nc{k%10}\n'+''.join(('from' if j==0 else 'merge')+f' :{p+1}\n' for j,p in enumerate(ps))+'deleteall\n'+''.join(f'M 100644 inline {x}\ndata {len(v)}\n{v}\n' for x,v in f.items())+'\n')
+        if run(G,'fast-import','--quiet','--force',i=''.join(out).encode()).returncode: print('import'); continue
+        if r.random()<.3: run(G,'commit-graph','write','--reachable',*r.choice([[],['--changed-paths']]))
+        for _ in range(25):
+            b=lambda: f'b{int(r.random()**.6*N)}'; w=r.choice([[f'{b()}..{b()}'],[f'{b()}..{b()}'],[f'{b()}...{b()}'],[b(),'^'+b(),'^'+b()],[b(),b(),'^'+b()],[b(),'--not',b(),b()]])
+            o=[x for x,p in (('--first-parent',.25),('--topo-order',.15),('--graph',.1),('--reverse',.1),('-3',.1)) if r.random()<p]
+            a=[r.choice([['rev-list'],['log','--format=%H %P'],['log','--oneline'],['rev-list','--count']]) ,o,w,['--',*r.sample('abcd',r.choice([1,1,2]))]]; a=sum(a,[])
+            x,y=run(G,*a),run(BIT,*a); n+=1
+            if y.returncode==97: hand+=1; os.environ.get('HANDS') and print('HAND',a); continue
+            if (x.returncode,x.stdout)!=(y.returncode,y.stdout):
+                bad+=1
+                if bad<=int(os.environ.get('SHOW',2)): print('DIFF',a,x.returncode,y.returncode,x.stderr[-200:],y.stderr[-200:]); print(' git',x.stdout.decode()[:500]); print(' bit',y.stdout.decode()[:500])
+    shutil.rmtree(B); print(f'ranges with paths: {n} calls, {hand} handed over, {bad} differ')
 def make(r, d):
     """Writes the history through fast-import, so that dates, merges and messages can be anything."""
     t = 1700000000; out = []; marks = []; content = {}
@@ -162,7 +187,8 @@ def worker(seed):
                         bad.append((seed, a, g.returncode, j.returncode, g.stderr[:80], j.stderr[:200], len(x), len(y), x[max(0, i - 2):i + 3], y[max(0, i - 2):i + 3]))
         finally: shutil.rmtree(d)
     return c, bad
-if __name__ == "__main__":
+if __name__ == "__main__" and os.environ.get("RANGES"): ranges(int(sys.argv[4]) if len(sys.argv) > 4 else 1, os.environ["RANGES"] == "odd")
+elif __name__ == "__main__":
     base = int(sys.argv[4]) if len(sys.argv) > 4 else int(time.time())
     with mp.Pool(JOBS) as p: rs = p.map(worker, [base * 100 + i for i in range(JOBS)])
     t = collections.Counter()
