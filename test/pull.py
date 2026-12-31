@@ -1,5 +1,5 @@
 """pull: ours against git's, over HTTP from git's own http-backend. A server's repository and a clone change at random, then two copies of the clone pull the same way, one with each
-program, and everything in them is compared: refs, logs, index, files, words. Objects that nothing refers to don't count: before a merge git stores a copy of uncommitted changes, ours doesn't. Args: NEW [SECONDS] [SEED]. ONLY=N replays one case, HANDED=1 lists what the original did. In half of the worlds clocks are wrong: a commit can be older than what it is built on."""
+program, and everything in them is compared: refs, logs, index, files, words. Objects that nothing refers to don't count: before a merge git stores a copy of uncommitted changes, ours doesn't. Args: NEW [SECONDS] [SEED]. AFTER=200 is another test: a switch while the clean-up after a pull still runs, that many times. ONLY=N replays one case, HANDED=1 lists what the original did. In half of the worlds clocks are wrong: a commit can be older than what it is built on."""
 import collections, concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile, time
 here = os.path.dirname(os.path.abspath(__file__)); G = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); G = G if os.path.exists(G) else '/usr/bin/git'; O = os.path.abspath(sys.argv[1])
 LONG = float(sys.argv[2]) if len(sys.argv) > 2 else 50; SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6); ONLY = os.environ.get('ONLY')
@@ -67,6 +67,50 @@ def case(k):
         if x[0]: break
     for x in (c, w.srv, f'{d}/{k}r', f'{d}/{k}o'): shutil.rmtree(x, ignore_errors=True)
     return out
+def after(rounds):
+    """A pull that merges and starts a clean-up in the background, and a switch to another branch while that runs. Whatever the clean-up does,
+    there is one merge, on the branch that pulled, and one entry about it in the reflogs. Both programs get the same copy and the same delays."""
+    # Dates of today: a clean-up drops old entries from the reflogs, as it should.
+    r = random.Random(SEED); srv, c = d + '/srv/far', d + '/near'; at = {f'GIT_{x}_DATE': '%d +0000' % time.time() for x in ('AUTHOR', 'COMMITTER')}
+    def save(w, names, text): [(os.makedirs(os.path.dirname(f'{w}/{n}'), exist_ok=True), open(f'{w}/{n}', 'w').write(f'{text} {n} {r.getrandbits(60)}\n')) for n in names]; git('add', '-A', cwd=w); git('commit', '-qm', text, cwd=w, **at)
+    os.mkdir(srv); git('init', '-q', '-b', 'main', cwd=srv); save(srv, [f's/{i}' for i in range(40)], 'first'); git('branch', 'side', cwd=srv); git('clone', '-q', srv, c, cwd=d); git('branch', 'side', 'origin/side', cwd=c)
+    git('config', 'gc.auto', '0', cwd=c)
+    [save(srv, [f's/{r.randrange(40)}', f'far/{k}'], f'far {k}') for k in range(5)]
+    # Enough loose objects for a clean-up that takes a while, and of its own accord.
+    [save(c, [f'mine/{k}/{i}' for i in range(60)], f'mine {k}') for k in range(30)]
+    # Only now, or the commits above would have been cleaned up already.
+    for k, v in (('gc.auto', '1'), ('gc.autoDetach', 'true'), ('pull.rebase', 'false')): git('config', k, v, cwd=c)
+    old = {n: git('rev-parse', n, cwd=c) for n in ('main', 'side')}; far = git('rev-parse', 'main', cwd=srv); loose = lambda w: sum(len(fs) for p, _, fs in os.walk(w + '/.git/objects') if len(os.path.basename(p)) == 2)
+    def one(k, name, exe, wait, how):
+        w = f'{d}/after-{k}{name}'; subprocess.run(['cp', '-a', c, w], check=True); lock = w + '/.git/gc.pid'; hand = w + '.hand'; before = loose(w); wrong = []; seen = {'back': False, 'switch': False, 'who': ''}
+        def look(key):
+            try: t = open(lock).read(); seen[key] = True; seen['who'] = seen['who'] or open(f'/proc/{t.split()[0]}/cmdline').read().replace('\0', ' ')[:80]
+            except (OSError, IndexError): pass
+        x = run(exe, 'pull', cwd=w, HANDOFF=hand, **at); end = time.time() + wait; look('back')
+        while time.time() < end: look('back'); time.sleep(.0005)
+        look('switch'); y = run(exe, *how, cwd=w, HANDOFF=hand, **at); stop = time.time() + 60
+        # The lock may not be there yet, so the work itself has to be done as well.
+        while time.time() < stop and (os.path.exists(lock) or loose(w) > before // 2): look('back'); time.sleep(.002)
+        for _ in range(50): time.sleep(.002); look('late')
+        if x.returncode or y.returncode: wrong.append(('status', x.returncode, x.stderr[-300:], y.returncode, y.stderr[-300:]))
+        if git('rev-parse', 'side', cwd=w) != old['side']: wrong.append(('side moved', git('log', '--oneline', '-3', 'side', cwd=w)))
+        if git('rev-list', '--merges', '--count', '--all', cwd=w) != '1' or git('rev-parse', 'main^1', 'main^2', cwd=w).split() != [old['main'], far]: wrong.append(('merges', git('log', '--oneline', '--graph', '-6', '--all', cwd=w)))
+        logs = {n: [l.split('\t', 1)[1].strip() for l in open(f'{w}/.git/logs/{n}')] for n in ('HEAD', 'refs/heads/main', 'refs/heads/side')}; pulls = {n: sum(l.startswith('pull') for l in t) for n, t in logs.items()}
+        if list(pulls.values()) != [1, 1, 0]: wrong.append(('reflogs', logs))
+        if git('symbolic-ref', 'HEAD', cwd=w) != 'refs/heads/side' or git('status', '--porcelain', cwd=w): wrong.append(('head', git('status', '-sb', cwd=w)))
+        f = run(G, 'fsck', '--full', cwd=w); f.returncode and wrong.append(('fsck', f.stderr[-300:])); left = loose(w)
+        if os.path.exists(lock) or left > before // 2: wrong.append(('no clean-up', before, left, os.path.exists(lock)))
+        if os.path.exists(hand): wrong.append(('left to the original', open(hand).read().split()))
+        shutil.rmtree(w); return wrong, seen, (x.stdout, logs)
+    def both(k):
+        q = random.Random(SEED * 1000 + k); wait = q.choice([0, 0, q.uniform(0, .02), q.uniform(0, .1), q.uniform(0, .5)]); how = q.choice([['switch', 'side'], ['checkout', 'side'], ['checkout', '-q', 'side']]); got = [one(k, n, exe, wait, how) for n, exe in (('r', G), ('o', O))]
+        if got[0][2] != got[1][2]: got[1][0].append(('unlike git', got[0][2], got[1][2]))
+        return got
+    with cf.ThreadPoolExecutor(int(os.environ.get('JOBS', 2))) as pool: all_ = list(pool.map(both, range(rounds)))
+    for i, name in enumerate(('git', 'ours')):
+        t = [x[i] for x in all_]; bad = [x[0] for x in t if x[0]]; [print('WRONG', name, str(b)[:1500]) for b in bad[:4]]
+        print(f"after a pull, {name}: {rounds} rounds, {len(bad)} wrong; the clean-up was at work after the pull had ended in {sum(x[1]['back'] for x in t)}, and still at the switch in {sum(x[1]['switch'] for x in t)}; seen as: {collections.Counter(x[1]['who'] for x in t).most_common(3)}")
+if os.environ.get('AFTER'): after(int(os.environ['AFTER'])); shutil.rmtree(d); sys.exit()
 p = subprocess.Popen([sys.executable, '-I', here + '/https_server.py', d + '/srv', '--git', G], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); port = p.stdout.readline().strip()
 end = time.time() + LONG; res = []; errors = []; J = int(os.environ.get('JOBS', os.cpu_count()))
 def loop(j):

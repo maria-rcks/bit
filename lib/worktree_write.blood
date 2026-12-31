@@ -120,8 +120,32 @@ pub fn write(store: lib.Store, writes: Vec<Write>, places: Vec<lib.Place>) -> Wr
     let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let lanes: Vec<u64> = [k for k in 0..std.num.min(std.num.min(std.tasks.Tasks.width(), 8), groups.len())]
     let parts: Vec<Vec<(u64, std.sys.CStat, Option<str>)>> = std.tasks.par_map_dynamic(lanes, 1) { _ => write_some(store, writes, places, groups, turn) }
-    for part in parts { for (k, st, bad) in part { out.facts[k] = st; if bad is .Some(text) { out.errors.push(text.clone()) } } }
+    let unread: Vec<(u64, str)> = []
+    for part in parts { for (k, st, bad) in part {
+        out.facts[k] = st
+        if bad is .Some(text) { if text.starts_with(UNREAD) { unread.push((k, text.clone())) } else { out.errors.push(text.clone()) } }
+    } }
+    // A clean-up may have packed these since they were found. Their old files are still as they were.
+    if unread.len() > 0 { again(store.dir, writes, unread, mut out) }
     out
+}
+
+priv const UNREAD: str = "error: unable to read sha1 file of "
+
+/// Writes files whose objects weren't where they had been found, from where they are now.
+priv fn again(dir: str, writes: Vec<Write>, unread: Vec<(u64, str)>, mut out: Written) needs { std.os.Libc } {
+    let common: str = dir[0..dir.len() - 8].clone()
+    let opened: Result<lib.Store, lib.Pass> = try lib.open_store(common)
+    let .Ok(store) = move opened else { for (_, text) in unread { out.errors.push(text.clone()) }; return }
+    let desk: Desk = Desk { raw: std.bytes.Bytes.new(), data: [], ends: [], scratch: std.compress.deflate.InflateScratch.new(), packed: lib.Unpacker.new() }
+    for (k, text) in unread {
+        let found: Option<lib.Place> = lib.place(mut store, writes[k].id) catch { lib.Pass {} => .None }
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let bad: Option<str> = if found is .Some(at) { write_one(store, writes[k], at, mut desk, mut st) } else { .Some(text.clone()) }
+        out.facts[k] = st
+        if bad is .Some(said) { out.errors.push(said.clone()) }
+    }
+    lib.close_store(move store)
 }
 
 priv fn folder(p: Vec<u8>) -> [u8] {
@@ -203,7 +227,7 @@ priv fn write_one(store: lib.Store, w: Write, place: lib.Place, mut desk: Desk, 
             0
         }
     }
-    let .Ok(from) = got else { return .Some("error: unable to read sha1 file of $name (${w.id.hex()})") }
+    let .Ok(from) = got else { return .Some("$UNREAD$name (${w.id.hex()})") }
     if w.crlf {
         with_crlf(desk.data.view_of()[from..], mut desk.ends)
         std.mem.swap(mut desk.data, mut desk.ends)
