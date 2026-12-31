@@ -78,6 +78,8 @@ struct Work {
     begun: bool
     /// The folder of objects and refs, and how messages show it.
     common: str, shown: str
+    /// Every folder with objects as messages show it, the repository's own first. Each has 256 pieces, before those of the packs.
+    tops: Vec<str> = []
 }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
@@ -157,7 +159,7 @@ fn Work.take(mut w: Work, piece: u64, at: u64, loose: bool, promised: bool) need
         return
     }
     if w.has(r.obj, SEEN) { return }
-    let shown: str = if loose { let h: str = w.hex(r.obj); ": ${w.job.shown}/${h[0..2]}/${h[2..]}" } else { "" }
+    let shown: str = if loose { let h: str = w.hex(r.obj); ": ${w.tops[piece / 256]}/${h[0..2]}/${h[2..]}" } else { "" }
     let before: u64 = w.err.len()
     let fits: bool = w.is_a(r.obj, r.kind)
     if fits && r.state == transport.check.FORMLESS { w.err.push_str(n.text); fits = false }
@@ -235,7 +237,7 @@ fn Work.need(mut w: Work, id: lib.Oid, twice: bool = false) -> Option<u32> fails
     if n.early && (twice || w.job.whole && w.kinds[o.to_u64()] == 0) { w.err.push_str(n.again) }
     w.err.push_str(n.again)
     let h: str = id.hex()
-    if n.fatal { fail Stop { text: "fatal: loose object $h (stored in ${w.job.shown}/${h[0..2]}/${h[2..]}) is corrupt\n", status: 128 } }
+    if n.fatal { fail Stop { text: "fatal: loose object $h (stored in ${w.tops[piece.to_u64() / 256]}/${h[0..2]}/${h[2..]}) is corrupt\n", status: 128 } }
     .None
 }
 
@@ -484,7 +486,7 @@ fn Work.table(w: Work) -> Vec<u32> {
 /// Whether an object can't be read but is in a pack all the same, and nothing there is built on it. Git has said what is wrong with it.
 fn Work.quiet_about(w: Work, o: u32) -> bool {
     let (piece, at): (u32, u32) = w.place[o.to_u64()]
-    if piece == transport.check.NONE || piece < 256 { return false }
+    if piece == transport.check.NONE || piece.to_u64() < 256 * w.tops.len() { return false }
     let r: transport.check.Rec = w.pieces[piece.to_u64()].recs[at.to_u64()]
     r.state == transport.check.BROKEN && !w.pieces[piece.to_u64()].notes[r.note.to_u64()].early
 }
@@ -561,7 +563,7 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop
     if bit.env.overrides_parts() { fail lib.Pass {} }
     // Without the usual look at whether all is well: that is what this is for.
     let repo: lib.Repo = lib.open_any_with(lib.Start.none())?
-    if lib.named("${repo.common}/objects/info/alternates") || std.sys.Env.var("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some() { fail lib.Pass {} }
+    if std.sys.Env.var("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some() { fail lib.Pass {} }
     let shown: str = if repo.common == "${repo.root}/.git" { ".git" } else if repo.no_files() { "." } else { repo.common.clone() }
     let objects: str = "${repo.common}/objects"
     let work: Work = Work {
@@ -571,6 +573,13 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop
     }
     work.settings(repo.config)?
     let all: Vec<transport.check.Pack> = transport.check.packs(objects, work.job.shown)?
+    work.tops.push(work.job.shown.clone())
+    let lent: Vec<str> = lib.lenders(objects) catch { lib.Pass {} => { transport.check.close(move all); fail lib.Pass {} } }
+    for d in lent {
+        work.tops.push(d.clone())
+        let more: Result<Vec<transport.check.Pack>, lib.Pass> = try transport.check.packs(d, d)
+        match move more { .Ok(some) => Vec.drain_with(move some) { move p => all.push_linear(move p) }, .Err(_) => { transport.check.close(move all); fail lib.Pass {} } }
+    }
     let done: Result<Option<Stop>, lib.Pass> = try { try { check(repo, mut work, mut all, objects)?; .None } catch { Stop { text, status } => .Some(Stop { text, status }), _ => ? } }
     transport.check.close(move all)
     let end: Option<Stop> = done?
@@ -582,7 +591,8 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop
 
 fn check(repo: lib.Repo, mut w: Work, mut all: Vec<transport.check.Pack>, objects: str) needs { Sys } fails { lib.Pass, Stop } {
     let bar: bool = w.q.progress ?? (!w.q.wordy && lib.ReadSys.isatty(2) != 0)
-    let shelves: Vec<transport.check.Shelf> = transport.check.shelves(objects, w.job.shown)
+    let shelves: Vec<transport.check.Shelf> = []
+    for t in 0..w.tops.len() { for s in transport.check.shelves(if t == 0 { objects } else { w.tops[t] }, w.tops[t]) { shelves.push(s.clone()) } }
     // A pack that can't be used has no objects.
     let ids: Vec<lib.Oid> = []
     for s in shelves { for (_, id) in s.names { if id is .Some(i) { ids.push(i.clone()) } } }
@@ -595,18 +605,19 @@ fn check(repo: lib.Repo, mut w: Work, mut all: Vec<transport.check.Pack>, object
     w.place = Vec.filled(n, (transport.check.NONE, 0))
     for s in repo.config.settings { if s.has_sub && std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "remote") && std.bytes.eq_ignore_ascii_case(repo.config.key(s), 0, repo.config.key(s).len, "promisor") { w.lazy = true } }
 
-    if w.q.wordy && w.job.whole { w.err.push_str("Checking object directory\n") }
-    let read: Vec<transport.check.Piece> = std.tasks.par_map_dynamic<u64, transport.check.Piece>([k for k in 0..shelves.len()], 1) { k => transport.check.loose(w.job, objects, shelves[k]) }
+    let read: Vec<transport.check.Piece> = std.tasks.par_map_dynamic<u64, transport.check.Piece>([k for k in 0..shelves.len()], 1) { k => transport.check.loose(w.job, shelves[k]) }
+    let ends: bool = false
     for p in move read {
+        let piece: u64 = w.pieces.len()
+        if piece % 256 == 0 { ends = false; if w.q.wordy && w.job.whole { w.err.push_str("Checking object directory\n") } }
+        // One piece for each folder, whatever became of it.
+        if ends { w.pieces.push(transport.check.Piece.new()); continue }
         w.pieces.push(p)
-        let piece: u64 = w.pieces.len() - 1
         for k in 0..w.pieces[piece].recs.len() { w.take(piece, k, true, false) }
         // At a folder that nobody may read git gives up on the others.
-        if !shelves[piece].trouble.is_empty() { break }
+        if !shelves[piece].trouble.is_empty() { ends = true }
+        if piece % 256 == 255 && bar && w.job.whole { w.step("Checking object directories", 256) }
     }
-    // One piece for each folder, whatever became of it.
-    while w.pieces.len() < 256 { w.pieces.push(transport.check.Piece.new()) }
-    if bar && w.job.whole { w.step("Checking object directories", 256) }
     let total: u64 = 0
     for k in 0..all.len() {
         if !w.q.full && w.job.whole {

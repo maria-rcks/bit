@@ -115,8 +115,25 @@ def note(c, d, w, f, x):
     """Counts what an answer of ours had around it."""
     top = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=w, env={**ENV, "HOME": "/nope"}, capture_output=True).stdout.strip() if w != d else b""
     for k, v in (("in a folder", top), ("with -C", "-C" in f), ("with -c", "-c" in f), ("with GIT_CONFIG_*", x), ("in a worktree", "/wt" in w)): c["~" + k] += bool(v)
+def lend(r, d, e):
+    """Now and then some or all objects lie in another folder, which lends them, or in two."""
+    if r.random() > float(os.environ.get("LENT", .12)): return
+    top = os.path.join(d, subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=d, env=e, capture_output=True, text=True).stdout.strip()); own = top + "/objects"
+    if not os.path.isdir(own): return
+    share = r.choice([1, 1, .5]); names = []
+    for n in range(r.choice([1, 1, 2])):
+        far = f"{top}/lender{n}/objects"; os.makedirs(far + "/pack"); os.makedirs(far + "/info"); names.append(r.choice([far, f"../lender{n}/objects"]))
+        for x in os.listdir(own):
+            if len(x) == 2 and r.random() < share: shutil.move(f"{own}/{x}", f"{far}/{x}")
+        packs = {x.rsplit(".", 1)[0] for x in os.listdir(own + "/pack") if x.startswith("pack-")} if not os.path.exists(own + "/pack/multi-pack-index") else ()
+        for p in sorted(packs):
+            if r.random() < share: [os.rename(f"{own}/pack/{x}", f"{far}/pack/{x}") for x in os.listdir(own + "/pack") if x.startswith(p + ".")]
+    # The second is known by the first only.
+    if len(names) == 2 and r.random() < .4: open(f"{top}/lender0/objects/info/alternates", "w").write(f"{top}/lender1/objects\n"); names.pop()
+    open(own + "/info/alternates", "w").write("# from there\n" + "".join(x + "\n" for x in names))
 def sparse(r, d, e):
     """Now and then a checkout that leaves files out: by patterns or by folders, with some of the files back in place, or by hand."""
+    lend(r, d, e)
     if r.random() > float(os.environ.get("SPARSE", .15)): return
     run = lambda *a: subprocess.run(["git", *a], cwd=d, env=e, capture_output=True)
     names = run("ls-files", "-z").stdout.decode(errors="surrogateescape").split("\0")[:-1]

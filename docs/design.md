@@ -111,7 +111,7 @@ A rebase, a cherry-pick or a revert that stops keeps the same notes in `.git` as
 
 - **HTTP and HTTPS**, through `git-bit-https`. A login comes from the address, from the credential helpers of the settings or from `GIT_ASKPASS`, and goes to that program over a pipe, never as an argument.
 - **`ssh`** in both forms, through the `ssh` of this machine, or what `GIT_SSH_COMMAND`, `core.sshCommand` and `GIT_SSH` name.
-- **Folders** on this machine and `file://`. `clone` links the objects of a folder instead of copying them. For the rest bit starts itself as the other side.
+- **Folders** on this machine and `file://`. `clone` links the objects of a folder instead of copying them. For the rest bit starts itself as the other side. `--shared`, `--reference`, `--reference-if-able` and `--dissociate` leave them where they are, or take what is missing only.
 
 A pack is checked in full before a ref moves, and a server that sends too little or something else is refused. After a push our copy of a ref moves only once the other side has said that its own did.
 
@@ -127,7 +127,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 
 ### Clean-up
 
-`gc` and `maintenance run`, also `--auto`, in partial clones and with many worktrees. The commit graph, the lists for plain web servers and what `rerere` remembers are brought up to date without another git. A commit graph with filters of changed paths, or in several files, stays as it is. After the year 2106 its dates follow the documented format, where git cuts them off.
+`gc` and `maintenance run`, also `--auto`, in partial clones and with many worktrees. The commit graph, the lists for plain web servers and what `rerere` remembers are brought up to date without another git. Objects that another folder lends (`clone --shared`, `--reference`) are read, and never written or deleted. When a lender is gone and reflogs name what it had, `gc` stops, where git goes on. A commit graph with filters of changed paths, or in several files, stays as it is. After the year 2106 its dates follow the documented format, where git cuts them off.
 
 - **Every root is read in full before anything goes:** refs, `HEAD`, index, reflogs and the notes of an unfinished merge or rebase, in every worktree. When one is empty, damaged or can't be read, bit stops with exit 128 and has changed nothing. git goes on in many of these cases, and then deletes work that hung on that file.
 - **A locked ref** stops git's `gc` before it packs. bit packs, drops nothing, names each lock and its age, and exits 128.
@@ -151,7 +151,8 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`stash push -- PATH` of a file whose mode changed:** git can leave a mode that was staged by itself as it is, or give up with "No valid patches in input". bit takes it back to the last commit like the rest. Git also speaks up about spaces at line ends then.
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
 - **`--word-diff` of a line with a NUL byte:** git cuts the line off there, with its mark. bit shows all of it.
-- **`blame --ignore-rev`, without a git to ask:** which older line a changed one came from is a guess, in git too. bit takes the most similar one near by, in order. That agrees with git where code was only laid out anew. A line that was replaced by something else stays with the ignored commit, where git often finds it some neighbour.
+- **`blame --ignore-rev`, without a git to ask:** which older line a changed one came from is a guess, in git too. bit takes the most similar one near by, in order. So it can name other lines than git does: in random edits 90 of 100 lines came out the same, and nearly all where code was only laid out anew. A line that was replaced by something else stays with the ignored commit, where git often finds it some neighbour.
+- **`clone --reference X --dissociate`:** git 2.47 fails to check out files when `X` has everything. bit's clone works.
 - **`bisect skip A..B`:** for the one step that follows, git takes everything that leads to `A` for good, and can then name a wrong commit. bit only skips.
 - **A merge git gives up on:** it takes your changes away and puts them back, which costs you folders with nothing in them. bit looks before it touches anything. It also gets out of some conflicts with `merge --abort` where git says that an entry isn't up to date.
 - **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.

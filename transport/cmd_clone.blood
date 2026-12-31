@@ -27,6 +27,11 @@ struct Ask {
     link: bool = true
     forced: bool = false
     modules: bool = false
+    /// `--shared`: the objects of a folder stay there. `lenders`: other repositories that have some already, each with whether it must be one.
+    /// `whole`: in the end nothing may be lent.
+    shared: bool = false
+    lenders: Vec<(str, bool)> = []
+    whole: bool = false
     /// Options that mean nothing for a folder.
     notes: Vec<str> = []
     /// The new branch rebases when it pulls, as `branch.autoSetupRebase` has it.
@@ -53,8 +58,8 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
         k += 1
         // A value may stand behind `=` or in the next word.
         let value: Option<str> = .None
-        for name in ["--branch", "--depth", "--origin", "--config"] { if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break } }
-        if value.is_none() && (a == "-b" || a == "--branch" || a == "--depth" || a == "-o" || a == "--origin" || a == "-c" || a == "--config") {
+        for name in ["--branch", "--depth", "--origin", "--config", "--reference", "--reference-if-able"] { if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break } }
+        if value.is_none() && (a == "-b" || a == "--branch" || a == "--depth" || a == "-o" || a == "--origin" || a == "-c" || a == "--config" || a == "--reference" || a == "--reference-if-able") {
             if k >= words.len() { fail lib.Pass {} }
             value = .Some(words[k].clone())
             k += 1
@@ -74,6 +79,10 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
             "-o" | "--origin" => { q.remote = value ?? ""; if !lib.plain_name(q.remote) || q.remote.contains("/") { fail lib.Pass {} } },
             "-c" | "--config" => { q.sets.push(value ?? "") },
             "-l" | "--local" => { q.link = true; q.forced = true },
+            "-s" | "--shared" => { q.shared = true }, "--no-shared" => { q.shared = false },
+            "--reference" => { q.lenders.push((value ?? "", true)) },
+            "--reference-if-able" => { q.lenders.push((value ?? "", false)) },
+            "--dissociate" => { q.whole = true },
             "--no-local" => { q.link = false; q.forced = false },
             "--recurse-submodules" | "--recursive" => { q.modules = true },
             "-v" | "--verbose" | "--progress" | "--no-progress" | "--tags" | "--no-hardlinks" | "--no-recurse-submodules" | "--no-shallow-submodules" => {},
@@ -331,12 +340,29 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
         if guesses { for _n in 0..(if single && q.branch.is_empty() { 2u64 } else { 1u64 }) { bit.write.init.advise("master") } }
         if at.path != first.path || at.origin != first.origin { std.sys.Stdio.eprintln("warning: redirecting to ${at.origin}${at.path}/") }
         if refs.is_empty() || (unborn && refs.len() == 1) || (single && empty) { std.sys.Stdio.eprintln("warning: You appear to have cloned an empty repository.") }
+        // Whoever has some of it already doesn't have to send it. What must be whole in the end comes as if nobody had.
+        let lent: Vec<str> = []
+        for (name, needed) in q.lenders {
+            let (dir, why): (str, str) = lender(name)?
+            if why.is_empty() { if !q.whole { borrow(home, "$dir/objects")?; for t in tips_of(dir)? { lent.push(t.clone()) } }; continue }
+            if needed { fail Stop.Failed { text: why } }
+            say("info: Could not add alternate for '$name': $why\n")
+        }
         let inner: Map<str, str> = Map.new<str, str>()
         let have: Option<transport.receive.Names> = .None
         if source is .Some(dir) {
             for r in refs { if !r.peeled.is_empty() { inner.insert(r.oid.clone(), r.peeled.clone()) } }
-            if !wanted.is_empty() { link_all(dir, home, wanted)? }
-        } else if !wanted.is_empty() { have = .Some(bring(q, at, plan, refs, wanted, mut inner, mut s)?) }
+            if q.shared && !q.whole { borrow(home, "${common_of(dir)?}/objects")?; let _ = tips_of(dir)?; if !here(home, wanted)? { fail Stop.Failed { text: "the repository changed while it was cloned" } } }
+            else if !wanted.is_empty() {
+                // Linked files would still lack what is lent over there. A server sends all of it.
+                if q.whole && lib.named("${common_of(dir)?}/objects/info/alternates") { let _ = bring(q, at, plan, refs, wanted, [], mut inner, mut s)? } else { link_all(dir, home, wanted)? }
+            }
+        } else if !lent.is_empty() && !wanted.is_empty() {
+            for r in refs { if !r.peeled.is_empty() { inner.insert(r.oid.clone(), r.peeled.clone()) } }
+            if !here(home, wanted)? { let _ = bring(q, at, plan, refs, wanted, lent, mut inner, mut s)? }
+            // Tags follow what is here, whoever has it.
+            if plan.single { refs = [r.clone() for r in refs if !r.name.starts_with("refs/tags/") || r.name == plan.pin || here(home, [r.oid.clone()])?] }
+        } else if !wanted.is_empty() { have = .Some(bring(q, at, plan, refs, wanted, [], mut inner, mut s)?) }
         write_down(q, plan, refs, inner, have)?
         .Ok(())
     } catch {
@@ -377,13 +403,71 @@ struct Plan {
     sync: bool
 }
 
+/// Where a linked worktree or a repository keeps what all of its worktrees share.
+fn common_of(dir: str) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.read_small("$dir/commondir", 8192)? else { return dir.clone() }
+    let t: str = lib.text(d)?.trim().clone()
+    std.path.normalize(if t.starts_with("/") { t } else { "$dir/$t" })
+}
+
+/// Writes down one more folder that lends its objects.
+fn borrow(home: str, folder: str) needs { Sys } fails { std.sys.IoError, lib.Pass } {
+    let old: str = if lib.read_small("$home/objects/info/alternates", 1 << 20)? is .Some(d) { lib.text(d)?.clone() } else { "" }
+    put("$home/objects/info/alternates", "$old$folder\n", false)?
+}
+
+/// The repository that `--reference` names, or why it can't be one.
+fn lender(name: str) -> (str, str) needs { Sys } fails { lib.Pass } {
+    let full: str = std.path.normalize(if name.starts_with("/") { name.clone() } else { "${lib.cwd()?}/$name" })
+    let .Some(dir) = transport.address.repository(full) else { return ("", "reference repository '$name' is not a local repository.") }
+    if lib.named("$dir/commondir") { return ("", "reference repository '$name' as a linked checkout is not supported yet.") }
+    if lib.named("$dir/shallow") { return ("", "reference repository '$name' is shallow") }
+    if lib.named("$dir/info/grafts") { return ("", "reference repository '$name' is grafted") }
+    (dir, "")
+}
+
+/// The commits that a lender has for certain, its newest first. A server that knows one of them needn't send what leads to it.
+fn tips_of(dir: str) -> Vec<str> needs { Sys } fails { lib.Pass } {
+    let common: str = common_of(dir)?
+    for odd in ["shallow", "info/grafts"] { if lib.named("$common/$odd") { fail lib.Pass {} } }
+    let repo: lib.Repo = lib.open_git_dir(common)?
+    let packed: std.ReadMap = lib.map_file("$common/packed-refs")? ?? std.ReadMap.empty()
+    let refs: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
+    lib.unmap(move packed)
+    let all: lib.Refs = refs?
+    let store: lib.Store = lib.open_store(common)?
+    let out: Result<Vec<str>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let walk: lib.Walk = lib.Walk.new()
+        walk.alone = true
+        for r in all.list { let id: Result<lib.Oid, lib.Pass> = try lib.peel_to_commit(mut store, r.id); if id is .Ok(c) { walk.start(mut store, mut h, c, false)? } }
+        let some: Vec<str> = []
+        while some.len() < 1024 { let .Some(i) = walk.step(mut store, mut h)? else { break }; some.push(h.commits[i].id.hex()) }
+        some
+    }
+    lib.close_store(move store)
+    out?
+}
+
+/// Whether these objects are here, or lent.
+fn here(home: str, wanted: Vec<str>) -> bool needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(home)?
+    let r: Result<bool, lib.Pass> = try transport.whole.all_here(mut store, [lib.Oid.from_hex(w) ?? lib.NO_ID for w in wanted])
+    lib.close_store(move store)
+    r?
+}
+
 /// Takes over the objects of a repository on the same machine. Their files never change, so a second name for each is as good as a
 /// copy; across disks they are copied. A clean-up over there takes away its names and not ours.
 fn link_all(from: str, home: str, wanted: Vec<str>) needs { Sys } fails { Stop, std.sys.IoError, lib.Pass } {
     let common: str = from.clone()
     if lib.read_small("$from/commondir", 8192)? is .Some(d) { let t: str = lib.text(d)?.trim().clone(); common = if t.starts_with("/") { t } else { "$from/$t" } }
     // Objects can live elsewhere, or be left out.
-    for odd in ["objects/info/alternates", "shallow", "info/grafts"] { if lib.named("$common/$odd") { fail lib.Pass {} } }
+    for odd in ["shallow", "info/grafts"] { if lib.named("$common/$odd") { fail lib.Pass {} } }
+    // What is lent over there is lent to us as well.
+    if lib.read_small("$common/objects/info/alternates", 1 << 20)? is .Some(d) {
+        for line in lib.text(d)?.lines() { if !line.is_empty() && !line.starts_with("#") { borrow(home, if line.starts_with("/") { line.clone() } else { std.path.normalize("$common/objects/$line") })? } }
+    }
     let folders: Vec<str> = []
     for entry in std.sys.Fs.list("$common/objects")? {
         let e: str = entry.name.clone()
@@ -476,8 +560,8 @@ fn raw_of(hex: str) -> Vec<u8> {
     out
 }
 
-/// Fetches the pack and checks that it holds all it should. `inner` gets what each tag comes down to.
-fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetch_pack.Ref>, wanted: Vec<str>, mut inner: Map<str, str>, mut s: transport.server.Server) -> transport.receive.Names
+/// Fetches the pack and checks that it holds all it should, or, where `lent` has commits, that somebody lends the rest. `inner` gets what each tag comes down to.
+fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetch_pack.Ref>, wanted: Vec<str>, lent: Vec<str>, mut inner: Map<str, str>, mut s: transport.server.Server) -> transport.receive.Names
     needs { Sys } fails { Stop, std.sys.IoError }
 {
     let (home, branch, head, single): (str, str, str, bool) = (plan.home.clone(), plan.branch.clone(), plan.head.clone(), plan.single)
@@ -488,7 +572,7 @@ fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetc
     let ends: Vec<str> = []
     let got: Result<transport.receive.Receiver, Stop> = try {
         let want = transport.fetch_pack.Want { oids: wanted.clone(), depth: q.depth, filter: if q.lazy { "blob:none" } else { "" }, tags: single, progress: shown, any: true }
-        let turn: transport.fetch_pack.Turn = transport.fetch_pack.ask(mut s, at.path, want, [], [], true)?
+        let turn: transport.fetch_pack.Turn = transport.fetch_pack.ask(mut s, at.path, want, [], lent, true)?
         let cut: transport.fetch_pack.Cut = transport.fetch_pack.Cut { new: [], gone: [] }
         let r: transport.receive.Receiver = transport.fetch_pack.take(mut s, mut turn, want, q.lazy, fd, mut cut)?
         ends = cut.new.clone()
@@ -504,7 +588,11 @@ fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetc
     std.sys.Fs.close(move fd)?
     let r: transport.receive.Receiver = (move got)?
     let sum: Vec<u8> = transport.land.index(temp, dir, shown, mut r) catch { transport.land.Lost { text } => fail Stop.Failed { text }, std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } }
-    if r.missing().len() > 0 { fail Stop.Failed { text: "remote did not send all necessary objects" } }
+    let out: Vec<str> = []
+    let raw: Vec<u8> = r.missing()
+    for i in 0..raw.len() / 20 { out.push(transport.odb.hex(raw.view_of()[i * 20..i * 20 + 20])) }
+    for w in wanted { if r.names.find(raw_of(w)).is_none() { out.push(w.clone()) } }
+    if !out.is_empty() && (lent.is_empty() || !lends(home, out, lent)) { fail Stop.Failed { text: "remote did not send all necessary objects" } }
     let marks: str = ""
     if q.lazy {
         for r in refs { if r.name == "HEAD" { let mine: bool = head == branch || !single; if mine { marks.push("${r.oid} HEAD\n") } } }
@@ -520,10 +608,22 @@ fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetc
         put("$home/shallow", text, plan.sync)?
     }
     for w in refs { if w.name == branch { if r.names.find(raw_of(w.oid)) is .Some(k) { if r.kinds[k.to_u64()] != 1 { fail Stop.Failed { text: "cannot update ref '$branch': trying to write non-commit object ${w.oid} to branch '$branch'" } } } } }
-    for w in wanted { if r.names.find(raw_of(w)).is_none() { fail Stop.Failed { text: "remote did not send all necessary objects" } } }
     // What each tag comes down to, through tags of tags.
     for g in r.tags { inner.insert(transport.odb.hex(r.names.oids.view_of()[g.entry.to_u64() * 20..(g.entry.to_u64() + 1) * 20]), transport.odb.hex(g.to)) }
     r.names
+}
+
+/// Whether lenders have these objects with all they lead to.
+fn lends(home: str, ids: Vec<str>, tips: Vec<str>) -> bool needs { Sys } {
+    let r: Result<bool, lib.Pass> = try {
+        let repo: lib.Repo = lib.open_git_dir(home)?
+        let store: lib.Store = lib.open_store(home)?
+        let all: Vec<lib.Oid> = [lib.Oid.from_hex(w) ?? lib.NO_ID for w in ids]
+        let good: Result<bool, lib.Pass> = try { transport.whole.all_here(mut store, all)? && transport.whole.connected(repo, mut store, all, [lib.Oid.from_hex(w) ?? lib.NO_ID for w in tips], false) }
+        lib.close_store(move store)
+        good?
+    }
+    if r is .Ok(yes) { yes } else { false }
 }
 
 fn under(section: str, sub: str, key: str) -> bit.config.Name { bit.config.Name { section: section.clone(), sub: .Some(sub.clone()), key: key.clone() } }

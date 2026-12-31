@@ -38,6 +38,8 @@ pub linear struct Pack {
 
 pub linear struct Store {
     pub dir: str
+    /// The same folder, and behind it those that lend it objects, a line for each. This is what reads single files.
+    pub dirs: str
     pub multi: std.ReadMap
     /// Packs named by the multi-pack-index come first, in its order; the others follow.
     pub packs: Vec<Pack>
@@ -67,7 +69,7 @@ pub linear struct Store {
     shallow: Set<Oid>
     edges_read: bool
     /// When the folder of the packs last changed, as it was when they were listed.
-    stamp: (i64, i64)
+    stamp: Vec<(i64, i64)>
 }
 
 /// Objects unpacked lately, by where they are in their pack: the next one is often built on one of
@@ -349,13 +351,42 @@ pub fn open_store_of(repo: Repo) -> Store needs { std.os.Libc } fails { Pass } {
     store
 }
 
+/// The folders that `info/alternates` names as places with more objects, and those that these name.
+pub fn lenders(dir: str) -> Vec<str> needs { std.os.Libc } fails { Pass } {
+    let out: Vec<str> = []
+    let open: Vec<(str, u64)> = [(dir.clone(), 0)]
+    let at: u64 = 0
+    while at < open.len() {
+        let (from, depth): (str, u64) = (open[at].0.clone(), open[at].1)
+        at += 1
+        let .Some(d) = read_small("$from/info/alternates", 1 << 20)? else { continue }
+        for line in text(d)?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            // Git doesn't go on forever either, and a quoted name can be anything.
+            if depth == 5 || line.starts_with("\"") { fail Pass {} }
+            let to: str = std.path.normalize(if line.starts_with("/") { line.clone() } else { "$from/$line" })
+            if to == dir || out.contains(to) { continue }
+            if std.os.lstat_code("$to/.", mut std.sys.zero_stat()) != 0 { fail Pass {} }
+            out.push(to.clone())
+            open.push((to, depth + 1))
+        }
+    }
+    out
+}
+
+/// The path of a pack without its ending. One that is lent has its folder in its name.
+pub fn Store.pack_path(store: Store, i: u64) -> str { if store.packs[i].base.starts_with("/") { store.packs[i].base.clone() } else { "${store.dir}/pack/${store.packs[i].base}" } }
+
 pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
     let dir: str = "$common/objects"
+    let lent: Vec<str> = lenders(dir)?
     let multi: std.ReadMap = match map_file("$dir/pack/multi-pack-index")? {
         .Some(map) => map,
         .None => std.ReadMap.empty(),
     }
-    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, wanted: .None, most_files: 1000, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false, stamp: (-1, -1) }
+    let dirs: str = dir.clone()
+    for l in lent { dirs.push("\n$l") }
+    let store: Store = Store { dirs, dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, wanted: .None, most_files: 1000, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false, stamp: [] }
     let good: bool = !store.graph.odd && try { name_packs(mut store)?; true } catch { Pass {} => false }
     if !good {
         close_store(move store)
@@ -365,7 +396,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
 }
 
 pub fn close_store(move store: Store) {
-    let Store { dir: _, multi, packs, listed: _, last: _, order: _, trees: _, trees_none: _, kept: _, begun: _, length: _, graph, common: _, shallow: _, edges_read: _, stamp: _ } = store
+    let Store { dir: _, dirs: _, multi, packs, listed: _, last: _, order: _, trees: _, trees_none: _, kept: _, begun: _, length: _, graph, common: _, shallow: _, edges_read: _, stamp: _ } = store
     close_graph(move graph)
     unmap(move multi)
     close_packs(move packs)
@@ -485,7 +516,7 @@ priv fn find_multi(store: Store, id: Oid) -> Option<Place> fails { Pass } {
 /// Maps a pack's index and data once. A pack that `gc` has just removed counts as gone.
 priv fn ready(mut store: Store, i: u64, index_only: bool) -> bool needs { std.os.Libc } fails { Pass } {
     if store.packs[i].gone { return false }
-    let base: str = "${store.dir}/pack/${store.packs[i].base}"
+    let base: str = store.pack_path(i)
     if store.packs[i].idx.len() == 0 {
         match map_file("$base.idx")? {
             .Some(map) => {
@@ -546,7 +577,7 @@ priv const PATIENCE: u64 = 4
 /// Whether pack `i` has `id`, from two short reads of its index. Mapping thousands of files to look
 /// for one object takes longer than everything else.
 priv fn probe(store: Store, i: u64, id: Oid, mut buffer: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Pass } {
-    let fd: i32 = try { std.os.Libc.open("${store.dir}/pack/${store.packs[i].base}.idx", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+    let fd: i32 = try { std.os.Libc.open("${store.pack_path(i)}.idx", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
         std.os.Errno { code } if code == std.os.ENOENT => return false,
         std.os.Errno { .. } => fail Pass {},
     }
@@ -574,7 +605,7 @@ priv fn list_packs(mut store: Store) needs { std.os.Libc } fails { Pass } {
     // A store with only loose objects needn't have a pack directory.
     let dir: str = "${store.dir}/pack"
     // Before the list, so that a change during it isn't overlooked.
-    store.stamp = stamp_of(dir)
+    store.stamp = stamps_of(store.dirs)
     let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir)? } catch {
         std.os.Errno { code } if code == std.os.ENOENT && store.multi.len() == 0 => {
             // Leave a dangling symlink or a directory that reappeared to git.
@@ -593,6 +624,19 @@ priv fn list_packs(mut store: Store) needs { std.os.Libc } fails { Pass } {
         if !entry.name.ends_with(".idx") { continue }
         let base: str = entry.name[0..entry.name.len() - 4].clone()
         if !known.contains(base) && bodies.contains(base) { add_pack(mut store, move base) }
+    }
+    if store.dirs.len() == store.dir.len() { return }
+    let others: Vec<str> = store.dirs.clone().split("\n")
+    for n in 1..others.len() {
+        let lent: str = others[n].clone()
+        let more: Vec<str> = [e.name.clone() for e in inside("$lent/pack")?]
+        let there: Set<str> = Set.new()
+        for n in more { if n.ends_with(".pack") { there.insert(n[0..n.len() - 5].clone()) } }
+        for n in more {
+            if !n.ends_with(".idx") { continue }
+            let base: str = "$lent/pack/${n[0..n.len() - 4]}"
+            if !known.contains(base) && there.contains(n[0..n.len() - 4]) { add_pack(mut store, move base) }
+        }
     }
 }
 
@@ -643,11 +687,11 @@ pub fn read_object(mut store: Store, id: Oid) -> Object needs { std.os.Libc } fa
     if store.last < store.packs.len() && place_in(mut store, store.last, id)? is .Some(found) {
         return store.take(found)?
     }
-    if read_loose(store.dir, id, mut store.kept.scratch)? is .Some(object) { return object }
+    if read_loose(store.dirs, id, mut store.kept.scratch)? is .Some(object) { return object }
     if place(mut store, id)? is .Some(found) { return store.take(found)? }
     let search: Search = Search {}
     while search.goes_on(mut store)? {
-        if read_loose(store.dir, id, mut store.kept.scratch)? is .Some(object) { return object }
+        if read_loose(store.dirs, id, mut store.kept.scratch)? is .Some(object) { return object }
         if place(mut store, id)? is .Some(found) { return store.take(found)? }
     }
     if store.demand([id])? { if place(mut store, id)? is .Some(found) { return store.take(found)? } }
@@ -684,9 +728,11 @@ priv fn stamp_of(dir: str) -> (i64, i64) needs { std.os.Libc } {
     (t.sec, t.nsec)
 }
 
+priv fn stamps_of(dirs: str) -> Vec<(i64, i64)> needs { std.os.Libc } { [stamp_of("$d/pack") for d in dirs.split("\n")] }
+
 /// Lists the packs again when their folder has changed, and answers whether it had.
 priv fn look_again(mut store: Store) -> bool needs { std.os.Libc } fails { Pass } {
-    if store.listed && stamp_of("${store.dir}/pack") == store.stamp { return false }
+    if store.listed && stamps_of(store.dirs) == store.stamp { return false }
     // The same objects make a pack of the same name, so one that had gone can be back.
     for i in 0..store.packs.len() { store.packs[i].gone = false }
     store.listed = false
@@ -699,7 +745,7 @@ pub fn kinds_of(mut store: Store, ids: Vec<Oid>) -> Vec<Type> needs { std.os.Lib
     let out: Vec<Type> = Vec.with_capacity(ids.len())
     let places: Vec<Place> = place_all(mut store, ids)?
     for i in 0..ids.len() {
-        out.push(if places[i].pack == LOOSE { loose_object(store.dir, ids[i], mut store.kept.scratch)?.kind } else { packed_kind(store.packs[places[i].pack], places[i].offset)? })
+        out.push(if places[i].pack == LOOSE { loose_object(store.dirs, ids[i], mut store.kept.scratch)?.kind } else { packed_kind(store.packs[places[i].pack], places[i].offset)? })
     }
     out
 }
@@ -810,7 +856,7 @@ pub fn Store.sizes_of(mut store: Store, ids: Vec<Oid>) -> Vec<u64> needs { std.o
     let part: Vec<u8> = []
     for k in 0..ids.len() {
         if places[k].pack == LOOSE {
-            sizes.push(loose_object(store.dir, ids[k], mut scratch)?.data.len())
+            sizes.push(loose_object(store.dirs, ids[k], mut scratch)?.data.len())
             continue
         }
         let d: [u8] = store.packs[places[k].pack].pack.view_of()
@@ -887,7 +933,8 @@ priv fn known_now(mut store: Store, ids: Vec<Oid>) -> Vec<Option<Place>> needs {
 fn is_loose(store: Store, id: Oid) -> bool needs { std.os.Libc } {
     let hex: str = id.hex()
     let st: std.sys.CStat = std.sys.zero_stat()
-    std.os.lstat_bytes_code("${store.dir}/${hex[0..2]}/${hex[2..]}", mut st) == 0
+    for d in store.dirs.split("\n") { if std.os.lstat_bytes_code("$d/${hex[0..2]}/${hex[2..]}", mut st) == 0 { return true } }
+    false
 }
 
 /// Which of the names `left` points to, in order, are in one pack, and where.
@@ -961,7 +1008,7 @@ pub fn loose_object(dir: str, id: Oid, mut scratch: std.compress.deflate.Inflate
     if read_loose(dir, id, mut scratch)? is .Some(object) { return object }
     // It was a file when it was found. Whoever reads it now, on another thread most likely, has no list of packs that could be
     // brought up to date, so this opens the store as it is by now.
-    let common: str = dir[0..dir.len() - 8].clone()
+    let common: str = dir[0..std.bytes.find_byte(dir, 0, dir.len(), '\n') - 8].clone()
     let store: Store = open_store(common)?
     let r: Result<Object, Pass> = try read_object(mut store, id)
     close_store(move store)
@@ -970,7 +1017,9 @@ pub fn loose_object(dir: str, id: Oid, mut scratch: std.compress.deflate.Inflate
 
 priv fn read_loose(dir: str, id: Oid, mut scratch: std.compress.deflate.InflateScratch) -> Option<Object> needs { std.os.Libc } fails { Pass } {
     let hex: str = id.hex()
-    let .Some(raw) = read_small("$dir/${hex[0..2]}/${hex[2..]}", MOST)? else { return .None }
+    let found: Option<std.bytes.Bytes> = .None
+    for d in dir.split("\n") { found = read_small("$d/${hex[0..2]}/${hex[2..]}", MOST)?; if found.is_some() { break } }
+    let .Some(raw) = found else { return .None }
     let data: Vec<u8> = []
     // The size is inside the compressed header. Start from the input length and let the
     // buffer grow up to MOST instead of reserving for the worst case on every object.
@@ -1247,8 +1296,9 @@ pub fn beginning_with(mut store: Store, hex: [u8]) -> Option<Oid> needs { std.os
     }
     let folder: str = text(hex[0..2])?
     let rest: str = text(hex[2..])?
-    if std.os.lstat_code("${store.dir}/$folder", mut std.sys.zero_stat()) == 0 {
-        let entries: Vec<std.sys.DirEntry> = inside("${store.dir}/$folder")?
+    for d in store.dirs.split("\n") {
+        if std.os.lstat_code("$d/$folder", mut std.sys.zero_stat()) != 0 { continue }
+        let entries: Vec<std.sys.DirEntry> = inside("$d/$folder")?
         for entry in entries {
             if !entry.name.starts_with(rest) { continue }
             if Oid.from_hex("$folder${entry.name}") is .Some(id) { same(id, mut found)? }
@@ -1264,7 +1314,7 @@ priv fn same(id: Oid, mut found: Option<Oid>) fails { Pass } {
 
 /// Does [[starting]] for pack `i` with two short reads, or returns false when it has too many names.
 priv fn starting_short(store: Store, i: u64, hex: [u8], mut buffer: std.bytes.Bytes, mut found: Option<Oid>) -> bool needs { std.os.Libc } fails { Pass } {
-    let fd: i32 = try { std.os.Libc.open("${store.dir}/pack/${store.packs[i].base}.idx", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
+    let fd: i32 = try { std.os.Libc.open("${store.pack_path(i)}.idx", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
         std.os.Errno { code } if code == std.os.ENOENT => return true,
         std.os.Errno { .. } => fail Pass {},
     }
@@ -1338,7 +1388,7 @@ pub fn Store.usual_length(mut store: Store) -> u64 needs { std.os.Libc } fails {
         for i in 0..from {
             // The size of a pack's index says how many objects it has, or a few more.
             let st: std.sys.CStat = std.sys.zero_stat()
-            if std.os.lstat_code("${store.dir}/pack/${store.packs[i].base}.idx", mut st) != 0 { fail Pass {} }
+            if std.os.lstat_code("${store.pack_path(i)}.idx", mut st) != 0 { fail Pass {} }
             again += std.sys.stat_size(st).to_u64() / 28
         }
     }
@@ -1446,8 +1496,9 @@ pub fn Store.unique_length(mut store: Store, id: Oid, least: u64) -> u64 needs {
         if ready(mut store, i, true)? { length = beside(store.packs[i].idx.view_of(), 8, 1032, id, length)? }
     }
     let hex: str = id.hex()
-    let folder: str = "${store.dir}/${hex[0..2]}"
-    if std.os.lstat_code(folder, mut std.sys.zero_stat()) == 0 {
+    for d in store.dirs.split("\n") {
+        let folder: str = "$d/${hex[0..2]}"
+        if std.os.lstat_code(folder, mut std.sys.zero_stat()) != 0 { continue }
         let entries: Vec<std.sys.DirEntry> = inside(folder)?
         for entry in entries {
             if Oid.from_hex("${hex[0..2]}${entry.name}") is .Some(other) { length = longer(id, other, length) }

@@ -41,8 +41,18 @@ def build(R):
     for root, _, files in os.walk(R + '/.git/objects'):            # ages: some old enough to drop
         for f in files:
             if r.random() < .6: a = now - r.choice([1, 13, 15, 60]) * DAY + r.choice([-300, 300]); os.utime(os.path.join(root, f), (a, a))
+    if r.random() < float(os.environ.get('LENT', .2)):             # another folder lends some or all of it, and may have a copy of what is here
+        far = os.path.dirname(R) + '/lender/objects'; own = R + '/.git/objects'; os.makedirs(far + '/pack'); share = r.choice([1, .5, .2]); put = lambda a, b: shutil.copy2(a, b) if r.random() < .3 else os.rename(a, b)
+        for x in os.listdir(own):
+            if len(x) == 2:
+                for f in os.listdir(own + '/' + x):
+                    if r.random() < share: os.makedirs(far + '/' + x, exist_ok=True); put('%s/%s/%s' % (own, x, f), '%s/%s/%s' % (far, x, f))
+        for p in {x.rsplit('.', 1)[0] for x in os.listdir(own + '/pack')}:
+            if r.random() < share: move = r.random() < .3; [shutil.copy2(own + '/pack/' + x, far + '/pack/' + x) if move else os.rename(own + '/pack/' + x, far + '/pack/' + x) for x in os.listdir(own + '/pack') if x.startswith(p + '.')]
+        os.makedirs(own + '/info', exist_ok=True); open(own + '/info/alternates', 'w').write(far + '\n')
 def state(R):
-    s = {}; pd = R + '/.git/objects/pack'
+    s = {}; pd = R + '/.git/objects/pack'; os.makedirs(pd, exist_ok=True)
+    s['lender'] = sorted((os.path.join(a, f), os.stat(os.path.join(a, f)).st_mtime_ns, open(os.path.join(a, f), 'rb').read()) for a, _, fs in os.walk(os.path.dirname(R) + '/lender') for f in fs)
     for f in sorted(os.listdir(pd)):
         if not f.endswith('.idx'): continue
         kind = 'cruft' if os.path.exists(pd + '/' + f[:-4] + '.mtimes') else 'pack'
@@ -50,7 +60,7 @@ def state(R):
         s.setdefault(kind, set()).update(l.split()[1] for l in open(pd + '/' + f, 'rb') and run(G, 'show-index', cwd=R, inp=open(pd + '/' + f, 'rb').read()).stdout.splitlines())
         if kind == 'cruft':
             n = len(s['cruft']); m = open(pd + '/' + f[:-4] + '.mtimes', 'rb').read(); s['mtimes'] = [int.from_bytes(m[12 + 4 * i:16 + 4 * i], 'big') for i in range(n)]
-    s['packs named'] = sorted(open(R + '/.git/objects/info/packs').read().split()[1::2]) == sorted(x for x in os.listdir(pd) if x.endswith('.pack')); s['loose'] = set(a + b for a in os.listdir(R + '/.git/objects') if len(a) == 2 for b in os.listdir(R + '/.git/objects/' + a))
+    s['packs named'] = sorted(open(R + '/.git/objects/info/packs').read().split()[1::2]) == sorted(x for x in os.listdir(pd) if x.endswith('.pack')); s['loose'] = set((a + b).encode() for a in os.listdir(R + '/.git/objects') if len(a) == 2 for b in os.listdir(R + '/.git/objects/' + a))
     s['dirs'] = sorted(a for a in os.listdir(R + '/.git/objects') if os.listdir(R + '/.git/objects/' + a))   # ours leaves the empty folders
     for root, _, files in os.walk(R + '/.git'):
         for f in files:
@@ -75,6 +85,10 @@ while time.time() - t0 < secs and not bad:
         if oldlogs is None: oldlogs = sum(len(open(os.path.join(a, f), 'rb').read()) for a, _, fs in os.walk(W + '/r/.git/logs') for f in fs)
         p = run(prog, *how, cwd=W + '/r', extra={'BLOOD_GIT_ORIGINAL': SPY}); s = state(W + '/r'); s['rc'] = p.returncode; s['out'] = p.stdout; s['err'] = p.stderr; st[prog] = s; os.rename(W, P)
     a, b = st[G], st[O]
+    if a['lender']:                                                 # what the lender has as a file too, git leaves as it is or drops, and ours packs it
+        spare = {(os.path.basename(os.path.dirname(p)) + os.path.basename(p)).encode() for p, _, _ in a['lender'] if len(os.path.basename(p)) == 38}
+        for x in (a, b): x['own'] = set().union(*(x.pop(k, set()) for k in ('pack', 'cruft', 'loose'))); x.pop('dirs'); x.pop('mtimes', 0); x.pop('out')
+        b['own'] -= spare - a['own']
     if 'pack.depth=2' in how and b['deep'] > 2: bad.append((how, 'chain too long', b['deep']))
     for k in sorted(set(a) | set(b)):
         if k == 'deep': continue

@@ -43,6 +43,8 @@ pub struct Seen { pub object: u32, pub secs: u32 }
 pub linear struct Table {
     pub width: u64
     pub dir: str
+    /// Other folders that lend their objects. What they have counts as kept: it is read, and never written or deleted.
+    pub lent: Vec<str>
     pub packs: Vec<Pack>
     pub oids: Vec<u8>
     /// `fan[b]..fan[b + 1]` are the objects whose first byte is `b`.
@@ -297,7 +299,8 @@ priv fn read_folder(dir: str, width: u64, first: u64) -> Loose needs { std.sys.F
     out
 }
 
-priv fn build_part(width: u64, packs: Vec<Pack>, first: u64, found: Loose) -> Part {
+/// `own` is how many of the loose ones are the repository's. Those behind them are lent.
+priv fn build_part(width: u64, packs: Vec<Pack>, first: u64, found: Loose, own: u64) -> Part {
     let part = Part { oids: [], pack: [], offset: [], secs: [], kept: [], promised: [], loose: [], bad: .None }
     let names: [u8] = found.names
     let times: Vec<u32> = found.times.clone()
@@ -313,7 +316,7 @@ priv fn build_part(width: u64, packs: Vec<Pack>, first: u64, found: Loose) -> Pa
         if a.hi != b.hi { return a.hi.cmp(b.hi) }
         let x: [u8] = if a.pack == LOOSE { names[a.nth.to_u64() * width..(a.nth.to_u64() + 1) * width] } else { packs[a.pack.to_u64()].oid(width, a.nth.to_u64()) }
         let y: [u8] = if b.pack == LOOSE { names[b.nth.to_u64() * width..(b.nth.to_u64() + 1) * width] } else { packs[b.pack.to_u64()].oid(width, b.nth.to_u64()) }
-        match std.bytes.cmp(x, y) { .Equal => a.pack.cmp(b.pack), o => o }
+        match std.bytes.cmp(x, y) { .Equal => if a.pack != b.pack { a.pack.cmp(b.pack) } else { a.nth.cmp(b.nth) }, o => o }
     })
     for c in copies {
         let nth: u64 = c.nth.to_u64()
@@ -331,7 +334,8 @@ priv fn build_part(width: u64, packs: Vec<Pack>, first: u64, found: Loose) -> Pa
             part.promised.push(false)
         }
         if is_loose {
-            // Loose copies sort last, so a packed copy was already chosen if there is one.
+            // Loose copies sort last, so a packed copy was already chosen if there is one. One that only a lender has is kept.
+            if nth >= own { if part.pack[at] == NONE { part.pack[at] = LOOSE; part.kept[at] = true }; continue }
             if part.pack[at] == NONE { part.pack[at] = LOOSE }
             part.secs[at] = std.num.max<u32>(part.secs[at], times[nth])
             part.loose.push(Seen { object: at.to_u32(), secs: times[nth] })
@@ -355,12 +359,42 @@ priv fn build_part(width: u64, packs: Vec<Pack>, first: u64, found: Loose) -> Pa
     part
 }
 
-/// Reads the table of the objects folder `dir`. Alternates aren't followed.
+/// The folders that `info/alternates` names, and those that these name. One that isn't there lends nothing.
+priv fn lenders(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let open: Vec<(str, u64)> = [(dir.clone(), 0)]
+    let at: u64 = 0
+    while at < open.len() {
+        let (from, depth): (str, u64) = (open[at].0.clone(), open[at].1)
+        at += 1
+        let path: str = "$from/info/alternates"
+        if !there(path)? { continue }
+        let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail io_fault(path, kind) }
+        let all: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail Error.Damaged { path, what: "is damaged" } }
+        for line in all.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            if depth == 5 || line.starts_with("\"") { fail Error.Damaged { path, what: "lends from too far away" } }
+            let to: str = std.path.normalize(if line.starts_with("/") { line.clone() } else { "$from/$line" })
+            if to == dir || out.contains(to) || !there(to)? { continue }
+            out.push(to.clone())
+            open.push((to, depth + 1))
+        }
+    }
+    out
+}
+
+/// Reads the table of the objects folder `dir`, with what other folders lend it.
 pub fn open(dir: str, width: u64, limit: transport.sys.Limit) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     // Loose files first: another git may move them into a pack at this moment, and then deletes them.
     let firsts: Vec<u64> = Vec.from_fn<u64>(256, { i => i })
     let loose = std.tasks.par_map_dynamic<u64, Loose>(firsts, 1) { first => read_folder(dir, width, first) }
     for l in loose { if l.bad is .Some(e) { fail e.clone() } }
+    let own: Vec<u64> = [l.times.len() for l in loose]
+    let lent: Vec<str> = lenders(dir)?
+    for d in lent {
+        let more = std.tasks.par_map_dynamic<u64, Loose>(firsts, 1) { first => read_folder(d, width, first) }
+        for k in 0..256 { if more[k].bad is .Some(e) { fail e.clone() }; loose[k].names.push_bytes(more[k].names); for s in more[k].times { loose[k].times.push(s) } }
+    }
     let packs: Vec<Pack> = Vec.new_linear<Pack>()
     errdefer Vec.drain_with(move packs) { move p =>
         let Pack { idx, data, .. } = move p
@@ -372,10 +406,21 @@ pub fn open(dir: str, width: u64, limit: transport.sys.Limit) -> Table needs { s
     for f in files { if f.name.starts_with("pack-") && f.name.ends_with(".idx") { bases.push("$dir/pack/${f.name[0..f.name.len() - 4]}") } }
     bases.sort()
     for b in bases { packs.push_linear(open_pack(b, width)?) }
+    for d in lent {
+        let names: Vec<str> = [f.name.clone() for f in entries("$d/pack")?]
+        names.sort()
+        for n in names {
+            if !n.starts_with("pack-") || !n.ends_with(".idx") { continue }
+            let p: Pack = open_pack("$d/pack/${n[0..n.len() - 4]}", width)?
+            p.keep = true
+            p.promisor = false
+            packs.push_linear(move p)
+        }
+    }
     if limit.over() { fail Error.Halted { during: "opening packs" } }
-    let parts: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(firsts, 1) { first => build_part(width, packs, first, loose[first]) }
+    let parts: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(firsts, 1) { first => build_part(width, packs, first, loose[first], own[first]) }
     for p in parts { if p.bad is .Some(e) { fail e.clone() } }
-    let t = Table { width, dir: dir.clone(), packs, oids: [], fan: [0], pack: [], offset: [], secs: [], kept: [], promised: [], loose: [], folders: [l.there for l in loose], ends: [] }
+    let t = Table { width, dir: dir.clone(), lent, packs, oids: [], fan: [0], pack: [], offset: [], secs: [], kept: [], promised: [], loose: [], folders: [l.there for l in loose], ends: [] }
     for p in parts {
         let from: u32 = t.pack.len().to_u32()
         t.oids.push_bytes(p.oids)
@@ -410,6 +455,7 @@ pub fn loose_path(dir: str, oid: [u8]) -> str {
 /// Reads a loose object into `body` and returns its type code. Checks its name.
 pub fn read_loose(t: Table, i: u64, mut scratch: std.compress.deflate.InflateScratch, mut body: Vec<u8>) -> u8 needs { std.sys.Fs } fails { Error } {
     let path: str = loose_path(t.dir, t.oid(i))
+    if t.lent.len() > 0 && !there(path)? { for d in t.lent { path = loose_path(d, t.oid(i)); if there(path)? { break } } }
     let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail io_fault(path, kind) }
     let all: Vec<u8> = []
     let opts = std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: 0 }

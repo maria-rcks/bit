@@ -6,7 +6,7 @@ here = os.path.dirname(os.path.abspath(__file__)); O = os.path.abspath(sys.argv[
 B = tempfile.mkdtemp(prefix='fsck-', dir=os.environ.get('TMPDIR', '/tmp')); E = {'PATH': '/usr/bin:/bin', 'HOME': B, 'GIT_CONFIG_NOSYSTEM': '1', 'BLOOD_GIT_SLOW': '1', 'BLOOD_GIT_ORIGINAL': here + '/exit97', 'LANG': 'C', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'A'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
 n = bad = order = hand = 0
 def git(*a, i=b'', cwd=None, date=0): return subprocess.run([G, *a], cwd=cwd or d, env={**E, 'GIT_COMMITTER_DATE': f'{1700000000 + date} +0000'}, input=i, capture_output=True)
-def loose(): return [os.path.join(p, f) for p, _, fs in os.walk(d + '/.git/objects') for f in fs if re.fullmatch('[0-9a-f]{38}', f)]
+def loose(): return [os.path.join(p, f) for p, _, fs in [*os.walk(d + '/.git/objects'), *os.walk(d + '/.git/lender')] for f in fs if re.fullmatch('[0-9a-f]{38}', f)]
 def put(kind, body): raw = kind + b' %d\0' % len(body) + body; h = hashlib.sha1(raw).hexdigest(); p = f'{d}/.git/objects/{h[:2]}/{h[2:]}'; os.makedirs(os.path.dirname(p), exist_ok=True); os.path.exists(p) or open(p, 'wb').write(zlib.compress(raw)); return h
 def damage():
     x = r.random(); L = loose()
@@ -52,6 +52,14 @@ while time.time() < end:
     if r.random() < .15: git('repack', '-dq'); git('multi-pack-index', 'write')
     if r.random() < .25: shutil.rmtree(d + '/.git/logs', ignore_errors=True)
     if r.random() < .1: git('add', '-A'); git('rm', '-q', '--cached', 'f1')
+    if r.random() < .25:
+        # Some of it, or all, is lent by another folder.
+        own, far = d + '/.git/objects', d + '/.git/lender/objects'; os.makedirs(far + '/pack'); share = r.choice([1, .5])
+        for x in os.listdir(own):
+            if len(x) == 2 and r.random() < share: shutil.move(f'{own}/{x}', f'{far}/{x}')
+        for p in sorted({x.rsplit('.', 1)[0] for x in os.listdir(own + '/pack') if x.startswith('pack-')}) if not os.path.exists(own + '/pack/multi-pack-index') else ():
+            if r.random() < share: [os.rename(f'{own}/pack/{x}', f'{far}/pack/{x}') for x in os.listdir(own + '/pack') if x.startswith(p + '.')]
+        os.makedirs(own + '/info', exist_ok=True); open(own + '/info/alternates', 'w').write(r.choice([far, '../lender/objects']) + '\n')
     if r.random() < .6: did = [damage() for _ in range(r.choice([1, 1, 1, 2, 3]))]
     if r.random() < .08: git('config', r.choice(['fsck.zeroPaddedFilemode', 'fsck.badEmail', 'fsck.missingEmail', 'fsck.nullSha1']), r.choice(['ignore', 'warn', 'error']))
     for _ in range(4):

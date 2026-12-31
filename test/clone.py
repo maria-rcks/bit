@@ -62,7 +62,28 @@ def case(x):
     if how not in ('cut', 'flip') and timeless(a[1]) != timeless(b[1]): why.append(('says', a[1][-200:], b[1][-200:]))
     if a[2] != b[2]: why.append(('files', [(t, q, str(a[2].get(t, {}).get(q))[:300], str(b[2].get(t, {}).get(q))[:300]) for t in {**a[2], **b[2]} for q in {**a[2].get(t, {}), **b[2].get(t, {})} if a[2].get(t, {}).get(q) != b[2].get(t, {}).get(q)][:5]))
     return (name, o, how, why) if why else None, hand
-with cf.ThreadPoolExecutor(8) as pool: res = list(pool.map(case, enumerate(todo)))
+# Objects that stay with another repository: the source itself, or one that has all of it, an older part, more, something else, or isn't there.
+def lender(name, how):
+    p = f'{d}/lend-{name}-{how}'; git('clone', '-q', '--bare', f'{d}/srv/{name}', p, cwd=d)
+    if how == 'part': git('for-each-ref', '--format=delete %(refname)', cwd=p); keep = git('rev-parse', 'main~3', cwd=p); [git('update-ref', '-d', x, cwd=p) for x in git('for-each-ref', '--format=%(refname)', cwd=p).split() if x != 'refs/heads/main']; git('update-ref', 'refs/heads/main', keep, cwd=p); git('reflog', 'expire', '--expire=now', '--all', cwd=p); git('gc', '-q', '--prune=now', cwd=p)
+    if how == 'more': git('update-ref', 'refs/heads/extra', git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'more', cwd=p), cwd=p)
+    return p
+LEND = {(n, h): lender(n, h) for n in ('few', 'many', 'odd') for h in ('all', 'part', 'more')}; LEND.update({(n, 'else'): f'{d}/srv/one' for n in ('few', 'many', 'odd')}); LEND.update({(n, 'none'): 'nowhere' for n in ('few', 'many', 'odd')})
+git('clone', '-q', '--shared', f'{d}/srv/many', f'{d}/srv/borrower', cwd=d); open(f'{d}/srv/borrower/own', 'w').write('own\n'); git('add', 'own', cwd=f'{d}/srv/borrower'); git('commit', '-qm', 'own', cwd=f'{d}/srv/borrower')
+close = [(n, w, ['--shared', *o]) for n in ('few', 'many', 'odd', 'borrower', 'empty', 'detached') for w in ('path', 'file') for o in ([], ['--bare'], ['-n', '--single-branch'], ['--dissociate'])] + [('borrower', w, o) for w in ('path', 'file', 'http') for o in ([], ['--bare'])]
+close += [(n, w, [r.choice(['--reference', '--reference', '--reference-if-able']), LEND[n, h], *o]) for n in ('few', 'many', 'odd') for h in ('all', 'part', 'more', 'else', 'none') for w in ('path', 'file', 'http') for o in ([], r.choice([['--single-branch'], ['--bare'], ['--dissociate'], ['-n', '-q'], ['--no-tags'], ['--mirror'], ['--shared']]))]
+def near(x):
+    k, (name, way, o) = x; got = []
+    for n, exe in (('r', G), ('o', O)):
+        b = f'{d}/n{k}{n}'; os.mkdir(b); url = {'path': f'{d}/srv/{name}', 'file': f'file://{d}/srv/{name}', 'http': f'http://127.0.0.1:{port[""]}/{name}'}[way]
+        p = run(exe, 'clone', *o, url, 'w', cwd=b, HANDOFF=b + '.hand'); w = b + '/w'; s = snap(w, b) if os.path.exists(w) else {}; f = w + ('/.git' if os.path.isdir(w + '/.git') else '') + '/objects/info/alternates'; s['lent'] = open(f).read() if os.path.exists(f) else None
+        # What is stored again is up to both sides, as long as nothing is missing.
+        s = {k: v for k, v in s.items() if '/.git/objects/' not in k and '/w/objects/' not in k and not k.startswith('/objects/') and not k.endswith('info/refs')}; s.pop('packs', 0); s['whole'] = os.path.isdir(w) and run(G, 'rev-list', '--all', '--objects', cwd=w).stdout.count('\n'); got.append((p.returncode, timeless(p.stderr.replace(b, 'BASE')), s))
+    hand = os.path.exists(f'{d}/n{k}o.hand') and open(f'{d}/n{k}o.hand').read().split(); a, b = got; why = [z for z in (('status', a[0], b[0]) if a[0] != b[0] else None, ('says', a[1][-300:], b[1][-300:]) if a[1] != b[1] else None) if z] + [(p, str(a[2].get(p))[:300], str(b[2].get(p))[:300]) for p in sorted({*a[2], *b[2]}) if a[2].get(p) != b[2].get(p)]
+    # git gives up here when a lender has all of it: it looks for the commit where it had been.
+    if '--dissociate' in o and a[0] == 128 and b[0] == 0 and 'unable to parse commit' in a[1]: why = []
+    return (name, way, o, why[:4]) if why else None, bool(hand and hand[0] == 'clone')
+with cf.ThreadPoolExecutor(8) as pool: res = list(pool.map(case, enumerate(todo))) + list(pool.map(near, enumerate(close))); todo += close
 [p.kill() for p in serve]; bad = [b for b, _ in res if b]
 for b in bad[:int(os.environ.get('SHOW', 6))]: print('DIFF', str(b)[:1500])
 print(f'same: {len(todo)} clones, {len(bad)} differences; {sum(h for _, h in res)} left to the original'); shutil.rmtree(d)
