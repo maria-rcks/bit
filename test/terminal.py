@@ -1,7 +1,7 @@
 """Reading commands on a terminal, git's answers against ours: colours, widths, names of branches, and what goes through a pager. Then the pager
 itself, driven by keys: the real `less`, quitting early, ctrl-c, programs that aren't there, and a machine without any. At last coloured graphs of
 random histories. There is no other git to help. Args: BIN [SECONDS for the graphs] [SEED]. SHOW differences are printed."""
-import collections, fcntl, os, pty, random, re, select, shutil, struct, subprocess, sys, tempfile, termios, time
+import collections, fcntl, os, pty, random, select, shutil, struct, subprocess, sys, tempfile, termios, time
 here = os.path.dirname(os.path.abspath(__file__)); O = os.path.abspath(sys.argv[1]); LONG = float(sys.argv[2]) if len(sys.argv) > 2 else 20; r = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1); G = os.environ.get('GIT', '/usr/bin/git'); SHOW = int(os.environ.get('SHOW', 5))
 d = tempfile.mkdtemp(prefix='tty-', dir=os.environ.get('TMPDIR', '/tmp')); w = d + '/w'; os.mkdir(w)
 env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'BLOOD_GIT_ORIGINAL': here + '/exit97', 'BLOOD_GIT_SLOW': '1', **{f'GIT_{x}_{k}': v for x in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
@@ -144,7 +144,7 @@ for name, a, e, keys in [('less', ['log', '-1'], env, b''), ('less, some keys', 
         ('cat', ['log', '-1'], more('cat'), b''), ('none', ['log', '-1'], more(''), b''), ('dumb', ['log', '-1'], more('cat -', TERM='dumb'), b''), ('COLUMNS', ['diff', '--stat', 'HEAD~3'], more('cat -', COLUMNS='44'), b''), ('a wrong commit', ['log', 'nope'], env, b'')]:
     x, y = (on_terminal(p, a, e, keys) for p in (G, O))
     # Whether writing to a pager that has gone comes before the end is a matter of luck.
-    if name in ('a pager that ends', 'head'): x, y = ((0 if z[0] == -13 else z[0], z[1]) for z in (x, y))
+    if name in ('a pager that ends', 'head', 'a wrong line'): x, y = ((0 if z[0] == -13 else z[0], z[1]) for z in (x, y))
     check(name, x, y)
 # Where no pager is, everything is there all the same.
 check('no pager on this machine', on_terminal(G, ['--no-pager', 'log', '--oneline', '--graph'], bare), on_terminal(O, ['log', '--oneline', '--graph'], bare))
@@ -162,13 +162,11 @@ end = time.time() + LONG
 while time.time() < end:
     t = tempfile.mkdtemp(prefix='graph-', dir=d); g('init', '-q', cwd=t); s = b''; c = r.randrange(4, 26)
     for i in range(c):
-        lo = max(0, i - r.choice([3, 6, 20])); ps = r.sample(range(lo, i), min(i - lo, r.choice([1, 1, 1, 1, 2, 2, 3, 0]))) if i else []; s += b'commit refs/heads/b%d\nmark :%d\ncommitter a <a@b> %d +0000\ndata 3\nc%02d\n' % (i, i + 1, 1700000000 + i * 60, i) + b''.join((b'merge :%d\n' if j else b'from :%d\n') % (p + 1) for j, p in enumerate(ps)) + b'M 100644 inline some-longer-name-%d\ndata %d\n%s\n\n' % (i % 3, i * 9, b'x\n' * (i * 4) + b'y' * i)
+        lo = max(0, i - r.choice([3, 6, 20])); ps = r.sample(range(lo, i), min(i - lo, r.choice([1, 1, 1, 1, 2, 2, 3, 0, 4]))) if i else []; s += b'commit refs/heads/b%d\nmark :%d\ncommitter a <a@b> %d +0000\ndata 3\nc%02d\n' % (i, i + 1, 1700000000 + i * 60, i) + b''.join((b'merge :%d\n' if j else b'from :%d\n') % (p + 1) for j, p in enumerate(ps)) + b'M 100644 inline some-longer-name-%d\ndata %d\n%s\n\n' % (i % 3, i * 9, b'x\n' * (i * 4) + b'y' * i)
     subprocess.run([G, 'fast-import', '--quiet'], cwd=t, env=env, input=s, check=True, capture_output=True)
     for _ in range(6):
         a = [*r.choice([[], [], ['-c', 'log.graphColors=' + r.choice(['red,blue', 'bold green, 201,#aabbcc'])]]), 'log', r.choice(['--color=always', '--color=always', '--color=never']), '--graph', *r.choice([['--oneline'], [], ['--format=%h%n%s'], ['--oneline', '-p'], ['--name-status'], ['--stat'], ['--stat', '-p', '--oneline']]), *r.choice([['--all'], ['--all'], [f'b{c - 1}']]), *r.choice([[], [], ['--date-order'], [f'-{r.randrange(1, 9)}']])]
-        x, y = (subprocess.run([p, *a], cwd=t, env={**env, **r.choice([{}])}, capture_output=True) for p in (G, O)); count['graphs'] += 1; bare_ = lambda z: re.sub(rb'\x1b\[[0-9;]*m', b'', z).replace(b'_', b' ')
-        # A known fault: where strands of merges with three parents cross, ours can draw a line along the ground that git draws elsewhere.
-        if x.stdout != y.stdout and [l.split() for l in bare_(x.stdout).split(b'\n')] == [l.split() for l in bare_(y.stdout).split(b'\n')] and re.sub(rb'\x1b\[[0-9;]*m', b'', x.stdout) != re.sub(rb'\x1b\[[0-9;]*m', b'', y.stdout): count['ground'] += 1; continue
+        x, y = (subprocess.run([p, *a], cwd=t, env={**env, **r.choice([{}])}, capture_output=True) for p in (G, O)); count['graphs'] += 1
         check(' '.join(a), (x.returncode, x.stdout), (y.returncode, y.stdout))
     shutil.rmtree(t)
-print(f'terminal: {count["checks"]} checks, {count["graphs"]} of them graphs, {count["ground"]} with another line along the ground, {count["differ"]} differ'); shutil.rmtree(d)
+print(f'terminal: {count["checks"]} checks, {count["graphs"]} of them graphs, {count["differ"]} differ'); shutil.rmtree(d)
