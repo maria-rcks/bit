@@ -108,6 +108,9 @@ pub fn edge_of_search() -> Option<str> needs { StatSys, ReadSys, std.os.Libc } f
 /// Whether there is no working tree here: a bare repository, or the inside of a `.git`.
 pub fn Repo.no_files(repo: Repo) -> bool { repo.root.is_empty() }
 
+/// Whether the repository itself has no files, only the working trees that were added to it. What its own `HEAD` names isn't in use.
+pub fn Repo.is_bare(repo: Repo) -> bool fails { Pass } { repo.config.flag("core", .None, "bare", false)? }
+
 /// A path of the working tree as the system finds it.
 pub fn Repo.on_disk(repo: Repo, path: str) -> str { if repo.root.is_empty() { path.clone() } else { "${repo.root}/$path" } }
 
@@ -150,6 +153,7 @@ priv fn linked(dir: str, dot: str) -> str needs { std.os.Libc } fails { Pass } {
 pub fn user_config(git_dir: str) -> Config needs { std.os.Libc, ReadSys, StatSys, std.sys.Env } fails { Pass } {
     let config: Config = system_and_user(git_dir)?
     Start.none().apply(mut config)?
+    config.look_for_files()
     config
 }
 
@@ -179,7 +183,9 @@ priv fn checked(root: str, git_dir: str, start: str, me: u32, options: Start, ba
     let common: str = match read_small("$git_dir/commondir", 8192)? {
         .Some(data) => {
             let to: str = text(data)?.trim().clone()
-            if to.starts_with("/") { to } else { "$git_dir/$to" }
+            // The usual one, spelled as others spell it, so that places can be compared.
+            let up: str = if to == "../.." && !git_dir.contains("/../") && is_plain(git_dir) { std.path.normalize("$git_dir/../..") } else { "$git_dir/$to" }
+            if to.starts_with("/") { to } else { up }
         }
         .None => git_dir.clone(),
     }
@@ -201,7 +207,8 @@ priv fn checked(root: str, git_dir: str, start: str, me: u32, options: Start, ba
     config.add_file(.Local, "$common/config")?
     if config.flag("extensions", .None, "worktreeconfig", false)? { config.add_file(.Worktree, "$git_dir/config.worktree")? }
     options.apply(mut config)?
-    check_format(config, bare)?
+    config.look_for_files()
+    check_format(config, bare, common != git_dir)?
     let prefix: str = if start.len() <= root.len() { "" } else {
         let from: u64 = if root.ends_with("/") { root.len() } else { root.len() + 1 }
         "${start[from..]}/"
@@ -242,11 +249,15 @@ priv fn add_system_config(mut config: Config) needs { std.os.Libc, ReadSys, Stat
 }
 
 /// Refuses repository formats this library can't read: SHA-256, reftable, and any unknown extension.
-priv fn check_format(config: Config, bare: bool) fails { Pass } {
+priv fn check_format(config: Config, bare: bool, linked: bool) fails { Pass } {
     if config.text("core", .None, "repositoryformatversion")? is .Some(v) {
         if !std.bytes.eq(v, b"0") && !std.bytes.eq(v, b"1") { fail Pass {} }
     }
-    if !bare && config.flag("core", .None, "bare", false)? || config.find("core", .None, "worktree").is_some() { fail Pass {} }
+    if !bare && config.flag("core", .None, "bare", false)? {
+        // The repository's own word on that is about its first place, not about a working tree that was added to it.
+        if !linked || !(config.find("core", .None, "bare") is .Some(s) && s.level is .Local) { fail Pass {} }
+    }
+    if config.find("core", .None, "worktree").is_some() { fail Pass {} }
     for s in config.settings {
         if !std.bytes.eq_ignore_ascii_case(config.section(s), 0, config.section(s).len, "extensions") { continue }
         let known: bool = for one in ["worktreeconfig", "partialclone", "noop", "relativeworktrees"] {

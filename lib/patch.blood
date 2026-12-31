@@ -40,6 +40,12 @@ pub struct PatchStyle {
     pub blank: Blank = .Counts
     /// Whether changes that only add or remove empty lines are left out.
     pub no_empty: bool = false
+    /// Files beyond this many bytes count as binary.
+    pub huge: u64 = 536870912
+    /// An empty line that didn't change has no space before it.
+    pub bare: bool = false
+    /// How many signs `--stat` draws at most, or 0.
+    pub most_signs: u64 = 0
 }
 
 pub const WHOLE: u64 = 41
@@ -431,6 +437,16 @@ pub fn is_binary(d: [u8]) -> bool {
     std.bytes.find_byte(d, 0, n, 0) < n
 }
 
+/// Without the space on lines that have nothing else.
+priv fn bared(d: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        if d.byte(i) == ' ' && (i == 0 || d.byte(i - 1) == '\n') && i + 1 < d.len() && d.byte(i + 1) == '\n' { continue }
+        out.push_byte(d.byte(i))
+    }
+    out
+}
+
 priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: DiffRoom) -> Piece {
     let e: Changed = c.list[i]
     let piece: Piece = Piece { text: std.bytes.Bytes.new(), added: 0, removed: 0, binary: false, bad: pair.bad }
@@ -439,14 +455,14 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     let b: [u8] = pair.new.view_of()
     let same: bool = std.bytes.eq(a, b)
     if style.format == .Check {
-        if same || is_binary(b) { return piece }
+        if same || is_binary(b) || b.len > style.huge { return piece }
         let cut: u64 = if style.context == 0 { equal_end(a, b) } else { 0 }
         let diff: Diff = room.diff(a[0..a.len - cut], b[0..b.len - cut], false, false)
         put_faults(diff, c.name(i), a, b, style, mut piece.text)
         room.take_back(move diff)
         return piece
     }
-    if !(style.text && style.format == .Patch) && (is_binary(a) || is_binary(b)) {
+    if !(style.text && style.format == .Patch) && (is_binary(a) || is_binary(b) || a.len > style.huge || b.len > style.huge) {
         piece.binary = !same || style.format != .Patch
         if !same && style.binary && style.format == .Patch { put_binary(a, b, mut piece.text) }
         // Equal contents show no sizes, but git knows them only by their names, and a file on disk has none yet.
@@ -470,6 +486,7 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     let idle: Vec<bool> = if style.no_empty { diff.idle(x, y, style.blank != .Counts) } else { [] }
     if style.format == .Patch {
         put_hunks(diff, x, y, style.context, style.between, style.whole, e.language, mut piece.text, idle)
+        if style.bare { piece.text = bared(piece.text) }
         if style.paint.on { piece.text = painted(piece.text, eof_blank(a, b), blank_tail(a), style.paint) }
     }
     if style.no_empty { let n: (u64, u64) = diff.counts(idle, style.context, style.between); piece.added = n.0; piece.removed = n.1 } else { for change in diff.changes {
@@ -831,6 +848,7 @@ priv fn put_stat(c: Changes, pieces: Vec<Piece>, style: PatchStyle, mut out: std
         number = std.num.max(number, width_of(most))
         let width: u64 = std.num.max(style.width, 22 + number)
         let graph: u64 = if most + 4 > binary { most } else { binary - 4 }
+        if style.most_signs > 0 { graph = std.num.min(graph, style.most_signs) }
         let name_width: u64 = if style.most_name > 0 { std.num.min(style.most_name, longest) } else { longest }
         if name_width + number + 6 + graph > width {
             let share: u64 = width * 3 / 8

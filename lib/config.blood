@@ -19,6 +19,8 @@ pub struct Setting {
     value: Span
     /// False for a key alone on its line, which means true.
     pub has_value: bool
+    /// It names a file that isn't there, which is as good as not saying anything.
+    idle: bool = false
 }
 
 @derive(Copy)
@@ -50,20 +52,27 @@ priv fn Config.add_nested(mut c: Config, level: Level, path: str, depth: u64) ->
     // What a file includes counts where the include stands.
     for s in found {
         c.settings.push(s)
+        c.follow(level, s, path, depth)?
+    }
+    true
+}
+
+/// Adds what an include names. `path` is the file it stands in, or empty for the command line.
+pub fn Config.follow(mut c: Config, level: Level, s: Setting, path: str, depth: u64) needs { std.os.Libc, StatSys, ReadSys, std.sys.Env } fails { Pass } {
         if is_include(c.section(s)) && c.follows(s)? {
             let .Some(value) = c.value(s) else { fail Pass {} }
             let to: str = text(value)?
             if to.starts_with("~/") && c.home.len() > 0 { to = "${c.home}/${to[2..]}" }
             if to.len() == 0 || to.starts_with("~") || to.starts_with("%") { fail Pass {} }
             if !to.starts_with("/") {
+                // Only a file has a folder to start from.
+                if path.is_empty() { fail Pass {} }
                 let end: u64 = path.len()
                 while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
                 to = "${path[0..end]}$to"
             }
             let _ = c.add_nested(level, to, depth + 1)?
         }
-    }
-    true
 }
 
 priv fn is_include(section: [u8]) -> bool { same_name(section, "include") || same_name(section, "includeif") }
@@ -75,7 +84,10 @@ priv fn Config.follows(c: Config, s: Setting) -> bool needs { StatSys, ReadSys, 
     if !s.has_sub { return false }
     let condition: str = text(c.sub(s))?
     let fold: bool = condition.starts_with("gitdir/i:")
-    if !fold && !condition.starts_with("gitdir:") { fail Pass {} }
+    if !fold && !condition.starts_with("gitdir:") {
+        if condition.starts_with("onbranch:") || condition.starts_with("hasconfig:") { fail Pass {} }
+        return false
+    }
     let skip: u64 = if fold { 9 } else { 7 }
     let want: str = condition[skip..].clone()
     if want.len() == 0 || want.starts_with(".") || c.git_dir.len() == 0 { fail Pass {} }
@@ -89,6 +101,18 @@ priv fn Config.follows(c: Config, s: Setting) -> bool needs { StatSys, ReadSys, 
     // Git also tries the path by which the shell came here.
     if std.os.env_bytes("PWD") is .Some(shell) && !std.bytes.eq(shell, cwd()?) { fail Pass {} }
     false
+}
+
+/// Marks the settings that name a file which isn't there.
+pub fn Config.look_for_files(mut c: Config) needs { StatSys } {
+    for i in 0..c.settings.len() {
+        let s: Setting = c.settings[i]
+        if !c.names(s, "core", .None, "attributesfile") && !c.names(s, "mailmap", .None, "file") { continue }
+        let .Some(value) = c.value(s) else { continue }
+        let to: str = text(value) catch { Pass {} => continue }
+        if to.starts_with("~/") && c.home.len() > 0 { to = "${c.home}/${to[2..]}" }
+        if to.starts_with("/") && !named(to) { c.settings[i].idle = true }
+    }
 }
 
 /// Whether a path is written out in full and leads through no link.
@@ -305,6 +329,18 @@ pub fn Config.text(c: Config, section: str, sub: Option<str>, key: str) -> Optio
     .Some(value)
 }
 
+/// `core.abbrev`: how many digits short names of objects have at least, when it says so.
+pub fn Config.short_names(c: Config) -> Option<u64> fails { Pass } {
+    let .Some(raw) = c.text("core", .None, "abbrev")? else { return .None }
+    let word: str = text(raw)?.clone()
+    if same_name(raw, "auto") { return .None }
+    for one in ["false", "no", "off"] { if same_name(raw, one) { return .Some(40) } }
+    let n: u64 = std.num.parse_u64(word) catch { _ => fail Pass {} }
+    // Git has a word to say about anything else.
+    if n < 4 { fail Pass {} }
+    .Some(std.num.min(n, 40))
+}
+
 /// A yes or no setting. Raises [[Pass]] when the value is neither.
 pub fn Config.flag(c: Config, section: str, sub: Option<str>, key: str, unset: bool) -> bool fails { Pass } {
     let .Some(s) = c.find(section, sub, key) else { return unset }
@@ -316,27 +352,45 @@ pub fn Config.flag(c: Config, section: str, sub: Option<str>, key: str, unset: b
     fail Pass {}
 }
 
-/// Raises [[Pass]] unless every setting is one that `idle` knows to be without effect here.
-/// `idle` gets the section and key in lower case and whether there is a subsection.
-pub fn Config.only(c: Config, idle: |[u8], bool, [u8]| -> bool) fails { Pass } {
-    let last: [u8] = b""
-    let skip: bool = false
+/// Raises [[Pass]] when a setting changes something that the caller can't do. `cares` lists what could change its answer: whole sections
+/// such as `log`, single settings such as `diff.renames`, and the words of [[CORE]]. Any other setting is about something else, or not
+/// git's at all, and git doesn't look at it here either.
+pub fn Config.plain(c: Config, cares: str) fails { Pass } {
+    let words: Vec<str> = [w.clone() for w in cares.split(" ") if !w.is_empty()]
+    if words.is_empty() { return }
+    let (last, near): (Vec<u8>, bool) = ([], false)
     for s in c.settings {
         let section: [u8] = c.section(s)
         // Most of a large file is one section after another of the same kind.
         if !std.bytes.eq(section, last) {
-            last = section
-            skip = false
-            skip = true
-            for one in LOUD { if same_name(section, one) { skip = false } }
+            last = section.to_vec()
+            near = same_name(section, "core") || for w in words { if section.len <= w.len() && std.bytes.eq_ignore_ascii_case(section, 0, section.len, w[0..section.len]) && (w.len() == section.len || w.byte(section.len) == '.') { break true } } else { false }
         }
-        if !skip && same_name(section, "submodule") { let key: [u8] = c.key(s); let known: bool = for one in IDLE_MODULE { if same_name(key, one) { break true } } else { false }; if known { continue } }
-        if !skip && !idle(lower(section), s.has_sub, lower(c.key(s))) && !c.is_default(s) { fail Pass {} }
+        if !near { continue }
+        let key: [u8] = c.key(s)
+        if same_name(section, "core") {
+            if s.has_sub || c.is_default(s) { continue }
+            for (name, about) in CORE { if same_name(key, name) { for one in about.split(" ") { if words.contains(one.clone()) { fail Pass {} } } } }
+            continue
+        }
+        if same_name(section, "submodule") { if for one in IDLE_MODULE { if same_name(key, one) { break true } } else { false } { continue } }
+        for w in words {
+            if w.len() == section.len || w.len() == section.len + 1 + key.len && std.bytes.eq_ignore_ascii_case(key, 0, key.len, w[section.len + 1..]) {
+                if std.bytes.eq_ignore_ascii_case(section, 0, section.len, w[0..section.len]) && !c.is_default(s) { fail Pass {} }
+            }
+        }
     }
 }
 
+/// The settings of `core` that change what a reading command prints, and in which way: `disk` how files on disk are compared, `patch` how
+/// changes are shown, `space` which white space is wrong, `note` what is shown beside a commit, `short` which short names of refs are clear. A command reads `quotepath` and `abbrev` itself.
+priv const CORE: [(str, str); 6] = [
+    ("autocrlf", "disk"), ("attributesfile", "disk patch"), ("ignorestat", "disk"), ("whitespace", "space"), ("notesref", "note"), ("warnambiguousrefs", "short"),
+]
+
 /// Whether a setting says what git does anyway.
 priv fn Config.is_default(c: Config, s: Setting) -> bool {
+    if s.idle { return true }
     if s.has_sub { return false }
     let .Some(value) = c.value(s) else { return false }
     if same_name(c.section(s), "log") && same_name(c.key(s), "graphcolors") { return true }
@@ -347,22 +401,17 @@ priv fn Config.is_default(c: Config, s: Setting) -> bool {
     false
 }
 
-priv const DEFAULTS: [(str, str, str); 16] = [
+priv const DEFAULTS: [(str, str, str); 23] = [
     // `log` and `show` read it themselves.
     ("log", "decorate", "auto short full true yes on 1 false no off 0"),
     // How the index is written. `plain_disk` asks for these where a reading command may write it.
     ("core", "splitindex", "false no off 0 true yes on 1"), ("core", "untrackedcache", "false no off 0 true yes on 1 keep"),
     ("core", "autocrlf", "false no off 0"), ("core", "quotepath", "true yes on 1"), ("core", "sparsecheckout", "false no off 0 true yes on 1"), ("core", "sparsecheckoutcone", "false no off 0 true yes on 1"),
     ("core", "ignorestat", "false no off 0"), ("log", "showsignature", "false no off 0"), ("color", "ui", "auto true false never"),
-    ("color", "diff", "auto true false never"), ("color", "status", "auto true false never"), ("diff", "renames", "true yes on 1"),
+    ("color", "diff", "auto true false never"), ("color", "status", "auto true false never"), ("diff", "renames", "true yes on 1"), ("diff", "algorithm", "myers default"),
+    ("i18n", "commitencoding", "utf-8 utf8"), ("i18n", "logoutputencoding", "utf-8 utf8"), ("core", "warnambiguousrefs", "true yes on 1"), ("log", "mailmap", "true yes on 1"),
+    ("core", "notesref", "refs/notes/commits"), ("submodule", "recurse", "false no off 0"),
     ("diff", "external", ""), ("status", "relativepaths", "true yes on 1"), ("feature", "manyfiles", "false no off 0 true yes on 1"),
-]
-
-/// Sections that can change what a reading command prints. A command reads those of `color`, `status` and `grep` itself, and any other
-/// section is about something else, or not git's at all.
-priv const LOUD: [str; 17] = [
-    "core", "diff", "log", "format", "pretty", "notes", "i18n", "submodule", "feature", "column", "versionsort", "showbranch", "extensions", "mailmap",
-    "tar", "apply", "interactive",
 ]
 
 /// What a submodule's settings say that isn't about how it is shown.
@@ -373,29 +422,6 @@ pub fn lower(d: [u8]) -> std.bytes.Bytes {
     for b in d { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
     out
 }
-
-/// [[Config.only]] for commands that no `core` setting but the unusual ones can change.
-pub fn Config.plain(c: Config) fails { Pass } {
-    c.only { section, has_sub, key =>
-        if std.bytes.eq(section, b"extensions") { return true }
-        if has_sub || !std.bytes.eq(section, b"core") { return false }
-        for one in IDLE_CORE { if std.bytes.eq(key, one) { return true } }
-        false
-    }?
-}
-
-/// `lib/repo.blood` has judged the first two.
-priv const IDLE_CORE: [str; 21] = [
-    // Only for Windows.
-    "longpaths",
-    // Those that print names ask for it.
-    "quotepath",
-    "fsync", "fsyncmethod",
-    "repositoryformatversion", "bare", "filemode", "logallrefupdates", "hookspath", "ignorecase", "precomposeunicode",
-    "symlinks", "sshcommand", "editor", "pager", "excludesfile", "preloadindex", "commitgraph", "fsmonitor",
-    // How file times are compared. Commands that compare them have to ask for these two.
-    "checkstat", "trustctime",
-]
 
 /// Raises [[Pass]] when a setting changes how git looks for changed files on disk.
 pub fn Config.plain_disk(c: Config) needs { std.sys.Env } fails { Pass } {

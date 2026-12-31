@@ -16,6 +16,8 @@ pub struct StatusQuery {
     renames: Option<bool> = .None
     verbose: bool = false
     asked: bool = false
+    /// Every line stands behind a `#`.
+    marked: bool = false
 }
 
 priv fn StatusQuery.untracked_by(mut q: StatusQuery, mode: str) fails { lib.Pass } {
@@ -91,12 +93,15 @@ priv fn StatusQuery.settle(mut q: StatusQuery, c: lib.Config) fails { lib.Pass }
         else if key == "aheadbehind" { if q.form != '1' && q.form != '2' && !c.flag("status", .None, "aheadbehind", true)? { q.ahead = false } }
         else if key == "relativepaths" { let _ = c.flag("status", .None, "relativepaths", true)? }
         else if key == "renames" { if !c.flag("status", .None, "renames", true)? && q.renames.is_none() { q.renames = .Some(false) } }
-        else if key == "submodulesummary" || key == "renamelimit" || key == "displaycommentprefix" { if c.flag("status", .None, key, false)? { fail lib.Pass {} } }
-        else { fail lib.Pass {} }
+        else if key == "renamelimit" {}
+        else if key == "submodulesummary" { if c.flag("status", .None, key, false)? { fail lib.Pass {} } }
+        else if key == "displaycommentprefix" { q.marked = q.form == 'l' && c.flag("status", .None, key, false)? }
         // A later line of the same file counts, so a first answer isn't final.
         if q.untracked >= 128 { q.untracked -= 128; let last: Option<lib.Setting> = c.find("status", .None, "showuntrackedfiles"); if last is .Some(l) { let v: std.bytes.Bytes = c.value(l) ?? std.bytes.Bytes.new(); q.untracked_by(lib.text(lib.lower(v))?.clone())? } }
     }
     if q.untracked == 0 { q.untracked = 'n' }
+    // What `diff` does with renames counts here too, unless `status` has a word of its own.
+    if q.renames.is_none() && c.find("status", .None, "renames").is_none() && c.find("diff", .None, "renames").is_some() { if !c.flag("diff", .None, "renames", true)? { q.renames = .Some(false) } }
 }
 
 /// One tracked file with something to say, and what each comparison says.
@@ -117,9 +122,9 @@ priv struct Row {
 pub fn status(mut q: StatusQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_work(start)?
     // Which times and owners count is for git to say, and a yes or no that is neither.
-    if !repo.config.flag("core", .None, "trustctime", true)? || repo.config.find("core", .None, "checkstat").is_some() { fail lib.Pass {} }
+    if !repo.config.flag("core", .None, "trustctime", true)? || (repo.config.text("core", .None, "checkstat")? is .Some(raw) && !std.bytes.eq_ignore_ascii_case(raw, 0, raw.len(), "default")) { fail lib.Pass {} }
     for key in ["ignorecase", "preloadindex", "commitgraph"] { let _ = repo.config.flag("core", .None, key, false)? }
-    repo.config.plain()?
+    repo.config.plain(if lib.named(repo.on_disk(".gitmodules")) { "diff.ignoresubmodules submodule disk" } else { "disk" })?
     repo.config.plain_disk()?
     q.settle(repo.config)?
     let paint: lib.Paint = lib.Paint.new()
@@ -130,7 +135,9 @@ pub fn status(mut q: StatusQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSy
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
-    let store: lib.Store = lib.open_store(repo.common)?
+    let store: lib.Store = lib.open_store_of(repo)?
+    let limit: Option<std.bytes.Bytes> = repo.config.text("status", .None, "renamelimit") catch { lib.Pass {} => .None }
+    if limit is .Some(raw) { let n: u64 = std.num.parse_u64(raw.to_str() ?? "0") catch { _ => 0 }; store.most_files = if n == 0 { 32767 } else { n } }
     let index: lib.Index = try { lib.open_index_of(repo)? } catch {
         lib.Pass {} => {
             lib.close_store(move store)
@@ -246,6 +253,7 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
         put_long(q, paint, rows, unknown, dull, from, base.is_none(), merging, busy, if base.is_none() { "" } else { present(repo, index)? }, mut out)
         if !repo.config.flag("advice", .None, "statushints", true)? { drop_hints(mut out) }
         if stashed > 0 { out.push_str(if stashed == 1 { "Your stash currently has 1 entry\n" } else { "Your stash currently has $stashed entries\n" }) }
+        if q.marked { mark_lines(mut out) }
         if q.verbose && staged.list.len() > 0 {
             let shape: Shape = Shape.new(true)
             shape.patch = true
@@ -549,6 +557,22 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
 }
 
 /// `advice.statusHints=false`: everything in brackets goes. Names of files stand behind a tab, so no line of theirs looks like that.
+priv fn mark_lines(mut out: std.bytes.Bytes) {
+    let made: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < out.len() {
+        let end: u64 = std.num.min(std.bytes.find_byte(out, at, out.len(), '\n') + 1, out.len())
+        // The sum of it is for whoever reads, not for the file of a message.
+        if !for one in ["no changes added", "nothing "] { if lib.starts(out.view_range(at, end), one) { break true } } else { false } {
+            made.push_byte('#')
+            if out.byte(at) != '\n' && out.byte(at) != '\t' { made.push_byte(' ') }
+        }
+        made.push_bytes(out.view_range(at, end))
+        at = end
+    }
+    out = made
+}
+
 priv fn drop_hints(mut out: std.bytes.Bytes) {
     let kept: std.bytes.Bytes = std.bytes.Bytes.new()
     let at: u64 = 0

@@ -28,6 +28,12 @@ pub struct Shape {
     back: bool = false
     /// `--relative`: only this folder, or the current one when it is empty.
     within: Option<str> = .None
+    /// The options that were given, for which settings have no say any more.
+    given: str = ""
+    /// The names in a patch say what is compared.
+    signs: bool = false
+    /// For a letter, which has fewer habits.
+    pub letter: bool = false
 }
 
 pub fn Shape.new(renames: bool) -> Shape {
@@ -42,6 +48,7 @@ pub fn Shape.any(s: Shape) -> bool { s.names || s.status || s.raw || s.numbers |
 
 /// Takes one option, or returns false when it is none of these.
 pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
+    if a.starts_with("-") { s.given.push(" ${a[0..std.bytes.find_byte(a, 0, a.len(), '=')]}") }
     if a.starts_with("-U") || a.starts_with("--unified=") {
         s.style.context = number(if a.starts_with("-U") { a[2..].clone() } else { a[10..].clone() })?
         s.patch = true
@@ -155,6 +162,71 @@ pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib
         s.style.width = number(lib.text(columns)?)?
         if s.style.width == 0 || s.style.width > 10000 { fail lib.Pass {} }
     }
+}
+
+/// Whether one of the options was given that start like this.
+priv fn Shape.told(s: Shape, starts: str) -> bool { for w in starts.split(" ") { if s.given.contains(" $w") { return true } }; false }
+
+/// What the settings of `diff` say where the command line says nothing. Raises `Pass` for those that change what is printed here in
+/// a way of their own. The colours have to be settled.
+pub fn Shape.habits(mut s: Shape, c: lib.Config) fails { lib.Pass } {
+    if !s.any() { return }
+    let (lines, on): (bool, bool) = (s.patch || s.stat || s.numbers || s.short, s.style.paint.on)
+    for key in ["context", "interhunkcontext", "statnamewidth"] {
+        let .Some(raw) = c.text("diff", .None, key)? else { continue }
+        let n: u64 = number(lib.text(raw)?.clone())?
+        if key == "context" && !s.told("-U --unified") { s.style.context = n }
+        if key == "interhunkcontext" && !s.told("--inter-hunk-context") { s.style.between = n }
+        if key == "statnamewidth" && !s.told("--stat") { s.style.most_name = n }
+    }
+    if s.patch && !s.told("--no-prefix --default-prefix") {
+        let (src, dst): (bool, bool) = (s.told("--src-prefix"), s.told("--dst-prefix"))
+        if !src && !dst { s.signs = c.flag("diff", .None, "mnemonicprefix", false)? && !s.letter } else if c.flag("diff", .None, "mnemonicprefix", false)? { fail lib.Pass {} }
+        for (key, back) in [("srcprefix", s.back), ("dstprefix", !s.back)] {
+            let .Some(raw) = c.text("diff", .None, key)? else { continue }
+            if if key == "srcprefix" { src } else { dst } { continue }
+            if back { s.style.after = lib.text(raw)?.clone() } else { s.style.before = lib.text(raw)?.clone() }
+        }
+        if s.signs { s.style.before = if s.back { "b/" } else { "a/" }; s.style.after = if s.back { "a/" } else { "b/" } }
+        if !s.letter && c.flag("diff", .None, "noprefix", false)? { if !src { s.style.before = "" }; if !dst { s.style.after = "" }; s.signs = false }
+        if s.letter && c.find("format", .None, "noprefix").is_some() { if !src { s.style.before = "" }; if !dst { s.style.after = "" } }
+    }
+    if !s.told("--indent-heuristic --no-indent-heuristic") { s.style.nice = c.flag("diff", .None, "indentheuristic", true)? }
+    if lines && !s.told("--diff-algorithm --minimal --no-minimal") {
+        if c.text("diff", .None, "algorithm")? is .Some(raw) {
+            match lib.text(lib.lower(raw))?.clone() { "default" | "myers" => {}, "minimal" => { s.style.minimal = true }, _ => fail lib.Pass {} }
+        }
+    }
+    if !s.told("-M --find-renames --no-renames") && c.find("diff", .None, "renames").is_some() { s.renames = c.flag("diff", .None, "renames", true)? }
+    if !s.told("--relative") && c.flag("diff", .None, "relative", false)? { s.within = .Some("") }
+    s.basics(c)?
+    if s.stat && !s.letter { if c.text("diff", .None, "statgraphwidth")? is .Some(raw) { s.style.most_signs = number(lib.text(raw)?.clone())? } }
+    // Colours of their own, which nobody sees without colours.
+    if on && s.patch {
+        if c.text("diff", .None, "colormoved")? is .Some(raw) { let how: str = lib.text(lib.lower(raw))?.clone(); if how != "no" && how != "false" { fail lib.Pass {} } }
+        if c.find("diff", .None, "wserrorhighlight").is_some() { fail lib.Pass {} }
+    }
+    if (on && s.patch || s.check) && c.find("core", .None, "whitespace").is_some() { fail lib.Pass {} }
+    for key in ["external", "orderfile"] { if c.text("diff", .None, key)? is .Some(raw) { if raw.len() > 0 { fail lib.Pass {} } } }
+}
+
+/// Where `diff` compares something else than two commits, the names in its patch can say so.
+pub fn Shape.signed(mut s: Shape, old: str, new: str) { if s.signs { s.style.before = if s.back { new.clone() } else { old.clone() }; s.style.after = if s.back { old.clone() } else { new.clone() } } }
+
+/// The settings that count for the plumbing too.
+pub fn Shape.basics(mut s: Shape, c: lib.Config) fails { lib.Pass } {
+    if s.patch { c.plain("patch")?; s.style.bare = c.flag("diff", .None, "suppressblankempty", false)? }
+    if c.text("core", .None, "bigfilethreshold")? is .Some(raw) { s.style.huge = size_of(lib.text(raw)?)? }
+    // How git writes a file that is too large as a patch is its own.
+    if s.style.binary && s.patch && s.style.huge < 536870912 { fail lib.Pass {} }
+}
+
+/// A number with `k`, `m` or `g` behind it, as settings have them.
+priv fn size_of(raw: str) -> u64 fails { lib.Pass } {
+    let d: str = raw.trim().clone()
+    let unit: u64 = 1
+    for (letter, n) in [("k", 1024u64), ("m", 1048576u64), ("g", 1073741824u64)] { if d.ends_with(letter) || d.ends_with(letter.upper()) { unit = n; d = d[0..d.len() - 1].clone(); break } }
+    number(d)? * unit
 }
 
 /// The attributes that matter to what it prints.

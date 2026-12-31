@@ -23,14 +23,15 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `fsck.py` BIN SECONDS SEED | `fsck` on random repositories, whole and damaged in every way: loose objects, packs, refs, reflogs, objects without form |
 | `blame_incremental.py` BIN SECONDS SEED | `blame` with random options over histories with moved, copied and indented lines, renames and merges |
 | `reflog.py` BIN SECONDS SEED | `reflog expire` and `delete` on logs of half a year |
+| `settings.py` BIN [read or write] [PART/PARTS] | every setting that `git help --config` lists, one at a time, against 43 commands that read or 27 that write: which make a command hand over, and which change its output in another way than git's. All parts together take a while: 6 for `read` and 60 for `write` are about a minute each or less |
 | `live.sh BIN` | which calls bit answers itself, and which go to git |
 | `race_reads.py` BIN | every reader, and everything that writes commits or moves refs (`merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `stash`, `commit`, `fetch` and more), while a clean-up moves all objects between files and packs, refs are packed and locked for a moment, and branches and worktrees come and go. strace holds each reader up at every file it opens, so the moment that matters always comes |
-| `clone.py`, `fetch.py`, `pull.py` BIN | the network commands over HTTP, from git's own http-backend on this machine (`https_server.py`) |
+| `clone.py`, `fetch.py`, `pull.py` BIN | the network commands over HTTP, from git's own http-backend on this machine (`https_server.py`); `HERE=1 pull.py BIN` does pulls, fetches and pushes that need no server |
 | `config.py` BIN SECONDS SEED | changes of config files and questions about them |
 | `remote.py` BIN SECONDS SEED | `clone`, `ls-remote`, `push`, `remote` and fetches from several remotes, with folders, through `ssh` (a stand-in runs the command here) and over HTTP with a login; both repositories, output and hooks. `lies` sends damaged packs to `receive-pack` |
 | `clone_lies.py`, `fetch_lies.py` BIN SECONDS | servers that send damaged or incomplete packs, and fetches killed at random |
 | `populate.py` | filling an empty working tree, as `clone` does; `all.sh` leaves it out |
-| `init.py`, `worktree.py`, `names.py` | new repositories and worktrees, the length of short names; `init.py` also works on a machine without git |
+| `init.py`, `worktree.py`, `names.py` | new repositories and worktrees, the length of short names; `init.py` also works on a machine without git; `worktree.py` also goes through the commands of every day beside a bare repository |
 | `kill.py`, `race.py`, `packing.py` | `SIGKILL` at every system call; both gits at once in one working tree; reading refs while they are packed |
 | `packed_damage.py` | every byte of `packed-refs` damaged in turn |
 | `ship.sh BIN` | bit first on `PATH` as `git`: hooks, aliases, helpers, a missing original |

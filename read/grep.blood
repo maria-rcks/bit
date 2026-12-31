@@ -16,6 +16,9 @@ pub struct Query {
     pub syntax: Syntax = .Basic
     /// `-P`: patterns as Perl has them.
     pub perl: bool = false
+    /// The kind of pattern was given.
+    typed: bool = false
+    no_columns: bool = false
     pub ignore_case: bool = false
     pub words: bool = false
     pub numbers: bool = false
@@ -106,10 +109,10 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { std.os
                 "ignore-case" => { q.ignore_case = true },
                 "files-with-matches" | "name-only" => { q.names_only = true },
                 "files-without-match" => { q.without = true },
-                "fixed-strings" => { q.syntax = .Fixed; q.perl = false },
-                "extended-regexp" => { q.syntax = .Extended; q.perl = false },
-                "basic-regexp" => { q.syntax = .Basic; q.perl = false },
-                "perl-regexp" => { q.perl = true },
+                "fixed-strings" => { q.syntax = .Fixed; q.perl = false; q.typed = true },
+                "extended-regexp" => { q.syntax = .Extended; q.perl = false; q.typed = true },
+                "basic-regexp" => { q.syntax = .Basic; q.perl = false; q.typed = true },
+                "perl-regexp" => { q.perl = true; q.typed = true },
                 "word-regexp" => { q.words = true },
                 "invert-match" => { q.invert = true },
                 "only-matching" => { q.only = true },
@@ -141,10 +144,10 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { std.os
             else if f == 'i' || f == 'y' { q.ignore_case = true }
             else if f == 'l' { q.names_only = true }
             else if f == 'L' { q.without = true }
-            else if f == 'E' { q.syntax = .Extended; q.perl = false }
-            else if f == 'F' { q.syntax = .Fixed; q.perl = false }
-            else if f == 'G' { q.syntax = .Basic; q.perl = false }
-            else if f == 'P' { q.perl = true }
+            else if f == 'E' { q.syntax = .Extended; q.perl = false; q.typed = true }
+            else if f == 'F' { q.syntax = .Fixed; q.perl = false; q.typed = true }
+            else if f == 'G' { q.syntax = .Basic; q.perl = false; q.typed = true }
+            else if f == 'P' { q.perl = true; q.typed = true }
             else if f == 'w' { q.words = true }
             else if f == 'c' { q.counts = true }
             else if f == 'v' { q.invert = true }
@@ -268,7 +271,7 @@ priv fn engine_of(q: Query) -> Engine needs { std.sys.Env } fails { lib.Pass } {
 pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     // A commit can be searched without any files around.
     let repo: lib.Repo = lib.open_anywhere(start)?
-    repo.config.plain()?
+    repo.config.plain(if lib.named(repo.on_disk(".gitmodules")) { "submodule.recurse disk" } else { "disk" })?
     q.settle(repo.config)?
     let engine: Engine = engine_of(q)?
     // For a pattern an empty line matches, git can report a line past the end of the file.
@@ -297,7 +300,7 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
     if q.revs.len() == 0 && q.cached {
         let files: lib.Files = lib.index_files(index, q.specs) { _ => false }?
         let ids: Vec<lib.Oid> = [file.id for file in files.list]
-        let store: lib.Store = lib.open_store(repo.common)?
+        let store: lib.Store = lib.open_store_of(repo)?
         let done: Option<u8> = try {
             let places: Vec<lib.Place> = lib.place_all(mut store, ids)?
             if places.len() == 0 { lib.ReadSys.leave(1) }
@@ -323,7 +326,7 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
     }
     defer lib.unmap(move packed)
     if lib.replaces(packed)? { fail lib.Pass {} }
-    let store: lib.Store = lib.open_store(repo.common)?
+    let store: lib.Store = lib.open_store_of(repo)?
     let done: Option<u8> = try { .Some(grep_trees(q, engine, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
     lib.close_store(move store)
@@ -334,7 +337,7 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
 priv fn sort_words(repo: lib.Repo, mut q: Query) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
-    let store: lib.Store = lib.open_store(repo.common)?
+    let store: lib.Store = lib.open_store_of(repo)?
     let r: Result<(), lib.Pass> = try {
         let history: lib.History = lib.open_history(repo)
         let paths: bool = false
@@ -362,9 +365,12 @@ priv fn Query.settle(mut q: Query, c: lib.Config) needs { std.sys.Env, lib.ReadS
         let key: str = lib.text(lib.lower(c.key(s)))?.clone()
         if key == "linenumber" { if c.flag("grep", .None, "linenumber", false)? { q.numbers = true } }
         else if key == "fullname" { if c.flag("grep", .None, "fullname", false)? { q.full_names = true } }
-        else if key == "threads" { }
-        else { fail lib.Pass {} }
+        else if key == "column" { if c.flag("grep", .None, "column", false)? && !q.no_columns { if q.invert || q.only { fail lib.Pass {} }; q.columns = true } }
     }
+    if q.typed { return }
+    let how: str = if c.text("grep", .None, "patterntype")? is .Some(raw) { lib.text(lib.lower(raw))?.clone() } else { "default" }
+    if how == "default" && c.flag("grep", .None, "extendedregexp", false)? { how = "extended" }
+    match how { "default" | "basic" => {}, "extended" => { q.syntax = .Extended }, "fixed" => { q.syntax = .Fixed }, "perl" => { q.perl = true; q.typed = true }, _ => fail lib.Pass {} }
 }
 
 /// Adds the files nobody tracks to those that are, in the order of their names.

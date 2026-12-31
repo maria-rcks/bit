@@ -11,6 +11,9 @@ pub struct LogQuery {
     /// Whether entries end in a newline, or have one between them.
     ends: bool
     short_ids: bool
+    /// Whether the command line says how commits are shown, and how long their names are.
+    formatted: bool = false
+    sized: bool = false
     shape: Shape
     seek: Seek
     dates: lib.Dates
@@ -160,7 +163,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.eq("--no-notes") || a.eq("--no-show-signature") || a.eq("--no-mailmap") && false { }
         else if a.eq("--no-walk") || a.eq("--no-walk=sorted") { q.no_walk = true; q.unsorted = false }
         else if a.eq("--no-walk=unsorted") { q.no_walk = true; q.unsorted = true }
-        else if a.eq("--no-abbrev-commit") { q.short_ids = false }
+        else if a.eq("--no-abbrev-commit") { q.short_ids = false; q.sized = true }
         else if a.eq("--clear-decorations") || a.eq("--use-mailmap") || a.eq("--mailmap") { }
         else if a.eq("--relative-date") { q.dates = lib.parse_dates("relative", mut q.pattern)? }
         else if a.eq("--patch-with-stat") { q.shape.patch = true; q.shape.stat = true }
@@ -169,9 +172,11 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.eq("--oneline") {
             q.layout = .Oneline
             q.short_ids = true
+            q.sized = true
+            q.formatted = true
             q.ends = true
         }
-        else if a.eq("--abbrev-commit") { q.short_ids = true }
+        else if a.eq("--abbrev-commit") { q.short_ids = true; q.sized = true }
         else if a.starts_with("--format=") { set_format(mut q, a[9..].clone())? }
         else if a.starts_with("--pretty=") { set_format(mut q, a[9..].clone())? }
         else if a.eq("--quiet") { q.shape.none = true }
@@ -186,7 +191,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         // What is left out in between would have to be drawn as edges, and the lanes take room from a list of files.
         if q.merges.is_some() || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some() || q.shape.filter.len() > 0 || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
     }
-    if q.shape.back || q.shape.within.is_some() || q.shape.check || q.shape.quiet { fail lib.Pass {} }
+    if q.shape.back || (q.shape.within is .Some(folder) && !folder.is_empty()) || q.shape.check || q.shape.quiet { fail lib.Pass {} }
     // Merges then show what they changed for their first parent.
     if q.first_parent && q.merge_diffs == 'd' { q.merge_diffs = '1' }
     if q.first_parent && (q.shape.filter.len() > 0 || q.seek.looks()) { fail lib.Pass {} }
@@ -203,7 +208,24 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
 /// Whether it matters which side of `A...B` a commit is on.
 priv fn LogQuery.sided(q: LogQuery) -> bool { q.left_right || q.only != 0 || q.cherry != 0 || (q.layout == .Custom && std.bytes.find(q.format, 0, q.format.len(), "%m") < q.format.len()) }
 
+/// What the settings of `log` and `format` say where the command line says nothing.
+priv fn LogQuery.habits(mut q: LogQuery, c: lib.Config) fails { lib.Pass } {
+    c.plain("i18n mailmap notes.displayref note")?
+    if q.formatted {} else if c.text("format", .None, "pretty")? is .Some(raw) {
+        let how: str = lib.text(raw)?.clone()
+        // `pretty.NAME` names more of them.
+        if c.find("pretty", .None, how).is_some() { fail lib.Pass {} }
+        set_format(mut q, how)?
+    }
+    if !q.dated { if c.text("log", .None, "date")? is .Some(raw) { q.dates = lib.parse_dates(lib.text(raw)?.clone(), mut q.pattern)? } }
+    if !q.sized && c.flag("log", .None, "abbrevcommit", false)? { q.short_ids = true; q.sized = true }
+    if c.flag("log", .None, "showsignature", false)? || !c.flag("log", .None, "mailmap", true)? || !c.flag("log", .None, "showroot", true)? && q.shape.any() { fail lib.Pass {} }
+    if q.paths.len() == 1 && c.flag("log", .None, "follow", false)? { fail lib.Pass {} }
+    if q.merge_diffs == 'm' && c.find("log", .None, "diffmerges").is_some() { fail lib.Pass {} }
+}
+
 priv fn set_format(mut q: LogQuery, value: str) fails { lib.Pass } {
+    q.formatted = true
     q.ends = false
     let custom: bool = true
     if value.starts_with("format:") {
@@ -231,7 +253,9 @@ priv fn set_format(mut q: LogQuery, value: str) fails { lib.Pass } {
 
 pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, transport.sys.DirSys, std.sys.Process, transport.sys.DetachSys, transport.sys.SignalSys, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_anywhere(start)?
-    repo.config.plain()?
+    repo.config.plain("short")?
+    // The plumbing listens to none of these.
+    if q.kind != .RevList { q.habits(repo.config)? }
     if q.stashes && repo.no_files() { return lib.complain("fatal: this operation must be run in a work tree\n") }
     let attributes: lib.Attributes = q.shape.attributes(repo)
     if q.shape.any() { attributes.check_top()? }
@@ -247,11 +271,14 @@ pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bi
     if q.kind != .RevList && q.words.len() == 0 && lib.unborn_branch(repo, packed)? is .Some(branch) { return lib.say_unborn(branch) }
     if q.words.len() == 1 && q.words[0].eq("HEAD") && (q.split || !repo.has("HEAD")) && lib.unborn_branch(repo, packed)?.is_some() { return lib.say_unknown("HEAD", q.split) }
     q.paint.settle(repo.config, "diff")?
+    if q.kind != .RevList { q.shape.style.paint.settle(repo.config, "diff")?; q.shape.habits(repo.config)? }
+    if q.shape.within is .Some(folder) { if folder.is_empty() && repo.prefix.is_empty() { q.shape.within = .None } else { fail lib.Pass {} } }
     if q.decorate == 'a' {
         let how: str = lib.text(lib.lower(repo.config.text("log", .None, "decorate")? ?? lib.lower("auto")))?.clone()
         q.decorate = match how { "auto" => if q.layout != .Raw && bit.pager.watched() { 's' } else { 0 }, "no" | "false" | "off" | "0" => 0, "full" => 'f', _ => 's' }
     }
-    let store: lib.Store = lib.open_store(repo.common)?
+    if q.decorate != 0 { for key in ["excludedecoration", "initialdecorationset"] { if repo.config.find("log", .None, key).is_some() { fail lib.Pass {} } } }
+    let store: lib.Store = lib.open_store_of(repo)?
     // With a multi-pack index the length of short names depends on what git has read by then.
     let brief: bool = q.short.is_some() && store.multi.len() > 0 && !lib.is_alone() && (for one in ["%h", "%t", "%p"] { if std.bytes.find(q.format, 0, q.format.len(), one) < q.format.len() { break true } } else { false })
     if brief { lib.close_store(move store); fail lib.Pass {} }
@@ -1059,7 +1086,6 @@ priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut o
 
 /// The entries of the reflogs that were asked for, the newest first, and the commits they name.
 priv fn read_past(q: LogQuery, repo: lib.Repo, packed: std.ReadMap, now: u64, mut store: lib.Store, mut history: lib.History, mut picked: Vec<u64>, mut notes: Vec<lib.Note>) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    if repo.config.find("log", .None, "date").is_some() { fail lib.Pass {} }
     if q.stashes && lib.read_ref(repo, packed, "refs/stash")?.is_none() { return }
     // Each as it was typed, by its whole name, and from which entry on.
     let asked: Vec<(str, str, u64, bool)> = []

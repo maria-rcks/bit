@@ -70,9 +70,11 @@ priv struct Sides { revs: Vec<lib.Named>, specs: Vec<lib.Spec>, files: Vec<str>,
 pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if q.outside { return outside(mut q, start)? }
     let repo: lib.Repo = lib.open_anywhere(start)?
-    repo.config.plain()?
+    repo.config.plain("disk short")?
     repo.config.plain_disk()?
     q.shape.style.paint.settle(repo.config, "diff")?
+    q.shape.habits(repo.config)?
+    if q.shape.within == .Some("") && repo.prefix.is_empty() { q.shape.within = .None }
     let attributes: lib.Attributes = q.shape.attributes(repo)
     attributes.check_top()?
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
@@ -80,7 +82,7 @@ pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, 
     if lib.replaces(packed)? { fail lib.Pass {} }
     let unborn: bool = (q.cached || q.words.len() == 1) && lib.unborn_branch(repo, packed)?.is_some()
     if unborn && q.words.len() == 1 && q.words[0].eq("HEAD") && (q.split || !repo.has("HEAD")) { return lib.say_unknown("HEAD", q.split) }
-    let store: lib.Store = lib.open_store(repo.common)?
+    let store: lib.Store = lib.open_store_of(repo)?
     let sides: Result<Sides, lib.Pass> = try sort_sides(q, repo, packed, mut store)
     let .Ok(both) = sides else {
         lib.close_store(move store)
@@ -96,7 +98,7 @@ pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, 
             fail lib.Pass {}
         }
     }
-    let done: Option<u8> = try { .Some(compare(q, repo, both, index, unborn, mut attributes, mut store)?) } catch { lib.Pass {} => .None }
+    let done: Option<u8> = try { .Some(compare(mut q, repo, both, index, unborn, mut attributes, mut store)?) } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
     lib.close_index(move index)
     lib.close_store(move store)
@@ -181,16 +183,20 @@ priv fn outside(mut q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Env, s
     // A repository around it only has a say in colours and in how long names of objects are.
     let repo: Option<lib.Repo> = try { .Some(lib.open_repo_with(start)?) } catch { lib.Pass {} => .None }
     let config: lib.Config = if repo is .Some(r) { r.config } else { lib.user_config("")? }
-    config.plain()?
     q.shape.style.paint.settle(config, "diff")?
+    q.shape.habits(config)?
+    q.shape.signed("1/", "2/")
+    if q.shape.within is .Some(folder) { if folder.is_empty() && (if repo is .Some(r) { r.prefix.is_empty() } else { true }) { q.shape.within = .None } else { fail lib.Pass {} } }
+    let short: Option<u64> = config.short_names()?
     let store: lib.Store = lib.open_store(if repo is .Some(r) { r.common } else { "/dev/null" })?
+    store.wanted = short
     let done: Option<u8> = try {
         let c: lib.Changes = lib.Changes.new()
         let sides: Vec<lib.Version> = []
         for p in both {
             let f: lib.Facts = lib.look(p)
             if p == "/dev/null" { sides.push(lib.NOTHING); continue }
-            if f.kind is .Missing { let _ = lib.complain("error: Could not access '$p'\n"); lib.ReadSys.leave(1); fail lib.Pass {} }
+            if f.kind is .Missing { let _ = lib.complain("error: Could not access '${if repo is .Some(r) && !p.starts_with("/") { r.prefix } else { "" }}$p'\n"); lib.ReadSys.leave(1); fail lib.Pass {} }
             if !(f.kind is .File) || !lib.is_plain(p) { fail lib.Pass {} }
             let st: std.sys.CStat = std.sys.zero_stat()
             if lib.StatSys.stat(lib.c_path(p), mut st) != 0 { fail lib.Pass {} }
@@ -210,10 +216,11 @@ priv fn outside(mut q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Env, s
     fail lib.Pass {}
 }
 
-priv fn compare(q: DiffQuery, repo: lib.Repo, sides: Sides, index: lib.Index, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn compare(mut q: DiffQuery, repo: lib.Repo, sides: Sides, index: lib.Index, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let revs: Vec<lib.Named> = sides.revs.clone()
     let specs: Vec<lib.Spec> = sides.specs.clone()
     if q.joined && (revs.len() > 0 || q.cached) { fail lib.Pass {} }
+    if revs.len() < 2 { q.shape.signed(if q.cached || revs.len() == 1 { "c/" } else { "i/" }, if q.cached { "i/" } else { "w/" }) }
     if index.rows.unmerged && revs.len() < 2 {
         // Without the conflicts it is an index like any other, with one side of each file. What is said about them comes on top.
         let plain: lib.Index = index.settled(if revs.len() == 1 && !q.cached { [2, 3, 1] } else if q.cached || q.side == 4 { [] } else if q.side > 0 { [q.side] } else { [2] })?
@@ -247,7 +254,8 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     for r in revs { if r.mode != 0 { files += 1 } }
     if files > 0 {
         // Two files of commits, or one and a file on disk.
-        if q.seek.looks() || q.cached || files != revs.len() || revs.len() + typed.len() != 2 { fail lib.Pass {} }
+        if q.shape.signs && revs.len() == 1 || q.seek.looks() || q.cached || files != revs.len() || revs.len() + typed.len() != 2 { fail lib.Pass {} }
+        if q.shape.within.is_some() { fail lib.Pass {} }
         for r in revs { if r.mode & 0xF000 != 0x8000 { fail lib.Pass {} } }
         let a: lib.Version = lib.Version { mode: revs[0].mode, id: revs[0].id, on_disk: false }
         if revs.len() == 2 {

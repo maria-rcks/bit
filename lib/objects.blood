@@ -56,6 +56,10 @@ pub linear struct Store {
     pub begun: bool
     /// What [[Store.name_length]] said.
     length: Option<u64>
+    /// `core.abbrev`, when it is a number.
+    wanted: Option<u64>
+    /// How many files on each side are compared with all others to find renames.
+    pub most_files: u64
     pub graph: Graph
     common: str
     /// Where a shallow clone ends: git knows of no parents for these commits, whatever is stored in them. Read when
@@ -333,13 +337,25 @@ pub fn Store.is_edge(mut s: Store, id: Oid) -> bool needs { std.os.Libc } fails 
     s.shallow.contains(id)
 }
 
+/// The store of a repository, with its own word for how long short names are.
+pub fn open_store_of(repo: Repo) -> Store needs { std.os.Libc } fails { Pass } {
+    let wanted: Option<u64> = repo.config.short_names()?
+    let store: Store = open_store(repo.common)?
+    store.wanted = wanted
+    let limit: Option<std.bytes.Bytes> = repo.config.text("diff", .None, "renamelimit") catch { Pass {} => .None }
+    if limit is .Some(raw) { store.most_files = std.num.parse_u64(raw.to_str() ?? "0") catch { _ => 0 } }
+    // For git nothing is no limit.
+    if store.most_files == 0 { store.most_files = 32767 }
+    store
+}
+
 pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
     let dir: str = "$common/objects"
     let multi: std.ReadMap = match map_file("$dir/pack/multi-pack-index")? {
         .Some(map) => map,
         .None => std.ReadMap.empty(),
     }
-    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false, stamp: (-1, -1) }
+    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, wanted: .None, most_files: 1000, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false, stamp: (-1, -1) }
     let good: bool = !store.graph.odd && try { name_packs(mut store)?; true } catch { Pass {} => false }
     if !good {
         close_store(move store)
@@ -1304,6 +1320,7 @@ priv fn padded(hex: [u8], fill: u8) -> Oid fails { Pass } {
 /// Git 2.47 counts the packs of a multi-pack index again once it has opened them, which depends on what it
 /// did before. Raises [[Pass]] when that could change the answer.
 pub fn Store.usual_length(mut store: Store) -> u64 needs { std.os.Libc } fails { Pass } {
+    if store.wanted is .Some(n) { return n }
     let count: u64 = 0
     let from: u64 = 0
     let again: u64 = 0
@@ -1332,6 +1349,7 @@ pub fn Store.usual_length(mut store: Store) -> u64 needs { std.os.Libc } fails {
 /// first name, with [[Store.sure]] for what it has surely read. Raises [[Pass]] when what it may have read beside
 /// that makes a difference.
 pub fn Store.name_length(mut store: Store) -> u64 needs { std.os.Libc } fails { Pass } {
+    if store.wanted is .Some(n) { return n }
     if store.length is .Some(known) { return known }
     let digits: u64 = if store.multi.len() == 0 { store.usual_length()? } else {
         let least: u64 = objects_once(mut store)?
@@ -1351,7 +1369,7 @@ pub fn Store.name_length(mut store: Store) -> u64 needs { std.os.Libc } fails { 
 }
 
 /// Whether the length of short names is settled, or depends on nothing that is read.
-pub fn Store.knows_length(store: Store) -> bool { store.length.is_some() || store.multi.len() == 0 }
+pub fn Store.knows_length(store: Store) -> bool { store.wanted.is_some() || store.length.is_some() || store.multi.len() == 0 }
 
 /// [[Store.name_length]] where git shortens a name before it has read from any pack.
 pub fn Store.settle_unread(mut store: Store) needs { std.os.Libc } fails { Pass } {

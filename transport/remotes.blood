@@ -20,6 +20,8 @@ pub struct Remote {
     pub promisor: bool
     /// A setting only the original follows when it connects.
     pub odd: bool
+    /// What only a list of the remotes can do without.
+    pub listed_only: bool = false
 }
 
 /// Where a push goes.
@@ -88,9 +90,16 @@ priv fn plain_refspec(v: [u8]) -> bool {
     stars == 0 || stars == 2
 }
 
+/// The remotes as something to connect to. Raises `Pass` for one that needs what only the original has.
+pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
+    let out: Vec<Remote> = list(c)?
+    for r in out { if r.urls.is_empty() || r.listed_only { fail lib.Pass {} } }
+    out
+}
+
 /// Every configured remote, in the order the config names them. Raises [[lib.Pass]] for settings
 /// that git refuses or that need more than this.
-pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
+pub fn list(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
     let out: Vec<Remote> = []
     let rewrites: Vec<Rewrite> = []
     let push_rewrites: Vec<Rewrite> = []
@@ -121,7 +130,12 @@ pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
         } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "partialclonefilter") {
             out[at].filter = .Some(value)
         } else if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "fetch") || std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "push") {
-            if !plain_refspec(value) { fail lib.Pass {} }
+            if !plain_refspec(value) {
+                // A single name is one too. The rest is for git to refuse.
+                if !lib.plain_name("refs/heads/${lib.text(value)?}") { fail lib.Pass {} }
+                out[at].listed_only = true
+                continue
+            }
             if key.len() == 5 { out[at].fetch.push(value) }
         } else {
             for odd in ["mirror", "skipdefaultupdate", "skipfetchall", "prune", "prunetags"] {
@@ -131,13 +145,12 @@ pub fn read(c: lib.Config) -> Vec<Remote> fails { lib.Pass } {
                 if odd == "prunetags" { out[at].prune_tags = value.len() == 4 }
             }
             if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "tagopt") { out[at].tag_opt = .Some(value.clone()) }
-            if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "promisor") { if std.bytes.eq(value, "true") { out[at].promisor = true } else { fail lib.Pass {} } }
+            if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), "promisor") { if std.bytes.eq(value, "true") { out[at].promisor = true } else { out[at].listed_only = true } }
             for odd in ["proxy", "proxyauthmethod", "serveroption"] { if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { out[at].odd = true } }
-            for odd in ["receivepack", "uploadpack", "vcs"] { if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { fail lib.Pass {} } }
+            for odd in ["receivepack", "uploadpack", "vcs"] { if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), odd) { out[at].listed_only = true } }
         }
     }
     for i in 0..out.len() {
-        if out[i].urls.is_empty() { fail lib.Pass {} }
         let had: bool = !out[i].push_urls.is_empty()
         for k in 0..out[i].push_urls.len() { if rewritten(rewrites, out[i].push_urls[k]) is .Some(u) { out[i].push_urls[k] = u.clone() } }
         for k in 0..out[i].urls.len() {
