@@ -291,6 +291,22 @@ priv fn guessed_at(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.S
     if known { .None } else { far_branch(repo, packed, w)? }
 }
 
+/// Whether git would take `main~9` for a branch of the one remote that goes back that far, and then trip over its name.
+priv fn odd_guess(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+    if !q.guess || q.create.is_some() || lib.plain_name("refs/heads/$word") || word.contains(":") || word.contains("..") || word.contains("@{") || word.contains(" ") { return false }
+    let found: Set<str> = Set.new()
+    for r in transport.remotes.list(repo.config)? {
+        for f in r.fetch {
+            let s: transport.refspec.Spec = transport.refspec.parse(lib.text(f)?)?
+            if s.to.is_empty() || s.from != "refs/heads/*" { continue }
+            let to: str = s.to.replace("*", word)
+            let h: lib.History = lib.open_history(repo)
+            if provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, to)?; true } catch { lib.NoName { .. } => false, _ => ? } } { let _ = found.insert(to) }
+        }
+    }
+    found.len() == 1
+}
+
 /// Makes a branch out of a remote's and goes there.
 priv fn follow_far(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str, full: str) -> u8
     needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
@@ -320,7 +336,7 @@ priv fn is_commit(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, wor
     if word == "-" || word.starts_with("@{-") || word.contains("...") { return true }
     if word.is_empty() || word == "." || word.starts_with("./") || word.starts_with("../") || word.starts_with("/") { return false }
     let h: lib.History = lib.open_history(repo)
-    let known: bool = provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, word)?; true } catch { lib.NoName { .. } => false, _ => ? } }
+    let known: bool = provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, word)?; true } catch { lib.NoName { said } => { if said.starts_with("log for ") { std.sys.Stdio.eprintln("fatal: $said"); fail Quit { status: 128 } }; false }, _ => ? } }
     if known && lib.named("${repo.prefix}$word") {
         std.sys.Stdio.eprintln("fatal: ambiguous argument '$word': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'")
         fail Quit { status: 128 }
@@ -928,7 +944,10 @@ priv fn target(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store
     }
     let id: lib.Oid = if bases is .Some(b) { b } else {
         let n: lib.Named = provide { std.tasks.Tasks.Deterministic } { lib.name_rev(repo, packed, mut store, mut h, name)? } catch {
-            lib.NoName { .. } => {
+            lib.NoName { said } => {
+                // A reflog that doesn't go back that far.
+                if said.starts_with("log for ") { std.sys.Stdio.eprintln("fatal: $said"); fail Quit { status: 128 } }
+                if odd_guess(q, repo, packed, mut store, name)? { std.sys.Stdio.eprintln("fatal: '$name' is not a valid branch name${bit.write.branch.name_hint(repo)?}"); fail Quit { status: 128 } }
                 fail unknown(q, name, if typed == "@" { "@" } else { name })
             },
             _ => ?,
@@ -936,7 +955,7 @@ priv fn target(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store
         n.id
     }
     let commit: lib.Oid = lib.peel(mut store, id)?
-    if !(lib.read_object(mut store, commit)?.kind is .Commit) { fail lib.Pass {} }
+    if !(lib.read_object(mut store, commit)?.kind is .Commit) { std.sys.Stdio.eprintln("fatal: Cannot switch branch to a non-commit '$name'"); fail Quit { status: 128 } }
     if q.command is .Switch && !q.detach && q.create.is_none() {
         std.sys.Stdio.eprintln("fatal: a branch is expected, got ${sort_of(repo, packed, name)?}${if repo.config.flag("advice", .None, "suggestdetachinghead", true)? { "\nhint: If you want to detach HEAD at the commit, try again with the --detach option." } else { "" }}")
         fail Quit { status: 128 }

@@ -45,7 +45,7 @@ def beside():
         w config core.bare|w config --list --local|w add k0|w commit -m two|w commit -am three --allow-empty|w commit --amend --no-edit|w stash -u|w stash list|w switch -c more|w switch topic|w switch main|w merge --no-edit topic|w rebase old|w cherry-pick topic|w reset --hard HEAD~1
         w reflog -3|w tag v1|w tag -am x v2|w fetch|w fetch origin main:refs/remotes/origin/main|w pull --no-rebase --no-edit origin main|w push origin topic|w branch -vv|w clean -nd|w grep mine|w blame k0/f0|w show --stat|w describe --tags|w worktree add -b second ../w2
         b.git worktree add -b third ../w3|w2 status|w2 worktree remove ../w3|b.git worktree remove ../w2|b.git branch -D second|b.git log --oneline -2|b.git branch|w switch topic|b.git worktree add ../m main|m branch -vv|w branch -vv|b.git branch -vv|w checkout main|w branch -D main
-        w branch -f main HEAD|w fetch ../b.git old:main|w branch -m main other|w branch -m own|m branch -m again|b.git branch -m own last|w branch -m last|w worktree remove --force ../m|w fetch ../b.git old:again|w branch -m old older|w branch -D older|w rm -q k1/f1|w mv k1/f4 k1/f5x|w restore --staged k1|w gc -q|w fsck|w worktree prune""".replace('\n', '|').split('|')
+        w branch -f main HEAD|w fetch ../b.git old:main|w branch -m main other|w branch -m own|m branch -m again|b.git branch -m own last|w branch -m last|w worktree remove --force ../m|w fetch ../b.git old:again|w branch -m old older|w branch -D older|w rm -q k1/f1|w mv k1/f4 k1/f5x|w restore --staged k1|w fsck --lost-found|w gc -q|w fsck|w worktree prune""".replace('\n', '|').split('|')
     for c in CALLS:
         at, *a = c.split(); got = []; n += 1
         for t, exe in zip(top, (R, O)):
