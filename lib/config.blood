@@ -20,7 +20,7 @@ pub struct Setting {
     /// False for a key alone on its line, which means true.
     pub has_value: bool
     /// It names a file that isn't there, which is as good as not saying anything.
-    idle: bool = false
+    pub idle: bool = false
 }
 
 @derive(Copy)
@@ -103,17 +103,41 @@ priv fn Config.follows(c: Config, s: Setting) -> bool needs { StatSys, ReadSys, 
     false
 }
 
-/// Marks the settings that name a file which isn't there.
-pub fn Config.look_for_files(mut c: Config) needs { StatSys } {
+/// Marks the settings that say nothing: those that name a file which isn't there, and those that repeat what git does without them.
+pub fn Config.settle(mut c: Config) needs { StatSys } {
     for i in 0..c.settings.len() {
         let s: Setting = c.settings[i]
-        if !c.names(s, "core", .None, "attributesfile") && !c.names(s, "mailmap", .None, "file") { continue }
-        let .Some(value) = c.value(s) else { continue }
-        let to: str = text(value) catch { Pass {} => continue }
-        if to.starts_with("~/") && c.home.len() > 0 { to = "${c.home}/${to[2..]}" }
-        if to.starts_with("/") && !named(to) { c.settings[i].idle = true }
+        if s.has_sub { continue }
+        let (section, key): ([u8], [u8]) = (c.section(s), c.key(s))
+        for (about, name, words) in IDLE {
+            if key.len != name.len() || !same_name(key, name) || !same_name(section, about) { continue }
+            let value: std.bytes.Bytes = c.value(s) ?? std.bytes.Bytes.from_vec(std.bytes.of_str("true"))
+            if words == "/" {
+                let to: str = value.to_str() ?? { break }
+                if to.starts_with("~/") && c.home.len() > 0 { to = "${c.home}/${to[2..]}" }
+                if to.starts_with("/") && !named(to) { c.settings[i].idle = true }
+            } else if words == "*" || for w in words.split(" ") { if same_name(value, w) { break true } } else { false } { c.settings[i].idle = true }
+            break
+        }
     }
 }
+
+priv const NO: str = "false no off 0"
+priv const YES: str = "true yes on 1"
+
+/// What makes no difference: a `/` stands for a file that isn't there, and a `*` for any value. Only settings for which being set to this
+/// is the same as not being set belong here, for every command.
+priv const IDLE: [(str, str, str); 47] = [
+    ("diff", "algorithm", "myers default"), ("core", "symlinks", YES), ("clone", "rejectshallow", NO), ("core", "attributesfile", "/"), ("mailmap", "file", "/"), ("core", "sharedrepository", "umask false no off 0"), ("core", "untrackedcache", "keep"), ("core", "eol", "native lf"),
+    ("core", "createobject", "link rename"), ("core", "protectntfs", YES), ("core", "sparsecheckout", NO), ("core", "bigfilethreshold", "512m"),
+    // How an index is written down is the business of whoever writes it: every git reads each of these.
+    ("index", "version", "2"), ("index", "threads", "*"), ("index", "recordendofindexentries", "*"), ("index", "recordoffsettable", "*"), ("index", "skiphash", "*"), ("index", "sparse", NO),
+    ("feature", "manyfiles", NO), ("feature", "experimental", NO), ("merge", "verbosity", "2"), ("merge", "verifysignatures", NO), ("merge", "renormalize", NO), ("commit", "cleanup", "default"),
+    ("rebase", "updaterefs", NO), ("rebase", "rebasemerges", NO), ("rebase", "stat", NO), ("rebase", "backend", "merge"), ("rebase", "abbreviatecommands", NO), ("rebase", "reschedulefailedexec", NO), ("rebase", "forkpoint", YES),
+    ("worktree", "guessremote", NO), ("transfer", "fsckobjects", NO), ("receive", "fsckobjects", NO), ("fetch", "fsckobjects", NO), ("fetch", "output", "full"), ("fetch", "negotiationalgorithm", "default consecutive"), ("fetch", "prunetags", NO),
+    ("fetch", "writecommitgraph", NO), ("fetch", "showforcedupdates", YES), ("extensions", "worktreeconfig", NO), ("repack", "usedeltabaseoffset", YES), ("repack", "updateserverinfo", YES), ("repack", "packkeptobjects", NO), ("repack", "usedeltaislands", NO),
+    ("commitgraph", "generationversion", "2"), ("branch", "autosetupmerge", YES),
+]
 
 /// Whether a path is written out in full and leads through no link.
 pub fn is_real(path: str) -> bool needs { StatSys } {
@@ -302,8 +326,11 @@ pub fn Config.value(c: Config, s: Setting) -> Option<std.bytes.Bytes> {
     .Some(out)
 }
 
-/// The last setting named `section.key` or `section.sub.key`. `section` and `key` in lower case.
-pub fn Config.find(c: Config, section: str, sub: Option<str>, key: str) -> Option<Setting> {
+/// The last setting named `section.key` or `section.sub.key`, unless it says what git does anyway. `section` and `key` in lower case.
+pub fn Config.find(c: Config, section: str, sub: Option<str>, key: str) -> Option<Setting> { let s: Setting = c.last(section, sub, key) ?? { return .None }; if s.idle { .None } else { .Some(s) } }
+
+/// [[Config.find]] for somebody who asks for the setting itself.
+pub fn Config.last(c: Config, section: str, sub: Option<str>, key: str) -> Option<Setting> {
     let i: u64 = c.settings.len()
     while i > 0 {
         i -= 1
@@ -328,6 +355,9 @@ pub fn Config.text(c: Config, section: str, sub: Option<str>, key: str) -> Optio
     let .Some(value) = c.value(s) else { fail Pass {} }
     .Some(value)
 }
+
+/// How to turn a hint off, as the last line of it. Whoever has set it to yes knows.
+pub fn Config.way_off(c: Config, shown: str) -> str { if c.last("advice", .None, shown.lower()).is_none() { "\nhint: Disable this message with \"git config advice.$shown false\"" } else { "" } }
 
 /// `core.abbrev`: how many digits short names of objects have at least, when it says so.
 pub fn Config.short_names(c: Config) -> Option<u64> fails { Pass } {
