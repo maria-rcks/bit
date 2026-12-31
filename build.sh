@@ -4,7 +4,7 @@
 #   OUT is dist/git unless given. `https` also makes `git-bit-https` beside it, the program that connects to servers for
 #   `clone`, `fetch`, `pull`, `push` and `ls-remote` over HTTP. It has AWS-LC inside, and the first such build fetches and
 #   compiles that, which takes a minute, a C++ compiler's headers, cmake and ninja. TLS_DIR names a folder that has it already.
-# Needs Blood 0.0.22, clang, lld and musl-dev. MUSL and MUSL_INCLUDE name another C library. BIT_REVISION is what
+# Needs Blood 0.0.28, clang, lld and musl-dev. MUSL and MUSL_INCLUDE name another C library. BIT_REVISION is what
 # `git --version` shows; without it that is the commit.
 set -euo pipefail
 https=; args=(); for x in "$@"; do case $x in https) https=1 ;; all) ;; *) args+=("$x") ;; esac; done

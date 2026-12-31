@@ -19,7 +19,7 @@ Faster than git 2.47.3 in 25 of 28 native read commands (within 10% in 1, behind
 ## Build
 
 ```sh
-./build.sh               # needs Blood 0.0.22, clang 16 or newer, lld and musl; makes dist/git
+./build.sh               # needs Blood 0.0.28, clang 16 or newer, lld and musl; makes dist/git
 ./build.sh OUT https     # also git-bit-https beside it, for servers; needs cmake, ninja and C++ headers too
 ```
 

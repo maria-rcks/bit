@@ -8,7 +8,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `read/` | commands that read |
 | `write/` | commands that write |
 | `transport/` | packs, clean-up, remotes, git's protocol |
-| `https/`, `tls/` | `git-bit-https`, a program of its own that `git` starts to talk to a server. It isn't part of `git` because its library would make every start a third slower |
+| `https/`, `tls/` | `git-bit-https`, a program of its own that `git` starts to talk to a server. It isn't part of `git` because its library would make every start a third slower. Blood's own `tls.awslc` can't take its place: it speaks only TLS 1.3 and isn't made for musl |
 
 ## Handing over
 
