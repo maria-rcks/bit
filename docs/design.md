@@ -19,6 +19,10 @@ One program. It answers a command itself or hands the whole call to the git that
 - Hooks, aliases and `git-foo` helpers are the original's. Inside them, `git` is the original.
 - A setting, an option or a file bit doesn't know is a reason to hand over.
 
+## On a terminal
+
+`lib/pager.blood` starts the pager that git would, for the same commands: `GIT_PAGER`, `pager.NAME`, `core.pager`, `PAGER`, or else `less`, with `LESS=FRX` unless that is set. A copy of the process does the work and writes into the pager; the first one only waits for both, so the shell comes back when the pager has ended, however the command did. Where no pager was chosen and there is no `less`, everything is printed directly. An answer without a word starts no pager, where git opens an empty one.
+
 ## Rules for commands that write
 
 1. Take git's own lock, read again under it, write, rename. Never write a live file in place. The lock of a ref, `packed-refs` or `shallow` is waited for, up to a second, because a clean-up holds those for a moment. That of the index isn't.
@@ -32,7 +36,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | Command | Answered | Handed over |
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
 | `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark` | `-L`, `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |

@@ -20,22 +20,53 @@ pub struct Lanes {
     pushed: i64
     /// The slashes of the last row, by place, each with the lane it leads to.
     slashes: Map<u64, u64>
+    /// The colour of the strand to each commit, as a number that goes on and on, and the last one given away.
+    hues: Map<u64, u64>
+    hue: u64 = 0
 }
+
+/// A row, and the commits its strands lead to, by place.
+pub struct Strip { pub text: str, ways: Vec<(u64, u64)> }
 
 /// The rows of one commit: those that make room for it, its own, and those that follow it.
 /// `slip` is the place where git's line before it has a blank too many: with three or more parents, the first to the left, and with another lane right beside.
-pub struct Rows { pub first: Vec<str>, pub own: str, pub rest: Vec<str>, pub slip: Option<u64> }
+pub struct Rows { pub first: Vec<Strip>, pub own: Strip, pub rest: Vec<Strip>, pub slip: Option<u64> }
 
-pub fn Lanes.new() -> Lanes { Lanes { cols: [], width: 0, before: .Straight, merged_at: 0, pushed: 0, slashes: Map.new() } }
+pub fn Lanes.new() -> Lanes { Lanes { cols: [], width: 0, before: .Straight, merged_at: 0, pushed: 0, slashes: Map.new(), hues: Map.new() } }
 
 /// A row in which nothing happens.
-pub fn Lanes.still(l: Lanes) -> str { let s: str = ""; for _ in l.cols { s.push("| ") }; wide(s, l.width) }
+pub fn Lanes.still(l: Lanes) -> Strip { let s: str = ""; for _ in l.cols { s.push("| ") }; Strip { text: wide(s, l.width), ways: [(2 * j, l.cols[j]) for j in 0..l.cols.len()] } }
+
+/// The colours of the strands, one after the other.
+priv const USUAL_HUES: [str; 12] = ["red", "green", "yellow", "blue", "magenta", "cyan", "bold red", "bold green", "bold yellow", "bold blue", "bold magenta", "bold cyan"]
+
+/// The colours that `log.graphColors` names, or the usual ones.
+pub fn hues_of(c: lib.Config) -> Vec<str> fails { lib.Pass } {
+    let names: Vec<str> = if c.text("log", .None, "graphcolors")? is .Some(v) { [w.clone() for w in lib.text(v)?.split(",")] } else { [w.clone() for w in USUAL_HUES] }
+    let out: Vec<str> = []
+    for n in names { out.push(lib.colour(n)?) }
+    out
+}
+
+/// A row as it is printed. Without colours it is only its text.
+pub fn Lanes.show(l: Lanes, r: Strip, colours: Vec<str>) -> str {
+    if colours.is_empty() { return r.text.clone() }
+    let out: str = ""
+    for p in 0..r.text.len() {
+        let way: Option<u64> = if r.text.byte(p) == ' ' { .None } else { for (at, c) in r.ways { if at == p { break .Some(c) } } else { .None } }
+        if way is .Some(c) { out.push("${colours[(l.hues.lookup(c) ?? 0) % colours.len()]}${r.text[p..p + 1]}\x1b[m") } else { out.push(r.text[p..p + 1]) }
+    }
+    out
+}
+
+/// A row with a blank more at one place.
+pub fn Strip.spread(r: Strip, at: u64) -> Strip { Strip { text: "${r.text[0..at]} ${r.text[at..]}", ways: [(if p >= at { p + 1 } else { p }, c) for (p, c) in r.ways] } }
 
 /// Notes that a row came by in which nothing happened.
 pub fn Lanes.settle(mut l: Lanes) { l.before = .Straight }
 
 /// A row made as wide as those of the last commit.
-pub fn Lanes.wide(l: Lanes, s: str) -> str { let t: str = "${s.trim_end()}"; wide(if t.is_empty() { t } else { "$t " }, l.width) }
+pub fn Lanes.wide(l: Lanes, r: Strip) -> Strip { let t: str = "${r.text.trim_end()}"; Strip { text: wide(if t.is_empty() { t } else { "$t " }, l.width), ways: r.ways.clone() } }
 
 priv fn wide(s: str, width: u64) -> str { let out: str = s.clone(); while out.len() < width { out.push(" ") }; out }
 
@@ -51,6 +82,10 @@ pub fn Lanes.draw(mut l: Lanes, c: u64, parents: Vec<u64>, mark: str = "*") -> R
     let known: bool = cols.contains(c)
     let at: u64 = lane_of(mut cols, c)
     let n: u64 = parents.len()
+    // A strand that goes on keeps its colour. Each that starts takes the next.
+    if !known || n > 1 { for p in parents { if n > 1 || !known { l.hue += 1 }; if !cols.contains(p) { l.hues.insert(p, l.hue - 1) } } }
+    else { for p in parents { if !cols.contains(p) { l.hues.insert(p, if l.hue == 0 { 0 } else { l.hue - 1 }) } } }
+    if !l.hues.contains(c) { l.hues.insert(c, if l.hue == 0 { 0 } else { l.hue - 1 }) }
     let new: Vec<u64> = []
     // The lane each strand leads to: of the others by where they stand, of the commit by its parents.
     let leads: Vec<u64> = []
@@ -89,20 +124,25 @@ pub fn Lanes.draw(mut l: Lanes, c: u64, parents: Vec<u64>, mark: str = "*") -> R
     let straight: str = ""
     for _ in 0..at { straight.push("| ") }
     // Three and more parents need room to the right before they are drawn.
-    let first: Vec<str> = []
+    let first: Vec<Strip> = []
+    let before_it: Vec<(u64, u64)> = [(2 * j, cols[j]) for j in 0..at]
     if used > 2 && at + 1 < cols.len() {
         for k in 0..2 * (used - 2) {
             let r: str = "$straight| "
             for _ in 0..k { r.push(" ") }
-            for j in at + 1..cols.len() { r.push(if k == 0 && !(l.before == .Merged && l.merged_at < j) { "| " } else { "\\ " }) }
-            first.push(wide(r, width))
+            let ways: Vec<(u64, u64)> = before_it.clone()
+            ways.push((2 * at, c))
+            for j in at + 1..cols.len() { ways.push((r.len(), cols[j])); r.push(if k == 0 && !(l.before == .Merged && l.merged_at < j) { "| " } else { "\\ " }) }
+            first.push(Strip { text: wide(r, width), ways })
         }
     }
     let own: str = ""
+    let own_ways: Vec<(u64, u64)> = []
     for j in 0..cols.len() {
+        if j != at { own_ways.push((own.len(), cols[j])) }
         if j == at {
             own.push(mark)
-            if used > 2 { for _ in 0..2 * (used - 2) - 1 { own.push("-") }; own.push(".") }
+            if used > 2 { let skip: u64 = if left { 3 } else { 2 }; for k in 0..2 * (used - 2) { own_ways.push((own.len(), parents[skip + k / 2])); own.push(if k + 1 == 2 * (used - 2) { "." } else { "-" }) } }
             own.push(" ")
         } else if j > at && used > 2 { own.push(if beside { "| " } else { "\\ " }) }
         else if j > at && n > 1 && push > 0 && l.before == .Merged && l.pushed > 0 && l.merged_at < j { own.push("\\ ") }
@@ -111,11 +151,13 @@ pub fn Lanes.draw(mut l: Lanes, c: u64, parents: Vec<u64>, mark: str = "*") -> R
     }
     own = wide(own, width)
     l.before = .Straight
-    let rest: Vec<str> = []
+    let rest: Vec<Strip> = []
     if n > 1 {
+        let ways: Vec<(u64, u64)> = before_it.clone()
         let r: Vec<u8> = std.bytes.of_str(straight)
         if left {
             r[2 * at - 1] = '/'
+            for z in 0..2 * at { if r[z] == ' ' || r[z] == '/' { ways.push((z, parents[0])) } }
             // Farther away it goes there along the ground.
             if 2 * at - 1 > 2 * to[0] + 3 {
                 let z: u64 = 2 * to[0] + 3
@@ -124,15 +166,18 @@ pub fn Lanes.draw(mut l: Lanes, c: u64, parents: Vec<u64>, mark: str = "*") -> R
                 places.insert(2 * to[0] + 3, to[0])
             }
         }
+        let base: u64 = if left { 1 } else { 0 }
+        ways.push((r.len(), parents[base]))
         r.push('|')
-        for k in 1..used { r.push('\\'); if k + 1 < used { r.push(' ') } }
+        for k in 1..used { ways.push((r.len(), parents[base + k])); r.push('\\'); if k + 1 < used { r.push(' ') } }
         let slides: bool = push > 0 && !beside
         for j in at + 1..cols.len() {
             let q: u64 = ((2 * j).to_i64() + 2 * push).to_u64() - (if slides { 1 } else { 0 })
             while r.len() < q { r.push(' ') }
+            ways.push((r.len(), cols[j]))
             r.push(if slides { '\\' } else { '|' })
         }
-        rest.push(wide(std.text.from_utf8_lossy(r).clone(), width))
+        rest.push(Strip { text: wide(std.text.from_utf8_lossy(r).clone(), width), ways })
         l.before = .Merged
         l.merged_at = at
         l.pushed = if joined { 0 } else { push }
@@ -165,7 +210,9 @@ pub fn Lanes.draw(mut l: Lanes, c: u64, parents: Vec<u64>, mark: str = "*") -> R
         for p in 0..width + 2 { if row.contains(p) { last = p } }
         let ground: Vec<u64> = []
         for p in 0..last + 1 { if row.lookup(p) is .Some(x) { line.push(if x.0 == '|' { "|" } else if x.0 == '/' { "/" } else { "_" }); if x.0 == '_' && !ground.contains(x.1) { ground.push(x.1) } } else { line.push(" ") } }
-        rest.push(wide(line, width))
+        let ways: Vec<(u64, u64)> = []
+        for p in 0..last + 1 { if row.lookup(p) is .Some(x) { ways.push((p, new[x.1])) } }
+        rest.push(Strip { text: wide(line, width), ways })
         places = Map.new()
         l.slashes = Map.new()
         for p in 0..last + 1 {
@@ -180,5 +227,5 @@ pub fn Lanes.draw(mut l: Lanes, c: u64, parents: Vec<u64>, mark: str = "*") -> R
     }
     l.cols = new
     l.width = width
-    Rows { first, own, rest, slip: if n > 2 && left && known && (joined || at + 1 < cols.len()) { .Some(2 * at + 1) } else { .None } }
+    Rows { first, own: Strip { text: own, ways: own_ways }, rest, slip: if n > 2 && left && known && (joined || at + 1 < cols.len()) { .Some(2 * at + 1) } else { .None } }
 }

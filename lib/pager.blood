@@ -1,0 +1,201 @@
+/// What long output on a terminal goes through, by git's rules: `GIT_PAGER`, `core.pager`, `PAGER`, or else `less`.
+///
+/// Three processes take part. This one starts the pager and a copy of itself, and waits for both, so that the shell comes back only
+/// when the pager is done, however the command ends. The copy goes on as if nothing had happened, with the pager as its output.
+namespace bit.pager
+
+bundle Sys = { std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DetachSys, transport.sys.PollSys }
+
+/// Commands whose answer is paged unless a setting says otherwise. For some it depends on what they are asked, see [[pages]].
+priv const LONG: [str; 14] = ["stash", "log", "show", "whatchanged", "reflog", "shortlog", "blame", "annotate", "range-diff", "diff", "grep", "branch", "tag", "config"]
+
+/// Characters that make a pager a line for the shell.
+priv const FOR_SHELL: str = "|&;<>()$`\\\"' \t\n*?[#~=%"
+
+/// Sets up the terminal for a command. Nothing when the command is to go on in this process; otherwise it is done, with this status.
+pub fn start(args: Vec<std.bytes.Bytes>) -> Option<u8> needs { Sys } {
+    if lib.ReadSys.isatty(1) == 0 { return .None }
+    // What lays lines out asks for this later, when the output may be a pipe.
+    if (std.sys.Env.var("COLUMNS") ?? "").is_empty() { set("COLUMNS", "${transport.sys.columns()}") }
+    let (at, asked): (u64, Option<bool>) = (0, .None)
+    while at < args.len() && args[at].len() > 0 && args[at].byte(0) == '-' {
+        let a: str = args[at].to_str() ?? { return .None }
+        if a == "-p" || a == "--paginate" { asked = .Some(true) } else if a == "-P" || a == "--no-pager" { asked = .Some(false) }
+        at += if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" { 2 } else { 1 }
+    }
+    if at >= args.len() || asked == .Some(false) { return .None }
+    let words: Vec<str> = []
+    for a in args.view_of()[at..] { words.push(a.to_str() ?? "") }
+    let usual: bool = pages(words)
+    let c: Option<lib.Config> = settings(args)
+    let own: str = ""
+    if asked.is_none() {
+        let way: Option<bool> = if usual { .Some(true) } else { .None }
+        if c is .Some(config) { if (config.text("pager", .None, words[0]) catch { lib.Pass {} => .None }) is .Some(v) {
+            let said: str = lib.text(v) catch { lib.Pass {} => "" }
+            let yes: Option<bool> = flag(said)
+            // Another word is a pager of its own. Lists of these three are paged, single answers never.
+            if yes is .Some(y) { way = .Some(y) } else { way = .Some(true); own = said }
+            if !usual && (words[0] == "branch" || words[0] == "tag" || words[0] == "config" || words[0] == "diff") { way = .None }
+        } }
+        if way != .Some(true) { return .None }
+    }
+    let found: Option<str> = which(c, own)
+    let named: bool = found.is_some()
+    let chosen: str = found ?? "less"
+    if chosen.is_empty() || chosen == "cat" { return .None }
+    let odd: bool = for k in 0..chosen.len() { if std.bytes.find_byte(FOR_SHELL, 0, FOR_SHELL.len(), chosen.byte(k)) < FOR_SHELL.len() { break true } } else { false }
+    let program: str = "/bin/sh"
+    let argv: Vec<str> = ["/bin/sh", "-c", chosen.clone(), chosen.clone()]
+    if !odd {
+        let .Some(path) = find(chosen) else {
+            // Without a pager on this machine plain output is the best there is.
+            if !named { return .None }
+            std.sys.Stdio.eprintln("${if chosen.contains("/") { "fatal: cannot exec '$chosen'" } else { "error: cannot run $chosen" }}: No such file or directory\nfatal: unable to execute pager '$chosen'")
+            return .Some(128)
+        }
+        program = path
+        argv = [chosen.clone()]
+    }
+    page(program, argv)
+}
+
+/// The pager that somebody chose. `own` is one for this command.
+pub fn which(c: Option<lib.Config>, own: str = "") -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("GIT_PAGER") is .Some(v) { return .Some(v) }
+    if !own.is_empty() { return .Some(own.clone()) }
+    if core(c) is .Some(v) { return .Some(v) }
+    std.sys.Env.var("PAGER")
+}
+
+/// Whether git pages the answer to this by itself.
+priv fn pages(w: Vec<str>) -> bool {
+    if !(for one in LONG { if w[0] == one { break true } } else { false }) { return false }
+    let next: str = if w.len() > 1 { w[1].clone() } else { "" }
+    let any: bool = false
+    for k in 1..w.len() {
+        let a: str = w[k]
+        if a == "--" { break }
+        if w[0] == "diff" && (a == "--quiet" || a == "--exit-code") { return false }
+        if w[0] == "grep" && (a == "-q" || a == "--quiet") { return false }
+        if w[0] == "branch" && a == "--show-current" { return false }
+        if w[0] == "config" { for one in ["-l", "--list", "--get-all", "--get-regexp", "--get-urlmatch"] { if a == one { any = true } } }
+    }
+    if w[0] == "stash" { return next == "list" || next == "show" }
+    if w[0] == "reflog" { return next != "expire" && next != "delete" && next != "exists" && next != "list" }
+    if w[0] == "config" { return any || next == "list" || next == "get" }
+    if w[0] == "branch" { return !bit.write.branch.changes(bit.sys.words(w), 1) }
+    if w[0] == "tag" { return !bit.write.tag.changes(bit.sys.words(w), 1) && !w.contains("-v") && !w.contains("--verify") }
+    true
+}
+
+/// The settings that count here. A repository beyond us, or none, leaves those of the user.
+priv fn settings(args: Vec<std.bytes.Bytes>) -> Option<lib.Config> needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.sys.Env } {
+    let given: Vec<std.bytes.Bytes> = []
+    // Up to the command: what is not known here matters to it alone.
+    for a in args { given.push(a.clone()) }
+    let start: lib.Start = lib.read_start(given) catch { lib.Pass {} => return .None }
+    let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .None }
+    let c: Option<lib.Config> = try {
+        start.enter()?
+        .Some(lib.open_any_with(start)?.config)
+    } catch { lib.Pass {} => .None }
+    if c.is_none() {
+        c = try {
+            let own: lib.Config = lib.user_config("")?
+            start.apply(mut own)?
+            .Some(own)
+        } catch { lib.Pass {} => .None }
+    }
+    let _ = try lib.ReadSys.fchdir(back)
+    std.os.close_quiet(std.os.from_raw(back))
+    c
+}
+
+priv fn core(c: Option<lib.Config>) -> Option<str> {
+    let .Some(config) = c else { return .None }
+    let v: std.bytes.Bytes = (config.text("core", .None, "pager") catch { lib.Pass {} => return .None }) ?? { return .None }
+    .Some(v.to_str() ?? "")
+}
+
+priv fn flag(v: str) -> Option<bool> {
+    match lib.text(lib.lower(v)) catch { lib.Pass {} => "?" } { "true" | "yes" | "on" | "1" => .Some(true), "false" | "no" | "off" | "0" | "" => .Some(false), _ => .None }
+}
+
+priv fn set(name: str, to: str) needs { lib.ReadSys } { let _ = lib.ReadSys.setenv(lib.c_path(name), lib.c_path(to), 1) }
+
+/// Where a program is, by `PATH`.
+priv fn find(name: str) -> Option<str> needs { std.sys.Env, bit.sys.ProcSys, lib.StatSys } {
+    if name.contains("/") { return if runs(name) { .Some(name.clone()) } else { .None } }
+    for dir in (std.sys.Env.var("PATH") ?? "/usr/bin:/bin").split(":") {
+        let path: str = "${if dir.is_empty() { "." } else { dir }}/$name"
+        if runs(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn runs(path: str) -> bool needs { bit.sys.ProcSys, lib.StatSys } {
+    if !(lib.look(path).kind is .File) { return false }
+    provide { std.mem.Arena } { try { bit.sys.ProcSys.access(std.ffi.CStr.from_str(path)?, 1) == 0 } catch { std.Malformed { .. } => false } }
+}
+
+priv fn page(program: str, argv: Vec<str>) -> Option<u8> needs { Sys } {
+    let pipe: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+    if (try std.sys.ProcSys.pipe(mut pipe)) is .Err(_) { return .None }
+    let pager: i32 = transport.sys.DetachSys.fork() catch { std.os.Errno { .. } => -1 }
+    if pager == 0 {
+        if (try transport.sys.DetachSys.dup2(pipe.read, 0)) is .Err(_) { std.os.exit(127) }
+        for fd in [pipe.read, pipe.write] { std.os.close_quiet(std.os.from_raw(fd)) }
+        // A pager that is there before the output takes the screen from a command that asks or fails first. Without any there is
+        // nothing to page: git starts it all the same, and some then wait for a key in front of an empty screen.
+        if !transport.sys.has_data(0) { std.os.exit(0) }
+        for (name, usual) in [("LESS", "FRX"), ("LV", "-c")] { if std.sys.Env.var(name).is_none() { set(name, usual) } }
+        provide { std.mem.Arena } {
+            try {
+                let list: Vec<u64> = []
+                for a in argv { list.push(std.ffi.CStr.from_str(a)?.as_ptr()) }
+                list.push(0u64)
+                let _ = bit.sys.ProcSys.execv(std.ffi.CStr.from_str(program)?, list)?
+            } catch { std.os.Errno { .. } => {}, std.Malformed { .. } => {} }
+        }
+        std.os.exit(127)
+    }
+    let work: i32 = if pager < 0 { -1 } else { transport.sys.DetachSys.fork() catch { std.os.Errno { .. } => -1 } }
+    if work == 0 {
+        set("GIT_PAGER_IN_USE", "true")
+        let _ = transport.sys.DetachSys.dup2(pipe.write, 1) catch { std.os.Errno { .. } => -1 }
+        for fd in [pipe.read, pipe.write] { std.os.close_quiet(std.os.from_raw(fd)) }
+        return .None
+    }
+    for fd in [pipe.read, pipe.write] { std.os.close_quiet(std.os.from_raw(fd)) }
+    if work < 0 {
+        if pager > 0 { let _ = wait_for(pager) }
+        return .None
+    }
+    // Both others get what is typed; this one has to stay until they are done.
+    for sig in [2i32, 3] { let _ = std.sys.ProcSys.signal(sig, 1) }
+    let ended: i32 = wait_for(work)
+    let _ = wait_for(pager)
+    let sig: i32 = ended & 127
+    if sig != 0 {
+        let _ = std.sys.ProcSys.signal(sig, 0)
+        let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), sig)
+        return .Some((128 + sig).to_u8())
+    }
+    .Some(((ended >> 8) & 255).to_u8())
+}
+
+priv fn wait_for(pid: i32) -> i32 needs { std.sys.ProcSys } {
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut status, 0)) {
+            .Ok(_) => return status.value,
+            .Err(e) => { if e.code != std.os.EINTR { return 0 } },
+        }
+    }
+}
+
+/// Whether whoever reads the output sees it on a terminal, through a pager or not.
+pub fn watched() -> bool needs { lib.ReadSys, std.sys.Env } { lib.ReadSys.isatty(1) != 0 || in_use() }
+
+pub fn in_use() -> bool needs { std.sys.Env } { match std.sys.Env.var("GIT_PAGER_IN_USE") ?? "" { "" | "0" | "false" | "no" | "off" => false, _ => true } }

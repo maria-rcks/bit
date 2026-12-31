@@ -7,16 +7,15 @@ bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std
 /// One commit as a text. `cut` is where the changes start in it, `size` how many lines they have.
 struct Entry { id: lib.Oid, text: std.bytes.Bytes, cut: u64, size: u64, pair: i64 = -1, shown: bool = false }
 
-struct Ask { ranges: Vec<str>, paths: Vec<str> = [], factor: u64 = 60, quiet: bool = false, context: u64 = 3, left: bool = false, right: bool = false, typed: bool = false }
+struct Ask { ranges: Vec<str>, paths: Vec<str> = [], factor: u64 = 60, quiet: bool = false, context: u64 = 3, left: bool = false, right: bool = false, typed: bool = false, dual: bool = true, color: str = "", paint: lib.Paint = lib.Paint.new() }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     try {
         let q: Ask = parse(args)?
         let repo: lib.Repo = bit.env.open_bare()?
         for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "diff") || std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "notes") { fail lib.Pass {} } }
-        // On a terminal it comes in colours.
-        if lib.ReadSys.isatty(1) != 0 { fail lib.Pass {} }
-        for key in ["ui", "diff"] { if repo.config.text("color", .None, key)? is .Some(v) { if std.bytes.eq(v, b"always") { fail lib.Pass {} } } }
+        if !q.color.is_empty() { let _ = q.paint.take(q.color) }
+        q.paint.settle(repo.config, "diff")?
         // Nothing from a commit to itself is no range to git.
         if q.typed { check(repo, q.ranges)? }
         let a: Vec<Entry> = read(q, q.ranges[0])?
@@ -48,7 +47,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
         if a == "--creation-factor" { if k >= args.len() { fail lib.Pass {} }; a = "--creation-factor=${lib.text(args[k])?}"; k += 1 }
         if a.starts_with("--creation-factor=") { q.factor = std.num.parse_u64(a[18..]) catch { _ => fail lib.Pass {} }; if q.factor > 10000 { fail lib.Pass {} }; continue }
         if a.starts_with("-U") { q.context = std.num.parse_u64(a[2..]) catch { _ => fail lib.Pass {} }; continue }
-        match a { "-s" | "--no-patch" => { q.quiet = true }, "--no-color" | "--no-dual-color" | "--dual-color" => {}, "--left-only" => { q.left = true }, "--right-only" => { q.right = true }, _ => fail lib.Pass {} }
+        match a { "-s" | "--no-patch" => { q.quiet = true }, "--no-color" | "--color" | "--color=always" | "--color=never" | "--color=auto" => { q.color = a.clone() }, "--no-dual-color" => { q.dual = false }, "--dual-color" => { q.dual = true }, "--left-only" => { q.left = true }, "--right-only" => { q.right = true }, _ => fail lib.Pass {} }
     }
     if q.left && q.right { fail lib.Pass {} }
     if words.len() == 3 { for w in words { if !is_plain(w) { fail lib.Pass {} } }; q.ranges = ["${words[0]}..${words[1]}", "${words[0]}..${words[2]}"] }
@@ -374,20 +373,80 @@ fn put(q: Ask, repo: lib.Repo, mut store: lib.Store, mut a: Vec<Entry>, b: Vec<E
         else { continue }
         if (q.left && one.is_none()) || (q.right && two.is_none()) { continue }
         if dashes.is_empty() { let n: str = if one is .Some(x) { names.0[x].clone() } else if two is .Some(y) { names.1[y].clone() } else { "" }; for _ in 0..n.len() { dashes.push("-") } }
+        let begun: u64 = out.len()
         put_side(one, names.0, wide, dashes, mut out)
+        let left_to: u64 = out.len() + 1
         let same: bool = if one is .Some(x) { if two is .Some(y) { std.bytes.eq(a[x].text, b[y].text) } else { false } } else { false }
         out.push_str(if two.is_none() { " < " } else if one.is_none() { " > " } else if same { " = " } else { " ! " })
         put_side(two, names.1, wide, dashes, mut out)
+        let right_to: u64 = out.len()
         // From the commit itself: `log` makes spaces of tabs.
         let c: lib.Commit = lib.read_commit(mut store, if one is .Some(x) { a[x].id } else { b[two ?? 0].id })?
         let subject: std.bytes.Bytes = std.bytes.Bytes.new()
         let _ = lib.put_subject(bit.messages.body_of(lib.message_of(c)), 0, mut subject)
         if subject.len() > 0 { out.push_byte(' '); out.push_bytes(subject) }
+        if q.paint.on {
+            let line: Vec<u8> = std.slice.to_vec(out.view_range(begun, out.len()))
+            out.truncate(begun)
+            let (x, y): (u64, u64) = (left_to - begun, right_to - begun)
+            if one.is_none() { q.paint.put("diff.new", line, mut out) }
+            else if two.is_none() { q.paint.put("diff.old", line, mut out) }
+            else if same { q.paint.put("diff.commit", line, mut out) }
+            else {
+                q.paint.put("diff.old", line[0..x], mut out)
+                q.paint.put("diff.commit", line[x..x + 1], mut out)
+                q.paint.put("diff.new", line[x + 1..y], mut out)
+                q.paint.put("diff.commit", line[y..], mut out)
+            }
+        }
         out.push_byte('\n')
         if same || q.quiet || one.is_none() || two.is_none() { continue }
+        begun = out.len()
         put_patch(q, mut room, a[one ?? 0].text, b[two ?? 0].text, mut out)
+        if q.paint.on { tint(q, begun, mut out) }
     }
     out
+}
+
+/// Colours the lines of a diff of texts that are diffs themselves. The first sign stands in reverse, what was changed inside keeps its own
+/// colour, and what is only in the old text is dim, in the new one bold.
+fn tint(q: Ask, from: u64, mut out: std.bytes.Bytes) {
+    let d: Vec<u8> = std.slice.to_vec(out.view_range(from, out.len()))
+    out.truncate(from)
+    let at: u64 = 0
+    while at < d.len() {
+        let end: u64 = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l: [u8] = d[at + 4..end]
+        at = end + 1
+        out.push_str("    ")
+        let first: u8 = if l.len > 0 { l[0] } else { ' ' }
+        let back: str = if q.dual { "\x1b[7m" } else { "" }
+        if first == '@' {
+            out.push_str("$back${q.paint.start("diff.frag")}@@\x1b[m")
+            if l.len > 2 { out.push_str(" \x1b[m"); out.push_bytes(l[3..]); out.push_str("\x1b[m") }
+            out.push_byte('\n')
+            continue
+        }
+        let inner: u8 = if l.len > 1 { l[1] } else { 0 }
+        let own: str = if inner == '-' { q.paint.start("diff.old") } else if inner == '+' { q.paint.start("diff.new") } else if inner == '@' { q.paint.start("diff.frag") } else { "" }
+        if first == ' ' {
+            if q.dual { out.push_str(own) }
+            out.push_bytes(l)
+        } else {
+            let sign: str = q.paint.start(if first == '-' { "diff.old" } else { "diff.new" })
+            if q.dual {
+                out.push_str("$back$sign")
+                out.push_byte(first)
+                let way: str = if first == '-' { "2" } else { "1" }
+                out.push_str("\x1b[m${if inner == '@' { own } else if own.is_empty() { "\x1b[${way}m" } else { "\x1b[$way;${own[2..]}" }}")
+                out.push_bytes(l[1..])
+            } else {
+                out.push_str(sign)
+                if first == '+' { out.push_str("+\x1b[m$sign"); out.push_bytes(l[1..]) } else { out.push_bytes(l) }
+            }
+        }
+        out.push_str("\x1b[m\n")
+    }
 }
 
 fn put_side(at: Option<u64>, names: Vec<str>, wide: u64, dashes: str, mut out: std.bytes.Bytes) {

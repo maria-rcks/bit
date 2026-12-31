@@ -15,7 +15,7 @@ pub struct LogQuery {
     seek: Seek
     dates: lib.Dates
     pattern: str
-    /// `--decorate`: 0 for nothing, `s` for short names, `f` for full ones.
+    /// `--decorate`: 0 for nothing, `s` for short names, `f` for full ones, `a` for what a setting says, or short ones for somebody who looks on.
     decorate: u8
     most: u64
     skip: u64
@@ -71,7 +71,7 @@ fn number(s: str) -> u64 fails { lib.Pass } {
 
 pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQuery needs { lib.ReadSys, std.os.Libc, std.sys.Env } fails { lib.Pass } {
     let q: LogQuery = LogQuery {
-        kind, layout: .Medium, format: [], ends: false, short_ids: false, shape: Shape.new(true), seek: Seek.new(), dates: .Usual, pattern: "", decorate: 0,
+        kind, layout: .Medium, format: [], ends: false, short_ids: false, shape: Shape.new(true), seek: Seek.new(), dates: .Usual, pattern: "", decorate: if kind is .RevList { 0 } else { 'a' },
         most: std.u64.MAX, skip: 0, reverse: false, first_parent: false, merges: .None, count: false, parents: false, left_right: false, no_walk: false,
         words: [], split: false, paths: [], late: [], paint: lib.Paint.new(),
     }
@@ -153,7 +153,8 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
             else if a.eq("--no-walk") || a.eq("--no-walk=sorted") { q.no_walk = true }
             else { fail lib.Pass {} }
         }
-        else if a.eq("--no-decorate") || a.eq("--decorate=no") || a.eq("--decorate=auto") { q.decorate = 0 }
+        else if a.eq("--no-decorate") || a.eq("--decorate=no") { q.decorate = 0 }
+        else if a.eq("--decorate=auto") { q.decorate = if bit.pager.watched() { 's' } else { 0 } }
         else if a.eq("--decorate") || a.eq("--decorate=short") { q.decorate = 's' }
         else if a.eq("--decorate=full") { q.decorate = 'f' }
         else if a.eq("--no-notes") || a.eq("--no-show-signature") || a.eq("--no-mailmap") && false { }
@@ -183,7 +184,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         if q.order == 0 { q.order = 't' }
         if q.reverse || q.no_walk || q.past || (q.layout == .Custom && (!q.ends && q.shape.any() || q.format.is_empty() || std.bytes.find(q.format, 0, q.format.len(), "%x00") < q.format.len())) { fail lib.Pass {} }
         // What is left out in between would have to be drawn as edges, and the lanes take room from a list of files.
-        if q.merges.is_some() || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some() || q.shape.filter.len() > 0 || q.shape.stat || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
+        if q.merges.is_some() || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some() || q.shape.filter.len() > 0 || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
     }
     if q.shape.back || q.shape.within.is_some() || q.shape.check || q.shape.quiet { fail lib.Pass {} }
     // Merges then show what they changed for their first parent.
@@ -246,6 +247,10 @@ pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bi
     if q.kind != .RevList && q.words.len() == 0 && lib.unborn_branch(repo, packed)? is .Some(branch) { return lib.say_unborn(branch) }
     if q.words.len() == 1 && q.words[0].eq("HEAD") && (q.split || !repo.has("HEAD")) && lib.unborn_branch(repo, packed)?.is_some() { return lib.say_unknown("HEAD", q.split) }
     q.paint.settle(repo.config, "diff")?
+    if q.decorate == 'a' {
+        let how: str = lib.text(lib.lower(repo.config.text("log", .None, "decorate")? ?? lib.lower("auto")))?.clone()
+        q.decorate = match how { "auto" => if q.layout != .Raw && bit.pager.watched() { 's' } else { 0 }, "no" | "false" | "off" | "0" => 0, "full" => 'f', _ => 's' }
+    }
     let store: lib.Store = lib.open_store(repo.common)?
     // With a multi-pack index the length of short names depends on what git has read by then.
     let brief: bool = q.short.is_some() && store.multi.len() > 0 && !lib.is_alone() && (for one in ["%h", "%t", "%p"] { if std.bytes.find(q.format, 0, q.format.len(), one) < q.format.len() { break true } } else { false })
@@ -824,22 +829,24 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let stop: u8 = if q.shape.style.nul { 0 } else { '\n' }
     let counts: Map<lib.Oid, u64> = Map.new()
     let first: bool = true
-    let formats: Vec<lib.Format> = if q.kind == .Log && !q.paint.on && !(q.drawn && walk.specs.len() > 0) { q.shape.formats() } else { [] }
+    let formats: Vec<lib.Format> = if q.kind == .Log && !q.paint.on && !(q.drawn && (walk.specs.len() > 0 || q.shape.stat)) { q.shape.formats() } else { [] }
     q.shape.style.paint = q.paint.clone()
     // The changes of the next commits, compared together. `from` is the place of the first of them in `picked`.
     let batch: Batch = Batch { from: 0, changes: [], cooked: lib.Cooked.none(), size: 8 }
     let beside: u64 = 0
     let lanes: Lanes = Lanes.new()
+    let room: u64 = q.shape.style.width
+    let colours: Vec<str> = if q.drawn && q.paint.on { hues_of(repo.config)? } else { [] }
     // With `--graph` everything ends up here, each entry with the drawing beside it.
     let page: std.bytes.Bytes = std.bytes.Bytes.new()
     // Where what is said about the commit ends and its changes begin.
     let told: u64 = 0
     // Colours of the lanes, and of what a search has found.
-    if q.paint.on && (q.drawn || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0) { fail lib.Pass {} }
+    if q.paint.on && q.past && ready.reads_text() { fail lib.Pass {} }
     if q.drawn && q.first_parent && walk.specs.len() > 0 { fail lib.Pass {} }
     for n in 0..picked.len() + 1 {
         if q.drawn {
-            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent)? }
+            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours)? }
             told = 0
             first = true
         }
@@ -860,7 +867,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else if q.past && q.first_parent && q.merge_diffs == 'm' { '1' } else { q.merge_diffs }
         for side in 0..(if way == 'm' && q.shape.any() { c.parents.len() } else { 1 }) {
             let changes: lib.Changes = lib.Changes.new()
-            let ready: bool = !merge && n >= batch.from && n < batch.from + batch.changes.len()
+            let made: bool = !merge && n >= batch.from && n < batch.from + batch.changes.len()
             if way == 'm' || (merge && way == '1') {
                 // A side without changes isn't shown at all.
                 if q.shape.any() {
@@ -876,7 +883,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             if !first && !q.ends { out.push_byte(stop) }
             first = false
             let mark: str = if q.drawn { "" } else { mark_of(q, i, sides) }
-            if q.past { put_past(q, c, notes[n], look, mut store, mut out)? } else { put_head(q, repo, c, if way == 'm' && q.shape.any() { .Some(c.parents[side]) } else { .None }, mark, if sides.is_empty() { '>' } else { mark_char(q, i, sides) }, look, mut store, mut out)? }
+            if q.past { put_past(q, c, notes[n], look, mut store, mut out)? } else { let begun: u64 = out.len(); put_head(q, repo, c, if way == 'm' && q.shape.any() { .Some(c.parents[side]) } else { .None }, mark, if sides.is_empty() { '>' } else { mark_char(q, i, sides) }, look, mut store, mut out)?; if q.paint.on && ready.reads_text() && q.layout != .Custom && q.layout != .Oneline { ready.mark(q.paint, begun, mut out) } }
             if q.ends && !blank { out.push_byte(stop) }
             if told == 0 { told = out.len() }
             if merge && way == '-' || !q.shape.any() && !merge { continue }
@@ -920,11 +927,19 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 continue
             }
             if !q.shape.any() { continue }
-            if ready { changes = std.mem.replace(mut batch.changes[n - batch.from], lib.Changes.new()) } else if !merge { changes = changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)? }
+            if made { changes = std.mem.replace(mut batch.changes[n - batch.from], lib.Changes.new()) } else if !merge { changes = changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)? }
             if changes.list.len() == 0 { continue }
-            if !ready && q.shape.needs_attributes(changes) { changes.ask(mut attributes)? }
+            if !made && q.shape.needs_attributes(changes) { changes.ask(mut attributes)? }
             if q.layout != .Oneline && !blank { out.push_str(if q.shape.patch && q.shape.stat { "---\n" } else { "\n" }) }
-            q.shape.put(mut store, changes, mut out, mut batch.cooked, if ready { n - batch.from } else { std.u64.MAX })?
+            if q.drawn && q.shape.stat && !q.shape.sized {
+                // The drawing beside it takes its room, with every byte of its colours.
+                let then: Lanes = lanes.clone()
+                let parents: Vec<u64> = parents_shown(i, history)
+                if q.first_parent && parents.len() > 1 { parents.truncate(1) }
+                let _ = then.draw(i, parents)
+                q.shape.style.width = room - std.num.min(room, then.show(then.still(), colours).len())
+            }
+            q.shape.put(mut store, changes, mut out, mut batch.cooked, if made { n - batch.from } else { std.u64.MAX })?
         }
     }
     if q.drawn { out = page }
@@ -1007,39 +1022,39 @@ priv fn parents_told(i: u64, history: lib.History) -> Vec<lib.Oid> {
 }
 
 /// Moves the entry in `out` to `page`, with the drawing before each of its lines.
-priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let parents: Vec<u64> = parents_shown(i, history)
     if straight && parents.len() > 1 { parents.truncate(1) }
-    let gap: str = lanes.still()
+    let gap: Strip = lanes.still()
     let spaced: bool = apart && page.len() > 0 && page.byte(page.len() - 1) == '\n'
     let was: Lanes = lanes.clone()
     let rows: Rows = lanes.draw(i, parents, star)
     // The line in between is the first row that makes room, or one in which nothing happens.
     if spaced && rows.first.is_empty() { lanes = was.clone(); lanes.settle(); rows = lanes.draw(i, parents, star) }
     let last: bool = false
-    if rows.slip is .Some(at) { if at < gap.trim_end().len() { gap = "${gap[0..at]} ${gap[at..]}" } else { last = true } }
-    if spaced { page.push_str(if rows.first.is_empty() { "${lanes.wide(gap)}${if last { " " } else { "" }}" } else { rows.first[0].clone() }) }
+    if rows.slip is .Some(at) { if at < gap.text.trim_end().len() { gap = gap.spread(at) } else { last = true } }
+    if spaced { page.push_str(if rows.first.is_empty() { "${lanes.show(lanes.wide(gap), colours)}${if last { " " } else { "" }}" } else { lanes.show(rows.first[0], colours) }) }
     if apart { page.push_byte('\n') }
     let skip: u64 = if spaced { 1 } else { 0 }
-    for k in skip..rows.first.len() { page.push_str("${rows.first[k]}\n") }
-    page.push_str(rows.own)
+    for k in skip..rows.first.len() { page.push_str("${lanes.show(rows.first[k], colours)}\n") }
+    page.push_str(lanes.show(rows.own, colours))
     let next: u64 = 0
     let d: [u8] = out
     let at: u64 = 0
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
         // The drawing comes to rest before the changes begin.
-        if at >= told && at > 0 { while next < rows.rest.len() { page.push_str("${rows.rest[next]}\n"); next += 1 } }
+        if at >= told && at > 0 { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
         // So it does when what is said ends with an empty line.
-        if at > 0 && end == at && end + 1 == told { while next < rows.rest.len() { page.push_str("${rows.rest[next]}\n"); next += 1 } }
-        if at > 0 { if next < rows.rest.len() { page.push_str(rows.rest[next]); next += 1 } else { page.push_str(lanes.still()) } }
+        if at > 0 && end == at && end + 1 == told { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
+        if at > 0 { if next < rows.rest.len() { page.push_str(lanes.show(rows.rest[next], colours)); next += 1 } else { page.push_str(lanes.show(lanes.still(), colours)) } }
         page.push_bytes(d[at..end])
         if end < d.len { page.push_byte('\n') }
         at = end + 1
     }
     let ended: bool = d.len > 0 && d[d.len - 1] == '\n'
     for k in next..rows.rest.len() {
-        if ended { page.push_str("${rows.rest[k]}\n") } else { page.push_str("\n${rows.rest[k]}") }
+        if ended { page.push_str("${lanes.show(rows.rest[k], colours)}\n") } else { page.push_str("\n${lanes.show(rows.rest[k], colours)}") }
     }
     out = std.bytes.Bytes.new()
 }
