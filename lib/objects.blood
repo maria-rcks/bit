@@ -62,6 +62,8 @@ pub linear struct Store {
     /// somebody asks, because it can be long and most small commands read no commit.
     shallow: Set<Oid>
     edges_read: bool
+    /// When the folder of the packs last changed, as it was when they were listed.
+    stamp: (i64, i64)
 }
 
 /// Objects unpacked lately, by where they are in their pack: the next one is often built on one of
@@ -337,7 +339,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
         .Some(map) => map,
         .None => std.ReadMap.empty(),
     }
-    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false }
+    let store: Store = Store { dir, multi, packs: Vec.new_linear<Pack>(), listed: false, last: std.u64.MAX, order: [], trees: Map.new(), trees_none: [], kept: Kept.new(SHELF), begun: false, length: .None, graph: open_graph(common), common: common.clone(), shallow: Set.new(), edges_read: false, stamp: (-1, -1) }
     let good: bool = !store.graph.odd && try { name_packs(mut store)?; true } catch { Pass {} => false }
     if !good {
         close_store(move store)
@@ -347,7 +349,7 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
 }
 
 pub fn close_store(move store: Store) {
-    let Store { dir: _, multi, packs, listed: _, last: _, order: _, trees: _, trees_none: _, kept: _, begun: _, length: _, graph, common: _, shallow: _, edges_read: _ } = store
+    let Store { dir: _, multi, packs, listed: _, last: _, order: _, trees: _, trees_none: _, kept: _, begun: _, length: _, graph, common: _, shallow: _, edges_read: _, stamp: _ } = store
     close_graph(move graph)
     unmap(move multi)
     close_packs(move packs)
@@ -555,6 +557,8 @@ priv fn list_packs(mut store: Store) needs { std.os.Libc } fails { Pass } {
     if store.listed { return }
     // A store with only loose objects needn't have a pack directory.
     let dir: str = "${store.dir}/pack"
+    // Before the list, so that a change during it isn't overlooked.
+    store.stamp = stamp_of(dir)
     let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir)? } catch {
         std.os.Errno { code } if code == std.os.ENOENT && store.multi.len() == 0 => {
             // Leave a dangling symlink or a directory that reappeared to git.
@@ -622,18 +626,44 @@ pub fn read_object(mut store: Store, id: Oid) -> Object needs { std.os.Libc } fa
     }
     if read_loose(store.dir, id, mut store.kept.scratch)? is .Some(object) { return object }
     if place(mut store, id)? is .Some(found) { return store.take(found)? }
-    if !look_again(mut store)? { fail Pass {} }
-    let .Some(found) = place(mut store, id)? else { fail Pass {} }
-    store.take(found)?
+    let search: Search = Search {}
+    while search.goes_on(mut store)? {
+        if read_loose(store.dir, id, mut store.kept.scratch)? is .Some(object) { return object }
+        if place(mut store, id)? is .Some(found) { return store.take(found)? }
+    }
+    fail Pass {}
 }
 
-/// Lists the packs once more: a clean-up may have moved an object from its file, or from another pack, into a new one since.
-/// Answers whether there are new ones.
+/// A second look, for a search that found nothing: a clean-up may have moved the object from its file, or from another pack, into a
+/// new pack since, or back. It goes on until the packs have stayed the same from one look to the next, with a look at the object's
+/// own file in between. Then the object really isn't here.
+///
+/// Every search of the store ends with this before it says that something is missing, so commands needn't know about clean-ups. They
+/// must not open the files of objects by themselves.
+struct Search { still: u64 = 0, looks: u64 = 0 }
+
+fn Search.goes_on(mut s: Search, mut store: Store) -> bool needs { std.os.Libc } fails { Pass } {
+    if s.still == 2 || s.looks == 200 { return false }
+    s.looks += 1
+    if look_again(mut store)? { s.still = 0 } else { s.still += 1 }
+    true
+}
+
+priv fn stamp_of(dir: str) -> (i64, i64) needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(dir, mut st) != 0 { return (0, 0) }
+    let t: std.os.Timespec = std.sys.stat_mtime(st)
+    (t.sec, t.nsec)
+}
+
+/// Lists the packs again when their folder has changed, and answers whether it had.
 priv fn look_again(mut store: Store) -> bool needs { std.os.Libc } fails { Pass } {
-    let before: u64 = store.packs.len()
+    if store.listed && stamp_of("${store.dir}/pack") == store.stamp { return false }
+    // The same objects make a pack of the same name, so one that had gone can be back.
+    for i in 0..store.packs.len() { store.packs[i].gone = false }
     store.listed = false
     list_packs(mut store)?
-    store.packs.len() > before
+    true
 }
 
 /// What many objects are, without unpacking them: the start of a delta chain's entries says enough.
@@ -694,10 +724,13 @@ pub fn place_all(mut store: Store, ids: Vec<Oid>) -> Vec<Place> needs { std.os.L
     }
     if left.len() > 0 { find_rest(mut store, mut left, mut out)? }
     let lost: bool = for id in left.keys_view() { if !is_loose(store, id) { break true } } else { false }
-    if lost { if look_again(mut store)? { find_rest(mut store, mut left, mut out)? } }
+    let search: Search = Search {}
+    while lost && search.goes_on(mut store)? {
+        find_rest(mut store, mut left, mut out)?
+        lost = for id in left.keys_view() { if !is_loose(store, id) { break true } } else { false }
+    }
+    if lost { fail Pass {} }
     for id in left.keys_view() {
-        let hex: str = id.hex()
-        if !named("${store.dir}/${hex[0..2]}/${hex[2..]}") { fail Pass {} }
         if left.lookup(id) is .Some(spot) { out[spot] = Place { pack: LOOSE, offset: 0 } }
     }
     for (i, first) in again { out[i] = out[first] }
@@ -768,6 +801,20 @@ pub fn Store.sizes_of_one(mut store: Store, id: Oid) -> u64 needs { std.os.Libc 
 /// Where many objects are, for writers. Loose ones count as not found. Names are looked up in order, so
 /// a pack's index is read from front to back.
 pub fn known_all(mut store: Store, ids: Vec<Oid>) -> Vec<Option<Place>> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let out: Vec<Option<Place>> = known_now(mut store, ids)?
+    let lost: Vec<u64> = [k for k in 0..ids.len() if out[k].is_none() && !is_loose(store, ids[k])]
+    let search: Search = Search {}
+    while !lost.is_empty() && search.goes_on(mut store)? {
+        let again: Vec<Option<Place>> = known_now(mut store, [ids[k] for k in lost])?
+        let left: Vec<u64> = []
+        for n in 0..lost.len() { if again[n].is_some() { out[lost[n]] = again[n] } else if !is_loose(store, ids[lost[n]]) { left.push(lost[n]) } }
+        lost = move left
+    }
+    out
+}
+
+/// [[known_all]] by the packs that are listed.
+priv fn known_now(mut store: Store, ids: Vec<Oid>) -> Vec<Option<Place>> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let out: Vec<Option<Place>> = Vec.filled(ids.len(), .None)
     let left: Vec<u64> = []
     for i in 0..ids.len() {
@@ -878,8 +925,14 @@ pub fn runs(n: u64, least: u64) -> Vec<(u64, u64)> {
 }
 
 pub fn loose_object(dir: str, id: Oid, mut scratch: std.compress.deflate.InflateScratch) -> Object needs { std.os.Libc } fails { Pass } {
-    let .Some(object) = read_loose(dir, id, mut scratch)? else { fail Pass {} }
-    object
+    if read_loose(dir, id, mut scratch)? is .Some(object) { return object }
+    // It was a file when it was found. Whoever reads it now, on another thread most likely, has no list of packs that could be
+    // brought up to date, so this opens the store as it is by now.
+    let common: str = dir[0..dir.len() - 8].clone()
+    let store: Store = open_store(common)?
+    let r: Result<Object, Pass> = try read_object(mut store, id)
+    close_store(move store)
+    r?
 }
 
 priv fn read_loose(dir: str, id: Oid, mut scratch: std.compress.deflate.InflateScratch) -> Option<Object> needs { std.os.Libc } fails { Pass } {
