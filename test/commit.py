@@ -39,7 +39,7 @@ def edit(r, g, n):
             elif x < .92 and os.path.exists(p): os.utime(p, (1.6e9 + r.randint(0, 9), 1.6e9 + r.randint(0, 9)))
             elif os.path.exists(p) and not os.path.exists(g + '/moved'): os.rename(p, g + '/moved')
         except OSError: pass
-MESSAGES = [['-m', 'plain'], ['-m', '  spaces  \n\n\n\nbody \t \n\n'], ['-m', 'one', '-m', 'two'], ['-m', ''], ['-m', ' \n\t\n'], ['-m', 'Signed-off-by: x <y>'], ['-m', '# not a comment\nx'], ['-m', b'latin \xe9'], ['-m', 'tab\there\x0bvt'], ['-F', 'MSG'], ['-F', '-'], ['--message=long'], ['-m', 'su\nbject\n\nbody'], ['-m', '100% %h %s']]
+MESSAGES = [['-m', 'plain'], ['-m', '  spaces  \n\n\n\nbody \t \n\n'], ['-m', 'one', '-m', 'two'], ['-m', ''], ['-m', ' \n\t\n'], ['-m', 'Signed-off-by: x <y>'], ['-s', '-m', 's\n\nb\n\nSigned-off-by: x <y>\n--\n2.47.3'], ['-s', '-m', 's\n\nFix: x\nno trailer\nneither'], ['-m', '# not a comment\nx'], ['-m', b'latin \xe9'], ['-m', 'tab\there\x0bvt'], ['-F', 'MSG'], ['-F', '-'], ['--message=long'], ['-m', 'su\nbject\n\nbody'], ['-m', '100% %h %s']]
 def options(r):
     m = r.choice(MESSAGES); a = []; x = r.random()
     if r.random() < .03: return m + ['--only', '--allow-empty']

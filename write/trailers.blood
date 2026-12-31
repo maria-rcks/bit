@@ -1,9 +1,34 @@
 /// The lines at the end of a commit message, such as `Signed-off-by: NAME <ADDRESS>`, by git-interpret-trailers(1).
 namespace bit.trailers
 
-/// Where the last paragraph starts, if it consists of such lines and isn't the only one.
+/// Where a message ends without the empty lines, comments and lists of conflicts behind it.
+fn content(d: [u8]) -> u64 {
+    // The start of what may be the end, unless something else follows. The first line never is.
+    let (tail, at): (u64, u64) = (0, 0)
+    let clashes: bool = false
+    while at < d.len {
+        let next: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        if d[at] == '#' || d[at] == '\n' { if tail == 0 { tail = at } }
+        else if std.bytes.eq(d[at..next], b"Conflicts:\n") { clashes = true; if tail == 0 { tail = at } }
+        else if !(clashes && d[at] == '\t') { tail = 0; clashes = false }
+        at = next
+    }
+    if tail == 0 { d.len } else { tail }
+}
+
+/// Takes what is behind the content off, for it to come back behind a new line.
+fn split(mut text: std.bytes.Bytes) -> std.bytes.Bytes {
+    let end: u64 = content(text)
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    rest.push_bytes(text.view_range(end, text.len()))
+    text.truncate(end)
+    rest
+}
+
+/// Where the last paragraph starts, if it consists of such lines and isn't the only one. Three others may stand beside each such
+/// line where one of them is git's own.
 fn footer(d: [u8]) -> Option<u64> {
-    let end: u64 = d.len
+    let end: u64 = content(d)
     while end > 0 && (d[end - 1] == '\n' || d[end - 1] == ' ') { end -= 1 }
     if end == 0 { return .None }
     // Back to the empty line in front.
@@ -18,16 +43,21 @@ fn footer(d: [u8]) -> Option<u64> {
         at = from - 1
     }
     let k: u64 = first
-    let any: bool = false
+    let (some, others): (u64, u64) = (0, 0)
+    let (own, good): (bool, bool) = (false, false)
     while k < end {
         let to: u64 = std.bytes.find_byte(d, k, end, '\n')
         let l: [u8] = d[k..to]
         k = to + 1
-        if l.len > 0 && (l[0] == ' ' || l[0] == '\t') && any { continue }
-        if !is_one(l) && !lib.starts(l, b"(cherry picked from commit ") { return .None }
-        any = true
+        if l.len > 0 && l[0] == '#' { good = false; continue }
+        // It goes on with the line before it.
+        if l.len > 0 && (l[0] == ' ' || l[0] == '\t') { if !good { others += 1 }; continue }
+        let gits: bool = lib.starts(l, b"(cherry picked from commit ") || lib.starts(l, b"Signed-off-by: ")
+        good = gits || is_one(l)
+        if gits { own = true }
+        if good { some += 1 } else { others += 1 }
     }
-    if any { .Some(first) } else { .None }
+    if some > 0 && (others == 0 || own && some * 3 >= others) { .Some(first) } else { .None }
 }
 
 /// `Key: value`.
@@ -50,6 +80,18 @@ fn last_line(d: [u8]) -> [u8] {
     d[from..end]
 }
 
+/// The last line of the content that doesn't go on with the one before it.
+fn last_one(d: [u8]) -> [u8] {
+    let end: u64 = content(d)
+    while true {
+        while end > 0 && lib.is_space(d[end - 1]) { end -= 1 }
+        let l: [u8] = last_line(d[0..end])
+        if l.len == 0 || l.len == end || (l[0] != ' ' && l[0] != '\t' && l[0] != '#') { return l }
+        end -= l.len
+    }
+    d[0..0]
+}
+
 /// Adds a line to the last paragraph, or makes one for it.
 fn add(mut text: std.bytes.Bytes, line: [u8], apart: bool) {
     if text.len() > 0 && text.byte(text.len() - 1) != '\n' { text.push_byte('\n') }
@@ -58,15 +100,20 @@ fn add(mut text: std.bytes.Bytes, line: [u8], apart: bool) {
     text.push_byte('\n')
 }
 
-/// `-s`: signs off, unless the last line does so already.
-pub fn sign(mut text: std.bytes.Bytes, who: [u8]) {
+/// `-s`: signs off, unless the last line does so already, or with `once` any line of the paragraph. `commit` leaves comments at the
+/// end where they are.
+pub fn sign(mut text: std.bytes.Bytes, who: [u8], commits: bool = false, once: bool = false) {
     let line: std.bytes.Bytes = std.bytes.Bytes.new()
     line.push_str("Signed-off-by: ")
     line.push_bytes(who)
-    let there: bool = footer(text).is_some()
-    if there && std.bytes.eq(last_line(text), line) { return }
+    let from: Option<u64> = footer(text)
+    let there: bool = from.is_some()
+    if there && std.bytes.eq(last_one(text), line) { if text.byte(text.len() - 1) != '\n' { text.push_byte('\n') }; return }
+    if once { if from is .Some(first) { let k: u64 = first; while k < text.len() { let end: u64 = std.bytes.find_byte(text, k, text.len(), '\n'); if std.bytes.eq(text.view_range(k, end), line) { return }; k = end + 1 } } }
     if text.len() == 0 { text.push_byte('\n') }
+    let rest: std.bytes.Bytes = if commits { split(mut text) } else { std.bytes.Bytes.new() }
     add(mut text, line, !there)
+    text.push_bytes(rest)
 }
 
 /// `cherry-pick -x`: where a commit comes from.
@@ -82,8 +129,10 @@ pub fn put(mut text: std.bytes.Bytes, typed: str) -> bool {
     let value: str = if cut < d.len { typed[cut + 1..].trim().clone() } else { "" }
     let line: str = "$key: $value"
     let there: bool = footer(text).is_some()
-    if there && std.bytes.eq(last_line(text), std.bytes.of_str(line)) { return true }
+    if there && std.bytes.eq(last_one(text), std.bytes.of_str(line)) { return true }
+    let rest: std.bytes.Bytes = split(mut text)
     let open: bool = text.len() > 0 && for b in last_line(text) { if !lib.is_space(b) { break false } } else { true }
     add(mut text, std.bytes.of_str(line), !there && !open)
+    text.push_bytes(rest)
     true
 }
