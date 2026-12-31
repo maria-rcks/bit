@@ -79,6 +79,7 @@ while time.time() < end:
         elif r.random() < .25: git_run("merge", "-q", "--no-edit", "-Xours", "main") .returncode and git_run("merge", "--abort")
     if r.random() < .3: edit()
     if r.random() < .2: git_run("add", "-A")
+    if r.random() < .2: git_run("mv", *r.sample(names, 2)); r.random() < .5 and edit()
     if r.random() < .15: git_run("config", *r.choice([("blame.showEmail", "true"), ("blame.date", "short"), ("blame.blankBoundary", "true"), ("blame.showRoot", "true")]))
     files = [n for n in names if os.path.isfile(path(n))]
     for _ in range(10):
@@ -95,6 +96,7 @@ while time.time() < end:
             for _ in range(r.choice([1, 1, 1, 2, 3])): f = r.choice(files); m = max(1, len(load(f))); i = r.randrange(1, m + 1); j = min(m, i + r.choice([0, 1, 3, 9])); q = r.choice([f"{i},{j}"] * 3 + [f"{i},+2", f"{i}", f",{j}", f"{j},{i}", "/line/,+3", ":fn"]); a += r.choice([[f"-L{q}:{f}"], ["-L", f"{q}:{f}"]])
             a += r.choice([[], ["--oneline"], ["--format=%h %s"], ["--format=format:%s"], ["--graph", "--oneline"], ["--graph"], ["-s", "--oneline"], ["--format=%s", "-p"], ["--pretty=raw"]])
             a += r.choice([[], [], [], ["-2"], ["--reverse"], ["--first-parent"], ["--no-renames"], ["--skip=1"], ["--date-order"], ["HEAD~1"], ["HEAD~3.."], ["--color"], ["--no-prefix"], ["-M90%"], ["--stat"], ["--", "f"], ["--since=1700003000"]])
+            a += r.choice([[], [], [], ["-w"], ["-b", "--ignore-blank-lines"], ["--word-diff"], ["--color-words"], ["-W"], ["--patience"], ["--no-merges"], ["--merges"], ["--grep=1"], ["--author=nobody"], ["--until=1700005000"], ["--all"], ["main", "HEAD~1"], ["--branches"], ["--graph", "--reverse"], ["zz"]])
         # The time of day is in what isn't committed yet.
         for again in range(3):
             x, y = [subprocess.run([exe, "log" if lines else "blame", *a], cwd=d, env=env, capture_output=True) for exe in (git, bit)]

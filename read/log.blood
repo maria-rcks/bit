@@ -81,6 +81,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         words: [], split: false, paths: [], late: [], paint: lib.Paint.new(),
     }
     let plain: bool = false
+    let lined: bool = kind == .Log && (for a in args { if lib.starts(a, b"-L") { break true }; if std.bytes.eq(a, b"--") { break false } } else { false })
     let k: u64 = from
     while k < args.len() {
         let a: str = lib.text(args[k])?
@@ -108,6 +109,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
             continue
         }
         let second: u8 = a.byte(1)
+        if lined && idle_for_lines(mut q, a) { continue }
         let next: Option<str> = if k < args.len() { .Some(lib.text(args[k])?) } else { .None }
         let both: bool = false
         if second >= '0' && second <= '9' { q.most = number(a[1..].clone())? }
@@ -194,8 +196,8 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
     if q.drawn {
         if q.order == 0 { q.order = 't' }
         if (q.reverse && kind != .Log) || q.no_walk || q.past || (q.layout == .Custom && (!q.ends && q.shape.any() || q.format.is_empty() || std.bytes.find(q.format, 0, q.format.len(), "%x00") < q.format.len())) { fail lib.Pass {} }
-        // What is left out in between would have to be drawn as edges, and the lanes take room from a list of files.
-        if q.merges.is_some() || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some() || q.shape.filter.len() > 0 || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
+        // The lanes take room from a list of files.
+        if q.seek.looks() || q.shape.filter.len() > 0 || q.shape.style.nul || q.merge_diffs == 'm' { fail lib.Pass {} }
     }
     if q.shape.back || (q.shape.within is .Some(folder) && !folder.is_empty()) || q.shape.check || q.shape.quiet { fail lib.Pass {} }
     // Merges then show what they changed for their first parent.
@@ -211,16 +213,33 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
     q
 }
 
-/// Whether it matters which side of `A...B` a commit is on.
+/// The part of `all` that is printed, and all of it to look things up in.
+priv fn LogQuery.cut_to(mut q: LogQuery, all: Vec<u64>, asked: (u64, u64)) -> (Vec<u64>, Set<u64>) {
+    q.skip = asked.0
+    q.most = asked.1
+    let end: u64 = if q.most > all.len() { all.len() } else { std.num.min(all.len(), q.skip + q.most) }
+    let set: Set<u64> = Set.new()
+    for i in all { set.insert(i) }
+    ([all[k] for k in std.num.min(q.skip, end)..end], set)
+}
+
+/// Options that say how files are compared and shown. The patches of `-L` don't mind them, but for what asks for colour.
+priv fn idle_for_lines(mut q: LogQuery, a: str) -> bool {
+    if a.starts_with("--color-words") || a.eq("--word-diff=color") { let _ = q.paint.take("--color"); return true }
+    for w in ["-w", "-b", "-a", "-W", "--ignore-all-space", "--ignore-space-change", "--ignore-space-at-eol", "--ignore-cr-at-eol", "--ignore-blank-lines", "--text", "--no-text", "--function-context", "--no-function-context", "--word-diff", "--word-diff=plain", "--word-diff=porcelain", "--word-diff=none",
+        "--patience", "--histogram", "--minimal", "--no-minimal", "--indent-heuristic", "--no-indent-heuristic", "--full-index", "--no-prefix", "--default-prefix", "--ext-diff", "--no-ext-diff", "--textconv", "--no-textconv", "--color-moved", "--no-color-moved"] { if a.eq(w) { return true } }
+    for w in ["--word-diff-regex=", "--diff-algorithm=", "--anchored=", "--inter-hunk-context=", "--src-prefix=", "--dst-prefix=", "--color-moved=", "--color-moved-ws=", "--ws-error-highlight="] { if a.starts_with(w) { return true } }
+    false
+}
+
+/// What `-L` can be asked together with.
 priv fn only_lines(mut q: LogQuery) needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
-    if q.paths.len() > 0 { lib.die("fatal: -L<range>:<file> cannot be used with pathspec\n") }
     let s: Shape = q.shape
-    if s.names || s.status || s.raw || s.numbers || s.stat || s.short || s.summary || s.check { lib.die("fatal: -L does not yet support diff formats besides -p and -s\n") }
-    let texts: bool = q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0
-    if q.follow || q.past || q.no_walk || q.merges.is_some() || q.merge_diffs != 'd' || texts || q.seek.looks() || s.filter.len() > 0 || q.sided() || q.count || q.parents || s.style.nul || s.style.blank != .Counts || s.style.no_empty || s.style.text { fail lib.Pass {} }
+    if q.follow || q.past || q.no_walk || q.merge_diffs != 'd' || q.seek.looks() || s.filter.len() > 0 || q.sided() || q.count || q.parents || s.style.nul { fail lib.Pass {} }
     if q.order == 0 { q.order = 't' }
 }
 
+/// Whether it matters which side of `A...B` a commit is on.
 priv fn LogQuery.sided(q: LogQuery) -> bool { q.left_right || q.only != 0 || q.cherry != 0 || (q.layout == .Custom && std.bytes.find(q.format, 0, q.format.len(), "%m") < q.format.len()) }
 
 /// What the settings of `log` and `format` say where the command line says nothing.
@@ -285,7 +304,6 @@ pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bi
     }
     if q.kind != .RevList && q.words.len() == 0 && lib.unborn_branch(repo, packed)? is .Some(branch) { return lib.say_unborn(branch) }
     if q.words.len() == 1 && q.words[0].eq("HEAD") && (q.split || !repo.has("HEAD")) && lib.unborn_branch(repo, packed)?.is_some() { return lib.say_unknown("HEAD", q.split) }
-    if q.drawn && q.reverse { lib.die("fatal: options '--graph' and '--reverse' cannot be used together\n") }
     q.paint.settle(repo.config, "diff")?
     if q.kind != .RevList { q.shape.style.paint.settle(repo.config, "diff")?; q.shape.habits(repo.config)? }
     if q.shape.within is .Some(folder) { if folder.is_empty() && repo.prefix.is_empty() { q.shape.within = .None } else { fail lib.Pass {} } }
@@ -371,6 +389,45 @@ priv fn is_utc() -> bool needs { std.sys.Clock } fails { lib.Pass } {
         if (std.sys.Clock.zone_offset(when) catch { std.sys.IoError { .. } => fail lib.Pass {} }) != 0 { return false }
     }
     true
+}
+
+/// The one commit that `-L` can start from.
+priv fn only_tip(words: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History) -> lib.Oid needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    // Each by the name git calls it, with what it is for a word behind `^`.
+    let all: Vec<(str, str, bool)> = []
+    let against: bool = false
+    for w in words {
+        if w == "--not" { against = !against; continue }
+        if w.starts_with("--") {
+            let below: str = if w == "--all" { "refs/" } else if w == "--tags" { "refs/tags/" } else if w == "--remotes" { "refs/remotes/" } else { "refs/heads/" }
+            let refs: lib.Refs = lib.list_refs(repo, packed, below)?
+            for i in 0..refs.list.len() { let full: str = lib.text(refs.name(i))?.clone(); all.push((if w == "--all" { full.clone() } else { full[below.len()..].clone() }, full, against)) }
+            if w == "--all" { all.push(("HEAD", "HEAD", against)) }
+            continue
+        }
+        if w.starts_with("^") { all.push((w[1..].clone(), w[1..].clone(), !against)); continue }
+        let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
+        if dots == w.len() || lib.colon_of(w) < w.len() { all.push((w.clone(), w.clone(), against)); continue }
+        let both: bool = w[dots + 2..].starts_with(".")
+        let left: str = if dots == 0 { "HEAD" } else { w[0..dots].clone() }
+        let right: str = w[dots + (if both { 3u64 } else { 2u64 })..].clone()
+        if right.is_empty() { right = "HEAD" }
+        all.push((left.clone(), left, if both { against } else { !against }))
+        all.push((right.clone(), right, against))
+    }
+    if words.is_empty() { all.push(("HEAD", "HEAD", false)) }
+    let ids: Vec<lib.Oid> = []
+    let hidden: Set<lib.Oid> = Set.new()
+    for (_, what, hides) in all { let id: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, what)?)?; ids.push(id); if hides { hidden.insert(id) } }
+    // Of `A...B` the place where they parted is hidden too.
+    if words.len() == 1 && words[0].contains("...") && ids.len() == 2 { let other: lib.History = lib.open_history(repo); for b in lib.merge_bases(mut store, mut other, ids[0], ids[1])? { hidden.insert(b) } }
+    let found: Option<u64> = .None
+    for k in 0..all.len() {
+        if hidden.contains(ids[k]) { continue }
+        if found is .Some(one) { lib.die("fatal: More than one commit to dig from: ${all[k].0} and ${all[one].0}?\n") }
+        found = .Some(k)
+    }
+    ids[found ?? { lib.die("fatal: No commit specified?\n"); 0 }]
 }
 
 /// Sorts words into starting points, things to leave out, and paths.
@@ -748,6 +805,8 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let sides: Map<u64, u8> = Map.new()
     // By commit, the patch of the lines asked for.
     let patches: Map<u64, std.bytes.Bytes> = Map.new()
+    // In a drawing the commits that a search or a date leaves something of. A line ends at the others.
+    let seen: Option<Set<u64>> = .None
     // By place in `picked`, what the reflog says.
     let notes: Vec<lib.Note> = []
     if q.past {
@@ -796,6 +855,17 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if q.no_walk && picked.len() > 1 && !q.unsorted { let once: Set<u64> = Set.new(); picked.retain { i => once.insert(i) } }
     } else {
         let _ = read_words(repo, packed, mut store, mut history, q.words, q.late, q.split, q.paths, mut walk)?
+        // Only now, because git looks at the commits first.
+        if q.drawn && q.reverse { lib.die("fatal: options '--graph' and '--reverse' cannot be used together\n") }
+        if !q.lines.is_empty() {
+            let s: Shape = q.shape
+            if s.names || s.status || s.raw || s.numbers || s.stat || s.short || s.summary || s.check { lib.die("fatal: -L does not yet support diff formats besides -p and -s\n") }
+            if walk.specs.len() > 0 { lib.die("fatal: -L<range>:<file> cannot be used with pathspec\n") }
+        }
+        // A drawing has to know of each parent whether it is shown at all.
+        let asked: (u64, u64) = (q.skip, q.most)
+        let thinned: bool = q.drawn && (q.merges.is_some() || q.roots || ready.reads_text() || ready.until != std.u64.MAX)
+        if thinned { q.skip = 0; q.most = std.u64.MAX }
         // With paths, a commit's parents are the next ones that touch them.
         if q.parents && walk.specs.len() > 0 { fail lib.Pass {} }
         // Several ranges with paths: which parents of a merge count then is git's to say.
@@ -806,15 +876,12 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if (q.kind == .RevList && q.words.len() == 0) || (q.first_parent && walk.oldest > 0 && walk.specs.len() > 0) { fail lib.Pass {} }
         if q.seek.looks() { ask_everywhere(repo, mut attributes)? }
         // What is too new is out before the order is made, unless git can make it as it goes, with a commit graph.
-        let late: bool = !ranged && !both && ready.since == 0 && ready.until != std.u64.MAX && history.uses_graph()? && (store.graph.count() > 0 || store.graph.chained)
-        if q.order != 0 { let all: Vec<u64> = [i for i in walk.whole(mut store, mut history)? if late || history.commits[i].date <= ready.until]; walk.reorder(sorted(q.order, all, mut store, mut history)?) }
+        let flows: bool = !ranged && !both && history.uses_graph()? && (store.graph.count() > 0 || store.graph.chained)
+        let late: bool = flows && ready.until != std.u64.MAX
+        if q.order != 0 { let all: Vec<u64> = [i for i in walk.whole(mut store, mut history)? if late || !q.lines.is_empty() || history.commits[i].date <= ready.until]; walk.reorder(sorted(q.order, all, flows && q.first_parent, mut store, mut history)?) }
         if !q.lines.is_empty() {
             // The lines are those of one commit, from which everything else follows.
-            if walk.specs.len() > 0 { lib.die("fatal: -L<range>:<file> cannot be used with pathspec\n") }
-            let tips: Vec<str> = [w.clone() for w in q.words if !w.starts_with("^")]
-            if tips.len() > 1 || tips.len() == 1 && (tips[0].starts_with("--") || tips[0].contains("...")) { fail lib.Pass {} }
-            let tip: str = if tips.is_empty() { "HEAD" } else { let w: str = tips[0].clone(); let dots: u64 = std.bytes.find(w, 0, w.len(), ".."); if dots < w.len() { w = w[dots + 2..].clone() }; if w.is_empty() { "HEAD" } else { w } }
-            let start: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, tip)?)?
+            let start: lib.Oid = only_tip(q.words, repo, packed, mut store, mut history)?
             let at: u64 = history.load(mut store, start)?
             let kinds: lib.Attributes = lib.Attributes.new(repo)
             let lines: Vec<Stretch> = asked_lines(q.lines, repo, history.commits[at].tree, mut store, mut kinds)?
@@ -823,9 +890,8 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             store.kept.on = true
             let (all, texts): (Vec<u64>, Map<u64, std.bytes.Bytes>) = trace(q, start, lines, list, mut store, mut history)?
             patches = texts
-            all = [i for i in all if history.commits[i].date <= ready.until]
-            let end: u64 = if q.most > all.len() { all.len() } else { std.num.min(all.len(), q.skip + q.most) }
-            picked = [all[k] for k in std.num.min(q.skip, end)..end]
+            walk.reorder(all)
+            picked = pick(q, repo, ready, mut store, mut history, mut walk, mut attributes)?
         } else if q.follow {
             if walk.specs.len() != 1 { lib.die("fatal: --follow requires exactly one pathspec\n") }
             let spec: lib.Spec = walk.specs[0].clone()
@@ -857,6 +923,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             let end: u64 = if most > picked.len() { picked.len() } else { std.num.min(picked.len(), skip + most) }
             picked = [picked[k] for k in std.num.min(skip, end)..end]
         } else { picked = pick(q, repo, ready, mut store, mut history, mut walk, mut attributes)? }
+        if thinned { let (list, all): (Vec<u64>, Set<u64>) = q.cut_to(picked, asked); picked = list; seen = .Some(all) }
         if q.reverse && !q.follow { picked.reverse() }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -907,7 +974,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     if q.drawn && q.first_parent && walk.specs.len() > 0 { fail lib.Pass {} }
     for n in 0..picked.len() + 1 {
         if q.drawn {
-            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours, !q.lines.is_empty())? }
+            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours, !q.lines.is_empty(), seen)? }
             told = 0
             first = true
         }
@@ -1011,14 +1078,14 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
 }
 
 /// Puts commits into another order: none before all that lead to it, and of those that could come next the one found last,
-/// or with `d` and `a` the newest.
-priv fn sorted(order: u8, list: Vec<u64>, mut store: lib.Store, mut history: lib.History) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+/// or with `d` and `a` the newest. With `straight` only first parents are waited for, which git does where it makes the order as it goes.
+priv fn sorted(order: u8, list: Vec<u64>, straight: bool, mut store: lib.Store, mut history: lib.History) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let waits: Map<u64, u64> = Map.new()
     for i in list { waits.insert(i, 0) }
     let above: Vec<Vec<u64>> = []
     for i in list {
         let ps: Vec<u64> = []
-        for id in history.commits[i].parents.clone() { if history.number(id) is .Some(p) { if waits.lookup(p) is .Some(w) { waits.insert(p, w + 1); ps.push(p) } } }
+        for id in history.commits[i].parents.clone() { if history.number(id) is .Some(p) { if waits.lookup(p) is .Some(w) { waits.insert(p, w + 1); ps.push(p) } }; if straight { break } }
         above.push(ps)
     }
     let place: Map<u64, u64> = Map.new()
@@ -1084,9 +1151,10 @@ priv fn parents_told(i: u64, history: lib.History) -> Vec<lib.Oid> {
 }
 
 /// Moves the entry in `out` to `page`, with the drawing before each of its lines.
-priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>, traced: bool) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>, traced: bool, seen: Option<Set<u64>>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let parents: Vec<u64> = parents_shown(i, history)
     if straight && parents.len() > 1 { parents.truncate(1) }
+    if seen is .Some(all) { parents.retain { p => all.contains(p) } }
     let gap: Strip = lanes.still()
     let spaced: bool = apart && page.len() > 0 && page.byte(page.len() - 1) == '\n'
     let was: Lanes = lanes.clone()

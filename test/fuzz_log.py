@@ -1,6 +1,6 @@
 """fuzz_log.py BIT SECONDS JOBS [SEED]: random log, show, rev-list, rev-parse and merge-base commands over random histories.
 `exit97` stands in for the original, so only our own answers are compared.
-With RANGES=1 it is ranges with paths only, in one job; RANGES=odd has commits older than their parents."""
+With RANGES=1 it is ranges with paths, and drawings of what a search finds, in one job; RANGES=odd has commits older than their parents."""
 import collections, multiprocessing as mp, os, random, shutil, subprocess, sys, tempfile, time
 BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
@@ -26,11 +26,14 @@ def ranges(seed, odd):
             b=lambda: f'b{int(r.random()**.6*N)}'; w=r.choice([[f'{b()}..{b()}'],[f'{b()}..{b()}'],[f'{b()}...{b()}'],[b(),'^'+b(),'^'+b()],[b(),b(),'^'+b()],[b(),'--not',b(),b()]])
             o=[x for x,p in (('--first-parent',.25),('--topo-order',.15),('--graph',.1),('--reverse',.1),('-3',.1)) if r.random()<p]
             a=[r.choice([['rev-list'],['log','--format=%H %P'],['log','--oneline'],['rev-list','--count']]) ,o,w,['--',*r.sample('abcd',r.choice([1,1,2]))]]; a=sum(a,[])
+            # A search leaves holes in a drawing.
+            if r.random()<.3: a=['log',r.choice(['--graph','--graph','--graph --date-order']),r.choice(['--oneline','--format=%H','--stat']),*r.sample(['--no-merges','--merges','--grep=c[0-5]','--grep=c1','--author=a',f'--until={t-3600}',f'--since={t-9000}','-4','--skip=1','--first-parent'],r.choice([1,1,2])),*r.choice([[],[b()],[b(),b()],['--all'],w]),*r.choice([[],[],['--','a']])]; a=sum((x.split() for x in a),[])
             x,y=run(G,*a),run(BIT,*a); n+=1
             if y.returncode==97: hand+=1; os.environ.get('HANDS') and print('HAND',a); continue
             if (x.returncode,x.stdout)!=(y.returncode,y.stdout):
                 bad+=1
                 if bad<=int(os.environ.get('SHOW',2)): print('DIFF',a,x.returncode,y.returncode,x.stderr[-200:],y.stderr[-200:]); print(' git',x.stdout.decode()[:500]); print(' bit',y.stdout.decode()[:500])
+            if os.environ.get('KEEP') and bad==1: shutil.copytree(d,os.environ['KEEP']+'/repo',symlinks=True); print(a); return
     shutil.rmtree(B); print(f'ranges with paths: {n} calls, {hand} handed over, {bad} differ')
 def make(r, d):
     """Writes the history through fast-import, so that dates, merges and messages can be anything."""
