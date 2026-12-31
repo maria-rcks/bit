@@ -2,11 +2,11 @@
 namespace bit.gc
 
 /// What the command line asks for.
-/// `prune` is the text after `--prune=`; an empty one stands for `--no-prune`.
-priv struct Plan { auto: bool, quiet: Option<bool>, detach: Option<bool>, maintenance: bool, prune: Option<str> }
+/// `prune` is the text after `--prune=`; an empty one stands for `--no-prune`. `named` is whether `--task` says what to do.
+priv struct Plan { auto: bool, quiet: Option<bool>, detach: Option<bool>, maintenance: bool, prune: Option<str>, named: bool }
 
 priv fn plan(args: [std.bytes.Bytes]) -> Option<Plan> {
-    let p = Plan { auto: false, quiet: .None, detach: .None, maintenance: false, prune: .None }
+    let p = Plan { auto: false, quiet: .None, detach: .None, maintenance: false, prune: .None, named: false }
     let words: Vec<str> = []
     for a in args { words.push(try { a.to_str()? } catch { std.Malformed { .. } => return .None }) }
     let from: u64 = 1
@@ -24,7 +24,7 @@ priv fn plan(args: [std.bytes.Bytes]) -> Option<Plan> {
             "--detach" => { p.detach = .Some(true) }
             "--no-detach" => { p.detach = .Some(false) }
             "--cruft" => { if p.maintenance { return .None } }
-            "--task=gc" => { if !p.maintenance || task { return .None }; task = true }
+            "--task=gc" => { if !p.maintenance || task { return .None }; task = true; p.named = true }
             "--no-prune" => { if p.maintenance { return .None }; p.prune = .Some("") }
             _ => {
                 if p.maintenance || !w.starts_with("--prune=") || w.len() == 8 { return .None }
@@ -38,8 +38,8 @@ priv fn plan(args: [std.bytes.Bytes]) -> Option<Plan> {
 priv struct Limits { loose: u64, packs: u64, detach: bool, prune: str, logs: str, lost_logs: str, trees: str, failure: str, window: u64, depth: u64, level: u64 }
 
 /// Reads the settings gc knows, and gives up on any that would change what it does.
-/// `last` is the setting it was at.
-priv fn limits(c: lib.Config, mut last: str) -> Limits fails { lib.Pass } {
+/// `last` is the setting it was at. With `picks` the settings say which tasks run, and `off` is whether this one doesn't.
+priv fn limits(c: lib.Config, picks: bool, mut off: bool, mut last: str) -> Limits fails { lib.Pass } {
     // Git says three months for worktrees. 92 days are never less than that.
     let out = Limits { loose: 6700, packs: 50, detach: true, prune: "2.weeks.ago", logs: "90.days", lost_logs: "30.days", trees: "92.days.ago", failure: "1.day.ago", window: 10, depth: 50, level: 6 }
     for s in c.settings {
@@ -68,6 +68,13 @@ priv fn limits(c: lib.Config, mut last: str) -> Limits fails { lib.Pass } {
             fail lib.Pass {}
         }
         // Which tasks run is set per task; the rest is for the scheduler and for whoever starts us.
+        // Of the tasks only `gc` runs by itself. The settings of one that doesn't run mean nothing.
+        if section == "maintenance" && s.has_sub {
+            if !picks || key != "enabled" { continue }
+            let task: str = lower(c.sub(s))
+            if task == "gc" { off = !c.flag("maintenance", .Some(lib.text(c.sub(s))?.clone()), "enabled", true)?; continue }
+            if !c.flag("maintenance", .Some(lib.text(c.sub(s))?.clone()), "enabled", false)? || !(for one in ["prefetch", "loose-objects", "incremental-repack", "commit-graph", "pack-refs"] { if task == one { break true } } else { false }) { continue }
+        }
         if section == "maintenance" && !s.has_sub { for idle in ["auto", "autodetach", "strategy", "repo"] { if key == idle { known = true } }; if known { continue } }
         if section == "pack" && !s.has_sub {
             // How much a run may use at once doesn't change what it does.
@@ -79,7 +86,7 @@ priv fn limits(c: lib.Config, mut last: str) -> Limits fails { lib.Pass } {
             for calm in ["usesparse", "readreverseindex", "allowpackreuse", "usebitmaps", "usebitmapboundarytraversal", "island", "islandcore", "preferbitmaptips", "writebitmaphashcache", "writebitmaplookuptable"] { if key == calm { known = true } }
             if known { continue }
         }
-        if section == "pack" || section == "repack" || section == "maintenance" && key != "schedule" || section == "commitgraph" || section == "feature" && (key == "manyfiles" || key == "experimental") || section == "gc" { fail lib.Pass {} }
+        if section == "pack" || section == "repack" || section == "maintenance" || section == "commitgraph" || section == "feature" && (key == "manyfiles" || key == "experimental") || section == "gc" { fail lib.Pass {} }
         if section == "extensions" && key != "worktreeconfig" && key != "noop" && key != "partialclone" { fail lib.Pass {} }
         if section == "core" {
             for odd in ["sharedrepository", "fsync", "fsyncmethod", "fsyncobjectfiles", "multipackindex", "commitgraph"] {
@@ -429,6 +436,7 @@ priv fn work(f: lib.Start, p: Plan, inside: bool) -> bit.Outcome
 {
     let at: str = "a GIT_ variable in the environment that changes what gc does"
     let last: str = ""
+    let off: bool = false
     let (repo, l) = try {
         transport.front.check_environment()?
         at = "the kind of repository or its settings"
@@ -436,9 +444,10 @@ priv fn work(f: lib.Start, p: Plan, inside: bool) -> bit.Outcome
         let repo = lib.open_any_with(f)?
         bit.guard.check(repo)?
         at = ""
-        let l = limits(repo.config, mut last)?
+        let l = limits(repo.config, p.maintenance && !p.named, mut off, mut last)?
         (repo, l)
     } catch { lib.Pass {} => return passed(if at.is_empty() { "the setting $last" } else { at }) }
+    if off { return .Done { status: 0 } }
     let common: str = repo.common
     let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     // `None` for the first means no pruning at all, not even of temporary files.
