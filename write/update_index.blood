@@ -23,6 +23,8 @@ struct Change {
 /// Options so far, and all that was asked for.
 struct Work {
     add: bool = false, remove: bool = false, replace: bool = false, force: bool = false, wordy: bool = false
+    /// `--unmerged`: nothing about conflicts.
+    unmerged: bool = false
     quiet: bool = false, nul: bool = false, lenient: bool = false, always: bool = false
     /// `--chmod`: `+` or `-`.
     mode: u8 = 0
@@ -107,7 +109,7 @@ priv fn work(repo: lib.Repo, path: str, args: Vec<std.bytes.Bytes>, mut w: Work,
         match a {
             "--" => { plain = true }, "--add" => { w.add = true }, "--no-add" => { w.add = false }, "--remove" => { w.remove = true }, "--no-remove" => { w.remove = false },
             "--replace" => { w.replace = true }, "--no-replace" => { w.replace = false }, "--force-remove" => { w.force = true }, "--verbose" => { w.wordy = true },
-            "-q" => { w.quiet = true }, "-z" => { w.nul = true }, "--ignore-missing" => { w.lenient = true }, "--force-write-index" => { w.always = true }, "--ignore-submodules" => {},
+            "-q" => { w.quiet = true }, "-z" => { w.nul = true }, "--ignore-missing" => { w.lenient = true }, "--unmerged" => { w.unmerged = true }, "--force-write-index" => { w.always = true }, "--ignore-submodules" => {},
             "--assume-unchanged" => { w.valid = '+' }, "--no-assume-unchanged" => { w.valid = '-' }, "--skip-worktree" => { w.skip = '+' }, "--no-skip-worktree" => { w.skip = '-' },
             "--chmod=+x" => { w.mode = '+' }, "--chmod=-x" => { w.mode = '-' },
             "--refresh" => refresh(repo, mut ix, mut w)?,
@@ -381,11 +383,16 @@ priv fn from_file(repo: lib.Repo, ix: bit.index.Index, name: Vec<u8>, text: str,
 priv fn refresh(repo: lib.Repo, mut ix: bit.index.Index, mut w: Work) needs { Sys } fails { lib.Pass } {
     if w.changes.len() > 0 || w.modes.len() > 0 || w.marks.len() > 0 || repo.no_files() { fail lib.Pass {} }
     if ix.entries.is_empty() { return }
-    if ix.refresh(repo)? { w.touched = true }
-    if w.quiet { return }
+    if ix.refresh(repo, true)? { w.touched = true }
     for i in 0..ix.entries.len() {
-        if ix.fresh[i] { continue }
         let name: [u8] = ix.path(ix.entries[i])
+        if ix.entries[i].stage() != 0 {
+            if w.unmerged || i > 0 && std.bytes.eq(ix.path(ix.entries[i - 1]), name) { continue }
+            w.said.push("${lib.text(name)?}: needs merge\n")
+            w.status = 1
+            continue
+        }
+        if ix.fresh[i] || w.quiet { continue }
         if w.lenient { let st: std.sys.CStat = std.sys.zero_stat(); if std.os.lstat_bytes_code(name, mut st) == std.os.ENOENT { continue } }
         w.said.push("${lib.text(name)?}: needs update\n")
         w.status = 1
