@@ -1,0 +1,260 @@
+/// `log -L`: the history of some lines of a file. The walk goes from the newest commit down and takes the lines along: what a commit
+/// didn't touch only moves, and what it changed becomes the lines that stood there before.
+namespace read
+
+/// Lines of one file: where each stretch starts, from 0, and where it ends.
+struct Stretch { path: str, parts: Vec<(u64, u64)> }
+
+/// What one file was in two commits, and where the lines were.
+struct Traced { was: Stretch, touched: bool, text: std.bytes.Bytes }
+
+/// `RANGE:FILE` taken apart. A pattern can have a colon of its own.
+fn cut_range(one: str) -> (str, str) needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    let at: u64 = 0
+    if one.starts_with(":") || one.starts_with("^:") {
+        at = if one.starts_with("^") { 2 } else { 1 }
+        while at < one.len() && one.byte(at) != ':' { at += if one.byte(at) == '\\' { 2 } else { 1 } }
+    } else {
+        let inside: bool = false
+        while at < one.len() && (inside || one.byte(at) != ':') {
+            if inside && one.byte(at) == '\\' { at += 1 } else if one.byte(at) == '/' { inside = !inside }
+            at += 1
+        }
+    }
+    if at == 0 || at + 1 >= one.len() { lib.die("fatal: -L argument not 'start,end:file' or ':funcname:file': $one\n") }
+    (one[0..at].clone(), one[at + 1..].clone())
+}
+
+/// The lines asked for, in the files of `tree`, sorted by path.
+fn asked_lines(asked: Vec<str>, repo: lib.Repo, tree: lib.Oid, mut store: lib.Store, mut attributes: lib.Attributes) -> Vec<Stretch> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let files: Vec<(str, Vec<str>)> = []
+    let out: Vec<Stretch> = []
+    for one in asked {
+        let (range, typed): (str, str) = cut_range(one)?
+        let path: str = std.path.normalize("${repo.prefix}$typed")
+        if path.starts_with("/") || path.starts_with("..") || path == "." { fail lib.Pass {} }
+        let at: u64 = for k in 0..files.len() { if files[k].0 == path { break k } } else { files.push((path.clone(), [])); out.push(Stretch { path: path.clone(), parts: [] }); files.len() - 1 }
+        files[at].1.push(range)
+        let now: lib.Version = version_at(mut store, tree, path)?
+        if now.mode == 0 || now.mode & 0xF000 == 0x4000 { lib.die("fatal: There is no path $path in the commit\n") }
+        if now.mode & 0xF000 != 0x8000 { fail lib.Pass {} }
+        attributes.check([path.clone()])?
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.push_bytes(lib.read_object(mut store, now.id)?.data)
+        // Each range of a file is looked for behind the one before it, so they are read together, and again with each: what is wrong comes to light in the order of the options.
+        // Unlike `blame`, `log` counts one line as several.
+        let found: Vec<(u64, u64)> = try { ranges_in(files[at].1, d, path, attributes.language(std.bytes.of_str(path)))? } catch { BadRange { text } => { lib.die("fatal: ${if text.ends_with(" has only 1 line") { "${text}s" } else { text }}\n"); [] }, _ => ? }
+        out[at].parts = joined([(from, from + count) for (from, count) in found])
+    }
+    out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.path), std.bytes.of_str(b.path)) }
+    out
+}
+
+/// Sorted, and those that meet as one.
+priv fn joined(parts: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = [p for p in parts if p.1 > p.0]
+    all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let out: Vec<(u64, u64)> = []
+    for (from, to) in all {
+        if out.len() > 0 { let last: (u64, u64) = out[out.len() - 1]; if from <= last.1 { out[out.len() - 1] = (last.0, std.num.max(last.1, to)); continue } }
+        out.push((from, to))
+    }
+    out
+}
+
+/// For each change the stretch that it has to do with, if any. Git holds a change only against the first stretch that doesn't end before it:
+/// one that begins right behind a stretch isn't found in the next. What only went away counts when it was between the lines.
+priv fn owners(parts: Vec<(u64, u64)>, changes: Vec<lib.Change>) -> Vec<Option<u64>> {
+    let k: u64 = 0
+    let out: Vec<Option<u64>> = []
+    for c in changes {
+        while k < parts.len() && parts[k].1 < c.new { k += 1 }
+        if k == parts.len() { out.push(.None); continue }
+        let (from, to): (u64, u64) = parts[k]
+        out.push(if if c.new_count == 0 { c.new > from && c.new < to } else { c.new < to && c.new + c.new_count > from } { .Some(k) } else { .None })
+    }
+    out
+}
+
+/// Where the lines were before the changes, and whether any of them had to do with these lines.
+priv fn earlier(parts: Vec<(u64, u64)>, changes: Vec<lib.Change>) -> (Vec<(u64, u64)>, bool) {
+    let whose: Vec<Option<u64>> = owners(parts, changes)
+    // What no change brought only moved.
+    let kept: Vec<(u64, u64)> = []
+    for (from, to) in parts {
+        let at: u64 = from
+        for n in 0..changes.len() {
+            let c: lib.Change = changes[n]
+            if whose[n].is_none() || c.new >= to || c.new + c.new_count <= at && c.new_count > 0 || c.new <= from && c.new_count == 0 { continue }
+            if c.new > at { kept.push((at, c.new)) }
+            at = std.num.max(at, c.new + c.new_count)
+        }
+        if at < to { kept.push((at, to)) }
+    }
+    let out: Vec<(u64, u64)> = []
+    for (from, to) in kept {
+        let (gone, come): (u64, u64) = (0, 0)
+        for c in changes { if c.new > from { break }; gone += c.old_count; come += c.new_count }
+        // Where a change that wasn't held against them is in the way, they can end up before the file.
+        if from + gone >= come { out.push((from + gone - come, to + gone - come)) }
+    }
+    let touched: bool = false
+    for n in 0..changes.len() { if whose[n].is_some() { touched = true; out.push((changes[n].old, changes[n].old + changes[n].old_count)) } }
+    (joined(out), touched)
+}
+
+/// The changes in these lines as a patch: each stretch as a whole, with what is unchanged in it.
+priv fn put_stretches(parts: Vec<(u64, u64)>, changes: Vec<lib.Change>, x: Vec<u64>, a: [u8], y: Vec<u64>, b: [u8], paint: lib.Paint, mut out: std.bytes.Bytes) {
+    // A change that spans several stretches is shown with the first of them only.
+    let whose: Vec<Option<u64>> = owners(parts, changes)
+    for n in 0..parts.len() {
+        let (from, to): (u64, u64) = parts[n]
+        let (gone, come): (u64, u64) = (0, 0)
+        let (begin, end): (Option<i64>, i64) = (.None, 0)
+        let mine: Vec<lib.Change> = []
+        for k in 0..changes.len() {
+            let c: lib.Change = changes[k]
+            if whose[k] != .Some(n) { if c.new <= from { gone += c.old_count; come += c.new_count }; continue }
+            if begin.is_none() { begin = .Some(if c.new < from { c.old.to_i64() } else { from.to_i64() + gone.to_i64() - come.to_i64() }) }
+            gone += c.old_count
+            come += c.new_count
+            end = if c.new + c.new_count > to { (c.old + c.old_count).to_i64() } else { to.to_i64() + gone.to_i64() - come.to_i64() }
+            mine.push(c)
+        }
+        let .Some(first) = begin else { continue }
+        let count: i64 = end - first
+        paint.put("diff.frag", "@@ -${if count == 0 && first == 0 { 0 } else { first + 1 }},$count +${from + 1},${to - from} @@", mut out)
+        out.push_byte('\n')
+        let at: u64 = from
+        for c in mine {
+            while at < c.new { put_one(' ', b[y[at]..y[at + 1]], paint, mut out); at += 1 }
+            for i in c.old..c.old + c.old_count { put_one('-', a[x[i]..x[i + 1]], paint, mut out) }
+            while at < std.num.min(c.new + c.new_count, to) { put_one('+', b[y[at]..y[at + 1]], paint, mut out); at += 1 }
+        }
+        while at < to { put_one(' ', b[y[at]..y[at + 1]], paint, mut out); at += 1 }
+    }
+}
+
+/// Where each line begins, and the end last.
+priv fn starts_of(d: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    while out[out.len() - 1] < d.len { out.push(std.num.min(std.bytes.find_byte(d, out[out.len() - 1], d.len, '\n') + 1, d.len)) }
+    out
+}
+
+priv fn put_one(mark: u8, line: [u8], paint: lib.Paint, mut out: std.bytes.Bytes) {
+    let ends: bool = line.len > 0 && line[line.len - 1] == '\n'
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_byte(mark)
+    text.push_bytes(line[0..if ends { line.len - 1 } else { line.len }])
+    paint.put(if mark == '+' { "diff.new" } else if mark == '-' { "diff.old" } else { "diff.context" }, text, mut out)
+    out.push_byte('\n')
+    if !ends { out.push_str("\\ No newline at end of file\n") }
+}
+
+/// The lines of one file in a commit, seen from one of its parents.
+priv fn seen_from(s: Stretch, all: Vec<Stretch>, old: Option<lib.Oid>, tree: lib.Oid, q: LogQuery, shows: bool, mut renamed: Option<lib.Changes>, mut store: lib.Store) -> Traced needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let none: Traced = Traced { was: s.clone(), touched: false, text: std.bytes.Bytes.new() }
+    if old == .Some(tree) { return none }
+    let now: lib.Version = version_at(mut store, tree, s.path)?
+    // Before it was there only its name is left, which a later file can take over.
+    if now.mode == 0 { return none }
+    let was: lib.Version = if old is .Some(o) { version_at(mut store, o, s.path)? } else { lib.NOTHING }
+    if now.mode & 0xF000 != 0x8000 || was.mode != 0 && was.mode & 0xF000 != 0x8000 { fail lib.Pass {} }
+    let from: str = s.path.clone()
+    if was.mode == 0 && old is .Some(o) && q.shape.renames {
+        if renamed.is_none() {
+            let c: lib.Changes = lib.Changes.new()
+            lib.compare_trees(mut store, .Some(o), .Some(tree), b"", [], mut c)?
+            // Git looks for where these files came from, and for no others: another new file can't take a source away.
+            let others: Set<Vec<u8>> = Set.new()
+            for k in 0..c.list.len() { if c.list[k].new.mode != 0 && !for f in all { if std.bytes.eq(c.name(k), std.bytes.of_str(f.path)) { break true } } else { false } { let _ = others.insert(std.slice.to_vec(c.name(k))) } }
+            c.leave_out(others)
+            lib.find_renames(mut store, mut c, false, Map.new(), q.shape.alike)?
+            renamed = .Some(c)
+        }
+        if renamed is .Some(c) { for k in 0..c.list.len() { if c.list[k].old.mode != 0 && std.bytes.eq(c.name(k), std.bytes.of_str(s.path)) { was = c.list[k].old; from = lib.text(c.old_name(k))?.clone(); break } } }
+    }
+    none.was.path = from.clone()
+    if was.id == now.id { return none }
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    if was.mode != 0 { a.push_bytes(lib.read_object(mut store, was.id)?.data) }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(lib.read_object(mut store, now.id)?.data)
+    let cut: u64 = lib.equal_end(a, b)
+    let room: lib.DiffRoom = lib.DiffRoom.new()
+    let d: lib.Diff = room.diff(a.view_range(0, a.len() - cut), b.view_range(0, b.len() - cut), false, false)
+    let (parts, touched): (Vec<(u64, u64)>, bool) = earlier(s.parts, d.changes)
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    if touched && shows {
+        let p: lib.Paint = q.paint
+        // Git writes these names as they are, without quotes, and with the usual letters whatever the options say.
+        let (before, after): (str, str) = ("a/$from", "b/${s.path}")
+        for line in ["diff --git $before $after", "--- ${if was.mode == 0 { "/dev/null" } else { before }}", "+++ $after"] { p.put("diff.meta", line, mut text); text.push_byte('\n') }
+        // The end that was cut off is part of the lines all the same.
+        let (x, y): (Vec<u64>, Vec<u64>) = (starts_of(a), starts_of(b))
+        put_stretches(s.parts, d.changes, x, a, y, b, p, mut text)
+    }
+    Traced { was: Stretch { path: from, parts }, touched, text }
+}
+
+/// Goes down through `list`, where no commit comes before those that lead to it, and answers the commits that changed the lines, each with its
+/// patch. The others are passed over in the history.
+fn trace(q: LogQuery, start: lib.Oid, lines: Vec<Stretch>, list: Vec<u64>, mut store: lib.Store, mut history: lib.History) -> (Vec<u64>, Map<u64, std.bytes.Bytes>) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let known: Map<lib.Oid, Vec<Stretch>> = Map.new()
+    known.insert(start, lines.clone())
+    let picked: Vec<u64> = []
+    let patches: Map<u64, std.bytes.Bytes> = Map.new()
+    for i in list {
+        let here: Vec<Stretch> = known.lookup(history.commits[i].id) ?? []
+        let _ = known.remove(history.commits[i].id)
+        let parents: Vec<lib.Oid> = history.commits[i].parents.clone()
+        let tree: lib.Oid = history.commits[i].tree
+        // A merge has no patch, whichever parents count.
+        let shows: bool = parents.len() < 2 && q.shape.patch
+        if q.first_parent && parents.len() > 1 { parents.truncate(1) }
+        let same: Option<lib.Oid> = .None
+        let any: bool = false
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sides: Vec<Vec<Stretch>> = []
+        for n in 0..std.num.max(parents.len(), 1) {
+            let old: Option<lib.Oid> = if n < parents.len() { let p: u64 = history.load(mut store, parents[n])?; .Some(history.commits[p].tree) } else { .None }
+            let renamed: Option<lib.Changes> = .None
+            let touched: bool = false
+            let before: Vec<Stretch> = []
+            let seen: Set<str> = Set.new()
+            for s in here {
+                // Two can come to have one name. Then the first counts, and the other stays as it is.
+                if !seen.insert(s.path.clone()) { before.push(s.clone()); continue }
+                let t: Traced = seen_from(s, here, old, tree, q, shows, mut renamed, mut store)?
+                if t.touched { touched = true; text.push_bytes(t.text) }
+                before.push(t.was.clone())
+            }
+            // A merge that took the lines from one side as they were leads there and nowhere else.
+            if parents.len() > 1 && !touched { same = .Some(parents[n]); sides = [before]; break }
+            if touched { any = true }
+            sides.push(before)
+        }
+        if same is .Some(p) { hand_on(mut known, p, sides[0].clone()) } else { for n in 0..parents.len() { hand_on(mut known, parents[n], sides[n].clone()) } }
+        if same.is_none() && any { picked.push(i); patches.insert(i, text) } else { history.pass_over(i, same) }
+    }
+    (picked, patches)
+}
+
+/// Adds lines to those a commit is asked for already. A file without any lines left still keeps its place, as with git.
+priv fn hand_on(mut known: Map<lib.Oid, Vec<Stretch>>, id: lib.Oid, more: Vec<Stretch>) {
+    let old: Vec<Stretch> = known.lookup(id) ?? []
+    let all: Vec<Stretch> = []
+    let (i, j): (u64, u64) = (0, 0)
+    while i < old.len() || j < more.len() {
+        let side: std.Ordering = if i >= old.len() { .Greater } else if j >= more.len() { .Less } else { std.bytes.cmp(std.bytes.of_str(old[i].path), std.bytes.of_str(more[j].path)) }
+        match side {
+            .Less => all.push(old[i].clone()),
+            .Greater => all.push(more[j].clone()),
+            .Equal => { let both: Vec<(u64, u64)> = old[i].parts.clone(); for p in more[j].parts { both.push(p) }; all.push(Stretch { path: old[i].path.clone(), parts: joined(both) }) },
+        }
+        if !(side is .Greater) { i += 1 }
+        if !(side is .Less) { j += 1 }
+    }
+    known.insert(id, all)
+}

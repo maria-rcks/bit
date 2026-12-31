@@ -42,7 +42,7 @@ import random, shutil, time
 seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 30
 r = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
 end = time.time() + seconds
-calls = handed = wrong = 0
+calls = handed = wrong = logs = 0
 env = dict(PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1", BLOOD_GIT_SLOW="1", BLOOD_GIT_ORIGINAL=str(stub), GIT_AUTHOR_NAME="A Ü", GIT_AUTHOR_EMAIL="a@b", GIT_COMMITTER_NAME="C", GIT_COMMITTER_EMAIL="c@d")
 WORDS = ["fn main() {", "}", "return value;", "", "let total = first + second;", "    print(\"hello world\")", "if a { b }", "x", "// a comment that is somewhat longer than others"]
 line = lambda: r.choice(WORDS) if r.random() < .5 else f"line {r.randrange(400)} of a file {r.choice('abc')}"
@@ -88,19 +88,28 @@ while time.time() < end:
         for _ in range(r.choice([0, 0, 0, 0, 1, 1, 2]) if size else 0): i = r.randrange(1, size + 1); a += ["-L", r.choice([f"{i},{r.randrange(1, size + 2)}", f"{i}", f"{i},+3", f"{i},-2", f",{i}", "/line/,+2", "/line [0-9]*5/", "/comment/,/}/", "^/x/,+1", ":fn", ":l", ":line [0-9]", str(size + 3), "0,1"])]
         a += [r.choice(["HEAD", "HEAD", "main", "HEAD~1"]), "--", n] if r.random() < .5 else [n]
         if r.random() < .05: a = a[:-3] + [r.choice(["HEAD", "zz", "HEAD~40"]), n] if "--" in a else [*a, "HEAD"]
+        # `log -L` takes the same ranges, of several files at once.
+        lines = r.random() < .4 and size > 0
+        if lines:
+            a = []
+            for _ in range(r.choice([1, 1, 1, 2, 3])): f = r.choice(files); m = max(1, len(load(f))); i = r.randrange(1, m + 1); j = min(m, i + r.choice([0, 1, 3, 9])); q = r.choice([f"{i},{j}"] * 3 + [f"{i},+2", f"{i}", f",{j}", f"{j},{i}", "/line/,+3", ":fn"]); a += r.choice([[f"-L{q}:{f}"], ["-L", f"{q}:{f}"]])
+            a += r.choice([[], ["--oneline"], ["--format=%h %s"], ["--format=format:%s"], ["--graph", "--oneline"], ["--graph"], ["-s", "--oneline"], ["--format=%s", "-p"], ["--pretty=raw"]])
+            a += r.choice([[], [], [], ["-2"], ["--reverse"], ["--first-parent"], ["--no-renames"], ["--skip=1"], ["--date-order"], ["HEAD~1"], ["HEAD~3.."], ["--color"], ["--no-prefix"], ["-M90%"], ["--stat"], ["--", "f"], ["--since=1700003000"]])
         # The time of day is in what isn't committed yet.
         for again in range(3):
-            x, y = [subprocess.run([exe, "blame", *a], cwd=d, env=env, capture_output=True) for exe in (git, bit)]
+            x, y = [subprocess.run([exe, "log" if lines else "blame", *a], cwd=d, env=env, capture_output=True) for exe in (git, bit)]
             if x.stdout == y.stdout: break
-        calls += 1
+        # Git itself fails on some stretches that meet each other.
+        if x.returncode < 0: continue
+        calls += 1; logs += lines
         if y.returncode == 97:
             handed += 1
-            if os.environ.get("HANDS") and x.returncode == 0: (print("HAND", a), os.environ.get("KEEP") and handed < 40 and shutil.copytree(d, f"{os.environ['KEEP']}/h{handed}", symlinks=True))
+            if os.environ.get("HANDS") and x.returncode == 0: (print("HAND", "log" if lines else "blame", a), os.environ.get("KEEP") and handed < 40 and shutil.copytree(d, f"{os.environ['KEEP']}/h{handed}", symlinks=True))
         elif (x.returncode, x.stdout, x.stderr) != (y.returncode, y.stdout, y.stderr):
             wrong += 1
             if wrong <= int(os.environ.get("SHOW", 3)):
                 A, B = x.stdout.decode("utf8", "replace").split("\n"), y.stdout.decode("utf8", "replace").split("\n"); i = next((i for i in range(min(len(A), len(B))) if A[i] != B[i]), min(len(A), len(B)))
-                print("DIFF", a, x.returncode, y.returncode, x.stderr[:200], y.stderr[:200]); print("  git ", A[max(0, i - 2):i + 4]); print("  ours", B[max(0, i - 2):i + 4])
+                print("DIFF", "log" if lines else "blame", a, x.returncode, y.returncode, x.stderr[:200], y.stderr[:200]); print("  git ", A[max(0, i - 2):i + 4]); print("  ours", B[max(0, i - 2):i + 4])
                 if os.environ.get("KEEP"): shutil.copytree(d, f"{os.environ['KEEP']}/{wrong}", symlinks=True)
     shutil.rmtree(d)
-print(f"blame: {calls} calls, {handed} handed over, {wrong} differ")
+print(f"blame: {calls} calls, {logs} of them log -L, {handed} handed over, {wrong} differ")

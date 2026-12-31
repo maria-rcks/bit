@@ -21,7 +21,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `terminal.py` BIN SECONDS SEED | reading commands on a terminal: colours, widths, what is paged and how the pager ends; coloured graphs of random histories |
 | `mail.py` BIN SECONDS SEED | `format-patch` with random options over random histories, and `am` with its mails onto branches that have moved on, with every way to go on or give up |
 | `fsck.py` BIN SECONDS SEED | `fsck` on random repositories, whole and damaged in every way: loose objects, packs, refs, reflogs, objects without form |
-| `blame_incremental.py` BIN SECONDS SEED | `blame` with random options over histories with moved, copied and indented lines, renames and merges |
+| `blame_incremental.py` BIN SECONDS SEED | `blame` and `log -L` with random options over histories with moved, copied and indented lines, renames and merges |
 | `reflog.py` BIN SECONDS SEED | `reflog expire` and `delete` on logs of half a year |
 | `settings.py` BIN [read or write] [PART/PARTS] | every setting that `git help --config` lists, one at a time, against 43 commands that read or 27 that write: which make a command hand over, and which change its output in another way than git's. All parts together take a while: 6 for `read` and 60 for `write` are about a minute each or less |
 | `live.sh BIN` | which calls bit answers itself, and which go to git |

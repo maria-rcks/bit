@@ -61,6 +61,8 @@ pub struct LogQuery {
     stashes: bool = false
     /// `--date` was typed. Entries of a reflog are then called by their dates.
     dated: bool = false
+    /// `-L`: each stretch of lines with its file.
+    lines: Vec<str> = []
     /// `--boundary` and `--left-right` print where a commit stands.
     paint: lib.Paint
     /// It is `shortlog`, which puts the entries together.
@@ -130,6 +132,9 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
             if a.eq("--cherry") { q.merges = .Some(false) }
         }
         else if a.eq("--follow") && kind == .Log { q.follow = true }
+        else if a.starts_with("-L") && kind == .Log {
+            if a.len() > 2 { q.lines.push(a[2..].clone()) } else { q.lines.push(next ?? { fail lib.Pass {} }); both = true }
+        }
         else if a.eq("--no-follow") && kind == .Log { q.follow = false }
         else if a.eq("--topo-order") { q.order = 't' }
         else if a.eq("--date-order") { q.order = 'd' }
@@ -183,9 +188,11 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.eq("--check") || a.eq("--exit-code") || a.starts_with("--abbrev=") || a.eq("--no-abbrev") || !q.shape.take(a)? { fail lib.Pass {} }
         if both { k += 1 }
     }
-    q.shape.finish(kind == .Show || q.joined)?
+    q.shape.finish(kind == .Show || q.joined || !q.lines.is_empty())?
+    if !q.lines.is_empty() { only_lines(mut q)? }
     if q.follow && (q.drawn || q.past || q.no_walk || q.merges.is_some() || q.merge_diffs != 'd' || q.first_parent || q.shape.filter.len() > 0 || !q.shape.renames || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.looks() || q.seek.until.is_some()) { fail lib.Pass {} }
     if q.drawn {
+        if q.reverse && kind == .Log { lib.die("fatal: options '--graph' and '--reverse' cannot be used together\n") }
         if q.order == 0 { q.order = 't' }
         if q.reverse || q.no_walk || q.past || (q.layout == .Custom && (!q.ends && q.shape.any() || q.format.is_empty() || std.bytes.find(q.format, 0, q.format.len(), "%x00") < q.format.len())) { fail lib.Pass {} }
         // What is left out in between would have to be drawn as edges, and the lanes take room from a list of files.
@@ -206,6 +213,15 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
 }
 
 /// Whether it matters which side of `A...B` a commit is on.
+priv fn only_lines(mut q: LogQuery) needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
+    if q.paths.len() > 0 { lib.die("fatal: -L<range>:<file> cannot be used with pathspec\n") }
+    let s: Shape = q.shape
+    if s.names || s.status || s.raw || s.numbers || s.stat || s.short || s.summary || s.check { lib.die("fatal: -L does not yet support diff formats besides -p and -s\n") }
+    let texts: bool = q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0
+    if q.follow || q.past || q.no_walk || q.merges.is_some() || q.merge_diffs != 'd' || texts || q.seek.looks() || s.filter.len() > 0 || q.sided() || q.count || q.parents || s.style.nul || s.style.blank != .Counts || s.style.no_empty || s.style.text { fail lib.Pass {} }
+    if q.order == 0 { q.order = 't' }
+}
+
 priv fn LogQuery.sided(q: LogQuery) -> bool { q.left_right || q.only != 0 || q.cherry != 0 || (q.layout == .Custom && std.bytes.find(q.format, 0, q.format.len(), "%m") < q.format.len()) }
 
 /// What the settings of `log` and `format` say where the command line says nothing.
@@ -730,6 +746,8 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let walks: bool = for w in q.words { if w.starts_with("--") && !w.eq("--not") { break true } } else { ranged }
     // By commit, which side of `A...B` it is on: `<` and `>`, or `~` and `=` when the other side has the same change.
     let sides: Map<u64, u8> = Map.new()
+    // By commit, the patch of the lines asked for.
+    let patches: Map<u64, std.bytes.Bytes> = Map.new()
     // By place in `picked`, what the reflog says.
     let notes: Vec<lib.Note> = []
     if q.past {
@@ -790,7 +808,25 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         // What is too new is out before the order is made, unless git can make it as it goes, with a commit graph.
         let late: bool = !ranged && !both && ready.since == 0 && ready.until != std.u64.MAX && history.uses_graph()? && (store.graph.count() > 0 || store.graph.chained)
         if q.order != 0 { let all: Vec<u64> = [i for i in walk.whole(mut store, mut history)? if late || history.commits[i].date <= ready.until]; walk.reorder(sorted(q.order, all, mut store, mut history)?) }
-        if q.follow {
+        if !q.lines.is_empty() {
+            // The lines are those of one commit, from which everything else follows.
+            if walk.specs.len() > 0 { lib.die("fatal: -L<range>:<file> cannot be used with pathspec\n") }
+            let tips: Vec<str> = [w.clone() for w in q.words if !w.starts_with("^")]
+            if tips.len() > 1 || tips.len() == 1 && (tips[0].starts_with("--") || tips[0].contains("...")) { fail lib.Pass {} }
+            let tip: str = if tips.is_empty() { "HEAD" } else { let w: str = tips[0].clone(); let dots: u64 = std.bytes.find(w, 0, w.len(), ".."); if dots < w.len() { w = w[dots + 2..].clone() }; if w.is_empty() { "HEAD" } else { w } }
+            let start: lib.Oid = lib.peel_to_commit(mut store, lib.resolve_rev(repo, packed, mut store, mut history, tip)?)?
+            let at: u64 = history.load(mut store, start)?
+            let kinds: lib.Attributes = lib.Attributes.new(repo)
+            let lines: Vec<Stretch> = asked_lines(q.lines, repo, history.commits[at].tree, mut store, mut kinds)?
+            let list: Vec<u64> = []
+            while walk.step(mut store, mut history)? is .Some(i) { list.push(i) }
+            store.kept.on = true
+            let (all, texts): (Vec<u64>, Map<u64, std.bytes.Bytes>) = trace(q, start, lines, list, mut store, mut history)?
+            patches = texts
+            all = [i for i in all if history.commits[i].date <= ready.until]
+            let end: u64 = if q.most > all.len() { all.len() } else { std.num.min(all.len(), q.skip + q.most) }
+            picked = [all[k] for k in std.num.min(q.skip, end)..end]
+        } else if q.follow {
             if walk.specs.len() != 1 { lib.die("fatal: --follow requires exactly one pathspec\n") }
             let spec: lib.Spec = walk.specs[0].clone()
             if spec.exclude || spec.folder || spec.fixed != spec.text.len() { fail lib.Pass {} }
@@ -871,7 +907,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     if q.drawn && q.first_parent && walk.specs.len() > 0 { fail lib.Pass {} }
     for n in 0..picked.len() + 1 {
         if q.drawn {
-            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours)? }
+            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours, !q.lines.is_empty())? }
             told = 0
             first = true
         }
@@ -886,7 +922,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         // A walk with paths may have cut parents off. The commit is printed as it is.
         let c: lib.Commit = history.whole(mut store, i)?
         if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
-        if q.drawn && walk.specs.len() > 0 { c.parents = parents_told(i, history) }
+        if q.drawn && (walk.specs.len() > 0 || !q.lines.is_empty()) { c.parents = parents_told(i, history) }
         let merge: bool = c.parents.len() > 1
         // How a merge is compared: with each parent, with the first, with all at once, or not at all.
         let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else if q.past && q.first_parent && q.merge_diffs == 'm' { '1' } else { q.merge_diffs }
@@ -911,6 +947,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             if q.past { put_past(q, c, notes[n], look, mut store, mut out)? } else { let begun: u64 = out.len(); put_head(q, repo, c, if way == 'm' && q.shape.any() { .Some(c.parents[side]) } else { .None }, mark, if sides.is_empty() { '>' } else { mark_char(q, i, sides) }, look, mut store, mut out)?; if q.paint.on && ready.reads_text() && q.layout != .Custom && q.layout != .Oneline { ready.mark(q.paint, begun, mut out) } }
             if q.ends && !blank { out.push_byte(stop) }
             if told == 0 { told = out.len() }
+            if !q.lines.is_empty() { if q.shape.patch { out.push_byte('\n'); if patches.get_view(i) is .Some(t) { out.push_bytes(t.view_of()) } }; continue }
             if merge && way == '-' || !q.shape.any() && !merge { continue }
             let counts_only: bool = (q.shape.stat || q.shape.numbers || q.shape.short) && !(q.shape.patch || q.shape.raw || q.shape.summary)
             if merge && (way == 'c' || way == 'C') {
@@ -1047,7 +1084,7 @@ priv fn parents_told(i: u64, history: lib.History) -> Vec<lib.Oid> {
 }
 
 /// Moves the entry in `out` to `page`, with the drawing before each of its lines.
-priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>, traced: bool) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let parents: Vec<u64> = parents_shown(i, history)
     if straight && parents.len() > 1 { parents.truncate(1) }
     let gap: Strip = lanes.still()
@@ -1072,7 +1109,8 @@ priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut o
         if at >= told && at > 0 { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
         // So it does when what is said ends with an empty line.
         if at > 0 && end == at && end + 1 == told { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
-        if at > 0 { if next < rows.rest.len() { page.push_str(lanes.show(rows.rest[next], colours)); next += 1 } else { page.push_str(lanes.show(lanes.still(), colours)) } }
+        // With `-L` git leaves this note without a drawing.
+        if at > 0 && !(traced && at >= told && lib.starts(d[at..end], b"\\ No newline")) { if next < rows.rest.len() { page.push_str(lanes.show(rows.rest[next], colours)); next += 1 } else { page.push_str(lanes.show(lanes.still(), colours)) } }
         page.push_bytes(d[at..end])
         if end < d.len { page.push_byte('\n') }
         at = end + 1
