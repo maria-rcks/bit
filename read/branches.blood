@@ -2,9 +2,9 @@
 namespace read
 
 /// What `branch` was asked to list. `wordy` is how often `-v` was there.
-pub struct BranchQuery { heads: bool, remotes: bool, wordy: u64, patterns: Vec<str>, ask: RefAsk, digits: Option<u64>, colour: str }
+pub struct BranchQuery { heads: bool, remotes: bool, wordy: u64, patterns: Vec<str>, ask: RefAsk, digits: Option<u64>, colour: str, columns: lib.Columns = lib.Columns.new() }
 
-pub fn parse_branches(words: Vec<str>) -> BranchQuery fails { lib.Pass } {
+pub fn parse_branches(words: Vec<str>) -> BranchQuery needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { lib.Pass } {
     let q: BranchQuery = BranchQuery { heads: true, remotes: false, wordy: 0, patterns: [], ask: RefAsk {}, digits: .None, colour: "" }
     let listed: bool = false
     let k: u64 = 0
@@ -20,7 +20,7 @@ pub fn parse_branches(words: Vec<str>) -> BranchQuery fails { lib.Pass } {
         else if w.eq("--no-abbrev") { q.digits = .Some(40) }
         else if w.starts_with("--abbrev=") { q.digits = .Some(std.num.clamp(number(w[9..].clone())?, 4, 40)) }
         else if w.eq("--color") || w.eq("--no-color") || w.starts_with("--color=") { q.colour = w.clone() }
-        else if w.eq("--no-column") || w.eq("--column=never") || w.eq("--column=auto") { }
+        else if w == "--no-column" || w.starts_with("--column") { if !column_option(mut q.columns, w)? { fail lib.Pass {} } }
         else if w.starts_with("--") || w.eq("-i") { if !q.ask.take(w, next, mut used)? { fail lib.Pass {} }; if used { k += 1 } }
         else if w.starts_with("-") && w.len() > 1 {
             for i in 1..w.len() { match w.byte(i) {
@@ -38,10 +38,22 @@ pub fn parse_branches(words: Vec<str>) -> BranchQuery fails { lib.Pass } {
     q
 }
 
-pub fn parse_tags(words: Vec<str>) -> List fails { lib.Pass } {
+/// A column option, or the message about it.
+priv fn column_option(mut c: lib.Columns, w: str) -> bool needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { lib.Pass } {
+    c.option(w) catch { lib.BadColumns.Word { word } => {
+        // Settings that can't be read come first.
+        if !lib.is_alone() { fail lib.Pass {} }
+        lib.complain("error: unsupported option '$word'\n")
+        lib.ReadSys.leave(129)
+        true
+    } }
+}
+
+pub fn parse_tags(words: Vec<str>) -> List needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { lib.Pass } {
     let patterns: Vec<str> = []
     let ask: RefAsk = RefAsk {}
     let lines: Option<u64> = .None
+    let columns: lib.Columns = lib.Columns.new()
     let listed: bool = false
     let k: u64 = 0
     while k < words.len() {
@@ -52,12 +64,13 @@ pub fn parse_tags(words: Vec<str>) -> List fails { lib.Pass } {
         if w.eq("-l") || w.eq("--list") { listed = true }
         else if w.eq("-n") { lines = .Some(1); listed = true }
         else if w.starts_with("-n") { lines = .Some(number(w[2..].clone())?); listed = true }
-        else if w.eq("--no-column") || w.eq("--no-color") || w.eq("--color=never") || w.eq("--color=auto") || w.eq("--column=never") || w.eq("--column=auto") { }
+        else if w.eq("--no-color") || w.eq("--color=never") || w.eq("--color=auto") { }
+        else if w == "--no-column" || w.starts_with("--column") { if !column_option(mut columns, w)? { fail lib.Pass {} } }
         else if w.starts_with("-") { if !ask.take(w, next, mut used)? { fail lib.Pass {} }; if used { k += 1 } }
         else { patterns.push(w) }
     }
     if patterns.len() > 0 && !listed && !ask.filters() { fail lib.Pass {} }
-    .Tags { ask, lines, patterns }
+    .Tags { ask, lines, patterns, columns }
 }
 
 /// The keys of `branch.sort` and `tag.sort`.
@@ -67,16 +80,30 @@ priv fn usual_sorts(repo: lib.Repo, section: str) -> Vec<str> fails { lib.Pass }
     out
 }
 
-/// Columns, which a pipe gets only when somebody insists.
-priv fn no_columns(repo: lib.Repo, section: str) fails { lib.Pass } {
-    for key in ["ui", section.clone()] { if repo.config.text("column", .None, key)? is .Some(v) { let t: str = lib.text(v)?; if t.contains("always") { fail lib.Pass {} } } }
+/// What the settings say about columns, where no option did.
+priv fn columned(repo: lib.Repo, section: str, asked: lib.Columns, extra: Option<str>) -> lib.Columns needs { lib.ReadSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let c: lib.Columns = asked.settled(repo.config, section)?
+    if extra is .Some(option) {
+        if c.is_typed() && c.active() { lib.die("fatal: options '--column' and '$option' cannot be used together\n") }
+        return lib.Columns.new()
+    }
+    c
+}
+
+/// Lays out the lines from `from` on.
+priv fn lay_out(c: lib.Columns, from: u64, apart: u64, mut out: std.bytes.Bytes) needs { lib.ReadSys, std.sys.Env } {
+    if !c.active() { return }
+    let lines: std.bytes.Bytes = std.bytes.Bytes.new()
+    lines.push_bytes(out.view_range(from, out.len()))
+    out.truncate(from)
+    c.lay(lines, lib.list_width(), "", apart, "\n", mut out)
 }
 
 /// One line of the list: the mark, the name as shown, and what it stands for.
 priv struct BranchLine { mark: u8, name: str, id: lib.Oid, to: Option<str>, branch: Option<str>, place: Option<str> }
 
-pub fn put_tags(repo: lib.Repo, packed: std.ReadMap, ask: RefAsk, lines: Option<u64>, patterns: Vec<str>, mut store: lib.Store, mut h: lib.History, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    no_columns(repo, "tag")?
+pub fn put_tags(repo: lib.Repo, packed: std.ReadMap, ask: RefAsk, lines: Option<u64>, patterns: Vec<str>, asked: lib.Columns, mut store: lib.Store, mut h: lib.History, mut out: std.bytes.Bytes) needs { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let begun: u64 = out.len()
     let refs: lib.Refs = lib.list_refs(repo, packed, "refs/tags/")?
     let usual: Vec<str> = usual_sorts(repo, "tag")?
     let plain: bool = ask.format.is_empty() && lines.is_none() && ask.sorts.is_empty() && usual.is_empty() && !ask.filters() && !ask.fold
@@ -87,12 +114,14 @@ pub fn put_tags(repo: lib.Repo, packed: std.ReadMap, ask: RefAsk, lines: Option<
         if plain { out.push_bytes(name); out.push_byte('\n'); continue }
         rows.push(RefRow { full: lib.text(refs.name(i))?.clone(), id: refs.list[i].id, link: if refs.link(i) is .Some(l) { .Some(l.clone()) } else { .None } })
     }
-    if plain { return }
+    if plain { let c: lib.Columns = columned(repo, "tag", asked, .None)?; lay_out(c, begun, 2, mut out); return }
     let t: RefTable = RefTable.new(repo, now(), false)?
     t.choose(ask, mut rows, packed, mut store, mut h)?
+    let c: lib.Columns = columned(repo, "tag", asked, if lines.is_some() { .Some("-n") } else { .None })?
     t.arrange(ask, usual, mut rows, packed, mut store, mut h)?
     let format: str = if !ask.format.is_empty() { ask.format.clone() } else if lines is .Some(n) && n > 0 { "%(align:15)%(refname:lstrip=2)%(end) %(contents:lines=$n)" } else { "%(refname:lstrip=2)" }
     t.put(ask, format, rows, packed, mut store, mut h, mut out)?
+    lay_out(c, begun, 2, mut out)
 }
 
 priv fn matches_any(patterns: Vec<str>, name: [u8], fold: bool = false) -> bool {
@@ -116,7 +145,7 @@ priv fn no_branch(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, hea
 }
 
 pub fn put_branches(q: BranchQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    no_columns(repo, "branch")?
+    let begun: u64 = out.len()
     // Git wants a commit there for any list, or a branch that has none yet.
     let unborn: bool = lib.unborn_branch(repo, packed)?.is_some()
     let head: lib.Oid = if unborn { lib.NO_ID } else { lib.resolve(repo, packed, mut store, "HEAD")? }
@@ -137,10 +166,11 @@ pub fn put_branches(q: BranchQuery, repo: lib.Repo, packed: std.ReadMap, mut sto
     paint.settle(repo.config, "branch")?
     let t: RefTable = RefTable.new(repo, now(), paint.on)?
     t.choose(q.ask, mut rows, packed, mut store, mut history)?
+    let c: lib.Columns = columned(repo, "branch", q.columns, if q.wordy > 0 { .Some("--verbose") } else { .None })?
     t.arrange(q.ask, usual_sorts(repo, "branch")?, mut rows, packed, mut store, mut history)?
     // With details git has looked into packs before the first short name, which can change its length.
     if q.wordy > 0 && store.multi.len() > 0 && q.ask.format.contains(":short") && !lib.is_alone() { fail lib.Pass {} }
-    if !q.ask.format.is_empty() { t.put(q.ask, q.ask.format, rows, packed, mut store, mut history, mut out)?; return }
+    if !q.ask.format.is_empty() { t.put(q.ask, q.ask.format, rows, packed, mut store, mut history, mut out)?; lay_out(c, begun, 1, mut out); return }
     let elsewhere: Map<str, str> = if q.heads { lib.checked_out(repo, q.wordy > 1)? } else { Map.new() }
     let lines: Vec<BranchLine> = []
     for r in rows {
@@ -189,6 +219,7 @@ pub fn put_branches(q: BranchQuery, repo: lib.Repo, packed: std.ReadMap, mut sto
         }
         out.push_byte('\n')
     }
+    lay_out(c, begun, 1, mut out)
 }
 
 /// How a branch stands to its upstream, in brackets.

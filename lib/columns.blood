@@ -1,0 +1,127 @@
+/// Lists side by side, as `--column`, the `column` settings and `git column` ask for them.
+namespace lib
+
+/// `on` is `y`, `n`, or `a` for a terminal only. `form` is `c` for down first, `r` for across first and `p` for one on each line.
+pub struct Columns { on: u8 = 'n', form: u8 = 'c', dense: bool = false, typed: Vec<str> = [] }
+
+/// Words git doesn't know there.
+pub enum BadColumns { Word { word: str } }
+
+pub fn Columns.new() -> Columns { Columns {} }
+
+/// What `--column=WORDS` or a setting says, on top of what was said before.
+pub fn Columns.take(mut c: Columns, words: str) fails { BadColumns } {
+    let (formed, switched): (bool, bool) = (false, false)
+    for word in words.replace(",", " ").split(" ") {
+        match word.clone() {
+            "" => {},
+            "always" => { c.on = 'y'; switched = true },
+            "never" => { c.on = 'n'; switched = true },
+            "auto" => { c.on = 'a'; switched = true },
+            "plain" => { c.form = 'p'; formed = true },
+            "column" => { c.form = 'c'; formed = true },
+            "row" => { c.form = 'r'; formed = true },
+            "dense" => { c.dense = true },
+            "nodense" => { c.dense = false },
+            other => fail BadColumns.Word { word: other },
+        }
+    }
+    // A form alone means that it is wanted.
+    if formed && !switched { c.on = 'y' }
+}
+
+/// Takes `--column`, `--column=WORDS` and `--no-column`. False for anything else.
+pub fn Columns.option(mut c: Columns, a: str) -> bool fails { BadColumns } {
+    if a != "--no-column" && a != "--column" && !a.starts_with("--column=") { return false }
+    c.typed.push(a.clone())
+    if a == "--no-column" { c.on = 'n'; return true }
+    c.on = 'y'
+    if a.len() > 9 { c.take(a[9..].clone())? }
+    true
+}
+
+/// What `column.ui` and `column.NAME` say, in the order of the files.
+pub fn Columns.settings(mut c: Columns, config: Config, name: str) fails { Pass } {
+    for s in config.settings {
+        if !config.names(s, "column", .None, "ui") && (name.is_empty() || !config.names(s, "column", .None, name)) { continue }
+        let words: str = text(config.value(s) ?? { fail Pass {} })?.clone()
+        c.take(words) catch { BadColumns.Word { .. } => fail Pass {} }
+    }
+}
+
+/// All together for the command `name`: the settings, and then the options, which can leave some of them as they are.
+pub fn Columns.settled(asked: Columns, config: Config, name: str) -> Columns needs { ReadSys, std.sys.Env } fails { Pass } {
+    let c: Columns = Columns.new()
+    c.settings(config, name)?
+    for a in asked.typed { let _ = c.option(a) catch { BadColumns.Word { .. } => fail Pass {} } }
+    c.settle()
+    c
+}
+
+pub fn Columns.is_typed(c: Columns) -> bool { !c.typed.is_empty() }
+
+/// Settles `auto`.
+pub fn Columns.settle(mut c: Columns) needs { ReadSys, std.sys.Env } { if c.on == 'a' { c.on = if bit.pager.watched() { 'y' } else { 'n' } } }
+
+pub fn Columns.active(c: Columns) -> bool { c.on == 'y' }
+
+/// How wide a list may be: one less than the terminal is.
+pub fn list_width() -> u64 needs { ReadSys, std.sys.Env } {
+    if std.sys.Env.var("COLUMNS") is .Some(v) { let n: u64 = std.num.parse_u64(v) ?? 0; if n > 0 { return n - 1 } }
+    let size: [u8; 8] = [0; 8]
+    if ReadSys.ioctl(1, if std.os.target() is .Linux { 0x5413 } else { 0x4008_7468 }, mut size[0..8]) != 0 { return 79 }
+    let n: u64 = size[2].to_u64() | size[3].to_u64() << 8
+    if n > 0 { n - 1 } else { 79 }
+}
+
+/// The lines of `d` laid out. `indent` stands before each line, and counts by its bytes as in git; `apart` is what is left free
+/// between two of them.
+pub fn Columns.lay(c: Columns, d: [u8], width: u64, indent: str, apart: u64, end: str, mut out: std.bytes.Bytes) {
+    let items: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len { let to: u64 = std.bytes.find_byte(d, at, d.len, '\n'); items.push((at, to)); at = to + 1 }
+    let n: u64 = items.len()
+    if n == 0 { return }
+    if c.form == 'p' || c.on != 'y' {
+        for (from, to) in items { if c.on == 'y' { out.push_str(indent) }; out.push_bytes(d[from..to]); out.push_str(if c.on == 'y' { end } else { "\n" }) }
+        return
+    }
+    let sizes: Vec<u64> = [columns_of(d[from..to]) for (from, to) in items]
+    let most: u64 = 0
+    for s in sizes { most = std.num.max(most, s + apart) }
+    let cols: u64 = std.num.max(1, if most == 0 { 1 } else { (width - std.num.min(width, indent.len())) / most })
+    let rows: u64 = (n + cols - 1) / cols
+    let wides: Vec<u64> = Vec.filled(cols, most)
+    if c.dense {
+        // One line less, for as long as it still fits.
+        wides = c.widths(sizes, cols, rows, apart)
+        while rows > 1 {
+            let less: u64 = rows - 1
+            let more: u64 = (n + less - 1) / less
+            let next: Vec<u64> = c.widths(sizes, more, less, apart)
+            let sum: u64 = indent.len()
+            for w in next { sum += w }
+            if sum > width { break }
+            rows = less
+            cols = more
+            wides = next
+        }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let i: u64 = if c.form == 'c' { x * rows + y } else { y * cols + x }
+            if i >= n { break }
+            if x == 0 { out.push_str(indent) }
+            out.push_bytes(d[items[i].0..items[i].1])
+            let last: bool = if c.form == 'c' { i + rows >= n } else { x == cols - 1 || i == n - 1 }
+            if last { out.push_str(end) } else { for _ in sizes[i]..wides[x] { out.push_byte(' ') } }
+        }
+    }
+}
+
+/// How wide each column has to be.
+priv fn Columns.widths(c: Columns, sizes: Vec<u64>, cols: u64, rows: u64, apart: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(cols, 0)
+    for i in 0..sizes.len() { let x: u64 = if c.form == 'c' { i / rows } else { i % cols }; if x < cols { out[x] = std.num.max(out[x], sizes[i] + apart) } }
+    out
+}

@@ -71,9 +71,9 @@ def worker(seed):
             chosen = r.sample(names, min(2, len(names))) or ["."]
             for a in (["--short"], [], ["-sb"], ["--porcelain"], ["-uno"], ["-s", "-uall"], ["-sb", "-uno"],
                       ["--porcelain", "-z", "-b"], ["--porcelain", "--", *chosen], ["-sz", "-uall", "--", "."],
-                      ["--porcelain=v1", "-z", "--", os.path.dirname(chosen[0]) or "."], ["-s", "-uno", "--", chosen[0]],
+                      ["--porcelain=v1", "-z", "--", os.path.dirname(chosen[0]) or "."], ["-s", "-uno", "--", chosen[0]], r.choice([["--column"], ["--column=dense", "-uall"], ["--column=row", "--ignored"], ["--column=row,dense"], ["-uall", "--column=plain"], ["--column=auto"]]),
                       *[["check-ignore", *r.choice([[], ["-v"], ["-v", "-n"], ["--no-index"], ["--no-index", "-v"]]), *[r.choice([path(r), path(r) + "/", *chosen, "../" + path(r), "."]) for _ in range(r.choice([1, 2, 4]))]] for _ in range(4)]):
-                a = a if a and a[0] == "check-ignore" else ["status", *a]; w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
+                a = a if a and a[0] == "check-ignore" else ["status", *a]; w, f, x = fuzz_log.around(r, d); x = {**x, "COLUMNS": str(r.choice([20, 45, 80, 200]))}; j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["lines"] += g.stdout.count(b"\n")
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):

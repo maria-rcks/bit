@@ -7,6 +7,7 @@ pub struct StatusQuery {
     branch: Option<bool> = .None
     /// `n` for folders, `a` for every file, `-` for none; 0 leaves it to the setting.
     untracked: u8 = 0
+    columns: lib.Columns = lib.Columns.new()
     /// `t` for folders as a whole where they are ignored as a whole, `m` for what a rule names; 0 for none.
     ignored: u8 = 0
     paths: Vec<str> = []
@@ -71,7 +72,7 @@ pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails 
         else if (name == "renames" || name == "find-renames") && plain { q.renames = .Some(true) }
         else if name == "no-renames" && plain { q.renames = .Some(false) }
         else if name == "verbose" && plain { q.verbose = true }
-        else if name == "no-column" && plain { }
+        else if name == "column" || name == "no-column" { if !(try { q.columns.option(a)? } catch { lib.BadColumns.Word { .. } => fail lib.Pass {} }) { fail lib.Pass {} } }
         // A submodule that is checked out is git's anyway.
         else if name == "ignore-submodules" { if value is .Some(v) { if v != "none" && v != "untracked" && v != "dirty" && v != "all" { fail lib.Pass {} } } }
         else { fail lib.Pass {} }
@@ -127,6 +128,7 @@ pub fn status(mut q: StatusQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSy
     repo.config.plain(if lib.named(repo.on_disk(".gitmodules")) { "diff.ignoresubmodules submodule disk" } else { "disk" })?
     repo.config.plain_disk()?
     q.settle(repo.config)?
+    if q.form == 'l' { q.columns = q.columns.settled(repo.config, "status")? }
     let paint: lib.Paint = lib.Paint.new()
     paint.names(repo.config)?
     if q.form == 'l' || q.form == 's' { paint.settle(repo.config, "status")? }
@@ -487,7 +489,7 @@ priv fn present(repo: lib.Repo, index: lib.Index) -> str needs { lib.StatSys } f
     "You are in a sparse checkout with ${100 - 100 * gone / index.count()}% of tracked files present.\n\n"
 }
 
-priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<Vec<u8>>, dull: Vec<Vec<u8>>, prefix: str, unborn: bool, merging: bool, busy: lib.Underway, present: str, mut out: std.bytes.Bytes) {
+priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<Vec<u8>>, dull: Vec<Vec<u8>>, prefix: str, unborn: bool, merging: bool, busy: lib.Underway, present: str, mut out: std.bytes.Bytes) needs { lib.ReadSys, std.sys.Env } {
     let clashes: Vec<u64> = [k for k in 0..rows.len() if rows[k].clash != 0]
     if merging {
         out.push_str(if clashes.len() > 0 { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
@@ -540,13 +542,13 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
     }
     if unknown.len() > 0 {
         out.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n")
-        put_names(paint, unknown, prefix, mut out)
+        put_names(q, paint, unknown, prefix, mut out)
     } else if q.untracked == '-' && ready {
         out.push_str("Untracked files not listed (use -u option to show untracked files)\n")
     }
     if dull.len() > 0 {
         out.push_str("Ignored files:\n  (use \"git add -f <file>...\" to include in what will be committed)\n")
-        put_names(paint, dull, prefix, mut out)
+        put_names(q, paint, dull, prefix, mut out)
     }
     if ready { return }
     if changed || clashes.len() > 0 { out.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n") }
@@ -587,7 +589,16 @@ priv fn drop_hints(mut out: std.bytes.Bytes) {
     out = kept
 }
 
-priv fn put_names(paint: lib.Paint, names: Vec<Vec<u8>>, prefix: str, mut out: std.bytes.Bytes) {
+priv fn put_names(q: StatusQuery, paint: lib.Paint, names: Vec<Vec<u8>>, prefix: str, mut out: std.bytes.Bytes) needs { lib.ReadSys, std.sys.Env } {
+    if q.columns.active() {
+        let lines: std.bytes.Bytes = std.bytes.Bytes.new()
+        for name in names { lib.put_name("", lib.relative(name, prefix), paint.high, mut lines); lines.push_byte('\n') }
+        let from: str = "${paint.start("status.header")}\t${paint.start("status.untracked")}"
+        // The sign for comments comes in later, but takes its place.
+        q.columns.lay(lines, lib.list_width() - (if q.marked { 1u64 } else { 0u64 }), from, 1, if paint.on { "\x1b[m\n" } else { "\n" }, mut out)
+        out.push_byte('\n')
+        return
+    }
     for name in names {
         let line: std.bytes.Bytes = std.bytes.Bytes.new()
         lib.put_name("", lib.relative(name, prefix), paint.high, mut line)

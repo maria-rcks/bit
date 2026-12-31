@@ -14,8 +14,10 @@ def table(r, rev):
     for _ in range(r.choice([0, 1, 1, 2, 3])): o += r.choice([["--format=" + form()], ["--format=" + form()], ["--format", form()], ["--sort=" + r.choice(KEYS_)], ["--sort", r.choice(KEYS_)], ["--sort=" + r.choice(KEYS_)], ["--contains", rev()], ["--contains=" + rev()], ["--no-contains", rev()], ["--merged", rev()], ["--merged=" + rev()], ["--no-merged", rev()], ["--points-at", rev()], ["--points-at=HEAD"], ["--ignore-case"]])
     k = r.randrange(3)
     if k == 0: return ["for-each-ref", *o, *r.choice([[], [], ["--count=2"], ["--omit-empty"], ["--exclude=refs/tags"]]), *r.choice([[], [], ["refs/heads"], ["refs/tags/*"], ["refs/tags", "refs/heads/main"], ["refs/heads/t*"], ["refs/remotes"], ["refs/heads/[mt]*"], ["heads"]])]
-    if k == 1: return ["branch", *r.choice([[], [], ["-a"], ["-r"], ["-v"], ["-vv"], ["-avv"], ["--list"], ["--all", "-v"], ["-v", "--no-abbrev"], ["-v", "--abbrev=9"]]), *o, *r.choice([[], [], ["--list", "m*"], ["--list", "t*", "*/*"]])]
-    return ["tag", *r.choice([[], ["-n"], ["-n3"], ["-l"], ["--list"], ["-l", "-n2"]]), *o, *r.choice([[], ["-l", "v*"], ["-l", "*1*", "t*"]])]
+    side = lambda: r.choice([[]] * 6 + [["--column"], ["--column=dense"], ["--column=row"], ["--column=row,dense"], ["--column=plain"], ["--column=auto"], ["--column=never"], ["--no-column"], ["--column=always nodense"], ["--column=foo"]])
+    if k < 2 and r.random() < .2: return ["-c", "column." + r.choice(["ui", "branch", "tag"]) + "=" + r.choice(["always", "row", "dense", "auto", "always,dense", "never", "plain"]), r.choice(["branch", "tag"]), *side(), *o]
+    if k == 1: return ["branch", *r.choice([[], [], ["-a"], ["-r"], ["-v"], ["-vv"], ["-avv"], ["--list"], ["--all", "-v"], ["-v", "--no-abbrev"], ["-v", "--abbrev=9"]]), *side(), *o, *r.choice([[], [], ["--list", "m*"], ["--list", "t*", "*/*"]])]
+    return ["tag", *r.choice([[], ["-n"], ["-n3"], ["-l"], ["--list"], ["-l", "-n2"]]), *side(), *o, *r.choice([[], ["-l", "v*"], ["-l", "*1*", "t*"]])]
 def plumbing(r, rev, p):
     """What programs ask."""
     some = lambda l, *n: r.sample(l, r.choice(n or [0, 1, 1, 2]))
@@ -62,10 +64,11 @@ def worker(seed):
             fuzz_status.rules(d, r); [fuzz_status.write(d, fuzz_status.path(r), r) for _ in range(6)]
             fuzz_log.sparse(r, d, e)
             for _ in range(80):
-                a = command(r, ids, refs, fuzz_log.FILES); w, f, x = fuzz_log.around(r, d)
-                j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
+                a = command(r, ids, refs, fuzz_log.FILES); w, f, x = fuzz_log.around(r, d); given = b""; x = {**x, "COLUMNS": str(r.choice([12, 30, 80, 200]))}
+                if r.random() < .03: a = ["column", *r.sample(["--padding=" + str(r.randrange(4)), "--width=" + str(r.randrange(60)), "--indent=ab", "--nl=E", "--mode=" + r.choice(["row", "column", "dense", "row,dense", "plain", "never"])], r.randrange(4)), "--mode" + r.choice(["", "=dense", "=row", "=always"])]; given = "".join(r.choice("aé日") * r.randrange(12) + "\n" for _ in range(r.randrange(30))).encode()
+                j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True, input=given); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; "HANDS" in os.environ and print("HAND", *f, *a); continue
-                g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; fuzz_log.note(c, d, w, f, x); c["~with includes"] += inc
+                g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True, input=given); c[a[0] + " answered"] += 1; fuzz_log.note(c, d, w, f, x); c["~with includes"] += inc
                 # What a remote had promised and can't be had: ours names the object and the reason.
                 if b' from promisor remote\n' in j.stderr and (g.returncode, g.stdout) == (j.returncode, j.stdout): continue
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):

@@ -1,0 +1,47 @@
+/// `git column`: the lines of standard input side by side.
+namespace bit.write.column
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } {
+    try { answer(args)? } catch { lib.Pass {} => .Original }
+}
+
+priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let c: lib.Columns = lib.Columns.new()
+    let (width, apart, indent, end): (u64, u64, str, str) = (lib.list_width(), 1, "", "\n")
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if a == "--mode" || a.starts_with("--mode=") || a == "--no-mode" {
+            let same: str = if a == "--no-mode" { "--no-column" } else { "--column${a[6..]}" }
+            let _ = c.option(same) catch { lib.BadColumns.Word { word } => { std.sys.Stdio.eprintln("error: unsupported option '$word'"); return .Done { status: 129 } } }
+            continue
+        }
+        let cut: u64 = std.bytes.find_byte(a, 0, a.len(), '=')
+        let name: str = a[0..cut].clone()
+        let value: str = if cut < a.len() { a[cut + 1..].clone() } else { k += 1; if k > args.len() { fail lib.Pass {} }; lib.text(args[k - 1])?.clone() }
+        match name {
+            "--command" => {
+                if k > 3 || cut == a.len() { std.sys.Stdio.eprintln("fatal: --command must be the first argument"); return .Done { status: 128 } }
+                let repo: lib.Repo = bit.env.open_shared()?
+                c.settings(repo.config, value)?
+            },
+            "--width" => { let n: u64 = std.num.parse_u64(value) catch { _ => fail lib.Pass {} }; if n > 0 { width = n } },
+            "--padding" => {
+                if value.starts_with("-") { std.sys.Stdio.eprintln("fatal: --padding must be non-negative"); return .Done { status: 128 } }
+                apart = std.num.parse_u64(value) catch { _ => fail lib.Pass {} }
+            },
+            "--indent" => { indent = value },
+            "--nl" => { end = value },
+            _ => fail lib.Pass {},
+        }
+    }
+    // The settings are read in any case, and say when they are broken.
+    let read: Result<lib.Repo, lib.Pass> = try bit.env.open_shared()
+    if read is .Err(_) && !lib.is_alone() { fail lib.Pass {} }
+    c.settle()
+    let lines: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { _ => fail lib.Pass {} }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    c.lay(lines, width, indent, apart, end, mut out)
+    .Done { status: if out.is_empty() { 0 } else { lib.write_out(out)? } }
+}

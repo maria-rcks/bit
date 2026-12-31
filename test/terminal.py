@@ -66,6 +66,16 @@ branch --list o*
 tag
 tag -n
 tag -l v*
+branch -a --column=auto
+branch --column=auto,dense
+tag --column=auto
+status --column=auto
+-c column.ui=auto branch -a
+-c column.ui=auto status
+-c column.ui=auto,row tag
+show --word-diff
+show --color-words
+log -p --graph --word-diff -3
 blame f
 blame dir/some-long-file-name-3.txt
 grep line
