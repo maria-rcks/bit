@@ -26,7 +26,16 @@ pub struct BlameRun {
     pub previous: Option<(u64, u64)>
 }
 
+/// How to look. `moves`: lines moved within the file count with this score and more. `copies`: 1 looks in files the commit changed
+/// too, 2 in all files of the parent where the file is new, and 3 always.
+pub struct Blaming { pub blank: bool = false, pub moves: Option<u64> = .None, pub copies: u8 = 0, pub copy_score: u64 = 40 }
+
 pub struct Blame {
+    how: Blaming
+    /// How many letters and digits come before each line of the range.
+    letters: Vec<u64>
+    /// By commit and path: where the file was before.
+    earlier: Map<(u64, u64), (u64, u64)>
     pub runs: Vec<BlameRun>
     pub paths: Vec<str>
     walks: Vec<Walk>
@@ -42,27 +51,48 @@ pub struct Blame {
 /// No commit yet: the file on disk.
 pub const ON_DISK: u64 = 0xFFFFFFFFFFFFFFFF
 
-/// Finds the commits of the lines `ranges` of `path` as commit `start` has it. With `disk`, the file has that content
+/// Finds the commits of the lines `ranges`, each a first line and how many, of `path` as commit `start` has it. With `disk`, the file has that content
 /// now, and `start` is its parent. Lines of `disk` that no commit has are [[ON_DISK]].
-pub fn find_blame(mut store: Store, mut h: History, start: u64, path: str, disk: Option<Vec<u8>>, first: u64, count: u64, incremental: bool) -> Blame needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    let b: Blame = Blame { runs: [], paths: [], walks: [], open: [], book: LineBook.new(), versions: [], lines: Vec.filled(if incremental { 0 } else { count }, Blamed { commit: ON_DISK, path: 0, line: 0 }), asked: [] }
+pub fn find_blame(mut store: Store, mut h: History, start: u64, path: str, disk: Option<Vec<u8>>, ranges: Vec<(u64, u64)>, incremental: bool, how: Blaming, repo: Repo) -> Blame needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let count: u64 = 0
+    let spans: Vec<Stretch> = []
+    for (at, many) in ranges { spans.push(Stretch { at, count: many, final: count }); count += many }
+    let b: Blame = Blame { how: Blaming { blank: how.blank, moves: how.moves, copies: how.copies, copy_score: how.copy_score }, letters: [0], earlier: Map.new(), runs: [], paths: [], walks: [], open: [], book: LineBook.new(how.blank), versions: [], lines: Vec.filled(if incremental { 0 } else { count }, Blamed { commit: ON_DISK, path: 0, line: 0 }), asked: [] }
     let _ = b.path_number(path)
-    let .Some(e) = path_entry(mut store, h.commits[start].tree, path)? else { fail Pass {} }
+    let there: Option<Entry> = path_entry(mut store, h.commits[start].tree, path)?
+    if there.is_none() {
+        // The file is new. Only its lines can come from others.
+        let .Some(now) = disk else { fail Pass {} }
+        if incremental { fail Pass {} }
+        for s in spans { for k in 0..s.count { b.lines[s.final + k].line = s.at + k } }
+        if how.moves.is_some() {
+            b.count_letters(now, ranges)
+            let text: Numbered = b.book.read(now.clone(), Numbered.empty())
+            b.look_around(mut store, h, repo, text, 0, .None, [(start, .None)], mut spans)?
+        }
+        while b.open.len() > 0 { let s: Suspect = b.open.pop() ?? { break }; b.settle(mut store, mut h, repo, s)? }
+        return b
+    }
+    let e: Entry = there ?? { fail Pass {} }
     if e.mode & 0xF000 != 0x8000 { fail Pass {} }
-    let spans: Vec<Stretch> = [Stretch { at: first, count, final: 0 }]
+    if incremental && how.moves.is_some() { fail Pass {} }
+    if how.moves.is_some() { b.count_letters(if disk is .Some(now) { now } else { read_object(mut store, e.id)?.data }, ranges) }
     if disk is .Some(now) {
         if incremental { fail Pass {} }
+        b.earlier.insert((ON_DISK, 0), (start, 0))
         let old: Object = read_object(mut store, e.id)?
-        for k in 0..count { b.lines[k].line = first + k }
+        for s in spans { for k in 0..s.count { b.lines[s.final + k].line = s.at + k } }
         let was: Numbered = b.book.read(old.data.clone(), Numbered.empty())
         let is_now: Numbered = b.book.read(now.clone(), was)
-        spans = pass_on(b.book.changes(was, is_now), mut spans)
+        let left: Vec<Stretch> = move spans
+        spans = pass_on(b.book.changes(was, is_now), mut left)
         b.versions.push((e.id, was))
+        if how.moves.is_some() { b.look_around(mut store, h, repo, is_now, 0, .None, [(start, .Some((0, e.id)))], mut left)? }
     }
     b.give(h, start, 0, e.id, spans)
     while b.open.len() > 0 {
         let s: Suspect = b.open.pop() ?? { break }
-        b.settle(mut store, mut h, s)?
+        b.settle(mut store, mut h, repo, s)?
     }
     b
 }
@@ -100,7 +130,7 @@ priv fn Blame.give(mut b: Blame, h: History, commit: u64, path: u64, blob: Oid, 
 }
 
 /// Keeps the lines a commit brought in, and gives the others to its parents.
-priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, s: Suspect) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, repo: Repo, s: Suspect) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let i: u64 = s.commit
     // Most commits don't touch the file. While there is one parent, nobody else has a say.
     while h.commits[i].parents.len() == 1 && b.open.len() == 0 {
@@ -166,6 +196,17 @@ priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, s: Suspect)
             b.give(h, p, path, id, passed)
         }
     }
+    if sources.len() > 0 && !b.earlier.contains((i, s.path)) { b.earlier.insert((i, s.path), (sources[0].0, sources[0].1)) }
+    if b.how.moves.is_some() && left.len() > 0 && n > 0 {
+        let parents: Vec<(u64, Option<(u64, Oid)>)> = []
+        for k in 0..n {
+            let p: u64 = h.parent(mut store, i, k)?
+            parents.push((p, for (q, path, id) in sources { if q == p { break .Some((path, id)) } } else { .None }))
+        }
+        let now: u64 = b.version(mut store, s.blob, .None)?
+        let text: Numbered = b.versions[now].1.clone()
+        b.look_around(mut store, h, repo, text, s.path, .Some(h.commits[i].tree), parents, mut left)?
+    }
     if b.lines.len() == 0 {
         // A merge can have more than one previous name and a different traversal order.
         if n > 1 { fail Pass {} }
@@ -177,6 +218,124 @@ priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, s: Suspect)
     }
     for span in left { for k in 0..span.count { b.lines[span.final + k] = Blamed { commit: i, path: s.path, line: span.at + k } } }
 }
+
+priv fn Blame.count_letters(mut b: Blame, d: [u8], ranges: Vec<(u64, u64)>) {
+    let (line, at, n, which): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while at < d.len && which < ranges.len() {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        if line >= ranges[which].0 {
+            for c in d[at..end] { if (c >= '0' && c <= '9') || (c | 32 >= 'a' && c | 32 <= 'z') { n += 1 } }
+            b.letters.push(n)
+        }
+        at = end
+        line += 1
+        if line == ranges[which].0 + ranges[which].1 { which += 1 }
+    }
+}
+
+/// How much lines weigh: one more than their letters and digits.
+priv fn Blame.score(b: Blame, final: u64, count: u64) -> u64 { b.letters[final + count] - b.letters[final] + 1 }
+
+/// Lines that an older file has as well: how much they weigh, where they are in the stretch and in that file, and how many.
+@derive(Copy)
+priv struct Find { score: u64, skip: u64, at: u64, count: u64 }
+
+/// The best piece of a stretch in another file, or `best` when that is better. Of equals the last one counts.
+priv fn Blame.find_in(mut b: Blame, old: u64, now: Numbered, s: Stretch, best: Find) -> Find {
+    let part: Numbered = now.part(s.at, s.count)
+    if !b.book.meet(b.versions[old].1, part) { return best }
+    let (out, there, here): (Find, u64, u64) = (best, 0, 0)
+    let changes: Vec<Change> = b.book.changes(b.versions[old].1, part)
+    for k in 0..changes.len() + 1 {
+        let stop: u64 = if k < changes.len() { changes[k].new } else { s.count }
+        if here < stop {
+            let score: u64 = b.score(s.final + here, stop - here)
+            if score >= out.score { out = Find { score, skip: here, at: there, count: stop - here } }
+        }
+        if k < changes.len() { there = changes[k].old + changes[k].old_count; here = changes[k].new + changes[k].new_count }
+    }
+    out
+}
+
+/// Puts what weighs `least` or less aside.
+priv fn Blame.sift(b: Blame, mut left: Vec<Stretch>, mut small: Vec<Stretch>, least: u64) {
+    let kept: Vec<Stretch> = []
+    for s in left { if b.score(s.final, s.count) <= least { small.push(s) } else { kept.push(s) } }
+    left = kept
+}
+
+/// `-M` and `-C`: looks for lines that no parent has at their place in other places there. What is found goes to that parent.
+/// `path` is the file, and `tree` the commit it is in, or nothing for the file on disk.
+priv fn Blame.look_around(mut b: Blame, mut store: Store, h: History, repo: Repo, now: Numbered, path: u64, tree: Option<Oid>, parents: Vec<(u64, Option<(u64, Oid)>)>, mut left: Vec<Stretch>) needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let least: u64 = b.how.moves ?? 0
+    let small: Vec<Stretch> = []
+    b.sift(mut left, mut small, least)
+    for (p, before) in parents {
+        let .Some((there, id)) = before else { continue }
+        b.take_from(mut store, h, p, now, [(b.paths[there].clone(), id)], least, mut left, mut small)?
+    }
+    if b.how.copies > 0 {
+        let score: u64 = b.how.copy_score
+        if score < least { for s in small { left.push(s) }; small = []; left.sort_by { x, y => std.Ord.cmp(x.at, y.at) } }
+        if score != least { b.sift(mut left, mut small, score) }
+        for (p, before) in parents {
+            if left.len() == 0 { break }
+            let known: str = if before is .Some((there, _)) { b.paths[there].clone() } else { "" }
+            let all: bool = b.how.copies > 2 || b.how.copies == 2 && known != b.paths[path]
+            let c: Changes = Changes.new()
+            if all { compare_trees(mut store, .Some(h.commits[p].tree), .None, b"", [], mut c)? }
+            else if tree is .Some(t) { compare_trees(mut store, .Some(h.commits[p].tree), .Some(t), b"", [], mut c)? }
+            else {
+                let old: Object = tree_of(mut store, h.commits[p].id)?
+                let index: Index = open_index_of(repo)?
+                let done: Result<(), Pass> = try compare_index(mut store, old, index, [], mut c)
+                close_index(move index)
+                done?
+            }
+            let files: Vec<(str, Oid)> = []
+            for i in 0..c.list.len() {
+                let old: Version = c.list[i].old
+                if old.mode == 0 || old.mode & 0xF000 == 0xE000 || std.bytes.eq(c.name(i), known) { continue }
+                files.push((text(c.name(i))?, old.id))
+            }
+            b.take_from(mut store, h, p, now, files, score, mut left, mut small)?
+        }
+    }
+    for s in small { left.push(s) }
+}
+
+/// Gives parent `p` the best piece of each stretch that one of its files has, and looks again at what is left of it.
+priv fn Blame.take_from(mut b: Blame, mut store: Store, h: History, p: u64, now: Numbered, files: Vec<(str, Oid)>, least: u64, mut left: Vec<Stretch>, mut small: Vec<Stretch>) needs { std.os.Libc } fails { Pass } {
+    let kept: Vec<Stretch> = []
+    while left.len() > 0 {
+        let best: Vec<(Find, u64)> = Vec.filled(left.len(), (Find { score: 0, skip: 0, at: 0, count: 0 }, 0))
+        for f in 0..files.len() {
+            let old: u64 = b.version(mut store, files[f].1, .None)?
+            for k in 0..left.len() {
+                let found: Find = b.find_in(old, now, left[k], Find { score: best[k].0.score, skip: 0, at: 0, count: 0 })
+                if found.count > 0 { best[k] = (found, f) }
+            }
+        }
+        let next: Vec<Stretch> = []
+        for k in 0..left.len() {
+            let s: Stretch = left[k]
+            let (found, f): (Find, u64) = best[k]
+            if found.count == 0 || found.score <= least { kept.push(s); continue }
+            if found.skip > 0 { next.push(Stretch { at: s.at, count: found.skip, final: s.final }) }
+            let end: u64 = found.skip + found.count
+            if end < s.count { next.push(Stretch { at: s.at + end, count: s.count - end, final: s.final + end }) }
+            let to: u64 = b.path_number(files[f].0)
+            if files.len() > 1 || !b.asked.contains(files[f].0.clone()) { b.asked.push(files[f].0.clone()) }
+            b.give(h, p, to, files[f].1, [Stretch { at: found.at, count: found.count, final: s.final + found.skip }])
+        }
+        left = next
+        b.sift(mut left, mut small, least)
+    }
+    left = kept
+}
+
+/// Where a file was before a commit.
+pub fn Blame.before(b: Blame, commit: u64, path: u64) -> Option<(u64, u64)> { b.earlier.lookup((commit, path)) }
 
 priv fn Blame.unchanged(mut b: Blame, mut store: Store, mut h: History, path: u64, i: u64, k: u64, p: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Pass } {
     b.walks[path].same_file(mut store, mut h, i, k, p)?

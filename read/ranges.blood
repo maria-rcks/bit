@@ -1,0 +1,112 @@
+/// The line ranges of `-L`, as `blame` and `log` take them: numbers, `/PATTERN/`, `+N` and `-N`, and `:PATTERN` for a function.
+namespace read
+
+/// A range that can't be, in git's words.
+struct BadRange { text: str }
+
+/// The lines that `-L` asks for, sorted and without overlap: the first one, from 0, and how many. Each range is looked for behind the
+/// one before it.
+fn ranges_in(asked: Vec<str>, file: [u8], name: str, language: lib.Language) -> Vec<(u64, u64)> fails { lib.Pass, BadRange } {
+    let starts: Vec<u64> = [0]
+    while starts[starts.len() - 1] < file.len { starts.push(std.num.min(std.bytes.find_byte(file, starts[starts.len() - 1], file.len, '\n') + 1, file.len)) }
+    let total: u64 = starts.len() - 1
+    let all: Vec<(u64, u64)> = []
+    let anchor: u64 = 1
+    for one in asked {
+        let (from, to): (u64, u64) = if one.starts_with(":") || one.starts_with("^:") { function_in(one, file, starts, anchor, language)? } else { range_in(one, file, starts, anchor)? }
+        if from > total { fail BadRange { text: "file $name has only $total line${if total == 1 { "" } else { "s" }}" } }
+        to = std.num.min(to, total)
+        all.push((from - 1, to - from + 1))
+        anchor = to + 1
+    }
+    all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let out: Vec<(u64, u64)> = []
+    for (from, count) in all {
+        if out.len() > 0 {
+            let (first, many): (u64, u64) = out[out.len() - 1]
+            if from <= first + many { out[out.len() - 1] = (first, std.num.max(first + many, from + count) - first); continue }
+        }
+        out.push((from, count))
+    }
+    out
+}
+
+/// A pattern at `at`, between slashes, and moves behind it.
+priv fn slashed(s: str, mut at: u64) -> str fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    at += 1
+    while at < s.len() && s.byte(at) != '/' {
+        if s.byte(at) == '\\' && at + 1 < s.len() {
+            if s.byte(at + 1) != '/' { out.push_byte('\\') }
+            at += 1
+        }
+        out.push_byte(s.byte(at))
+        at += 1
+    }
+    if at >= s.len() { fail lib.Pass {} }
+    at += 1
+    lib.text(out)?.clone()
+}
+
+/// The first line from `from` on, counted from 1, that a pattern matches.
+priv fn seek_line(p: str, file: [u8], starts: Vec<u64>, from: u64, headings: Option<lib.Language>) -> u64 fails { lib.Pass, BadRange } {
+    let pattern: Pattern = translate(p, .Basic, false, false)?
+    if pattern.classes { fail lib.Pass {} }
+    let m: regex.Matcher = regex.Matcher.compile(pattern.strict, regex.CompileOptions { budget: .Runtime, unicode: true }) catch { regex.Refused { .. } => fail lib.Pass {} }
+    for k in from - 1..starts.len() - 1 {
+        let line: [u8] = file[starts[k]..starts[k + 1]]
+        if headings is .Some(l) { if !lib.is_heading(line, l) { continue } }
+        let text: str = lib.text(line[0..if line.len > 0 && line[line.len - 1] == '\n' { line.len - 1 } else { line.len }])?.clone()
+        if regex.is_match(m, text) { return k + 1 }
+    }
+    fail BadRange { text: "-L parameter '$p' starting at line $from: ${if headings.is_some() { "no match" } else { "No match" }}" }
+}
+
+priv fn digits_at(s: str, mut at: u64) -> u64 fails { lib.Pass } {
+    let from: u64 = at
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+    if at == from { fail lib.Pass {} }
+    std.num.parse_u64(s[from..at].clone()) catch { _ => fail lib.Pass {} }
+}
+
+priv fn range_in(s: str, file: [u8], starts: Vec<u64>, anchor: u64) -> (u64, u64) fails { lib.Pass, BadRange } {
+    let total: u64 = starts.len() - 1
+    let (at, from): (u64, u64) = (0, 1)
+    if s.starts_with("/") { from = seek_line(slashed(s, mut at)?, file, starts, anchor, .None)? }
+    else if s.starts_with("^/") { at = 1; from = seek_line(slashed(s, mut at)?, file, starts, 1, .None)? }
+    else if !s.starts_with(",") {
+        let minus: bool = s.starts_with("-")
+        if minus || s.starts_with("+") { at = 1 }
+        from = digits_at(s, mut at)?
+        if minus || from == 0 { fail BadRange { text: "-L invalid line number: ${if minus { "-" } else { "" }}$from" } }
+    }
+    if at == s.len() { return (from, std.num.max(from, total)) }
+    if s.byte(at) != ',' { fail lib.Pass {} }
+    at += 1
+    if at == s.len() { return (from, std.num.max(from, total)) }
+    let to: u64 = 0
+    if s.byte(at) == '/' { to = seek_line(slashed(s, mut at)?, file, starts, std.num.min(from + 1, total + 1), .None)? }
+    else if s.byte(at) == '+' || s.byte(at) == '-' {
+        let back: bool = s.byte(at) == '-'
+        at += 1
+        let n: u64 = digits_at(s, mut at)?
+        if n == 0 { fail BadRange { text: "-L invalid empty range" } }
+        if back { to = from; from = if n > from { 1 } else { from - n + 1 } } else { to = from + n - 1 }
+    } else {
+        to = digits_at(s, mut at)?
+        if to == 0 { fail BadRange { text: "-L invalid line number: 0" } }
+    }
+    if at != s.len() { fail lib.Pass {} }
+    if to < from { (to, from) } else { (from, to) }
+}
+
+/// A function goes from the line that names it to the next one that names another.
+priv fn function_in(s: str, file: [u8], starts: Vec<u64>, anchor: u64, language: lib.Language) -> (u64, u64) fails { lib.Pass, BadRange } {
+    let again: bool = s.starts_with("^")
+    let p: str = s[if again { 2 } else { 1 }..].clone()
+    if p.is_empty() || p.contains(":") { fail lib.Pass {} }
+    let from: u64 = seek_line(p, file, starts, if again { 1 } else { anchor }, .Some(language))?
+    let to: u64 = from
+    while to < starts.len() - 1 && !lib.is_heading(file[starts[to]..starts[to + 1]], language) { to += 1 }
+    (from, to)
+}
