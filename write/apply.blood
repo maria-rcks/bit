@@ -18,6 +18,9 @@ struct Ask {
     spoken: bool = false
     /// `error-all`: every remark, and not the first five.
     loud: bool = false
+    /// `--ignore-whitespace`: one gap is as good as another. `told`: said on the command line, whatever the settings are.
+    loose: bool = false
+    told: bool = false
     files: Vec<str> = []
     /// `-p` and `--directory`: how many folders names lose, and which one they get.
     strips: u64 = 1
@@ -153,9 +156,10 @@ priv fn parse_words(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } 
             "-v" | "--verbose" => { q.wordy = true }, "-q" | "--quiet" => { q.quiet = true }, "--reject" => { q.reject = true; q.wordy = true }, "-3" | "--3way" => { q.three = true },
             "-N" | "--intent-to-add" => { q.intent = true }, "--unidiff-zero" => { q.zero = true }, "--recount" => { q.recount = true }, "--allow-empty" => { q.empty = true },
             "--allow-overlap" => fail lib.Pass {},
+            "--ignore-whitespace" | "--ignore-space-change" => { q.loose = true; q.told = true }, "--no-ignore-whitespace" => { q.loose = false; q.told = true },
             "--directory" => { q.root = value ?? ""; while q.root.ends_with("/") { q.root = q.root[0..q.root.len() - 1].clone() }; if q.root.starts_with("/") || q.root.contains("..") || q.root.starts_with(".") { fail lib.Pass {} }; if !q.root.is_empty() { q.root.push("/") } },
             "--include" => { q.limits.push((true, value ?? "")) }, "--exclude" => { q.limits.push((false, value ?? "")) },
-            "--whitespace" => { q.spoken = true; q.space = match value ?? "" { "warn" => 'w', "nowarn" => 'n', "fix" | "strip" => 'f', "error" => 'e', "error-all" => { q.loud = true; 'e' }, _ => fail Stop { text: "error: unrecognized whitespace option '${value ?? ""}'", status: 129 } } },
+            "--whitespace" => { q.loud = false; q.look_out(value ?? "", 129)? },
             _ => {
                 if a.starts_with("-p") && a.len() > 2 { q.counted = true; q.strips = std.num.parse_u64(a[2..].clone()) catch { _ => fail lib.Pass {} } } else { fail lib.Pass {} }
             },
@@ -165,6 +169,12 @@ priv fn parse_words(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } 
     if q.three { q.index = true }
     if q.space == 'e' && q.quiet { fail lib.Pass {} }
     q
+}
+
+/// What to do about white space, by its name on the command line or in the settings.
+priv fn Ask.look_out(mut q: Ask, word: str, status: u8) fails { Stop } {
+    q.space = match word { "warn" => 'w', "nowarn" => 'n', "fix" | "strip" => 'f', "error" => 'e', "error-all" => { q.loud = true; 'e' }, _ => fail Stop { text: "error: unrecognized whitespace option '$word'", status } }
+    q.spoken = true
 }
 
 /// Whether anything is to be changed, and not only shown.
@@ -178,7 +188,14 @@ priv fn answer(given: Ask, texts: Vec<std.bytes.Bytes>, names: Vec<str>, mut sai
     if repo is .Some(r) {
         q.prefix = r.prefix.clone()
         let config: lib.Config = r.config
-        for s in config.settings { let section: [u8] = config.section(s); if section.len == 5 && std.bytes.eq_ignore_ascii_case(section, 0, 5, "apply") { fail lib.Pass {} } }
+        // git looks at both, even where the command line has the last word.
+        let (space, loud, spoken): (u8, bool, bool) = (q.space, q.loud, q.spoken)
+        if config.text("apply", .None, "whitespace")? is .Some(v) { q.look_out(lib.text(v)?.clone(), 128)?; if spoken { q.space = space; q.loud = loud } }
+        if config.text("apply", .None, "ignorewhitespace")? is .Some(v) {
+            let word: str = lib.text(v)?.clone()
+            let loose: bool = match word { "no" | "false" | "never" | "none" => false, "change" => true, _ => fail Stop { text: "error: unrecognized whitespace ignore option '$word'", status: 128 } }
+            if !q.told { q.loose = loose }
+        }
         if config.find("core", .None, "whitespace").is_some() { fail lib.Pass {} }
     }
     let parts: Vec<Part> = []
@@ -276,7 +293,8 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
         return status
     }
     let .Some(r) = repo else { fail lib.Pass {} }
-    if q.reject || q.intent { fail lib.Pass {} }
+    if q.intent { fail lib.Pass {} }
+    let failed: Option<u64> = .None
     bit.env.plain_index(r)?
     let path: str = bit.env.index_of(r)?
     let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
@@ -284,7 +302,7 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     for e in ix.entries { if e.stage() != 0 { fail lib.Pass {} } }
     if !q.cached { bit.outgoing.present(ix)? }
-    if !acts { let failed: Option<u64> = .None; let _ = results(q, texts, repo, .Some(ix), parts, names, mut marks, mut said, mut failed)?; return 0 }
+    if !acts { let _ = results(q, texts, repo, .Some(ix), parts, names, mut marks, mut said, mut failed)?; return 0 }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail Stop { text: "error: ${e.text()}", status: 1 } }
     let stopped: Option<Stop> = .None
@@ -292,7 +310,7 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
         // Under the lock nobody changes it any more.
         let now: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
         bit.settings.facts(r.config, mut now)?
-        let jobs: Vec<Job> = try { let failed: Option<u64> = .None; results(q, texts, repo, .Some(now.clone()), parts, names, mut marks, mut said, mut failed)? } catch { Stop { text, status } => { stopped = .Some(Stop { text, status }); fail lib.Pass {} }, _ => ? }
+        let jobs: Vec<Job> = try { results(q, texts, repo, .Some(now.clone()), parts, names, mut marks, mut said, mut failed)? } catch { Stop { text, status } => { stopped = .Some(Stop { text, status }); fail lib.Pass {} }, _ => ? }
         if !q.cached { check_rules(r, parts, jobs)? }
         // Objects nobody refers to do no harm when it stops here.
         let ids: Vec<git.Oid> = store_all(r, jobs, sync.loose)?
@@ -302,9 +320,12 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
         .Err(_) => { keeper.abandon(move l); if stopped is .Some(e) { fail Stop { text: e.text.clone(), status: e.status } }; fail lib.Pass {} },
         .Ok((after, jobs, ids)) => {
             if q.space == 'e' && marks.count > 0 { keeper.abandon(move l); return 0 }
-            remark(q, marks, mut said)
+            until = failed ?? std.u64.MAX
+            if failed.is_none() { remark(q, marks, mut said) }
             let status: u8 = if q.cached { 0 } else { write_files(jobs, q.prefix) }
             if status != 0 { keeper.abandon(move l); return status }
+            // What was rejected leaves the index as it was, also for what fitted.
+            if failed.is_some() || for j in jobs { if j.rejects.len() > 0 { break true } } else { false } { keeper.abandon(move l); return 1 }
             let torn: bool = for j in jobs { if j.sides.len() > 0 { break true } } else { false }
             let done: bool = if update(r, mut after, jobs, ids, q.cached) { if torn { clash(r, mut after, jobs, sync.loose) } else { true } } else { false }
             if done { done = (try l.write(after.to_bytes())).is_ok() }
@@ -655,8 +676,6 @@ priv fn read_hunk(d: [u8], mut at: u64, q: Ask, makes: bool, drops: bool, file: 
                     }
                     if q.space != 'n' && !marks.mute && marks_space(one[1..]) {
                         let tail: bool = one[one.len - 1] == ' ' || one[one.len - 1] == '\t' || one[one.len - 1] == '\r'
-                        // Spaces before a tab are put right in a way of git's own.
-                        if q.space == 'f' && early_space(one[1..]) { fail lib.Pass {} }
                         marks.count += 1
                         // git doesn't call it fixed when only the carriage return goes.
                         let end: u64 = one.len - (if one[one.len - 1] == '\r' { 1u64 } else { 0u64 })
@@ -817,7 +836,7 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
             if q.three { said.push_str("Falling back to direct application...\n") }
             match swapped(repo, p, now.data, old)? {
                 .Ok(data) => { next.data = data; if q.wordy { after.push("Applied patch ${p.shown()} cleanly.\n") } },
-                .Err(text) => { said.push_str("error: $text\nerror: $name: patch does not apply\n"); bad = true; torn = !q.reject; continue },
+                .Err(text) => { said.push_str("error: $text\nerror: ${if p.makes { name } else { old }}: patch does not apply\n"); bad = true; torn = !q.reject; continue },
             }
             merged = true
         } else if q.three {
@@ -847,7 +866,7 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
             match patched(now.data, texts[p.at], p.hunks, q, q.reject, old, names[p.at], mut marks)? {
                 .Ok(way) => {
                     said.push_str(way.said)
-                    if p.drops && way.data.len() > 0 { fail lib.Pass {} }
+                    if p.drops && way.data.len() > 0 { said.push_str("error: removal patch leaves file contents\nerror: $old: patch does not apply\n"); bad = true; torn = !q.reject; continue }
                     next.data = way.data.clone()
                     if way.misses.is_empty() { if q.wordy { after.push("Applied patch ${p.shown()} cleanly.\n") } } else {
                         lost = true
@@ -860,10 +879,9 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
                 },
                 .Err(m) => {
                     let line: u64 = m.line
-                    if q.space == 'f' { fail lib.Pass {} }
                     said.push_str(m.said)
                     if q.wordy && !q.quiet { said.push_str(searched(texts[p.at], p.hunks, line, q)) }
-                    said.push_str("error: patch failed: $old:$line\nerror: $name: patch does not apply\n")
+                    said.push_str("error: patch failed: $old:$line\nerror: ${if p.makes { name } else { old }}: patch does not apply\n")
                     bad = true; torn = !q.reject
                     continue
                 },
@@ -1036,7 +1054,7 @@ priv fn patched(old: [u8], d: [u8], hunks: Vec<Hunk>, q: Ask, lenient: bool, nam
     for n in 0..hunks.len() {
         let h: Hunk = hunks[n]
         let (before, after): (Vec<Piece>, Vec<Piece>) = lines_of(d, h, q)
-        let .Some(spot) = place(old, d, image, before, h, q.zero) else {
+        let .Some((spot, how)) = place(old, d, image, before, h, q) else {
             if !lenient { return .Err(Miss { line: h.old_at, said }) }
             misses.push(n)
             said.push("${searched(d, hunks, h.old_at, q)}error: patch failed: $name:${h.old_at}\n")
@@ -1054,6 +1072,14 @@ priv fn patched(old: [u8], d: [u8], hunks: Vec<Hunk>, q: Ask, lenient: bool, nam
             let by: i64 = if q.back { meant - spot.to_i64() } else { spot.to_i64() - meant }
             said.push("Hunk #${n + 1} succeeded at ${spot + 1} (offset $by line${if by == 1 { "" } else { "s" }}).\n")
         }
+        // Lines that stay are the file's own, put right if need be. Otherwise those of the patch are the same.
+        if how != 'e' {
+            let k: u64 = 0
+            for i in 0..std.num.min(before.len(), image.len() - spot) {
+                while k < after.len() && after[k].from < before[i].from { k += 1 }
+                if k < after.len() && after[k].from == before[i].from { after[k] = Piece { patch: image[spot + i].patch, set: true, from: image[spot + i].from, to: image[spot + i].to, trim: how == 'f' } }
+            }
+        }
         let next: Vec<Piece> = Vec.with_capacity(image.len() + after.len())
         for k in 0..spot { next.push(image[k]) }
         for a in after { next.push(a) }
@@ -1064,10 +1090,7 @@ priv fn patched(old: [u8], d: [u8], hunks: Vec<Hunk>, q: Ask, lenient: bool, nam
     for p in image {
         let l: [u8] = bytes_of(old, d, p)
         if !p.trim { out.push_bytes(l); continue }
-        let end: u64 = l.len
-        while end > 0 && (l[end - 1] == ' ' || l[end - 1] == '\t' || l[end - 1] == '\r' || l[end - 1] == '\n') { end -= 1 }
-        out.push_bytes(l[0..end])
-        if l.len > 0 && l[l.len - 1] == '\n' { out.push('\n') }
+        out.push_bytes(mended(l))
     }
     .Ok(Way { data: out, said, misses })
 }
@@ -1086,30 +1109,84 @@ priv fn searched(d: [u8], hunks: Vec<Hunk>, line: u64, q: Ask) -> str {
     std.text.from_utf8_lossy(out).clone()
 }
 
-priv fn fits(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, at: u64) -> bool {
-    if at + before.len() > image.len() { return false }
-    for i in 0..before.len() {
-        let p: Piece = image[at + i]
-        if p.set || !std.bytes.eq(bytes_of(old, d, p), bytes_of(old, d, before[i])) { return false }
-    }
-    true
+/// A line without what git calls wrong: white space at its end, and spaces before a tab at its start.
+priv fn mended(l: [u8]) -> Vec<u8> {
+    let end: u64 = l.len
+    while end > 0 && lib.is_space(l[end - 1]) { end -= 1 }
+    let (tabs, k): (u64, u64) = (0, 0)
+    while k < end && (l[k] == ' ' || l[k] == '\t') { if l[k] == '\t' { tabs = k + 1 }; k += 1 }
+    let out: Vec<u8> = Vec.with_capacity(l.len)
+    // Eight spaces are a tab, and fewer are part of the next one.
+    let run: u64 = 0
+    for b in l[0..tabs] { if b == '\t' { out.push(b); run = 0 } else { run += 1; if run == 8 { out.push('\t'); run = 0 } } }
+    out.push_bytes(l[tabs..end])
+    if l.len > 0 && l[l.len - 1] == '\n' { out.push('\n') }
+    out
 }
 
-/// Where the lines `before` a hunk are. One that starts at the first line, or has no unchanged lines after
+/// Whether two lines differ only in how wide their gaps are, and in how they end.
+priv fn alike(a: [u8], b: [u8]) -> bool {
+    let (m, n): (u64, u64) = (a.len, b.len)
+    while m > 0 && (a[m - 1] == '\n' || a[m - 1] == '\r') { m -= 1 }
+    while n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r') { n -= 1 }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < m && j < n {
+        if lib.is_space(a[i]) != lib.is_space(b[j]) { return false }
+        if !lib.is_space(a[i]) { if a[i] != b[j] { return false }; i += 1; j += 1; continue }
+        while i < m && lib.is_space(a[i]) { i += 1 }
+        while j < n && lib.is_space(b[j]) { j += 1 }
+    }
+    i == m && j == n
+}
+
+/// Whether the lines `before` a hunk are at a place: 0 for no, `e` for exactly, `l` with other gaps, `f` when both are put right.
+/// `last`: nothing may follow them.
+priv fn fits(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, at: u64, last: bool, q: Ask) -> u8 {
+    let here: u64 = image.len() - at
+    if last && before.len() < here { return 0 }
+    if before.len() > here {
+        // Empty lines at the end that aren't there don't count where git puts them right.
+        if q.space != 'f' || here == 0 { return 0 }
+        for p in before.view_of()[here..] { for b in bytes_of(old, d, p) { if !lib.is_space(b) { return 0 } } }
+    }
+    let most: u64 = std.num.min(before.len(), here)
+    let same: bool = before.len() <= here && for i in 0..most {
+        let p: Piece = image[at + i]
+        let (has, wants): ([u8], [u8]) = (bytes_of(old, d, p), bytes_of(old, d, before[i]))
+        if p.set { return 0 }
+        if std.bytes.eq(has, wants) { continue }
+        // Before other lines git doesn't see that the last one should end without a new line.
+        if !last && i + 1 == most && wants.len > 0 && wants[wants.len - 1] != '\n' && lib.starts(has, wants) && for b in has[wants.len..] { if !lib.is_space(b) { break false } } else { true } { continue }
+        break false
+    } else { true }
+    if same { return 'e' }
+    if !q.loose && q.space != 'f' { return 0 }
+    for i in 0..most {
+        let p: Piece = image[at + i]
+        if p.set { return 0 }
+        let (has, wants): ([u8], [u8]) = (bytes_of(old, d, p), bytes_of(old, d, before[i]))
+        if !(if q.loose { alike(has, wants) } else { mended(has) == mended(wants) }) { return 0 }
+    }
+    if q.loose { 'l' } else { 'f' }
+}
+
+/// Where the lines `before` a hunk are, and how they fit. One that starts at the first line, or has no unchanged lines after
 /// it, belongs to that end of the file.
-priv fn place(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, h: Hunk, zero: bool) -> Option<u64> {
-    let first: bool = if zero { h.old_at == 0 } else { h.old_at <= 1 }
-    let last: bool = h.trail == 0 && !zero
-    if before.len() > image.len() { return .None }
-    let room: u64 = image.len() - before.len()
+priv fn place(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, h: Hunk, q: Ask) -> Option<(u64, u8)> {
+    let first: bool = if q.zero { h.old_at == 0 } else { h.old_at <= 1 }
+    let last: bool = h.trail == 0 && !q.zero
+    let beyond: bool = before.len() > image.len()
+    if beyond && q.space != 'f' { return .None }
+    let room: u64 = if beyond { image.len() } else { image.len() - before.len() }
     let start: u64 = if first { 0 } else if last { room } else { std.num.min(if h.new_at > 0 { h.new_at - 1 } else { 0 }, image.len()) }
-    if (!first || !last || room == 0) && fits(old, d, image, before, start) { return .Some(start) }
-    if first || last { return .None }
+    let how: u8 = fits(old, d, image, before, start, last, q)
+    if how != 0 { return .Some((start, how)) }
+    if first || last && q.space != 'f' { return .None }
     let low: u64 = start
     let high: u64 = start
     while low > 0 || high < image.len() {
-        if high < image.len() { high += 1; if fits(old, d, image, before, high) { return .Some(high) } }
-        if low > 0 { low -= 1; if fits(old, d, image, before, low) { return .Some(low) } }
+        if high < image.len() { high += 1; how = fits(old, d, image, before, high, last, q); if how != 0 { return .Some((high, how)) } }
+        if low > 0 { low -= 1; how = fits(old, d, image, before, low, last, q); if how != 0 { return .Some((low, how)) } }
     }
     .None
 }

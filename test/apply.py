@@ -26,6 +26,18 @@ def edit(r, g, k):
             elif x < .9: os.chmod(p, os.stat(p).st_mode ^ 0o111)
             else: q = f'{g}/{r.choice(NAMES)}'; os.path.exists(q) or (os.makedirs(os.path.dirname(q), exist_ok=True), os.rename(p, q))
         except OSError: pass
+def gaps(r, g):
+    # White space that somebody else has changed.
+    for n in NAMES:
+        p = f'{g}/{n}'
+        if os.path.isfile(p) and r.random() < .7:
+            l = open(p, 'rb').read().split(b'\n')
+            for i in range(len(l)):
+                x = r.random()
+                if x < .04: l[i] += r.choice([b' ', b'\t', b'  ', b'\r'])
+                elif x < .1: l[i] = l[i].replace(b' ', r.choice([b'  ', b'\t', b' \t', b'']), 1)
+                elif x < .13: l[i] = r.choice([b' ', b'  \t', b'\t']) + l[i]
+            open(p, 'wb').write(b'\n'.join(l) + b'\n' * r.choice([0, 0, 0, 1, 2]))
 def damage(r, p):
     l = p.splitlines(True); i = r.randrange(len(l)) if l else 0; x = r.random()
     if not l: return p
@@ -41,13 +53,14 @@ def case(seed):
     r = random.Random(seed); w = f'{d}/{seed}'; m = w + '/m'; os.makedirs(m); git = lambda *a: run(R, *a, cwd=m); git('init', '-q', '-b', 'main'); bad = []; n = [0, 0, 0, []]
     if r.random() < .3: open(m + '/.gitattributes', 'w').write(r.choice(['* text=auto eol=lf\n*.bat text eol=crlf\n', '* text=auto\n', 'a filter=no\n', 'a -text\n']))
     edit(r, m, 9); git('add', '-A'); git('commit', '-qm', 'one')
-    if r.random() < .1: git('config', *r.choice([('apply.whitespace', 'fix'), ('core.whitespace', 'tab-in-indent'), ('core.fileMode', 'false'), ('core.autocrlf', 'input')]))
+    if r.random() < .1: git('config', *r.choice([('apply.whitespace', r.choice(['fix', 'fix', 'nowarn', 'error', 'bad'])), ('apply.ignorewhitespace', r.choice(['change', 'change', 'no', 'bad'])), ('core.whitespace', 'tab-in-indent'), ('core.fileMode', 'false'), ('core.autocrlf', 'input')]))
     edit(r, m, r.randint(1, 5)); git('add', '-A'); patch = run(r.choice([R, O]), 'diff', '--cached', *r.choice([[], [], ['-M'], ['-U1'], ['-U0'], ['--no-prefix'], ['--binary'], ['-R'], ['--no-renames'], ['-U9'], ['--binary', '-M'], ['--full-index']]), cwd=m)[1]; git('commit', '-qm', 'two', '--allow-empty')
     for step in range(6):
         back = r.random() < .5; git('checkout', '-qf', 'main' if back else 'main~1'); git('clean', '-fdq'); p = damage(r, patch) if r.random() < .3 else patch
         if r.random() < .35: edit(r, m, 1); r.random() < .5 and git('add', '-A')
-        a = [o for o, k in (('--check', .15), ('-R', .85 if back else .1), ('--whitespace=' + r.choice(['nowarn', 'warn', 'fix', 'error', 'error-all']), .25)) if r.random() < k] + r.choice([[], [], ['--index'], ['--cached']]) + r.choice([[]] * 12 + [['-v'], ['-q'], ['--stat'], ['--numstat', '-z'], ['--summary', '--numstat', '--apply'], ['--include=d/*'], ['--exclude=*e*'], ['--directory=d'], ['--directory=up/', '-p1'], ['-p0'], ['-p2'], ['--unidiff-zero']])
-        if '--check' not in a and '--index' not in a and '--cached' not in a and r.random() < .1: a.append(r.choice(['--reject', '-3']))
+        loose = r.random() < .25; loose and (gaps(r, m), r.random() < .8 and git('add', '-A'))
+        a = [o for o, k in (('--check', .15), (r.choice(['--ignore-whitespace', '--ignore-space-change', '--whitespace=fix', '--whitespace=fix']), .8 * loose), ('-R', .85 if back else .1), ('--whitespace=' + r.choice(['nowarn', 'warn', 'fix', 'error', 'error-all']), .25)) if r.random() < k] + r.choice([[], [], ['--index'], ['--cached']]) + r.choice([[]] * 12 + [['-v'], ['-q'], ['--stat'], ['--numstat', '-z'], ['--summary', '--numstat', '--apply'], ['--include=d/*'], ['--exclude=*e*'], ['--directory=d'], ['--directory=up/', '-p1'], ['-p0'], ['-p2'], ['--unidiff-zero']])
+        if '--check' not in a and '--cached' not in a and r.random() < .15: a.append(r.choice(['--reject', '--reject', '-3']) if '--index' not in a else '--reject')
         sub = r.choice(['', '', '', '', 'd'])
         if sub and not os.path.isdir(m + '/' + sub): sub = ''
         piped = r.random() < .4
