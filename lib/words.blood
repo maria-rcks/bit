@@ -1,0 +1,149 @@
+/// `--word-diff`: the hunks of a patch with what changed marked word by word instead of line by line.
+namespace lib
+
+/// How changed words are marked.
+@derive(Copy, Eq)
+pub enum Words { Off, Marks, Colours, Lines }
+
+/// What makes a word, twice where the locale could matter. See `read/pattern.blood`.
+pub struct WordRule { pub strict: str, pub loose: Option<str>, pub wide: bool }
+
+/// The lines that went and those that came, until something is reached that stayed.
+priv struct Pile { old: std.bytes.Bytes, new: std.bytes.Bytes }
+
+priv struct Finders { strict: regex.Matcher, loose: Option<regex.Matcher> }
+
+/// The hunks `d` in this form. Nothing when the rule can't be followed for certain.
+fn worded(d: [u8], mode: Words, rule: Option<WordRule>, p: Paint) -> Option<std.bytes.Bytes> {
+    let finders: Option<Finders> = .None
+    if rule is .Some(r) {
+        let options: regex.CompileOptions = regex.CompileOptions { budget: .Runtime, unicode: r.wide, longest: true }
+        finders = try { .Some(Finders { strict: regex.Matcher.compile(r.strict, options)?, loose: if r.loose is .Some(l) { .Some(regex.Matcher.compile(l, options)?) } else { .None } }) } catch { regex.Refused { .. } => return .None }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len * 5 / 4)
+    let pile: Pile = Pile { old: std.bytes.Bytes.new(), new: std.bytes.Bytes.new() }
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let text: [u8] = d[at..end]
+        at = end + 1
+        let sign: u8 = if text.len > 0 { text[0] } else { ' ' }
+        if sign == '-' { pile.old.push_bytes(text[1..]); pile.old.push_byte('\n'); continue }
+        if sign == '+' { pile.new.push_bytes(text[1..]); pile.new.push_byte('\n'); continue }
+        // A missing end of the file isn't told.
+        if sign == '\\' { continue }
+        if !pile.settle(mode, finders, p, mut out) { return .None }
+        if sign == '@' { put_place_line(text, p, mut out); out.push_byte('\n'); continue }
+        let from: u64 = if mode != .Lines && text.len > 0 { 1 } else { 0 }
+        let till: u64 = if text.len > from && text[text.len - 1] == '\r' { text.len - 1 } else { text.len }
+        if till > from { p.put("diff.context", text[from..till], mut out) }
+        if till < text.len { out.push_byte('\r') }
+        out.push_str(if mode == .Lines { "\n~\n" } else { "\n" })
+    }
+    if !pile.settle(mode, finders, p, mut out) { return .None }
+    .Some(out)
+}
+
+/// The line above a hunk, in colours if there are any.
+fn put_place_line(text: [u8], p: Paint, mut out: std.bytes.Bytes) {
+    let close: u64 = std.bytes.find(text, 2, text.len, "@@") + 2
+    p.put("diff.frag", text[0..close], mut out)
+    if close < text.len {
+        p.put("diff.context", " ", mut out)
+        p.put("diff.func", text[close + 1..], mut out)
+    }
+}
+
+/// Writes what has piled up. False when it isn't certain what a word is.
+priv fn Pile.settle(mut pile: Pile, mode: Words, finders: Option<Finders>, p: Paint, mut out: std.bytes.Bytes) -> bool {
+    if pile.old.is_empty() && pile.new.is_empty() { return true }
+    let (a, b): ([u8], [u8]) = (pile.old.view_of(), pile.new.view_of())
+    if b.len == 0 { put_words(a, "diff.old", mode, p, mut out) } else {
+        let (olds, news): (Vec<(u64, u64)>, Vec<(u64, u64)>) = (words_in(a, finders) ?? { return false }, words_in(b, finders) ?? { return false })
+        let (x, y): (std.bytes.Bytes, std.bytes.Bytes) = (one_a_line(a, olds), one_a_line(b, news))
+        let cut: u64 = equal_end(x, y)
+        let room: DiffRoom = DiffRoom.new()
+        let diff: Diff = room.diff(x.view_range(0, x.len() - cut), y.view_range(0, y.len() - cut), false, false)
+        let at: u64 = 0
+        for c in diff.changes {
+            let (gone, come): ((u64, u64), (u64, u64)) = (span_of(olds, c.old, c.old_count), span_of(news, c.new, c.new_count))
+            if at != come.0 { put_words(b[at..come.0], "diff.context", mode, p, mut out) }
+            if gone.0 != gone.1 { put_words(a[gone.0..gone.1], "diff.old", mode, p, mut out) }
+            if come.0 != come.1 { put_words(b[come.0..come.1], "diff.new", mode, p, mut out) }
+            at = come.1
+        }
+        if at != b.len { put_words(b[at..], "diff.context", mode, p, mut out) }
+    }
+    pile.old = std.bytes.Bytes.new()
+    pile.new = std.bytes.Bytes.new()
+    true
+}
+
+/// From the first of these words to the last. Without any it is the place behind the word before.
+priv fn span_of(words: Vec<(u64, u64)>, first: u64, count: u64) -> (u64, u64) {
+    if count > 0 { return (words[first].0, words[first + count - 1].1) }
+    let at: u64 = if first == 0 { 0 } else { words[first - 1].1 }
+    (at, at)
+}
+
+priv fn one_a_line(d: [u8], words: Vec<(u64, u64)>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len + words.len())
+    for (from, to) in words { out.push_bytes(d[from..to]); out.push_byte('\n') }
+    out
+}
+
+priv fn words_in(d: [u8], finders: Option<Finders>) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    if finders is .None {
+        while true {
+            while at < d.len && is_gap(d[at]) { at += 1 }
+            if at >= d.len { return .Some(out) }
+            let from: u64 = at
+            while at < d.len && !is_gap(d[at]) { at += 1 }
+            out.push((from, at))
+        }
+    }
+    let .Some(f) = finders else { return .None }
+    while at < d.len {
+        // What came before the place it looks from doesn't count, so each time that is the start of a line.
+        let hit: Option<(u64, u64)> = first_in(f.strict, d[at..])
+        if f.loose is .Some(l) { if first_in(l, d[at..]) != hit { return .None } }
+        let .Some((from, to)) = hit else { break }
+        // A word ends with its line.
+        let end: u64 = std.num.min(at + to, std.bytes.find_byte(d, at + from, d.len, '\n'))
+        if end <= at + from { at += from + 1; continue }
+        out.push((at + from, end))
+        at = end
+    }
+    .Some(out)
+}
+
+priv fn first_in(m: regex.Matcher, d: [u8]) -> Option<(u64, u64)> { if m.find_bytes_at(d, 0) is .Some(s) { .Some((s.lo, s.hi)) } else { .None } }
+
+/// A piece of the text with its mark, line by line.
+priv fn put_words(d: [u8], name: str, mode: Words, p: Paint, mut out: std.bytes.Bytes) {
+    let (before, after): (str, str) = match (mode, name) {
+        (.Marks, "diff.old") => ("[-", "-]"),
+        (.Marks, "diff.new") => ("{+", "+}"),
+        (.Lines, "diff.old") => ("-", "\n"),
+        (.Lines, "diff.new") => ("+", "\n"),
+        (.Lines, _) => (" ", "\n"),
+        _ => ("", ""),
+    }
+    let hue: str = p.start(name)
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end > at {
+            out.push_str(hue)
+            out.push_str(before)
+            out.push_bytes(d[at..end])
+            out.push_str(after)
+            if !hue.is_empty() { out.push_str("\x1b[m") }
+        }
+        if end >= d.len { return }
+        out.push_str(if mode == .Lines { "~\n" } else { "\n" })
+        at = end + 1
+    }
+}

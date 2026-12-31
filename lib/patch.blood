@@ -44,6 +44,10 @@ pub struct PatchStyle {
     pub huge: u64 = 536870912
     /// An empty line that didn't change has no space before it.
     pub bare: bool = false
+    /// `--word-diff`, and what a word is, unless that is what stands between spaces. `alone`: there is no git to ask.
+    pub words: Words = .Off
+    pub rule: Option<WordRule> = .None
+    pub alone: bool = false
     /// How many signs `--stat` draws at most, or 0.
     pub most_signs: u64 = 0
 }
@@ -479,7 +483,7 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     }
     if same { return piece }
     // Without context git first cuts off an equal end, which can change the result.
-    let cut: u64 = if style.context == 0 && style.blank == .Counts && !style.whole { equal_end(a, b) } else { 0 }
+    let cut: u64 = if style.context == 0 && !style.whole { equal_end(a, b) } else { 0 }
     let x: [u8] = a[0..a.len - cut]
     let y: [u8] = b[0..b.len - cut]
     let diff: Diff = if style.blank == .Counts { room.diff(x, y, style.minimal, style.nice) } else { diff_blank(x, y, style.blank) }
@@ -487,7 +491,11 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     if style.format == .Patch {
         put_hunks(diff, x, y, style.context, style.between, style.whole, e.language, mut piece.text, idle)
         if style.bare { piece.text = bared(piece.text) }
-        if style.paint.on { piece.text = painted(piece.text, eof_blank(a, b), blank_tail(a), style.paint) }
+        if style.words != .Off {
+            // The words of a language are its own.
+            if style.rule.is_none() && e.language != .Plain && !style.alone { piece.bad = true; return piece }
+            piece.text = worded(piece.text, style.words, style.rule, style.paint) ?? { piece.bad = true; return piece }
+        } else if style.paint.on { piece.text = painted(piece.text, eof_blank(a, b), blank_tail(a), style.paint) }
     }
     if style.no_empty { let n: (u64, u64) = diff.counts(idle, style.context, style.between); piece.added = n.0; piece.removed = n.1 } else { for change in diff.changes {
         piece.added += change.new_count
@@ -618,12 +626,7 @@ priv fn painted(d: [u8], eof: u64, was: (u64, u64), p: Paint) -> std.bytes.Bytes
         at = end + 1
         let sign: u8 = if text.len > 0 { text[0] } else { ' ' }
         if sign == '@' {
-            let close: u64 = std.bytes.find(text, 2, text.len, "@@") + 2
-            p.put("diff.frag", text[0..close], mut out)
-            if close < text.len {
-                p.put("diff.context", " ", mut out)
-                p.put("diff.func", text[close + 1..], mut out)
-            }
+            put_place_line(text, p, mut out)
             let plus: u64 = std.bytes.find_byte(text, 0, text.len, '+') + 1
             old = 0
             let minus: u64 = std.bytes.find_byte(text, 0, text.len, '-') + 1

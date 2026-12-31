@@ -187,6 +187,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.starts_with("--format=") { set_format(mut q, a[9..].clone())? }
         else if a.starts_with("--pretty=") { set_format(mut q, a[9..].clone())? }
         else if a.eq("--quiet") { q.shape.none = true }
+        else if a.eq("--word-diff=color") || a.starts_with("--color-words") { let _ = q.paint.take("--color"); if !q.shape.take(a)? { fail lib.Pass {} } }
         else if a.eq("--check") || a.eq("--exit-code") || a.starts_with("--abbrev=") || a.eq("--no-abbrev") || !q.shape.take(a)? { fail lib.Pass {} }
         if both { k += 1 }
     }
@@ -202,6 +203,8 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
     if q.shape.back || (q.shape.within is .Some(folder) && !folder.is_empty()) || q.shape.check || q.shape.quiet { fail lib.Pass {} }
     // Merges then show what they changed for their first parent.
     if q.first_parent && q.merge_diffs == 'd' { q.merge_diffs = '1' }
+    // In a merge a search looks at each side.
+    if q.joined && (q.shape.filter.len() > 0 || q.seek.looks()) { fail lib.Pass {} }
     if q.first_parent && (q.shape.filter.len() > 0 || q.seek.looks()) { fail lib.Pass {} }
     // `-m` alone doesn't ask for a patch.
     if q.merge_diffs == 'm' && (q.shape.filter.len() > 0 || q.seek.looks()) { fail lib.Pass {} }
@@ -974,7 +977,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     if q.drawn && q.first_parent && walk.specs.len() > 0 { fail lib.Pass {} }
     for n in 0..picked.len() + 1 {
         if q.drawn {
-            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours, !q.lines.is_empty(), seen)? }
+            if n > 0 { weave(mut lanes, picked[n - 1], star_of(q, picked[n - 1], sides), told, n > 1 && !q.ends, mut out, mut page, mut store, mut history, q.first_parent, colours, !q.lines.is_empty(), seen, q.shape.style.words == .Lines)? }
             told = 0
             first = true
         }
@@ -992,7 +995,12 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if q.drawn && (walk.specs.len() > 0 || !q.lines.is_empty()) { c.parents = parents_told(i, history) }
         let merge: bool = c.parents.len() > 1
         // How a merge is compared: with each parent, with the first, with all at once, or not at all.
-        let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else if q.past && q.first_parent && q.merge_diffs == 'm' { '1' } else { q.merge_diffs }
+        let way: u8 = if !merge { '1' } else if q.merge_diffs == 'd' { if q.kind == .Show { 'c' } else { '-' } } else if q.first_parent && q.merge_diffs == 'm' { '1' } else { q.merge_diffs }
+        if way == 'm' && q.shape.any() {
+            // One that is like all of its parents is told once, by itself.
+            let differs: bool = for id in c.parents { let p: u64 = history.load(mut store, id)?; if changes_of(q, .Some(history.commits[p].tree), c.tree, mut store, walk, mut counts, mut attributes)?.list.len() > 0 { break true } } else { false }
+            if !differs { way = '-' }
+        }
         for side in 0..(if way == 'm' && q.shape.any() { c.parents.len() } else { 1 }) {
             let changes: lib.Changes = lib.Changes.new()
             let made: bool = !merge && n >= batch.from && n < batch.from + batch.changes.len()
@@ -1151,7 +1159,7 @@ priv fn parents_told(i: u64, history: lib.History) -> Vec<lib.Oid> {
 }
 
 /// Moves the entry in `out` to `page`, with the drawing before each of its lines.
-priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>, traced: bool, seen: Option<Set<u64>>) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut out: std.bytes.Bytes, mut page: std.bytes.Bytes, mut store: lib.Store, mut history: lib.History, straight: bool, colours: Vec<str>, traced: bool, seen: Option<Set<u64>>, by_word: bool) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let parents: Vec<u64> = parents_shown(i, history)
     if straight && parents.len() > 1 { parents.truncate(1) }
     if seen is .Some(all) { parents.retain { p => all.contains(p) } }
@@ -1177,8 +1185,9 @@ priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut o
         if at >= told && at > 0 { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
         // So it does when what is said ends with an empty line.
         if at > 0 && end == at && end + 1 == told { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
-        // With `-L` git leaves this note without a drawing.
-        if at > 0 && !(traced && at >= told && lib.starts(d[at..end], b"\\ No newline")) { if next < rows.rest.len() { page.push_str(lanes.show(rows.rest[next], colours)); next += 1 } else { page.push_str(lanes.show(lanes.still(), colours)) } }
+        // With `-L` git leaves this note without a drawing, and so it does the ends of lines with `--word-diff=porcelain`.
+        let bare: bool = at >= told && (traced && lib.starts(d[at..end], b"\\ No newline") || by_word && (std.bytes.eq(d[at..end], b"~") || std.bytes.eq(d[at..end], b"\x1b[m~")))
+        if at > 0 && !bare { if next < rows.rest.len() { page.push_str(lanes.show(rows.rest[next], colours)); next += 1 } else { page.push_str(lanes.show(lanes.still(), colours)) } }
         page.push_bytes(d[at..end])
         if end < d.len { page.push_byte('\n') }
         at = end + 1

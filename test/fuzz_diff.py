@@ -82,6 +82,8 @@ def command(r):
     a = ["diff"] + r.choice([[], [], [], ["--cached"], ["--staged"], [rev()], ["HEAD"], [f"{rev()}..{rev()}"], [f"{rev()}..{rev()}"], [rev(), rev()], ["t0..t2"], ["t1.."], ["..t1"], ["--cached", rev()], ["t0...t1"]])
     a[1:1] = r.choice([[], [], [], ["--ignore-blank-lines"], ["--ignore-blank-lines", "--shortstat"], ["--stat"], ["--stat"], ["--numstat"], ["--shortstat"], ["--name-only"], ["--name-status"], ["-U0"], ["-U1"], ["-U10"], ["--unified=5"], ["-p"], ["--no-color"], ["-w"], ["-w"], ["-b"], ["--ignore-space-at-eol"], ["-w", "-b"], ["-b", "-w", "--stat"], ["--ignore-space-at-eol", "-b"], ["-b", "--shortstat"], ["-w", "--stat", "-p"], ["-w", "--stat"], ["-b", "--numstat"], ["-w", "-U0"], ["-w", "-U1"], ["--check"], ["--check"], ["--quiet"], ["--exit-code"], ["--raw"], ["--raw", "--abbrev=10"], ["--summary"], ["--raw", "--numstat", "-z"], ["--raw"], ["--raw", "--no-abbrev", "-z"], ["--raw", "--no-abbrev"], ["--name-only", "-z"], ["--name-status", "-z"], ["--numstat", "-z"], ["--stat", "-p"], ["--raw", "--numstat", "--stat", "--shortstat", "--summary", "-p"], ["--binary"], ["--full-index"], ["--no-abbrev"], ["--no-abbrev", "--raw", "-p"], ["--abbrev=9", "--no-abbrev"], ["--no-abbrev", "--abbrev=9"], ["--abbrev=40"], ["--full-index", "--no-abbrev"], ["--diff-filter=" + r.choice(["Z", "", "*", "az", "MZ"])],
         ["--exit-code", r.choice(["--summary", "--stat", "--shortstat", "--numstat", "--raw", "--name-only", "--name-status"])], ["--exit-code", "--summary", r.choice(["-p", "--stat", "--diff-filter=A"])], ["--quiet", r.choice(["--summary", "--diff-filter=D", "--no-renames"])], ["--abbrev=12"], ["--no-prefix"], ["--no-renames"], ["-M"], ["--stat=60"], ["--name-status", "--diff-filter=" + r.choice(["A", "D", "M", "R", "U", "T", "AMR", "d", "ad"])], ["--name-only", "--diff-filter=ACMR"], ["--diff-filter=M", "--stat"]])
+    # Word by word, with what stands between spaces or with a rule for what a word is.
+    if r.random() < float(os.environ.get("WORDS", .1)): a[1:1] = r.choice([["--word-diff"], ["--word-diff"], ["--word-diff=porcelain"], ["--word-diff=color"], ["--color-words"], ["--word-diff", "--color"], ["--word-diff=porcelain", "--color"], ["--color-words", "--no-color"], ["--word-diff=none"]]) + r.choice([[], [], [], ["-p"], ["--word-diff-regex=" + r.choice([".", "[a-z]+", "[A-Za-z0-9_]+|[^[:space:]]", "[[:alnum:]]+", "a|ab|b", "[^ ]*", "x*", "^ *[a-z]+", "[0-9]+|[a-z]+[(]?", "\\w+"])], ["-w"], ["-U0"], ["-W"]])
     if r.random() < .1: a.insert(1, r.choice(["-M90%", "-M5", "-M80%", "-M100%", "--find-renames=30%", "-M99", "-M05", "-M3%"]))
     if r.random() < .06: a[1:1] = r.choice([["-Gx"], ["-G", "= [0-9]+"], ["-Sfoo"], ["-S", "  "], ["-G", "^$"], ["-Snote"], ["-G", "plain|line"]])
     if r.random() < .08: a[1:1] = r.choice([["-W"], ["--function-context", "-U1"], ["--inter-hunk-context=2"], ["-W", "-U0"], ["--inter-hunk-context=5", "-U1"], ["-a"], ["--text"]])
@@ -96,11 +98,13 @@ def worker(seed):
             make(r, d); fuzz_log.sparse(r, d, e)
             for _ in range(60):
                 a = command(r); w, f, x = fuzz_log.around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
-                if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; continue
+                if j.returncode == 97 and not j.stdout and not j.stderr: c["handed over"] += 1; os.environ.get("HANDS") and print("HAND", a, flush=True); continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c["answered"] += 1; fuzz_log.note(c, d, w, f, x); c["diffs"] += g.stdout.count(b"diff --git"); c["hunks"] += g.stdout.count(b"\n@@ "); c["renames"] += g.stdout.count(b"\nrename to ")
                 if r.random() < .15:
                     how = r.choice([[], ["--stable"], ["--unstable"], ["--verbatim"]]); one, two = (subprocess.run([x_, "patch-id", *how], cwd=w, env=y_, input=g.stdout, capture_output=True) for x_, y_ in (("git", e), (BIT, n))); c["patch-id"] += 1
                     if (one.returncode, one.stdout, one.stderr) != (two.returncode, two.stdout, two.stderr): c["WRONG"] += 1; bad.append((seed, a, how, one, two)[:5] + (0, [], []))
+                # Word by word, git cuts a line off where it has a NUL.
+                if b"\0" in j.stdout and any("word" in o for o in a): continue
                 if (g.returncode, plain(g.stdout), g.stderr) != (j.returncode, plain(j.stdout), j.stderr):
                     c["WRONG"] += 1
                     if len(bad) < 4:

@@ -35,8 +35,8 @@ One program. It answers a command itself or hands the whole call to the git that
 
 | Command | Answered | Handed over |
 |---|---|---|
-| `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
+| `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
 | `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--graph` with `-S`, `-G`, `--diff-filter` or `-z` |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
@@ -149,6 +149,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`mv` that fails halfway:** git leaves what it moved so far in the new place, with an index that doesn't know. bit moves it back.
 - **`stash push -- PATH` of a file whose mode changed:** git can leave a mode that was staged by itself as it is, or give up with "No valid patches in input". bit takes it back to the last commit like the rest. Git also speaks up about spaces at line ends then.
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
+- **`--word-diff` of a line with a NUL byte:** git cuts the line off there, with its mark. bit shows all of it.
 - **`bisect skip A..B`:** for the one step that follows, git takes everything that leads to `A` for good, and can then name a wrong commit. bit only skips.
 - **A merge git gives up on:** it takes your changes away and puts them back, which costs you folders with nothing in them. bit looks before it touches anything. It also gets out of some conflicts with `merge --abort` where git says that an entry isn't up to date.
 - **Objects that can't be read:** git stops at one it comes across. Where bit doesn't need that object, `reset`, `checkout` and `switch` go on, or give another reason for refusing.

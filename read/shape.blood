@@ -24,6 +24,8 @@ pub struct Shape {
     /// The letters of `--diff-filter`.
     filter: str
     style: lib.PatchStyle
+    /// `--word-diff-regex`: what counts as a word.
+    word: Option<str> = .None
     /// `-R`: what is new counts as old.
     back: bool = false
     /// `--relative`: only this folder, or the current one when it is empty.
@@ -124,6 +126,17 @@ pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
     else if a.eq("--no-minimal") { s.style.minimal = false }
     else if a.eq("--indent-heuristic") { s.style.nice = true }
     else if a.eq("--no-indent-heuristic") { s.style.nice = false }
+    else if a.eq("--word-diff") { if s.style.words == .Off { s.style.words = .Marks } }
+    else if a.starts_with("--word-diff=") {
+        s.style.words = match a[12..].clone() { "plain" => .Marks, "color" => .Colours, "porcelain" => .Lines, "none" => .Off, _ => fail lib.Pass {} }
+        if s.style.words == .Colours { let _ = s.style.paint.take("--color") }
+    }
+    else if a.starts_with("--word-diff-regex=") { if s.style.words == .Off { s.style.words = .Marks }; s.word = .Some(a[18..].clone()) }
+    else if a.eq("--color-words") || a.starts_with("--color-words=") {
+        s.style.words = .Colours
+        let _ = s.style.paint.take("--color")
+        if a.len() > 13 { s.word = .Some(a[14..].clone()) }
+    }
     else { return false }
     true
 }
@@ -150,13 +163,15 @@ pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib
     if usual && !s.none && !s.any() { s.patch = true }
     if (s.style.blank != .Counts || s.style.no_empty) && (s.quiet || s.code) { fail lib.Pass {} }
     if s.style.no_empty && (s.check || s.style.whole) { fail lib.Pass {} }
-    // Without context git cuts off equal ends first, by rules of its own when spaces don't count.
-    if s.style.blank != .Counts && s.style.context == 0 { fail lib.Pass {} }
     // Alone, the summary leaves the exit code as it is.
     if s.code && s.summary && !(s.raw || s.numbers || s.stat || s.short || s.patch) { fail lib.Pass {} }
     // These lists win over all others.
-    if s.names || s.status || s.check { for one in [s.raw, s.numbers, s.stat, s.short, s.summary, s.patch] { if one { fail lib.Pass {} } } }
+    if s.names || s.status || s.check { s.raw = false; s.numbers = false; s.stat = false; s.short = false; s.summary = false; s.patch = false }
     if s.style.nul && (s.patch || s.stat || s.short || s.summary) { fail lib.Pass {} }
+    if s.style.words != .Off {
+        s.style.alone = lib.is_alone()
+        if s.word is .Some(typed) { s.style.rule = .Some(word_rule(typed)?) }
+    }
     if s.back { std.mem.swap(mut s.style.before, mut s.style.after) }
     if s.stat && !s.sized && std.os.env_bytes("COLUMNS") is .Some(columns) {
         s.style.width = number(lib.text(columns)?)?
@@ -164,12 +179,21 @@ pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib
     }
 }
 
+/// What `--word-diff-regex` takes for a word.
+priv fn word_rule(typed: str) -> lib.WordRule needs { std.sys.Env } fails { lib.Pass } {
+    let p: Pattern = translate(typed, .Extended, false, false)?
+    let wide: bool = utf8_locale()?
+    // Without a git to ask, the one that is nearer.
+    if p.classes && lib.is_alone() { return lib.WordRule { strict: if wide { p.loose } else { p.strict }, loose: .None, wide } }
+    lib.WordRule { strict: p.strict, loose: if p.classes { .Some(p.loose) } else { .None }, wide }
+}
+
 /// Whether one of the options was given that start like this.
 priv fn Shape.told(s: Shape, starts: str) -> bool { for w in starts.split(" ") { if s.given.contains(" $w") { return true } }; false }
 
 /// What the settings of `diff` say where the command line says nothing. Raises `Pass` for those that change what is printed here in
 /// a way of their own. The colours have to be settled.
-pub fn Shape.habits(mut s: Shape, c: lib.Config) fails { lib.Pass } {
+pub fn Shape.habits(mut s: Shape, c: lib.Config) needs { std.sys.Env } fails { lib.Pass } {
     if !s.any() { return }
     let (lines, on): (bool, bool) = (s.patch || s.stat || s.numbers || s.short, s.style.paint.on)
     for key in ["context", "interhunkcontext", "statnamewidth"] {
@@ -198,6 +222,7 @@ pub fn Shape.habits(mut s: Shape, c: lib.Config) fails { lib.Pass } {
         }
     }
     if !s.told("-M --find-renames --no-renames") && c.find("diff", .None, "renames").is_some() { s.renames = c.flag("diff", .None, "renames", true)? }
+    if s.style.words != .Off && s.style.rule.is_none() { if c.text("diff", .None, "wordregex")? is .Some(raw) { s.style.rule = .Some(word_rule(lib.text(raw)?.clone())?) } }
     if !s.told("--relative") && c.flag("diff", .None, "relative", false)? { s.within = .Some("") }
     s.basics(c)?
     if s.stat && !s.letter { if c.text("diff", .None, "statgraphwidth")? is .Some(raw) { s.style.most_signs = number(lib.text(raw)?.clone())? } }
