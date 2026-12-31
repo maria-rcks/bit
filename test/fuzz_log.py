@@ -116,6 +116,7 @@ def command(r, ids, refs):
         b = r.choice(refs + ["HEAD", "HEAD", "@", r.choice(ids), r.choice(ids)[:9]])
         return b + r.choice([""] * 6 + ["~1", "~3", "^", "^2", "^^", "~2^2", "^0", "^{commit}", "^{}", "~", "^{tree}"])
     k = r.random()
+    if k < .015: a, b, c = rev(), rev(), rev(); return ["range-diff"] + r.choice([[], [], ["-s"], ["--no-color"], ["--left-only"], ["--creation-factor=%d" % r.choice([20, 90])]]) + r.choice([[f"{a}..{b}", f"{a}..{c}"], [f"{b}...{c}"], [a, b, c], ["HEAD~3..HEAD~1", "HEAD~3..HEAD"]])
     if k < .04:  # what stands on which side, and one file through its names
         two = [r.choice(["", "", "main"]) + "..." + r.choice(["side", "HEAD~2", "topic/x", "main~3^2"])]
         if r.random() < .3: return ["log", "--follow"] + r.choice([[], ["--oneline"], ["--name-status", "--oneline"], ["-p"], ["--stat", "-3"], ["--skip=1", "--format=%s"], ["--reverse"]]) + ["--", r.choice(FILES)]

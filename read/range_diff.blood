@@ -1,0 +1,447 @@
+/// `git range-diff`, by git-range-diff(1): two versions of the same commits side by side. Each commit is written down as a text with
+/// its author, message and changes; pairs are those that cost least to turn into each other, and what differs is a diff of the texts.
+namespace bit.range_diff
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+/// One commit as a text. `cut` is where the changes start in it, `size` how many lines they have.
+struct Entry { id: lib.Oid, text: std.bytes.Bytes, cut: u64, size: u64, pair: i64 = -1, shown: bool = false }
+
+struct Ask { ranges: Vec<str>, paths: Vec<str> = [], factor: u64 = 60, quiet: bool = false, context: u64 = 3, left: bool = false, right: bool = false, typed: bool = false }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_bare()?
+        for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "diff") || std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "notes") { fail lib.Pass {} } }
+        // On a terminal it comes in colours.
+        if lib.ReadSys.isatty(1) != 0 { fail lib.Pass {} }
+        for key in ["ui", "diff"] { if repo.config.text("color", .None, key)? is .Some(v) { if std.bytes.eq(v, b"always") { fail lib.Pass {} } } }
+        // Nothing from a commit to itself is no range to git.
+        if q.typed { check(repo, q.ranges)? }
+        let a: Vec<Entry> = read(q, q.ranges[0])?
+        let b: Vec<Entry> = read(q, q.ranges[1])?
+        if a.len() + b.len() > 1500 { fail lib.Pass {} }
+        // With many commits git's order among those with equal changes is another one.
+        if a.len() > 48 && twins(a) { fail lib.Pass {} }
+        pair(q, mut a, mut b)
+        let store: lib.Store = lib.open_store(repo.common)?
+        let made: Result<std.bytes.Bytes, lib.Pass> = try put(q, repo, mut store, mut a, b)
+        lib.close_store(move store)
+        let out: std.bytes.Bytes = made?
+        if out.len() > 0 && !transport.lines.send(out) { return .Done { status: 141 } }
+        .Done { status: 0 }
+    } catch { lib.Pass {} => .Original }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+    let q: Ask = Ask { ranges: [] }
+    let words: Vec<str> = []
+    let split: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if split { q.paths.push(a); continue }
+        if a == "--" { split = true; continue }
+        if !a.starts_with("-") { words.push(a); continue }
+        if a == "--creation-factor" { if k >= args.len() { fail lib.Pass {} }; a = "--creation-factor=${lib.text(args[k])?}"; k += 1 }
+        if a.starts_with("--creation-factor=") { q.factor = std.num.parse_u64(a[18..]) catch { _ => fail lib.Pass {} }; if q.factor > 10000 { fail lib.Pass {} }; continue }
+        if a.starts_with("-U") { q.context = std.num.parse_u64(a[2..]) catch { _ => fail lib.Pass {} }; continue }
+        match a { "-s" | "--no-patch" => { q.quiet = true }, "--no-color" | "--no-dual-color" | "--dual-color" => {}, "--left-only" => { q.left = true }, "--right-only" => { q.right = true }, _ => fail lib.Pass {} }
+    }
+    if q.left && q.right { fail lib.Pass {} }
+    if words.len() == 3 { for w in words { if !is_plain(w) { fail lib.Pass {} } }; q.ranges = ["${words[0]}..${words[1]}", "${words[0]}..${words[2]}"] }
+    else if words.len() == 2 { for w in words { if !w.contains("..") || w.contains("...") { fail lib.Pass {} } }; q.ranges = words.clone(); q.typed = true }
+    else if words.len() == 1 {
+        let at: u64 = std.bytes.find(words[0], 0, words[0].len(), "...")
+        if at == words[0].len() { fail lib.Pass {} }
+        let l: str = if at == 0 { "HEAD" } else { words[0][0..at].clone() }
+        let r: str = if at + 3 == words[0].len() { "HEAD" } else { words[0][at + 3..].clone() }
+        q.ranges = ["$r..$l", "$l..$r"]
+    } else { fail lib.Pass {} }
+    q
+}
+
+fn twins(a: Vec<Entry>) -> bool {
+    let seen: Set<Vec<u8>> = Set.new()
+    for e in a { if !seen.insert(e.text.view_range(e.cut, e.text.len()).to_vec()) { return true } }
+    false
+}
+
+fn check(repo: lib.Repo, ranges: Vec<str>) needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<(), lib.Pass> = try {
+        for w in ranges {
+            let at: u64 = std.bytes.find(w, 0, w.len(), "..")
+            if bit.names.one(repo, mut store, if at == 0 { "HEAD" } else { w[0..at].clone() })? == bit.names.one(repo, mut store, if at + 2 == w.len() { "HEAD" } else { w[at + 2..].clone() })? { fail lib.Pass {} }
+        }
+    }
+    lib.close_store(move store)
+    r?
+}
+
+fn is_plain(w: str) -> bool { !w.is_empty() && !w.starts_with("^") && !w.contains("..") }
+
+/// The commits of a range, the oldest first.
+fn read(q: Ask, range: str) -> Vec<Entry> needs { Sys } fails { lib.Pass } {
+    let c: std.sys.Command = std.sys.command(std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail lib.Pass {} })
+    for a in ["log", "--no-color", "-p", "--no-merges", "--reverse", "--date-order", "--decorate=no", "--no-prefix", "--pretty=medium", "--no-abbrev-commit", range.clone()] { std.sys.arg(mut c, a) }
+    std.sys.arg(mut c, "--")
+    for p in q.paths { std.sys.arg(mut c, p) }
+    c.stderr = .Null
+    let got: Vec<std.sys.BytesOutput> = std.sys.run_capture_batch([c], 1) catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    if got[0].status is .Code(code) { if code != 0 { fail lib.Pass {} } } else { fail lib.Pass {} }
+    let d: [u8] = got[0].stdout
+    let out: Vec<Entry> = []
+    let head: bool = true
+    let name: Vec<u8> = []
+    // The lines left of the old and the new file in a hunk. Within one a line can look like a heading.
+    let (old, new): (u64, u64) = (0, 0)
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        if old == 0 && new == 0 && l.len == 47 && lib.starts(l, b"commit ") {
+            out.push(Entry { id: lib.Oid.from_hex(l[7..]) ?? { fail lib.Pass {} }, text: std.bytes.Bytes.new(), cut: 0, size: 0 })
+            head = true
+            continue
+        }
+        if out.is_empty() { fail lib.Pass {} }
+        let n: u64 = out.len() - 1
+        if old == 0 && new == 0 && lib.starts(l, b"diff --git ") {
+            head = false
+            out[n].text.push_byte('\n')
+            if out[n].cut == 0 { out[n].cut = out[n].text.len() }
+            // What stands before the first hunk says what became of the file.
+            let more: Vec<Vec<u8>> = []
+            while at < d.len {
+                let to: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+                let m: [u8] = d[at..to]
+                let known: bool = for w in ["index ", "old mode ", "new mode ", "new file mode ", "deleted file mode ", "similarity index ", "dissimilarity index ", "rename from ", "rename to ", "--- ", "+++ "] { if lib.starts(m, std.bytes.of_str(w)) { break true } } else { false }
+                if !known { break }
+                more.push(m.to_vec())
+                at = to + 1
+            }
+            name = put_name(l, more, mut out[n].text)?
+            out[n].size += 1
+            continue
+        }
+        if head {
+            if lib.starts(l, b"Author: ") { out[n].text.push_str(" ## Metadata ##\n"); out[n].text.push_bytes(l); out[n].text.push_str("\n\n ## Commit message ##\n") }
+            else if lib.starts(l, b"Notes") { fail lib.Pass {} }
+            else if lib.starts(l, b"    ") {
+                let to: u64 = l.len
+                while to > 0 && std.bytes.find_byte(b" \t\r\x0b\x0c", 0, 5, l[to - 1]) < 5 { to -= 1 }
+                out[n].text.push_bytes(l[0..to])
+                out[n].text.push_byte('\n')
+            }
+            continue
+        }
+        if old == 0 && new == 0 && lib.starts(l, b"@@ -") {
+            let mark: u64 = std.bytes.find(l, 3, l.len, b"@@")
+            if mark == l.len { fail lib.Pass {} }
+            let sizes: Vec<str> = [w.clone() for w in lib.text(l[4..mark])?.trim().split(" +")]
+            if sizes.len() != 2 { fail lib.Pass {} }
+            old = count(sizes[0])?
+            new = count(sizes[1])?
+            out[n].text.push_str("@@")
+            if mark + 2 < l.len { out[n].text.push_byte(' '); out[n].text.push_bytes(name); out[n].text.push_byte(':'); out[n].text.push_bytes(l[mark + 2..]) }
+        } else if old + new > 0 {
+            if l.len == 0 { fail lib.Pass {} }
+            if l[0] == ' ' { old -= 1; new -= 1 } else if l[0] == '-' { old -= 1 } else if l[0] == '+' { new -= 1 } else if l[0] == '\\' { out[n].text.push_byte(' ') } else { fail lib.Pass {} }
+            out[n].text.push_bytes(l)
+        } else if l.len == 0 { continue } else { out[n].text.push_byte(' '); out[n].text.push_bytes(l) }
+        out[n].text.push_byte('\n')
+        out[n].size += 1
+    }
+    for e in mut out { if e.cut == 0 { e.cut = e.text.len() } }
+    out
+}
+
+fn count(range: str) -> u64 fails { lib.Pass } {
+    let at: u64 = std.bytes.find_byte(range, 0, range.len(), ',')
+    if at == range.len() { return 1 }
+    std.num.parse_u64(range[at + 1..]) catch { _ => fail lib.Pass {} }
+}
+
+/// The heading of a file, and the name that its hunks are listed under.
+fn put_name(first: [u8], more: Vec<Vec<u8>>, mut out: std.bytes.Bytes) -> Vec<u8> fails { lib.Pass } {
+    let (from, to, gone, fresh, was, now): (Vec<u8>, Vec<u8>, bool, bool, Vec<u8>, Vec<u8>) = ([], [], false, false, [], [])
+    for m in more {
+        if lib.starts(m, b"rename from ") { from = m.view_of()[12..].to_vec() }
+        else if lib.starts(m, b"rename to ") { to = m.view_of()[10..].to_vec() }
+        else if lib.starts(m, b"new file") { fresh = true }
+        else if lib.starts(m, b"deleted file") { gone = true }
+        else if lib.starts(m, b"old mode ") { was = m.view_of()[9..].to_vec() }
+        else if lib.starts(m, b"new mode ") { now = m.view_of()[9..].to_vec() }
+    }
+    // Without a rename both names are the same, and as long.
+    let both: [u8] = first[11..]
+    if from.is_empty() {
+        if both.len % 2 == 0 { fail lib.Pass {} }
+        let half: u64 = both.len / 2
+        if both[half] != ' ' || !std.bytes.eq(both[0..half], both[half + 1..]) { fail lib.Pass {} }
+        from = both[0..half].to_vec()
+        to = from.clone()
+    }
+    if from[0] == '"' { from = lib.unquoted(from) ?? { fail lib.Pass {} } }
+    if to[0] == '"' { to = lib.unquoted(to) ?? { fail lib.Pass {} } }
+    out.push_str(" ## ")
+    out.push_bytes(from)
+    if gone { out.push_str(" (deleted)") } else if fresh { out.push_str(" (new)") } else if from != to { out.push_str(" => "); out.push_bytes(to) }
+    if !was.is_empty() { out.push_str(" (mode change "); out.push_bytes(was); out.push_str(" => "); out.push_bytes(now); out.push_byte(')') }
+    out.push_str(" ##\n")
+    to
+}
+
+/// How many lines a diff of the changes of two commits has.
+fn far(mut room: lib.DiffRoom, a: Entry, b: Entry) -> i64 {
+    let (x, y): ([u8], [u8]) = (a.text.view_range(a.cut, a.text.len()), b.text.view_range(b.cut, b.text.len()))
+    let d: lib.Diff = room.diff(x, y, false, false)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    lib.put_hunks(d, x, y, 3, 0, false, lib.Language.Plain, mut out)
+    room.take_back(move d)
+    std.bytes.count_byte(out, '\n').to_i64()
+}
+
+priv const NEVER: i64 = 1 << 16
+
+/// Finds the pairs. Those with the same changes come first.
+fn pair(q: Ask, mut a: Vec<Entry>, mut b: Vec<Entry>) {
+    let same: Map<Vec<u8>, Vec<u64>> = Map.new()
+    for i in 0..a.len() {
+        let key: Vec<u8> = a[i].text.view_range(a[i].cut, a[i].text.len()).to_vec()
+        let l: Vec<u64> = same.lookup(key) ?? []
+        l.push(i)
+        let _ = same.insert(key, l)
+    }
+    for j in 0..b.len() {
+        let key: Vec<u8> = b[j].text.view_range(b[j].cut, b[j].text.len()).to_vec()
+        let l: Vec<u64> = same.lookup(key) ?? []
+        // The last one goes first.
+        let hit: Option<u64> = .None
+        for i in l { if a[i].pair < 0 { hit = .Some(i) } }
+        if hit is .Some(i) { a[i].pair = j.to_i64(); b[j].pair = i.to_i64() }
+    }
+    let n: u64 = a.len() + b.len()
+    if n == 0 { return }
+    // The new commits are the rows: which of two equally good answers comes out depends on that.
+    let cost: Vec<i64> = Vec.filled(n * n, 0)
+    let room: lib.DiffRoom = lib.DiffRoom.new()
+    for i in 0..a.len() {
+        for j in 0..b.len() { cost[j * n + i] = if a[i].pair == j.to_i64() { 0 } else if a[i].pair < 0 && b[j].pair < 0 { far(mut room, a[i], b[j]) } else { NEVER } }
+        let alone: i64 = if a[i].pair < 0 { (a[i].size * q.factor / 100).to_i64() } else { NEVER }
+        for j in b.len()..n { cost[j * n + i] = alone }
+    }
+    for j in 0..b.len() {
+        let alone: i64 = if b[j].pair < 0 { (b[j].size * q.factor / 100).to_i64() } else { NEVER }
+        for i in a.len()..n { cost[j * n + i] = alone }
+    }
+    let to: Vec<u64> = assign(cost, n)
+    for j in 0..b.len() { if to[j] < a.len() { b[j].pair = to[j].to_i64(); a[to[j]].pair = j.to_i64() } }
+}
+
+/// The cheapest way to give every row a column of its own, by R. Jonker and A. Volgenant, "A shortest augmenting path algorithm for
+/// dense and sparse linear assignment problems" (1987). `cost` has the rows one after the other. Answers each row's column.
+fn assign(cost: Vec<i64>, n: u64) -> Vec<u64> {
+    if n == 1 { return [0] }
+    let row_of: Vec<i64> = Vec.filled(n, -1)
+    let col_of: Vec<i64> = Vec.filled(n, -1)
+    let v: Vec<i64> = Vec.filled(n, 0)
+    let free: Vec<u64> = []
+    // Columns give up what every row would pay.
+    for back in 0..n {
+        let j: u64 = n - 1 - back
+        let least: u64 = 0
+        for i in 1..n { if cost[i * n + j] < cost[least * n + j] { least = i } }
+        v[j] = cost[least * n + j]
+        if col_of[least] == -1 { col_of[least] = j.to_i64(); row_of[j] = least.to_i64() }
+        else { if col_of[least] >= 0 { col_of[least] = -2 - col_of[least] } }
+    }
+    for i in 0..n {
+        let j: i64 = col_of[i]
+        if j == -1 { free.push(i) }
+        else if j < -1 { col_of[i] = -2 - j }
+        else {
+            let first: u64 = if j == 0 { 1 } else { 0 }
+            let least: i64 = cost[i * n + first] - v[first]
+            for k in 1..n { if k.to_i64() != j { least = std.num.min(least, cost[i * n + k] - v[k]) } }
+            v[j.to_u64()] = v[j.to_u64()] - least
+        }
+    }
+    // Rows without one take the best, and push out who had it.
+    for _ in 0..2 {
+        let waiting: Vec<u64> = free.clone()
+        let k: u64 = 0
+        free = []
+        let turns: u64 = 0
+        while k < waiting.len() {
+            let i: u64 = waiting[k]
+            k += 1
+            turns += 1
+            let (j1, j2): (u64, i64) = (0, -1)
+            let (u1, u2): (i64, i64) = (cost[i * n] - v[0], std.i64.MAX)
+            for j in 1..n {
+                let c: i64 = cost[i * n + j] - v[j]
+                if u2 > c { if u1 < c { u2 = c; j2 = j.to_i64() } else { u2 = u1; u1 = c; j2 = j1.to_i64(); j1 = j } }
+            }
+            if j2 < 0 { j2 = j1.to_i64(); u2 = u1 }
+            let i0: i64 = row_of[j1]
+            if u1 < u2 { v[j1] = v[j1] - (u2 - u1) } else if i0 >= 0 { j1 = j2.to_u64(); i0 = row_of[j1] }
+            if i0 >= 0 {
+                if u1 < u2 && turns < 50 * n { k -= 1; waiting[k] = i0.to_u64() } else { free.push(i0.to_u64()) }
+            }
+            row_of[j1] = i.to_i64()
+            col_of[i] = j1.to_i64()
+        }
+    }
+    // The rest get theirs along the shortest way.
+    for start in free {
+        let d: Vec<i64> = [cost[start * n + j] - v[j] for j in 0..n]
+        let pred: Vec<u64> = Vec.filled(n, start)
+        let cols: Vec<u64> = [j for j in 0..n]
+        let (low, up, last): (u64, u64, u64) = (0, 0, 0)
+        let least: i64 = 0
+        let goal: i64 = -1
+        while goal < 0 {
+            if low == up {
+                last = low
+                least = d[cols[up]]
+                up += 1
+                for k in up..n {
+                    let j: u64 = cols[k]
+                    if d[j] <= least {
+                        if d[j] < least { up = low; least = d[j] }
+                        cols[k] = cols[up]
+                        cols[up] = j
+                        up += 1
+                    }
+                }
+                goal = for k in low..up { if row_of[cols[k]] == -1 { break cols[k].to_i64() } } else { -1 }
+                if goal >= 0 { break }
+            }
+            let j1: u64 = cols[low]
+            low += 1
+            let i: u64 = row_of[j1].to_u64()
+            let h: i64 = cost[i * n + j1] - v[j1] - least
+            for k in up..n {
+                let j: u64 = cols[k]
+                let c: i64 = cost[i * n + j] - v[j] - h
+                if c < d[j] {
+                    d[j] = c
+                    pred[j] = i
+                    if c == least {
+                        if row_of[j] == -1 { goal = j.to_i64(); break }
+                        cols[k] = cols[up]
+                        cols[up] = j
+                        up += 1
+                    }
+                }
+            }
+        }
+        for k in 0..last { v[cols[k]] = v[cols[k]] + d[cols[k]] - least }
+        let j: u64 = goal.to_u64()
+        loop {
+            let i: u64 = pred[j]
+            row_of[j] = i.to_i64()
+            let next: i64 = col_of[i]
+            col_of[i] = j.to_i64()
+            if i == start { break }
+            j = next.to_u64()
+        }
+    }
+    [c.to_u64() for c in col_of]
+}
+
+fn put(q: Ask, repo: lib.Repo, mut store: lib.Store, mut a: Vec<Entry>, b: Vec<Entry>) -> std.bytes.Bytes needs { Sys } fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let usual: u64 = bit.write.commit.abbrev(repo)? ?? store.name_length()?
+    let names: (Vec<str>, Vec<str>) = ([e.id.hex()[0..store.unique_length(e.id, usual)?].clone() for e in a], [e.id.hex()[0..store.unique_length(e.id, usual)?].clone() for e in b])
+    let wide: u64 = "${std.num.max(a.len(), b.len()) + 1}".len()
+    let room: lib.DiffRoom = lib.DiffRoom.new()
+    let (i, j): (u64, u64) = (0, 0)
+    // Git makes the dashes as long as the first name it prints.
+    let dashes: str = ""
+    while i < a.len() || j < b.len() {
+        while i < a.len() && a[i].shown { i += 1 }
+        let one: Option<u64> = .None
+        let two: Option<u64> = .None
+        if i < a.len() && a[i].pair < 0 { one = .Some(i); i += 1 }
+        else if j < b.len() && b[j].pair < 0 { two = .Some(j); j += 1 }
+        else if j < b.len() { one = .Some(b[j].pair.to_u64()); two = .Some(j); a[b[j].pair.to_u64()].shown = true; j += 1 }
+        else { continue }
+        if (q.left && one.is_none()) || (q.right && two.is_none()) { continue }
+        if dashes.is_empty() { let n: str = if one is .Some(x) { names.0[x].clone() } else if two is .Some(y) { names.1[y].clone() } else { "" }; for _ in 0..n.len() { dashes.push("-") } }
+        put_side(one, names.0, wide, dashes, mut out)
+        let same: bool = if one is .Some(x) { if two is .Some(y) { std.bytes.eq(a[x].text, b[y].text) } else { false } } else { false }
+        out.push_str(if two.is_none() { " < " } else if one.is_none() { " > " } else if same { " = " } else { " ! " })
+        put_side(two, names.1, wide, dashes, mut out)
+        // From the commit itself: `log` makes spaces of tabs.
+        let c: lib.Commit = lib.read_commit(mut store, if one is .Some(x) { a[x].id } else { b[two ?? 0].id })?
+        let subject: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = lib.put_subject(bit.messages.body_of(lib.message_of(c)), 0, mut subject)
+        if subject.len() > 0 { out.push_byte(' '); out.push_bytes(subject) }
+        out.push_byte('\n')
+        if same || q.quiet || one.is_none() || two.is_none() { continue }
+        put_patch(q, mut room, a[one ?? 0].text, b[two ?? 0].text, mut out)
+    }
+    out
+}
+
+fn put_side(at: Option<u64>, names: Vec<str>, wide: u64, dashes: str, mut out: std.bytes.Bytes) {
+    let n: str = if at is .Some(i) { "${i + 1}" } else { "-" }
+    for _ in n.len()..wide { out.push_byte(' ') }
+    out.push_str("$n:  ${if at is .Some(i) { names[i] } else { dashes }}")
+}
+
+/// What differs between two texts. Hunks are named by the last heading above them and have no line numbers.
+fn put_patch(q: Ask, mut room: lib.DiffRoom, a: std.bytes.Bytes, b: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let d: lib.Diff = room.diff(a, b, false)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    lib.put_hunks(d, a, b, q.context, 0, false, lib.Language.Plain, mut raw)
+    room.take_back(move d)
+    let lines: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < a.len() { let to: u64 = std.bytes.find_byte(a, at, a.len(), '\n'); lines.push((at, to)); at = to + 1 }
+    at = 0
+    let (old, new): (u64, u64) = (0, 0)
+    while at < raw.len() {
+        let to: u64 = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        let l: [u8] = raw.view_range(at, to)
+        at = to + 1
+        out.push_str("    ")
+        if old == 0 && new == 0 {
+            // `@@ -FROM,COUNT +FROM,COUNT @@`
+            let (first, n): ([u64; 4], u64) = ([0, 1, 0, 1], 0)
+            let k: u64 = 4
+            while k < l.len && l[k] != '@' {
+                if l[k] >= '0' && l[k] <= '9' {
+                    let x: u64 = 0
+                    while l[k] >= '0' && l[k] <= '9' { x = x * 10 + (l[k] - '0').to_u64(); k += 1 }
+                    first[n] = x
+                    if l[k] == ',' { n += 1 } else { n = 2 }
+                }
+                k += 1
+            }
+            old = first[1]
+            new = first[3]
+            out.push_str("@@")
+            let from: u64 = if old == 0 { first[0] } else { first[0] - 1 }
+            while from > 0 {
+                from -= 1
+                let h: [u8] = a.view_range(lines[from].0, lines[from].1)
+                if h.len > 7 && lib.starts(h, b" ## ") && std.bytes.eq(h[h.len - 3..], b" ##") { out.push_byte(' '); out.push_bytes(h[4..h.len - 3]); break }
+                let s: u64 = if lib.starts(h, b"@@ ") { 3 } else if h.len > 4 && lib.starts(h[1..], b"@@ ") { 4 } else { 0 }
+                if s > 0 { out.push_byte(' '); out.push_bytes(h[s..]); break }
+            }
+            out.push_byte('\n')
+            continue
+        }
+        if l[0] != '+' { old -= 1 }
+        if l[0] != '-' { new -= 1 }
+        out.push_bytes(l)
+        out.push_byte('\n')
+    }
+}

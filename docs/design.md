@@ -49,6 +49,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `reflog` | `show`, `list`, `exists`, and `log -g` with every format | paths and searches |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
 | `patch-id` | `--stable`, `--unstable`, `--verbatim` | |
+| `range-diff` | every way to name the two sides, with paths, `-s`, `-U`, `--creation-factor`, `--left-only`, `--right-only` | colours, `--stat`, notes, more than 1,500 commits |
 | `shortlog` | `-s`, `-n`, `-e`, `-c`, `-w`, `--group` by a person or a format, `--format`, everything that picks commits, and a log to read | `--group=trailer:` |
 | `check-attr` | | all |
 
