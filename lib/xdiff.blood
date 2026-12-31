@@ -622,9 +622,50 @@ priv fn collect(x: Side, y: Side) -> Vec<Change> {
     out
 }
 
+priv fn gap_after(d: Diff, j: u64) -> u64 { d.changes[j + 1].old - (d.changes[j].old + d.changes[j].old_count) }
+
+priv fn says_nothing(l: [u8], loose: bool) -> bool { if !loose { l.len <= 1 } else { for x in l { if !is_space(x) { break false } } else { true } } }
+
+/// Which changes only add or remove empty lines. With `loose` a line of nothing but space is empty too.
+pub fn Diff.idle(d: Diff, a: [u8], b: [u8], loose: bool) -> Vec<bool> {
+    [(for i in c.old..c.old + c.old_count { if !says_nothing(d.a.line(a, i), loose) { break false } } else { true }) && (for i in c.new..c.new + c.new_count { if !says_nothing(d.b.line(b, i), loose) { break false } } else { true }) for c in d.changes]
+}
+
 /// Prints the hunks with `context` lines around each change. Those with up to `between` more lines in the middle are one.
 /// With `whole` each has all of the function it is in.
-pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole: bool, language: Language, mut out: std.bytes.Bytes) {
+/// The first and the last change of the next hunk from change `k` on, when some don't count by themselves. Nothing when all that is left doesn't.
+priv fn Diff.group(diff: Diff, k: u64, idle: Vec<bool>, context: u64, between: u64) -> Option<(u64, u64)> {
+    // Those at the front go with the next one when that is close, or not at all.
+    let from: u64 = k
+    let j: u64 = k
+    while j < idle.len() && idle[j] { if j + 1 >= idle.len() { return .None }; if gap_after(diff, j) >= context { from = j + 1 }; j += 1 }
+    let last: u64 = from
+    let passed: u64 = 0
+    for i in from + 1..idle.len() {
+        let gap: u64 = gap_after(diff, i - 1)
+        if gap > 2 * context + between { break }
+        if gap < context && (!idle[i] || last == i - 1) { last = i; passed = 0 }
+        else if gap < context { passed += diff.changes[i].new_count }
+        else if last != i - 1 && diff.changes[i].old + passed - (diff.changes[last].old + diff.changes[last].old_count) > 2 * context + between { break }
+        else if !idle[i] { last = i; passed = 0 }
+        else { passed += diff.changes[i].new_count }
+    }
+    .Some((from, last))
+}
+
+/// The lines added and removed in the hunks that are shown.
+pub fn Diff.counts(diff: Diff, idle: Vec<bool>, context: u64, between: u64) -> (u64, u64) {
+    let (more, less, k): (u64, u64, u64) = (0, 0, 0)
+    while k < idle.len() {
+        let .Some((from, last)) = diff.group(k, idle, context, between) else { break }
+        for i in from..last + 1 { more += diff.changes[i].new_count; less += diff.changes[i].old_count }
+        k = last + 1
+    }
+    (more, less)
+}
+
+/// `idle` marks changes that don't count by themselves: they are shown where they stand close to one that does.
+pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole: bool, language: Language, mut out: std.bytes.Bytes, idle: Vec<bool> = []) {
     let x: Side = diff.a
     let y: Side = diff.b
     let k: u64 = 0
@@ -632,6 +673,8 @@ pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole
     // The line the last search for a function name started at.
     let searched: i64 = -1
     while k < diff.changes.len() {
+        let near: Option<(u64, u64)> = if idle.len() > 0 { .Some(diff.group(k, idle, context, between) ?? { return }) } else { .None }
+        if near is .Some(g) { k = g.0 }
         let first: Change = diff.changes[k]
         let s1: u64 = if first.old > context { first.old - context } else { 0 }
         let s2: u64 = if first.new > context { first.new - context } else { 0 }
@@ -644,11 +687,12 @@ pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole
             if from < s1 { s2 = if s2 > s1 - from { s2 - (s1 - from) } else { 0 }; s1 = from }
         }
         let last: u64 = k
-        while last + 1 < diff.changes.len() {
+        if near is .Some(g) { last = g.1
+        } else { while last + 1 < diff.changes.len() {
             let c: Change = diff.changes[last]
             if diff.changes[last + 1].old - (c.old + c.old_count) > 2 * context + between { break }
             last += 1
-        }
+        } }
         let e1: u64 = 0
         let e2: u64 = 0
         loop {
