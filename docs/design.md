@@ -17,7 +17,7 @@ One program. It answers a command itself or hands the whole call to the git that
 - `BLOOD_TOOLS_OFF=1` sends every call to the original.
 - Without any other git on the machine, bit does what it can, also the forms it would leave to git for speed. The rest ends with exit 127 and says so.
 - Hooks, aliases and `git-foo` helpers are the original's. Inside them, `git` is the original.
-- A setting, an option or a file bit doesn't know is a reason to hand over.
+- A setting, an option or a file bit doesn't know is a reason to hand over. A setting counts only for the commands it concerns, and one that repeats git's default counts as not set. `test/settings.py` tries every setting git lists.
 
 ## On a terminal
 
@@ -37,7 +37,7 @@ One program. It answers a command itself or hands the whole call to the git that
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths, `--word-diff` |
 | `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--word-diff`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
-| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark` | `-L`, `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
+| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--graph` with a search, `--stat` or colours |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
@@ -93,7 +93,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
 | `am` | mails from files, mailboxes and the standard input, `-3`, `-s`, `-k`, `--keep-non-patch`, `-m`, `-c`, `--reject`, `--whitespace`, `--ignore-whitespace`, `--directory`, `--empty`, `--committer-date-is-author-date`, `--ignore-date`, hooks, and `--continue`, `--skip`, `--abort`, `--quit`, `--retry`, `--allow-empty`, `--show-current-patch`. The files in `.git/rebase-apply` are git's own, so either can go on where the other stopped. `-i`, `-S`, `rerere`, Maildir folders, mails in several parts and other formats than mbox go to git |
 | `stash` | `push` with paths, `-u`, `-a`, `-k`, `-S`, `-m` and `-q`, `save`, `create`, `store`, `pop`, `apply`, `branch`, `drop`, `list`, `show`, `clear`. `-p`, `show -u`, `-S` for a file that changed again since, and `--index` on another commit go to git |
-| `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair` |
+| `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`. All commands work in a worktree of a bare repository |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object` | common forms, `read-tree --empty` |
 | `update-ref` | one ref, or with `--stdin`, `-z` too, any number at once: all are locked and checked before the first one changes. `prepare` keeps the locks until `commit` or `abort`. `symref-*` commands go to git |
 
@@ -135,7 +135,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`worktree prune`** in git takes a worktree whose `gitdir` it fails to read for abandoned. bit doesn't.
 - **It never fetches.** In a partial clone, what is missing stays missing. git's `gc` fetches such files one after the other when a clone has lost its `.promisor` marks.
 - **It gives up after 15 minutes**, or after `BLOOD_GIT_GC_LIMIT` seconds, says what it was doing, and has changed nothing by then.
-- `prune`, `repack -d` and `reflog expire` run the original, after the same look at every root.
+- `prune` and `repack -d` run the original, after the same look at every root.
 
 ### Known differences
 
