@@ -76,10 +76,11 @@ fn spread(q: Ask) -> Option<u8> needs { Sys } fails { lib.Pass } {
     if !lib.in_repository()? { return .None }
     bit.env.only_here()?
     let repo: lib.Repo = bit.env.open_bare()?
-    let all: Vec<transport.remotes.Remote> = transport.remotes.read(repo.config)?
+    let all: Vec<transport.remotes.Remote> = transport.remotes.usable(repo.config)?
     let names: Vec<str> = []
     if q.every || (q.words.is_empty() && !q.one && !q.several && repo.config.flag("fetch", .None, "all", false)?) {
         if !q.words.is_empty() { std.sys.Stdio.eprintln("fatal: fetch --all does not take a repository argument"); return .Some(128) }
+        for r in all { if r.odd { fail lib.Pass {} } }
         names = everyone(repo.config, all, ["skipdefaultupdate", "skipfetchall"])?
     } else if q.several {
         for w in q.words {
@@ -184,12 +185,15 @@ fn settings(c: lib.Config) fails { lib.Pass } {
         let section: str = lower(c.section(s))
         let key: str = lower(c.key(s))
         // What to look for in objects matters only to those who look, and that has a setting of its own. How a pack is read is ours to say.
-        if section == "fetch" && s.has_sub || section == "pack" && calm_pack(key) { continue }
+        if section == "fetch" && s.has_sub { continue }
         let odd: bool = match section {
-            "transfer" | "bundle" | "pack" | "index" | "feature" | "trace2" | "gitproxy" => true,
-            "protocol" => s.has_sub || key != "version" || !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"2"),
+            // The rest of these is for whoever serves, or for a clone.
+            "transfer" => key == "fsckobjects" || key == "credentialsinurl",
+            "pack" => key == "writereverseindex" || key == "indexversion",
+            "trace2" => traces(c, s, key),
+            "protocol" => if s.has_sub || key == "allow" { !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"always") && !unknown_way(c, s) } else { key != "version" || !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"2") },
             "extensions" => key != "partialclone" && key != "worktreeconfig" && key != "noop",
-            "core" => match key { "sharedrepository" | "gitproxy" | "fsyncmethod" | "fsyncobjectfiles" => true, _ => false },
+            "core" => match key { "sharedrepository" | "fsyncmethod" | "fsyncobjectfiles" => true, _ => false },
             "fetch" => match key {
                 "prune" | "prunetags" | "bundlecreationtoken" | "parallel" | "all" | "unpacklimit" | "negotiationalgorithm" | "recursesubmodules" => false,
                 "output" => !std.bytes.eq(c.value(s) ?? std.bytes.Bytes.new(), b"full"),
@@ -205,22 +209,29 @@ fn settings(c: lib.Config) fails { lib.Pass } {
     let _ = bit.settings.sync_of(c)?
 }
 
-/// Settings of `pack` that only say how much work and memory a pack may take.
-pub fn calm_pack(key: str) -> bool { for one in ["threads", "window", "depth", "windowmemory", "compression", "deltacachesize", "deltacachelimit", "indexversion"] { if key == one { return true } }; false }
+/// Whether a setting of `trace2` has git write down what it does.
+pub fn traces(c: lib.Config, s: lib.Setting, key: str) -> bool {
+    if !key.ends_with("target") { return false }
+    let v: str = (c.value(s) ?? std.bytes.Bytes.new()).to_str() ?? "?"
+    !(v == "" || v == "0" || v == "false")
+}
+
+/// `protocol.NAME.allow` for a way to connect that there isn't.
+fn unknown_way(c: lib.Config, s: lib.Setting) -> bool { s.has_sub && !for one in ["file", "git", "ssh", "http", "https", "ext"] { if std.bytes.eq(c.sub(s), std.bytes.of_str(one)) { break true } } else { false } }
 
 fn lower(d: [u8]) -> str { std.text.from_utf8_lossy(lib.lower(d).view_of()).clone() }
 
 /// Whether nothing says where to fetch from, neither the branch nor a remote with the usual name or without company.
 fn nowhere(repo: lib.Repo) -> bool needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     if lib.current_branch(repo)? is .Some(b) { if repo.config.find("branch", .Some(b), "remote").is_some() { return false } }
-    let all: Vec<transport.remotes.Remote> = transport.remotes.read(repo.config)?
+    let all: Vec<transport.remotes.Remote> = transport.remotes.usable(repo.config)?
     all.len() != 1 && !(for r in all { if std.bytes.eq(r.name, b"origin") { break true } } else { false }) && !lib.named("${repo.common}/remotes/origin") && !lib.named("${repo.common}/branches/origin")
 }
 
 /// The remote that is meant, and what to bring from it.
 fn source(q: Ask, repo: lib.Repo) -> Source needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     let c: lib.Config = repo.config
-    let all: Vec<transport.remotes.Remote> = transport.remotes.read(c)?
+    let all: Vec<transport.remotes.Remote> = transport.remotes.usable(c)?
     let branch: Option<str> = lib.current_branch(repo)?
     let follows: str = ""
     if branch is .Some(b) { if c.text("branch", .Some(b.clone()), "remote")? is .Some(r) { follows = lib.text(r)? } }
@@ -279,7 +290,7 @@ fn source(q: Ask, repo: lib.Repo) -> Source needs { lib.StatSys, std.os.Libc } f
 fn modules(q: Ask, repo: lib.Repo) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     if !q.modules { return }
     if repo.config.text("fetch", .None, "recursesubmodules")? is .Some(_) { if !(repo.config.flag("fetch", .None, "recursesubmodules", true) ?? true) { return }; fail lib.Pass {} }
-    if repo.config.find("submodule", .None, "recurse").is_some() || lib.named("${repo.common}/modules") || lib.named("${repo.git_dir}/modules") { fail lib.Pass {} }
+    if repo.config.find("submodule", .None, "recurse").is_some() && lib.named(repo.on_disk(".gitmodules")) || lib.named("${repo.common}/modules") || lib.named("${repo.git_dir}/modules") { fail lib.Pass {} }
     let ix: lib.Index = lib.open_index("${repo.git_dir}/index")?
     let one: bool = for i in 0..ix.count() { if ix.entry(i).mode == 0o160000u32 && lib.named("${repo.root}/${std.text.from_utf8_lossy(ix.name(i))}/.git") { break true } } else { false }
     lib.close_index(move ix)
@@ -728,7 +739,8 @@ fn keep(mut j: Job, move got: Result<transport.receive.Receiver, transport.land.
     }
     if transport.sys.stopping() { fail transport.land.Lost { text: "stopped" } }
     let limit: u64 = 100
-    if j.repo.config.text("fetch", .None, "unpacklimit")? is .Some(n) { limit = std.num.parse_u64(lib.text(n)?) catch { _ => fail lib.Pass {} }; if limit == 0 { fail lib.Pass {} } }
+    let section: str = if j.repo.config.find("fetch", .None, "unpacklimit").is_some() { "fetch" } else { "transfer" }
+    if j.repo.config.text(section, .None, "unpacklimit")? is .Some(n) { limit = std.num.parse_u64(lib.text(n)?) catch { _ => fail lib.Pass {} }; if limit == 0 { fail lib.Pass {} } }
     if j.from.lazy || r.count >= limit {
         let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
         let note: Option<str> = .None

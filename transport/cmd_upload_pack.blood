@@ -19,13 +19,32 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     if !two { return .Original }
     let repo: lib.Repo = lib.open_git_dir(dir) catch { lib.Pass {} => return .Original }
     // Refs that aren't to be shown, and programs that make packs.
-    for s in repo.config.settings { for k in ["hiderefs", "packobjectshook"] { if repo.config.names(s, "transfer", .None, k) || repo.config.names(s, "uploadpack", .None, k) || repo.config.names(s, "receive", .None, k) { return .Original } } }
+    for s in repo.config.settings {
+        if repo.config.names(s, "uploadpack", .None, "packobjectshook") { return .Original }
+        if (repo.config.names(s, "transfer", .None, "hiderefs") || repo.config.names(s, "uploadpack", .None, "hiderefs")) && hides(repo, repo.config.value(s) ?? std.bytes.Bytes.new()) { return .Original }
+    }
     let why: str = try { return .Done { status: serve(repo)? } } catch {
         transport.lines.Bad { why } => why,
         lib.Pass {} => "this repository has something bit can't serve",
     }
     std.sys.Stdio.eprintln("fatal: $why")
     .Done { status: 128 }
+}
+
+/// Whether a value of `hideRefs` could take away a ref that is there.
+fn hides(repo: lib.Repo, value: std.bytes.Bytes) -> bool needs { Sys } {
+    let v: str = value.to_str() ?? { return true }
+    if v.starts_with("!") || v.starts_with("^") { return true }
+    while v.ends_with("/") { v = v[0..v.len() - 1].clone() }
+    if v == "HEAD" || "refs".starts_with(v) { return true }
+    if !v.starts_with("refs/") { return false }
+    try {
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let all: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
+        lib.unmap(move packed)
+        let refs: lib.Refs = all?
+        for i in 0..refs.list.len() { if lib.starts(refs.name(i), std.bytes.of_str(v)) { break true } } else { false }
+    } catch { lib.Pass {} => true }
 }
 
 fn serve(repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, transport.lines.Bad } {
