@@ -1,0 +1,669 @@
+/// `git fsck`, by git-fsck(1): whether every object is what its name says and well formed, whether all that refs, reflogs and indexes
+/// need is there, and what nothing needs any more. Nothing is repaired.
+namespace bit.fsck
+
+bundle Sys = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, bit.sys.ProcSys, lib.ReadSys, lib.StatSys }
+
+/// Ends the call at once.
+struct Stop { text: str, status: u8 }
+
+/// What the exit status is made of.
+pub const OBJECT: u8 = 1
+pub const REACH: u8 = 2
+pub const PACK: u8 = 4
+pub const REFS: u8 = 8
+pub const GRAPH: u8 = 16
+pub const MULTI: u8 = 32
+pub const BACKWARDS: u8 = 64
+
+/// What is known of an object.
+pub const HERE: u8 = 1
+pub const USED: u8 = 2
+pub const REACHED: u8 = 4
+pub const SEEN: u8 = 8
+/// It came from a remote that has promised the rest.
+pub const PROMISED: u8 = 16
+/// In a pack that `--no-full` leaves alone.
+pub const ASIDE: u8 = 32
+/// It has its place in the order.
+const LISTED: u8 = 64
+
+struct Ask {
+    wordy: bool = false, unreachable: bool = false, dangling: bool = true, tags: bool = false, root: bool = false, cache: bool = false, reflogs: bool = true, full: bool = true
+    light: bool = false, strict: bool = false, keep: bool = false, progress: Option<bool> = .None, names: bool = false
+    words: Vec<str> = []
+}
+
+priv const USAGE: str = "usage: git fsck [--tags] [--root] [--unreachable] [--cache] [--no-reflogs]\n                [--[no-]full] [--strict] [--verbose] [--lost-found]\n                [--[no-]dangling] [--[no-]progress] [--connectivity-only]\n                [--[no-]name-objects] [<object>...]\n\n    -v, --[no-]verbose    be verbose\n    --[no-]unreachable    show unreachable objects\n    --[no-]dangling       show dangling objects\n    --[no-]tags           report tags\n    --[no-]root           report root nodes\n    --[no-]cache          make index objects head nodes\n    --[no-]reflogs        make reflogs head nodes (default)\n    --[no-]full           also consider packs and alternate objects\n    --[no-]connectivity-only\n                          check only connectivity\n    --[no-]strict         enable more strict checking\n    --[no-]lost-found     write dangling objects in .git/lost-found\n    --[no-]progress       show progress\n    --[no-]name-objects   show verbose names for reachable objects\n"
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { std.sys.Stdio } fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    for k in 1..args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        if split || !a.starts_with("-") || a == "-" { q.words.push(a); continue }
+        if a == "--" { split = true; continue }
+        if a == "-h" { let _ = bit.sys.say("$USAGE\n"); fail Stop { text: "", status: 129 } }
+        let on: bool = !a.starts_with("--no-")
+        match if on { a } else { "--${a[5..]}" } {
+            "-v" | "--verbose" => { q.wordy = on }, "--unreachable" => { q.unreachable = on }, "--dangling" => { q.dangling = on }, "--tags" => { q.tags = on }, "--root" => { q.root = on },
+            "--cache" => { q.cache = on }, "--reflogs" => { q.reflogs = on }, "--full" => { q.full = on }, "--connectivity-only" => { q.light = on }, "--strict" => { q.strict = on },
+            "--lost-found" => { q.keep = on }, "--progress" => { q.progress = .Some(on) }, "--name-objects" => { q.names = on },
+            _ => fail Stop { text: "error: unknown ${if a.starts_with("--") { "option `${a[2..]}" } else { "switch `${a[1..2]}" }}'\n$USAGE\n", status: 129 },
+        }
+    }
+    if q.keep { q.full = true; q.reflogs = false }
+    q
+}
+
+/// All that is found out on the way.
+struct Work {
+    q: Ask
+    job: transport.check.Job
+    pieces: Vec<transport.check.Piece>
+    /// By object: what is known, its type, and where its record is. Objects that aren't there come after the others.
+    flags: Vec<u8>, kinds: Vec<u8>, place: Vec<(u32, u32)>
+    late: Vec<lib.Oid>, late_at: Map<lib.Oid, u32>
+    /// Objects in the order git comes across them, which is what its own order rests on.
+    order: Vec<u32>
+    names: Map<u32, str>
+    /// What was said about the form of an object that can't be used, for who needs it later.
+    formless: Map<u32, str>
+    status: u8, out: std.bytes.Bytes, err: std.bytes.Bytes
+    levels: Vec<u8>, skip: Set<lib.Oid>
+    /// Files with rules of their own, seen in a tree and not looked at yet.
+    special: Vec<(u8, u32)>, looked: Set<u32>
+    lazy: bool
+    /// Whether something that others start from was found.
+    begun: bool
+    /// The folder of objects and refs, and how messages show it.
+    common: str, shown: str
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { if !text.is_empty() { let _ = std.sys.Stdio.write_err_bytes(text) catch { std.sys.IoError { .. } => {} } }; .Done { status } },
+        lib.Pass {} => .Original,
+    }
+}
+
+fn Work.id(w: Work, o: u32) -> lib.Oid { let n: u64 = w.job.pool.len(); if o.to_u64() < n { lib.Oid.at(w.job.pool.raw(o.to_u64()), 0) ?? lib.NO_ID } else { w.late[o.to_u64() - n] } }
+fn Work.hex(w: Work, o: u32) -> str { w.id(o).hex() }
+fn Work.has(w: Work, o: u32, flag: u8) -> bool { w.flags[o.to_u64()] & flag != 0 }
+fn Work.set(mut w: Work, o: u32, flag: u8) { w.flags[o.to_u64()] = w.flags[o.to_u64()] | flag }
+fn Work.said(w: Work, o: u32) -> str { if w.names.lookup(o) is .Some(n) { "${w.hex(o)} ($n)" } else { w.hex(o) } }
+fn word(kind: u8) -> str { match kind { 1 => "commit", 2 => "tree", 3 => "blob", 4 => "tag", _ => "unknown" } }
+
+/// The number of an object that may not be there.
+fn Work.number(mut w: Work, id: lib.Oid) -> u32 {
+    if w.job.pool.find(id.raw) is .Some(o) { return o }
+    if w.late_at.lookup(id) is .Some(o) { return o }
+    let o: u32 = (w.job.pool.len() + w.late.len()).to_u32()
+    w.late.push(id)
+    w.late_at.insert(id, o)
+    w.flags.push(0)
+    w.kinds.push(0)
+    w.place.push((transport.check.NONE, 0))
+    o
+}
+
+fn Work.list(mut w: Work, o: u32) { if !w.has(o, LISTED) { w.set(o, LISTED); w.order.push(o) } }
+
+/// Takes an object for one of a type. False when it is known as another already.
+fn Work.is_a(mut w: Work, o: u32, kind: u8) -> bool {
+    let k: u64 = o.to_u64()
+    w.list(o)
+    if w.kinds[k] == 0 { w.kinds[k] = kind; return true }
+    if w.kinds[k] == kind { return true }
+    w.err.push_str("error: object ${w.hex(o)} is a ${word(w.kinds[k])}, not a ${word(kind)}\n")
+    false
+}
+
+/// What a link of a piece leads to, and as what.
+fn Work.link(mut w: Work, piece: u64, at: u64) -> (u32, u8) {
+    let raw: u32 = w.pieces[piece].links[at]
+    let (kind, n): (u8, u64) = ((raw >> 30).to_u8() + 1, (raw & 0x3fff_ffff).to_u64())
+    if n < w.job.pool.len() { (n.to_u32(), kind) } else { (w.number(w.pieces[piece].lost[n - w.job.pool.len()]), kind) }
+}
+
+/// Says what is wrong with an object, and answers whether any of it is an error.
+fn Work.report(mut w: Work, o: u32, kind: u8, faults: Vec<transport.rules.Fault>) -> bool {
+    let bad: bool = false
+    if faults.is_empty() || w.skip.contains(w.id(o)) { return false }
+    for f in faults {
+        let level: u8 = if transport.rules.number_of(f.id) is .Some(k) { w.levels[k] } else { 'e' }
+        if level == '-' { continue }
+        w.err.push_str("${if level == 'e' { "error" } else { "warning" }} in ${word(kind)} ${w.said(o)}: ${f.id}: ${f.text}\n")
+        if level != 'e' { continue }
+        w.status = w.status | OBJECT
+        bad = true
+        // Behind a line that is wrong there may be anything.
+        if kind == 1 || kind == 4 { return true }
+    }
+    bad
+}
+
+/// Goes through what the readers noted about one object. `path`: its file, or nothing for one in a pack.
+fn Work.take(mut w: Work, piece: u64, at: u64, loose: bool, promised: bool) needs { Sys } {
+    let r: transport.check.Rec = w.pieces[piece].recs[at]
+    let empty: transport.check.Note = transport.check.Note {}
+    let n: transport.check.Note = if r.note == transport.check.NONE { empty } else { w.pieces[piece].notes[r.note.to_u64()].clone() }
+    if r.state == transport.check.WORDS { w.err.push_str(n.text); if !loose { w.status = w.status | PACK } ; return }
+    let o: u64 = r.obj.to_u64()
+    if promised { w.set(r.obj, PROMISED) }
+    if r.state == transport.check.BROKEN {
+        if w.job.whole { w.err.push_str(n.text); w.status = w.status | (if loose { OBJECT } else { PACK }) } else { w.set(r.obj, HERE); w.list(r.obj); if r.kind != 0 { let _ = w.is_a(r.obj, r.kind) } }
+        if w.place[o].0 == transport.check.NONE { w.place[o] = (piece.to_u32(), at.to_u32()) }
+        return
+    }
+    if w.has(r.obj, SEEN) { return }
+    let shown: str = if loose { let h: str = w.hex(r.obj); ": ${w.job.shown}/${h[0..2]}/${h[2..]}" } else { "" }
+    let before: u64 = w.err.len()
+    let fits: bool = w.is_a(r.obj, r.kind)
+    if fits && r.state == transport.check.FORMLESS { w.err.push_str(n.text); fits = false }
+    // What a commit or tag leads to has to be of the type it says.
+    if fits && r.kind != 2 {
+        for k in r.from..r.to {
+            let (to, kind): (u32, u8) = w.link(piece, k.to_u64())
+            if w.is_a(to, kind) { continue }
+            fits = false
+            w.err.push_str(if r.kind == 4 { "error: bad tag pointer to ${w.hex(to)} in ${w.hex(r.obj)}\n" } else if kind == 2 { "error: bad tree pointer ${w.hex(to)} in commit ${w.hex(r.obj)}\n" } else { "error: bad parent ${w.hex(to)} in commit ${w.hex(r.obj)}\n" })
+            break
+        }
+    }
+    if !fits {
+        if w.place[o].0 == transport.check.NONE { w.place[o] = (piece.to_u32(), at.to_u32()) }
+        w.formless.insert(r.obj, std.text.from_utf8_lossy(w.err.view_range(before, w.err.len())).clone())
+        if w.job.whole { w.err.push_str("error: ${w.hex(r.obj)}: ${if loose { "object could not be parsed" } else { "object corrupt or missing" }}$shown\n"); w.status = w.status | OBJECT } else { w.err.truncate(before); w.set(r.obj, HERE) }
+        return
+    }
+    w.set(r.obj, HERE | SEEN)
+    w.place[o] = (piece.to_u32(), at.to_u32())
+    if w.q.wordy && w.job.whole { w.err.push_str("Checking ${word(r.kind)} ${w.said(r.obj)}\n") }
+    let whole: bool = true
+    for k in r.from..r.to {
+        let (to, kind): (u32, u8) = w.link(piece, k.to_u64())
+        if r.kind == 2 && !w.is_a(to, kind) { whole = false; continue }
+        w.set(to, if promised { USED | PROMISED } else { USED })
+    }
+    if !w.job.whole { return }
+    if !n.walk.is_empty() { w.err.push_str(n.walk) }
+    if !whole || !n.walk.is_empty() { w.err.push_str("error in ${word(r.kind)} ${w.said(r.obj)}: broken links\n"); w.status = w.status | OBJECT }
+    if !n.walk.is_empty() { w.err.push_str(n.walk) }
+    let bad: bool = w.report(r.obj, r.kind, n.faults)
+    for (what, id) in n.special { let file: u32 = w.number(id); if !w.looked.contains(file) { w.special.push((what, file)) } }
+    if w.special.len() > 0 { w.look_at(.Some(r.obj)) }
+    if bad { return }
+    if r.kind == 1 && r.from + 1 == r.to && w.q.root && !w.job.shallow.contains(w.id(r.obj)) { w.out.push_str("root ${w.said(r.obj)}\n") }
+    if r.kind == 4 && w.q.tags { let (to, kind): (u32, u8) = w.link(piece, r.from.to_u64()); w.out.push_str("tagged ${word(kind)} ${w.said(to)} (${n.title}) in ${w.said(r.obj)}\n") }
+}
+
+/// Checks a file with rules of its own when `now` is it, or all that are left without `now`.
+fn Work.look_at(mut w: Work, now: Option<u32>) needs { Sys } {
+    let left: Vec<(u8, u32)> = []
+    for (what, file) in w.special.clone() {
+        if now is .Some(o) { if o != file { left.push((what, file)); continue } }
+        if w.looked.contains(file) { continue }
+        w.looked.insert(file)
+        let (names, id): (str, str) = if what == 'm' { (".gitmodules", "gitmodules") } else { (".gitattributes", "gitattributes") }
+        let read: Option<lib.Object> = try {
+            let store: lib.Store = lib.open_store(w.common)?
+            let o: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, w.id(file))
+            lib.close_store(move store)
+            o?
+        }
+        let .Some(o) = read else { if !w.lazy { let _ = w.report(file, 3, [transport.rules.Fault { id: "${id}Missing", text: "unable to read $names blob" }]) }; continue }
+        if !(o.kind is .Blob) { let _ = w.report(file, kind_code(o.kind), [transport.rules.Fault { id: "${id}Blob", text: "non-blob found at $names" }]); continue }
+        let _ = w.report(file, 3, if what == 'm' { transport.rules.modules(o.data) } else { transport.rules.attributes(o.data) })
+    }
+    w.special = left
+}
+
+fn kind_code(k: lib.Type) -> u8 { match k { .Commit => 1, .Tree => 2, .Blob => 3, .Tag => 4 } }
+
+/// Whether an object that something starts from can be read. What was said about a damaged file is said again, and for most damage
+/// that is the end.
+fn Work.need(mut w: Work, id: lib.Oid, twice: bool = false) -> Option<u32> fails { Stop } {
+    let .Some(o) = w.job.pool.find(id.raw) else { return .None }
+    if w.formless.lookup(o) is .Some(said) { w.err.push_str(said); return .None }
+    let (piece, at): (u32, u32) = w.place[o.to_u64()]
+    if piece == transport.check.NONE { return if w.has(o, ASIDE) { .Some(o) } else { .None } }
+    let r: transport.check.Rec = w.pieces[piece.to_u64()].recs[at.to_u64()]
+    if r.state != transport.check.BROKEN { return if w.has(o, SEEN) { .Some(o) } else { .None } }
+    let n: transport.check.Note = w.pieces[piece.to_u64()].notes[r.note.to_u64()].clone()
+    // Without a word from another object git looks for the type first, and hears of it twice.
+    if n.early && (twice || w.job.whole && w.kinds[o.to_u64()] == 0) { w.err.push_str(n.again) }
+    w.err.push_str(n.again)
+    let h: str = id.hex()
+    if n.fatal { fail Stop { text: "fatal: loose object $h (stored in ${w.job.shown}/${h[0..2]}/${h[2..]}) is corrupt\n", status: 128 } }
+    .None
+}
+
+/// Everything that is reached from here on starts at `o`.
+fn Work.start_at(mut w: Work, o: u32, name: str, mut waiting: Vec<u32>) {
+    w.set(o, USED)
+    w.list(o)
+    if w.q.names && !name.is_empty() && !w.names.contains(o) { w.names.insert(o, name.clone()) }
+    w.mark(o, .None, mut waiting)
+}
+
+fn Work.mark(mut w: Work, o: u32, from: Option<u32>, mut waiting: Vec<u32>) {
+    if w.has(o, REACHED) { return }
+    w.set(o, REACHED)
+    if w.has(o, HERE) { waiting.push(o); return }
+    if w.has(o, PROMISED) && w.lazy { return }
+    if from is .Some(f) {
+        // One that is there but damaged is told apart.
+        if o.to_u64() >= w.job.pool.len() {
+            w.out.push_str("broken link from ${wide(w.kinds[f.to_u64()])} ${w.said(f)}\n              to ${wide(w.kinds[o.to_u64()])} ${w.said(o)}\n")
+            w.status = w.status | REACH
+        }
+    }
+}
+
+fn wide(kind: u8) -> str { let t: str = word(kind); while t.len() < 7 { t = " $t" }; t }
+
+/// Follows everything there is to follow.
+fn Work.follow(mut w: Work, mut waiting: Vec<u32>) needs { Sys } fails { Stop } {
+    while waiting.len() > 0 {
+        let o: u32 = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let (piece, at): (u32, u32) = w.place[o.to_u64()]
+        if piece == transport.check.NONE { continue }
+        let r: transport.check.Rec = w.pieces[piece.to_u64()].recs[at.to_u64()]
+        if r.state == transport.check.BROKEN { if w.kinds[o.to_u64()] != 3 { let _ = w.need(w.id(o))? }; continue }
+        if r.kind == 2 && r.note != transport.check.NONE { let walk: str = w.pieces[piece.to_u64()].notes[r.note.to_u64()].walk.clone(); w.err.push_str(walk) }
+        let names: Vec<str> = if w.q.names { w.names_below(o, r) } else { [] }
+        for k in r.from..r.to {
+            let (to, _): (u32, u8) = w.link(piece.to_u64(), k.to_u64())
+            let i: u64 = (k - r.from).to_u64()
+            if i < names.len() && !w.names.contains(to) { w.names.insert(to, names[i].clone()) }
+            w.mark(to, .Some(o), mut waiting)
+        }
+    }
+}
+
+/// What the objects that `o` leads to are called after it.
+fn Work.names_below(w: Work, o: u32, r: transport.check.Rec) -> Vec<str> needs { Sys } {
+    let .Some(name) = w.names.lookup(o) else { return [] }
+    if r.kind == 4 { return [name] }
+    let out: Vec<str> = []
+    if r.kind == 1 {
+        out.push("$name:")
+        // `main^` is followed by `main~2` and `main~3`.
+        let cut: u64 = name.len()
+        while cut > 0 && name.byte(cut - 1) >= '0' && name.byte(cut - 1) <= '9' { cut -= 1 }
+        let back: Option<u64> = if cut > 0 && cut < name.len() && name.byte(cut - 1) == '~' { try std.num.parse_u64(name[cut..].clone()) } else { .None }
+        for k in 1..(r.to - r.from).to_u64() { out.push(if k > 1 { "$name^$k" } else if back is .Some(n) { "${name[0..cut]}${n + 1}" } else if name.ends_with("^") { "${name[0..name.len() - 1]}~2" } else { "$name^" }) }
+        return out
+    }
+    if r.kind != 2 { return out }
+    let read: Option<lib.Object> = try {
+        let store: lib.Store = lib.open_store(w.common)?
+        let t: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, w.id(o))
+        lib.close_store(move store)
+        t?
+    }
+    let .Some(t) = read else { return out }
+    let at: u64 = 0
+    while at < t.data.len() {
+        let .Ok(e) = transport.rules.next(t.data, mut at) else { break }
+        let form: u32 = e.mode & 0o170000u32
+        if form == 0o040000u32 { out.push("$name${std.text.from_utf8_lossy(t.data.view_of()[e.from..e.to])}/") } else if form == 0o100000u32 || form == 0o120000u32 { out.push("$name${std.text.from_utf8_lossy(t.data.view_of()[e.from..e.to])}") }
+    }
+    out
+}
+
+fn files_below(dir: str, name: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list_lossless("$dir/$name")?.entries } catch { std.sys.IoError { .. } => return }
+    for e in all { if e.kind is .Dir { files_below(dir, "$name/${e.name}", mut out) } else if !e.name.ends_with(".lock") { out.push("$name/${e.name}") } }
+}
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?).clone()) } catch { std.sys.IoError { .. } => .None } }
+
+/// A name of an object at the start of a line that ends there or goes on with a blank.
+fn id_in(text: str) -> Option<lib.Oid> { if text.len() >= 40 && (text.len() == 40 || lib.is_space(text.byte(40))) { lib.Oid.from_hex(text[0..40]) } else { .None } }
+
+/// What a ref names, through others that it stands for. `NO_ID` for one that leads nowhere.
+fn follow_ref(dir: str, common: str, name: str, packed: Map<str, lib.Oid>, depth: u64) -> lib.Oid needs { std.sys.Fs } {
+    let home: str = if name.starts_with("refs/") && !lib.own_to_worktree(name) { common.clone() } else { dir.clone() }
+    let .Some(text) = read_text("$home/$name") else { return packed.lookup(name) ?? lib.NO_ID }
+    if text.starts_with("ref:") { return if depth > 5 { lib.NO_ID } else { follow_ref(dir, common, text[4..].trim().clone(), packed, depth + 1) } }
+    id_in(text) ?? lib.NO_ID
+}
+
+fn read_packed(common: str, shown: str) -> Map<str, lib.Oid> needs { std.sys.Fs } fails { Stop } {
+    let out: Map<str, lib.Oid> = Map.new()
+    let .Some(text) = read_text("$common/packed-refs") else { return out }
+    for l in text.lines() {
+        if l.is_empty() || l.starts_with("#") || l.starts_with("^") { continue }
+        let found: Option<lib.Oid> = if l.len() > 41 && l.byte(40) == ' ' { id_in(l) } else { .None }
+        let .Some(id) = found else { fail Stop { text: "fatal: unexpected line in $shown/packed-refs: $l\n", status: 128 } }
+        out.insert(l[41..].clone(), id)
+    }
+    out
+}
+
+/// One of the folders with a `HEAD` and an index of its own. `label` goes before the names of its refs.
+struct Home { dir: str, shown: str, label: str }
+
+/// Takes what a ref names for something others start from.
+fn Work.ref(mut w: Work, name: str, id: lib.Oid, mut waiting: Vec<u32>) fails { Stop } {
+    let .Some(o) = w.need(id)? else {
+        if w.lazy && w.job.pool.find(id.raw).is_none() { if w.late_at.lookup(id) is .Some(o) { if w.has(o, PROMISED) { w.begun = true; return } } }
+        w.err.push_str("error: $name: invalid sha1 pointer ${id.hex()}\n")
+        w.status = w.status | REACH
+        return
+    }
+    if w.kinds[o.to_u64()] > 1 && (name == "HEAD" || name.starts_with("refs/heads/")) { w.err.push_str("error: $name: not a commit\n"); w.status = w.status | REFS }
+    w.begun = true
+    w.start_at(o, name, mut waiting)
+}
+
+/// `HEAD` of a worktree, and where it points.
+fn Work.head_of(mut w: Work, h: Home, packed: Map<str, lib.Oid>, mut waiting: Vec<u32>) needs { Sys } fails { Stop } {
+    if w.q.wordy { w.err.push_str("Checking ${h.label}HEAD link\n") }
+    let text: str = read_text("${h.dir}/HEAD") ?? ""
+    let id: lib.Oid = follow_ref(h.dir, w.common, "HEAD", packed, 0)
+    if text.starts_with("ref:") {
+        let to: str = text[4..].trim().clone()
+        if !to.starts_with("refs/heads/") { w.err.push_str("error: ${h.label}HEAD points to something strange ($to)\n"); w.status = w.status | REFS; return }
+        if id == lib.NO_ID {
+            // The branch may stand for another one.
+            for _ in 0..5 { let next: str = read_text("${w.common}/$to") ?? ""; if next.starts_with("ref: refs/heads/") { to = next[4..].trim().clone() } }
+            if (read_text("${w.common}/$to") ?? "").len() > 0 { w.err.push_str("error: invalid ${h.label}HEAD\n"); w.status = w.status | REFS; return }
+            w.err.push_str("notice: ${h.label}HEAD points to an unborn branch (${to[11..]})\n")
+            return
+        }
+    } else if id == lib.NO_ID { w.err.push_str("error: ${h.label}HEAD: detached HEAD points at nothing\n"); w.status = w.status | REFS; return }
+    w.ref("${h.label}HEAD", id, mut waiting)?
+}
+
+fn Work.log(mut w: Work, name: str, path: str, mut waiting: Vec<u32>) needs { Sys } {
+    for l in (read_text(path) ?? "").lines() {
+        let (old, new): (Option<lib.Oid>, Option<lib.Oid>) = (id_in(l), if l.len() > 82 { id_in(l[41..]) } else { .None })
+        let who: u64 = std.bytes.find_byte(l, 0, l.len(), '>')
+        if old.is_none() || new.is_none() || who == l.len() { continue }
+        let rest: str = l[std.num.min(who + 2, l.len())..].clone()
+        let when: str = rest[0..std.bytes.find_byte(rest, 0, rest.len(), ' ')].clone()
+        if w.q.wordy { w.err.push_str("Checking reflog ${l[0..40]}->${l[41..81]}\n") }
+        // Only what a step led to is called after it.
+        for (one, name_it) in [(old, false), (new, true)] {
+            let .Some(id) = one else { continue }
+            if id == lib.NO_ID { continue }
+            if w.job.pool.find(id.raw) is .Some(o) { if w.has(o, HERE) { w.start_at(o, if name_it { "$name@{$when}" } else { "" }, mut waiting); continue } }
+            if w.lazy { if w.late_at.lookup(id) is .Some(o) { if w.has(o, PROMISED) { continue } } }
+            w.err.push_str("error: $name: invalid reflog entry ${id.hex()}\n")
+            w.status = w.status | REACH
+        }
+    }
+}
+
+/// What nothing else has to name for it to stay: refs, then `HEAD` and the reflogs of each worktree. `own` is where the call began.
+fn Work.usual_heads(mut w: Work, homes: Vec<Home>, own: str, mut waiting: Vec<u32>) needs { Sys } fails { Stop } {
+    let packed: Map<str, lib.Oid> = read_packed(w.common, w.shown)?
+    let names: Vec<str> = packed.keys()
+    files_below(w.common, "refs", mut names)
+    if own != w.common { files_below(own, "refs", mut names) }
+    names.sort()
+    names.dedup()
+    for n in names { let id: lib.Oid = if lib.plain_name(n) { follow_ref(own, w.common, n, packed, 0) } else { lib.NO_ID }; w.ref(n, id, mut waiting)? }
+    let logs: Vec<str> = []
+    files_below("${w.common}/logs", "refs", mut logs)
+    logs.sort()
+    for h in homes {
+        w.head_of(h, packed, mut waiting)?
+        if !w.q.reflogs { continue }
+        w.log("${h.label}HEAD", "${h.dir}/logs/HEAD", mut waiting)
+        // Each has those of all branches.
+        for n in logs { w.log(n, "${w.common}/logs/$n", mut waiting) }
+    }
+    if !w.begun { w.err.push_str("notice: No default references\n"); w.q.unreachable = false }
+}
+
+fn Work.index(mut w: Work, h: Home, mut waiting: Vec<u32>) needs { Sys } fails { lib.Pass, Stop } {
+    let path: str = "${h.dir}/index"
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return }
+    if raw.len() < 32 { fail Stop { text: "fatal: ${h.shown}/index: index file smaller than expected\n", status: 128 } }
+    if !std.bytes.eq(raw.view_of()[0..4], b"DIRC") { let sign: str = lib.Oid { raw: std.crypto.sha1(raw) }.hex(); let _ = sign; fail Stop { text: "error: bad signature 0x${hex32(std.bytes.load_u32_be(raw, 0))}\nfatal: index file corrupt\n", status: 128 } }
+    let sum: [u8] = raw.view_of()[raw.len() - 20..]
+    if !std.bytes.eq(std.crypto.sha1(raw.view_of()[0..raw.len() - 20]), sum) && for b in sum { if b != 0 { break true } } else { false } { fail Stop { text: "error: bad index file sha1 signature\nfatal: index file corrupt\n", status: 128 } }
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    for e in ix.entries {
+        if e.mode & 0o170000u32 == 0o160000u32 { continue }
+        let o: u32 = w.number(bit.trees.short(e.id)?)
+        let _ = w.is_a(o, if e.mode & 0o170000u32 == 0o040000u32 { 2 } else { 3 })
+        w.start_at(o, if w.q.names { "${if h.label.is_empty() { "" } else { "${h.shown}/index" }}:${std.text.from_utf8_lossy(ix.path(e))}" } else { "" }, mut waiting)
+    }
+    // Depth first. Below a tree that isn't there nobody looks.
+    let k: u64 = 0
+    while k < ix.tree.len() {
+        let node: bit.index.Node = ix.tree[k].clone()
+        if w.q.wordy { w.err.push_str("Checking cache tree of ${h.shown}/index\n") }
+        k += 1
+        if node.count < 0 { continue }
+        let id: lib.Oid = bit.trees.short(node.id)?
+        if w.need(id)? is .Some(o) {
+            if w.kinds[o.to_u64()] != 2 && w.kinds[o.to_u64()] != 0 { w.err.push_str("error in ${word(w.kinds[o.to_u64()])} ${w.said(o)}: non-tree in cache-tree\n"); w.status = w.status | OBJECT }
+            w.start_at(o, ":", mut waiting)
+            continue
+        }
+        w.err.push_str("error: ${id.hex()}: invalid sha1 pointer in cache-tree of ${h.shown}/index\n")
+        w.status = w.status | REFS
+        let left: u64 = node.subs
+        while left > 0 && k < ix.tree.len() { left += ix.tree[k].subs; left -= 1; k += 1 }
+    }
+    for x in ix.extras {
+        if !std.bytes.eq(x.tag, b"REUC") { continue }
+        let (d, at): ([u8], u64) = (x.data, 0)
+        while at < d.len {
+            at = std.bytes.find_byte(d, at, d.len, 0) + 1
+            let there: u64 = 0
+            for _ in 0..3 { let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, 0), d.len); if !std.bytes.eq(d[std.num.min(at, end)..end], b"0") { there += 1 }; at = end + 1 }
+            for _ in 0..there { if at + 20 <= d.len { let o: u32 = w.number(lib.Oid.at(d, at)?); let _ = w.is_a(o, 3); w.start_at(o, "", mut waiting) }; at += 20 }
+        }
+    }
+}
+
+fn hex32(n: u32) -> str { let all: str = "0123456789abcdef"; let out: str = ""; for k in 0..8 { let d: u64 = ((n >> (28 - 4 * k).to_u32()) & 15).to_u64(); out.push(all[d..d + 1]) }; out }
+
+/// Git keeps what it knows in a table at least twice as large as its content, by the first bytes of each name, and goes through that.
+fn Work.table(w: Work) -> Vec<u32> {
+    let size: u64 = 32
+    while w.order.len() * 2 > size { size *= 2 }
+    let slots: Vec<u32> = Vec.filled(size, transport.check.NONE)
+    for o in w.order {
+        let raw: [u8; 20] = w.id(o).raw
+        let at: u64 = (raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 24)) % size
+        while slots[at] != transport.check.NONE { at = (at + 1) % size }
+        slots[at] = o
+    }
+    slots
+}
+
+/// Whether an object can't be read but is in a pack all the same, and nothing there is built on it. Git has said what is wrong with it.
+fn Work.quiet_about(w: Work, o: u32) -> bool {
+    let (piece, at): (u32, u32) = w.place[o.to_u64()]
+    if piece == transport.check.NONE || piece < 256 { return false }
+    let r: transport.check.Rec = w.pieces[piece.to_u64()].recs[at.to_u64()]
+    r.state == transport.check.BROKEN && !w.pieces[piece.to_u64()].notes[r.note.to_u64()].early
+}
+
+/// What is missing, and what is left over.
+fn Work.tell(mut w: Work, git: str) needs { Sys } fails { Stop } {
+    let slots: Vec<u32> = w.table()
+    // What is left over is read too, to see what it leads to.
+    if !w.job.whole { for o in slots { if o != transport.check.NONE && w.has(o, HERE) && !w.has(o, REACHED) && w.kinds[o.to_u64()] != 3 { let _ = w.need(w.id(o), true)? } } }
+    if w.q.wordy { w.err.push_str("Checking connectivity (${slots.len()} objects)\n") }
+    for o in slots {
+        if o == transport.check.NONE { continue }
+        if w.q.wordy { w.err.push_str("Checking ${w.said(o)}\n") }
+        let kind: str = word(w.kinds[o.to_u64()])
+        if w.has(o, REACHED) {
+            if w.has(o, HERE) || w.has(o, ASIDE) || w.lazy && w.has(o, PROMISED) { continue }
+            if w.quiet_about(o) { continue }
+            w.out.push_str("missing $kind ${w.said(o)}\n")
+            w.status = w.status | REACH
+            continue
+        }
+        if !w.has(o, HERE) { continue }
+        if w.q.unreachable { w.out.push_str("unreachable $kind ${w.said(o)}\n"); continue }
+        if w.has(o, USED) { continue }
+        if w.q.dangling { w.out.push_str("dangling $kind ${w.said(o)}\n") }
+        if w.q.keep { w.put_away(git, o) }
+    }
+}
+
+/// `--lost-found`: a file for each, with the content of a file and the name of anything else.
+fn Work.put_away(mut w: Work, git: str, o: u32) needs { Sys } {
+    let kind: u8 = w.kinds[o.to_u64()]
+    let dir: str = "$git/lost-found/${if kind == 1 { "commit" } else { "other" }}"
+    let text: Vec<u8> = std.slice.to_vec(std.bytes.of_str("${w.hex(o)}\n"))
+    if kind == 3 {
+        let read: Option<lib.Object> = try {
+            let store: lib.Store = lib.open_store(w.common)?
+            let b: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, w.id(o))
+            lib.close_store(move store)
+            b?
+        }
+        if read is .Some(b) { text = b.data.clone() }
+    }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write("$dir/${w.hex(o)}", text)? } catch { std.sys.IoError { .. } => { w.err.push_str("error: could not create lost-found\n"); w.status = w.status | OBJECT } }
+}
+
+/// The settings `fsck.ID` and `fsck.skipList`.
+fn Work.settings(mut w: Work, c: lib.Config) needs { Sys } fails { lib.Pass, Stop } {
+    for s in c.settings {
+        if s.has_sub || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len, "fsck") { continue }
+        let key: str = lib.text(c.key(s))?.clone()
+        let value: str = lib.text(c.value(s) ?? { fail lib.Pass {} })?.clone()
+        if transport.rules.low(key) == "skiplist" {
+            let path: str = if value.starts_with("~/") { "${std.sys.Env.var("HOME") ?? { fail lib.Pass {} }}${value[1..]}" } else { value }
+            let .Some(text) = read_text(path) else { fail Stop { text: "fatal: could not open object name list: $path\n", status: 128 } }
+            for l in text.lines() {
+                let one: str = l.split("#")[0].trim().clone()
+                if one.is_empty() { continue }
+                let .Some(id) = lib.Oid.from_hex(one) else { fail Stop { text: "fatal: invalid object name: $one\n", status: 128 } }
+                w.skip.insert(id)
+            }
+            continue
+        }
+        let .Some(k) = transport.rules.number_of(key) else { fail Stop { text: "fatal: Unhandled message id: ${transport.rules.low(key)}\n", status: 128 } }
+        let level: u8 = match value { "error" => 'e', "warn" => 'w', "ignore" => '-', _ => fail Stop { text: "fatal: Unknown fsck message type: '$value'\n", status: 128 } }
+        // Without a head that can be read there is nothing to go by.
+        if level != 'e' && (transport.rules.low(key) == "nulinheader" || transport.rules.low(key) == "unterminatedheader") { fail Stop { text: "fatal: Cannot demote ${transport.rules.low(key)} to $value\n", status: 128 } }
+        w.levels[k] = level
+    }
+}
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = parse(args)?
+    if bit.env.overrides_parts() { fail lib.Pass {} }
+    // Without the usual look at whether all is well: that is what this is for.
+    let repo: lib.Repo = lib.open_any_with(lib.Start.none())?
+    if lib.named("${repo.common}/objects/info/alternates") || std.sys.Env.var("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some() { fail lib.Pass {} }
+    let shown: str = if repo.common == "${repo.root}/.git" { ".git" } else if repo.no_files() { "." } else { repo.common.clone() }
+    let objects: str = "${repo.common}/objects"
+    let work: Work = Work {
+        job: transport.check.Job { pool: transport.check.Pool.of([]), whole: !q.light, strict: q.strict, shallow: lib.shallow_in(repo.common)?, shown: if shown == "." { "./objects" } else { "$shown/objects" } },
+        pieces: [], flags: [], kinds: [], place: [], late: [], late_at: Map.new(), order: [], names: Map.new(), formless: Map.new(), status: 0, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(),
+        levels: transport.rules.levels(q.strict), skip: Set.new(), special: [], looked: Set.new(), lazy: false, begun: false, common: repo.common.clone(), shown, q,
+    }
+    work.settings(repo.config)?
+    let all: Vec<transport.check.Pack> = transport.check.packs(objects, work.job.shown)?
+    let done: Result<Option<Stop>, lib.Pass> = try { try { check(repo, mut work, mut all, objects)?; .None } catch { Stop { text, status } => .Some(Stop { text, status }), _ => ? } }
+    transport.check.close(move all)
+    let end: Option<Stop> = done?
+    if work.out.len() > 0 { let _ = bit.sys.say(work.out) }
+    if end is .Some(s) { work.err.push_str(s.text) }
+    if work.err.len() > 0 { let _ = std.sys.Stdio.write_err_bytes(work.err) catch { std.sys.IoError { .. } => {} } }
+    if end is .Some(s) { s.status } else { work.status }
+}
+
+fn check(repo: lib.Repo, mut w: Work, mut all: Vec<transport.check.Pack>, objects: str) needs { Sys } fails { lib.Pass, Stop } {
+    let bar: bool = w.q.progress ?? (!w.q.wordy && lib.ReadSys.isatty(2) != 0)
+    let shelves: Vec<transport.check.Shelf> = transport.check.shelves(objects, w.job.shown)
+    // A pack that can't be used has no objects.
+    let ids: Vec<lib.Oid> = []
+    for s in shelves { for (_, id) in s.names { if id is .Some(i) { ids.push(i.clone()) } } }
+    for p in all { if p.trouble.is_empty() { ids.reserve(p.count); for k in 0..p.count { ids.push(lib.Oid.at(p.oid(k), 0)?) } } }
+    w.job.pool = transport.check.Pool.of(move ids)
+    let n: u64 = w.job.pool.len()
+    if n >= 0x3000_0000 { fail lib.Pass {} }
+    w.flags = Vec.filled(n, 0)
+    w.kinds = Vec.filled(n, 0)
+    w.place = Vec.filled(n, (transport.check.NONE, 0))
+    for s in repo.config.settings { if s.has_sub && std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "remote") && std.bytes.eq_ignore_ascii_case(repo.config.key(s), 0, repo.config.key(s).len, "promisor") { w.lazy = true } }
+
+    if w.q.wordy && w.job.whole { w.err.push_str("Checking object directory\n") }
+    let read: Vec<transport.check.Piece> = std.tasks.par_map_dynamic<u64, transport.check.Piece>([k for k in 0..shelves.len()], 1) { k => transport.check.loose(w.job, objects, shelves[k]) }
+    for p in move read {
+        w.pieces.push(p)
+        let piece: u64 = w.pieces.len() - 1
+        for k in 0..w.pieces[piece].recs.len() { w.take(piece, k, true, false) }
+        // At a folder that nobody may read git gives up on the others.
+        if !shelves[piece].trouble.is_empty() { break }
+    }
+    // One piece for each folder, whatever became of it.
+    while w.pieces.len() < 256 { w.pieces.push(transport.check.Piece.new()) }
+    if bar && w.job.whole { w.step("Checking object directories", 256) }
+    let total: u64 = 0
+    for k in 0..all.len() {
+        if !w.q.full && w.job.whole {
+            if all[k].trouble.is_empty() { for i in 0..all[k].count { if w.job.pool.find(all[k].oid(i)) is .Some(o) { w.set(o, ASIDE) } } }
+            continue
+        }
+        if w.job.whole {
+            let sums: str = if all[k].blind { "" } else { transport.check.sums(all[k]) }
+            w.err.push_str("$sums${all[k].trouble}")
+            if !all[k].trouble.is_empty() { w.err.push_str(if all[k].blind { "error: packfile ${all[k].shown}.pack index not opened\n" } else { "error: packfile ${all[k].shown}.pack cannot be accessed\n" }) }
+            if !sums.is_empty() || !all[k].trouble.is_empty() { w.status = w.status | PACK }
+        }
+        let first: u64 = w.pieces.len()
+        let more: Vec<transport.check.Piece> = transport.check.packed(w.job, all[k])
+        for p in move more { w.pieces.push(p) }
+        // In the order of the pack.
+        let order: Vec<(u32, u32, u32)> = []
+        for i in first..w.pieces.len() { for j in 0..w.pieces[i].recs.len() { order.push((w.pieces[i].recs[j].at, i.to_u32(), j.to_u32())) } }
+        order.sort_unstable_by({ (a: (u32, u32, u32), b: (u32, u32, u32)) -> std.Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.2.cmp(b.2) } })
+        for (_, i, j) in order { w.take(i.to_u64(), j.to_u64(), false, all[k].promisor) }
+        total += all[k].count
+    }
+    if bar && w.job.whole && total > 0 { w.step("Checking objects", total) }
+    w.look_at(.None)
+
+    let waiting: Vec<u32> = []
+    // The main one first, wherever this is.
+    let homes: Vec<Home> = [Home { dir: repo.common.clone(), shown: w.shown.clone(), label: if repo.git_dir == repo.common { "" } else { "main-worktree/" } }]
+    let trees: Vec<str> = try { [e.name.clone() for e in std.sys.Fs.list_lossless("${repo.common}/worktrees")?.entries] } catch { std.sys.IoError { .. } => [] }
+    trees.sort()
+    for t in trees { let dir: str = "${repo.common}/worktrees/$t"; homes.push(Home { dir: dir.clone(), shown: "${w.shown}/worktrees/$t", label: if dir == repo.git_dir { "" } else { "worktrees/$t/" } }) }
+    if w.q.words.is_empty() { w.usual_heads(homes, repo.git_dir, mut waiting)?; w.q.cache = true } else {
+        let ids: Vec<Option<lib.Oid>> = spelled(repo, w.q.words)?
+        for k in 0..ids.len() {
+            let .Some(id) = ids[k] else { w.err.push_str("error: invalid parameter: expected sha1, got '${w.q.words[k]}'\n"); w.status = w.status | OBJECT; continue }
+            let o: Option<u32> = w.job.pool.find(id.raw)
+            if o is .Some(i) { if w.has(i, HERE) { w.start_at(i, w.q.words[k], mut waiting); continue } }
+            w.err.push_str("error: ${id.hex()}: object missing\n")
+            w.status = w.status | OBJECT
+        }
+    }
+    if w.q.cache { for h in homes { w.index(h, mut waiting)? } }
+    w.follow(mut waiting)?
+    w.tell(repo.git_dir)?
+    transport.tables.check(repo, mut w, all)?
+}
+
+/// The objects that words on the command line name.
+fn spelled(repo: lib.Repo, words: Vec<str>) -> Vec<Option<lib.Oid>> needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common)?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
+    let h: lib.History = lib.open_history(repo)
+    let out: Vec<Option<lib.Oid>> = []
+    for one in words { let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, one)?.id) } catch { _ => .None }; out.push(id) }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    out
+}
+
+fn Work.step(mut w: Work, title: str, n: u64) { w.err.push_str("$title: 100% ($n/$n)\r$title: 100% ($n/$n), done.\n") }

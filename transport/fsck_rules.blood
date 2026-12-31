@@ -1,0 +1,288 @@
+/// What a commit, a tree or a tag has to look like, by git-fsck(1) and its list of message ids.
+namespace transport.rules
+
+/// `id` is what the setting `fsck.ID` names.
+pub struct Fault { pub id: str, pub text: str }
+
+priv fn fault(id: str, text: str) -> Fault { Fault { id: id.clone(), text: text.clone() } }
+
+/// How bad each is: `e` an error, `w` a warning, which `--strict` makes an error, `i` a warning in any case, `-` not worth a word.
+priv const LEVELS: [(str, u8); 58] = [
+    ("badDate", 'e'), ("badDateOverflow", 'e'), ("badEmail", 'e'), ("badName", 'e'), ("badObjectSha1", 'e'), ("badParentSha1", 'e'), ("badTimezone", 'e'),
+    ("badTree", 'e'), ("badTreeSha1", 'e'), ("badType", 'e'), ("duplicateEntries", 'e'), ("missingAuthor", 'e'), ("missingCommitter", 'e'), ("missingEmail", 'e'),
+    ("missingNameBeforeEmail", 'e'), ("missingObject", 'e'), ("missingSpaceBeforeDate", 'e'), ("missingSpaceBeforeEmail", 'e'), ("missingTag", 'e'),
+    ("missingTagEntry", 'e'), ("missingTree", 'e'), ("missingType", 'e'), ("missingTypeEntry", 'e'), ("multipleAuthors", 'e'), ("treeNotSorted", 'e'),
+    ("unknownType", 'e'), ("zeroPaddedDate", 'e'), ("nulInHeader", 'e'), ("unterminatedHeader", 'e'), ("gitmodulesBlob", 'e'), ("gitmodulesLarge", 'e'),
+    ("gitmodulesMissing", 'e'), ("gitmodulesName", 'e'), ("gitmodulesSymlink", 'e'), ("gitmodulesUrl", 'e'), ("gitmodulesPath", 'e'), ("gitmodulesUpdate", 'e'),
+    ("gitattributesMissing", 'e'), ("gitattributesLarge", 'e'), ("gitattributesLineLength", 'e'), ("gitattributesBlob", 'e'),
+    ("emptyName", 'w'), ("fullPathname", 'w'), ("hasDot", 'w'), ("hasDotdot", 'w'), ("hasDotgit", 'w'), ("largePathname", 'w'), ("nullSha1", 'w'),
+    ("zeroPaddedFilemode", 'w'), ("nulInCommit", 'w'),
+    ("badFilemode", 'i'), ("gitmodulesParse", 'i'), ("gitignoreSymlink", 'i'), ("gitattributesSymlink", 'i'), ("mailmapSymlink", 'i'), ("badTagName", 'i'),
+    ("missingTaggerEntry", 'i'), ("extraHeaderEntry", '-'),
+]
+
+/// A text in small letters.
+pub fn low(s: str) -> str { std.text.from_utf8_lossy(lib.lower(s)).clone() }
+
+/// Where a message id stands in the list, whatever its letters look like.
+pub fn number_of(id: str) -> Option<u64> { for k in 0..LEVELS.len { if std.bytes.eq_ignore_ascii_case(id, 0, id.len(), LEVELS[k].0) { return .Some(k) } }; .None }
+
+/// How bad each id is before settings, in the order of [[number_of]].
+pub fn levels(strict: bool) -> Vec<u8> { [if strict && l.1 == 'w' { 'e' } else { l.1 } for l in LEVELS] }
+
+/// A head has to end, and to have no NUL.
+priv fn head(d: [u8]) -> Option<Fault> {
+    for k in 0..d.len {
+        if d[k] == 0 { return .Some(fault("nulInHeader", "unterminated header: NUL at offset $k")) }
+        if d[k] == '\n' && k + 1 < d.len && d[k + 1] == '\n' { return .None }
+    }
+    if d.len > 0 && d[d.len - 1] == '\n' { .None } else { .Some(fault("unterminatedHeader", "unterminated header")) }
+}
+
+priv fn line_end(d: [u8], at: u64) -> u64 { std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len) }
+
+priv fn byte_at(d: [u8], k: u64) -> u8 { if k < d.len { d[k] } else { 0 } }
+
+priv fn bad(id: str, what: str) -> Option<Fault> { .Some(fault(id, "invalid author/committer line - $what")) }
+
+/// `NAME <ADDRESS> SECONDS ZONE`, from after the word that starts the line.
+priv fn person(d: [u8], from: u64) -> Option<Fault> {
+    let p: u64 = from
+    if byte_at(d, p) == '<' { return bad("missingNameBeforeEmail", "missing space before email") }
+    while p < d.len && d[p] != '<' && d[p] != '>' && d[p] != '\n' { p += 1 }
+    if byte_at(d, p) == '>' { return bad("badName", "bad name") }
+    if byte_at(d, p) != '<' { return bad("missingEmail", "missing email") }
+    if d[p - 1] != ' ' { return bad("missingSpaceBeforeEmail", "missing space before email") }
+    p += 1
+    while p < d.len && d[p] != '<' && d[p] != '>' && d[p] != '\n' { p += 1 }
+    if byte_at(d, p) != '>' { return bad("badEmail", "bad email") }
+    p += 1
+    if byte_at(d, p) != ' ' { return bad("missingSpaceBeforeDate", "missing space before date") }
+    p += 1
+    if byte_at(d, p) == '0' && byte_at(d, p + 1) != ' ' { return bad("zeroPaddedDate", "zero-padded date") }
+    let (first, n, over): (u64, u64, bool) = (p, 0, false)
+    while p < d.len && d[p] >= '0' && d[p] <= '9' {
+        let digit: u64 = (d[p] - '0').to_u64()
+        if n > (0x7fff_ffff_ffff_ffff - digit) / 10 { over = true } else { n = n * 10 + digit }
+        p += 1
+    }
+    if over { return bad("badDateOverflow", "date causes integer overflow") }
+    if p == first || byte_at(d, p) != ' ' { return bad("badDate", "bad date") }
+    p += 1
+    let zone: bool = (byte_at(d, p) == '+' || byte_at(d, p) == '-') && for k in 1..5 { if byte_at(d, p + k) < '0' || byte_at(d, p + k) > '9' { break false } } else { true }
+    if !zone || byte_at(d, p + 5) != '\n' { return bad("badTimezone", "bad time zone") }
+    .None
+}
+
+/// The faults of a commit, in the order git looks for them. It stops at the first that is an error for the caller.
+pub fn commit(d: [u8]) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    if head(d) is .Some(f) { out.push(f); return out }
+    let at: u64 = 0
+    if lib.starts(d, b"tree ") { at = line_end(d, at) } else { out.push(fault("missingTree", "invalid format - expected 'tree' line")) }
+    while lib.starts(d[at..], b"parent ") { at = line_end(d, at) }
+    let authors: u64 = 0
+    while lib.starts(d[at..], b"author ") { authors += 1; if person(d, at + 7) is .Some(f) { out.push(f) }; at = line_end(d, at) }
+    if authors == 0 { out.push(fault("missingAuthor", "invalid format - expected 'author' line")) }
+    if authors > 1 { out.push(fault("multipleAuthors", "invalid format - multiple 'author' lines")) }
+    if lib.starts(d[at..], b"committer ") { if person(d, at + 10) is .Some(f) { out.push(f) } } else { out.push(fault("missingCommitter", "invalid format - expected 'committer' line")) }
+    if std.bytes.find_byte(d, 0, d.len, 0) < d.len { out.push(fault("nulInCommit", "NUL byte in the commit object body")) }
+    out
+}
+
+pub fn tag(d: [u8]) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    if head(d) is .Some(f) { out.push(f); return out }
+    let at: u64 = 0
+    for (word, id, what) in [("object ", "missingObject", "object"), ("type ", "missingTypeEntry", "type"), ("tag ", "missingTagEntry", "tag")] {
+        if !lib.starts(d[at..], word) { out.push(fault(id, "invalid format - expected '$what' line")); return out }
+        let end: u64 = line_end(d, at)
+        if what == "tag" {
+            let name: str = std.text.from_utf8_lossy(d[at + 4..std.num.max(end, at + 5) - 1]).clone()
+            if name.is_empty() || !lib.plain_name("refs/tags/$name") { out.push(fault("badTagName", "invalid 'tag' name: $name")) }
+        }
+        at = end
+    }
+    if lib.starts(d[at..], b"tagger ") { if person(d, at + 7) is .Some(f) { out.push(f) } } else { out.push(fault("missingTaggerEntry", "invalid format - expected 'tagger' line")) }
+    out
+}
+
+/// Whether nothing is left of a name that NTFS would see.
+priv fn ends(name: [u8], from: u64) -> bool { from <= name.len && for b in name[from..] { if b == ':' || b == '\\' { break true }; if b != ' ' && b != '.' { break false } } else { true } }
+
+/// Whether some file system takes a name for `.git`: letters of either case, signs that aren't seen, dots and blanks at the end, or a
+/// stream of the file.
+priv fn is_dot(name: [u8], dot: str, short: str, hash: str) -> bool {
+    // HFS+ leaves these out.
+    let seen: Vec<u8> = []
+    let k: u64 = 0
+    while k < name.len {
+        if k + 2 < name.len {
+            let c: u32 = (name[k].to_u32() << 16) | (name[k + 1].to_u32() << 8) | name[k + 2].to_u32()
+            if (c >= 0xE2808C && c <= 0xE2808F) || (c >= 0xE280AA && c <= 0xE280AE) || (c >= 0xE281AA && c <= 0xE281AF) || c == 0xEFBBBF { k += 3; continue }
+        }
+        seen.push(name[k])
+        k += 1
+    }
+    if seen.len() == dot.len() && std.bytes.eq_ignore_ascii_case(seen, 0, seen.len(), dot) { return true }
+    // NTFS has short names, and doesn't see the end of one.
+    if name.len >= dot.len() && std.bytes.eq_ignore_ascii_case(name, 0, dot.len(), dot) && ends(name, dot.len()) { return true }
+    if name.len >= short.len() + 2 && std.bytes.eq_ignore_ascii_case(name, 0, short.len(), short) && name[short.len()] == '~' {
+        let n: u8 = name[short.len() + 1]
+        if n >= '1' && n <= (if hash.is_empty() { '1' } else { '4' }) && ends(name, short.len() + 2) { return true }
+    }
+    !hash.is_empty() && name.len >= 8 && std.bytes.eq_ignore_ascii_case(name, 0, 6, hash) && name[6] == '~' && name[7] >= '1' && name[7] <= '9' && ends(name, 8)
+}
+
+pub fn is_dotgit(name: [u8]) -> bool {
+    if is_dot(name, ".git", "git", "") { return true }
+    for k in 0..name.len { if name[k] == '\\' && is_dot(name[k + 1..], ".git", "git", "") { return true } }
+    false
+}
+
+/// One entry of a tree: where its name is, and its mode as it is written.
+@derive(Copy)
+pub struct Item { pub mode: u32, pub padded: bool, pub from: u64, pub to: u64 }
+
+/// The next entry, or git's words for why there is none that can be read.
+pub fn next(d: [u8], mut at: u64) -> Result<Item, str> {
+    let left: u64 = d.len - at
+    if left < 23 || d[d.len - 21] != 0 { return .Err("too-short tree object") }
+    let (mode, k): (u32, u64) = (0, at)
+    if d[k] == ' ' { return .Err("malformed mode in tree entry") }
+    while d[k] != ' ' {
+        if d[k] < '0' || d[k] > '7' { return .Err("malformed mode in tree entry") }
+        mode = (mode << 3) + (d[k] - '0').to_u32()
+        k += 1
+        if k >= d.len { return .Err("malformed mode in tree entry") }
+    }
+    let end: u64 = std.bytes.find_byte(d, k + 1, d.len, 0)
+    if end == k + 1 { return .Err("empty filename in tree entry") }
+    if end + 21 > d.len { return .Err("too-short tree object") }
+    let out: Item = Item { mode, padded: d[at] == '0', from: k + 1, to: end }
+    at = end + 21
+    .Ok(out)
+}
+
+/// What the names and modes of a tree say. Old versions of git wrote mode 664, which only `strict` minds. `special`: files whose content has rules of its own, as `m` or `a` with where their object's name is.
+pub fn tree(d: [u8], strict: bool, mut special: Vec<(u8, u64)>) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    let (null, full, dot, dots, git, padded, odd, twice, unsorted, long): (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) = (false, false, false, false, false, false, false, false, false, false)
+    let at: u64 = 0
+    let before: Option<Item> = .None
+    // Files that a folder further on could share its name with.
+    let files: Vec<Item> = []
+    while at < d.len {
+        let .Ok(e) = next(d, mut at) else { return [fault("badTree", "cannot be parsed as a tree")] }
+        let name: [u8] = d[e.from..e.to]
+        if !null && for b in d[e.to + 1..e.to + 21] { if b != 0 { break false } } else { true } { null = true }
+        if std.bytes.find_byte(name, 0, name.len, '/') < name.len { full = true }
+        if name.len > 4096 { long = true }
+        let first: u8 = name[0]
+        let link: bool = e.mode & 0o170000u32 == 0o120000u32
+        // Most names can be none of these.
+        if first == '.' || first == 'g' || first == 'G' || first == 'm' || first == 'M' || first >= 0x80 || std.bytes.find_byte(name, 0, name.len, '\\') < name.len {
+            if std.bytes.eq(name, b".") { dot = true }
+            if std.bytes.eq(name, b"..") { dots = true }
+            if is_dotgit(name) { git = true }
+            if is_dot(name, ".gitmodules", "gitmod", "gi7eba") { if link { out.push(fault("gitmodulesSymlink", ".gitmodules is a symbolic link")) } else { special.push(('m', e.to + 1)) } }
+            if is_dot(name, ".gitattributes", "gitatt", "gi7d29") { if link { out.push(fault("gitattributesSymlink", ".gitattributes is a symlink")) } else { special.push(('a', e.to + 1)) } }
+            if link && is_dot(name, ".gitignore", "gitign", "gi250a") { out.push(fault("gitignoreSymlink", ".gitignore is a symlink")) }
+            if link && is_dot(name, ".mailmap", "mailma", "maba30") { out.push(fault("mailmapSymlink", ".mailmap is a symlink")) }
+        }
+        if e.padded { padded = true }
+        if e.mode != 0o100644u32 && e.mode != 0o100755u32 && e.mode != 0o40000u32 && e.mode != 0o120000u32 && e.mode != 0o160000u32 { if e.mode != 0o100664u32 || strict { odd = true } }
+        let folder: bool = e.mode & 0o170000u32 == 0o040000u32
+        if before is .Some(o) {
+            let old: [u8] = d[o.from..o.to]
+            let n: u64 = std.num.min(old.len, name.len)
+            match std.bytes.cmp(old[0..n], name[0..n]) {
+                .Less => {},
+                .Greater => { unsorted = true },
+                .Equal => {
+                    if old.len == name.len { twice = true } else {
+                        let (a, b): (u8, u8) = (if old.len > n { old[n] } else if o.mode & 0o170000u32 == 0o040000u32 { '/' } else { 0 }, if name.len > n { name[n] } else if folder { '/' } else { 0 })
+                        if a > b { unsorted = true }
+                    }
+                },
+            }
+            while files.len() > 0 && !lib.starts(name, d[files[files.len() - 1].from..files[files.len() - 1].to]) { files.truncate(files.len() - 1) }
+            if folder { for f in files { if f.to - f.from == name.len { twice = true } } }
+        }
+        if !folder { files.push(e) }
+        before = .Some(e)
+    }
+    for (is_so, id, text) in [(null, "nullSha1", "contains entries pointing to null sha1"), (full, "fullPathname", "contains full pathnames"), (dot, "hasDot", "contains '.'"), (dots, "hasDotdot", "contains '..'"),
+        (git, "hasDotgit", "contains '.git'"), (padded, "zeroPaddedFilemode", "contains zero-padded file modes"), (odd, "badFilemode", "contains bad file modes"), (twice, "duplicateEntries", "contains duplicate file entries"),
+        (unsorted, "treeNotSorted", "not properly sorted"), (long, "largePathname", "contains excessively large pathname")] { if is_so { out.push(fault(id, text)) } }
+    out
+}
+
+/// `.gitattributes`: a line that is too long isn't read.
+pub fn attributes(d: [u8]) -> Vec<Fault> {
+    if d.len > 100 * 1024 * 1024 { return [fault("gitattributesLarge", ".gitattributes too large to parse")] }
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end - at >= 2048 { return [fault("gitattributesLineLength", ".gitattributes has too long lines to parse")] }
+        at = end + 1
+    }
+    []
+}
+
+/// `.gitmodules`: names and places that would make git do something else than fetch a repository.
+pub fn modules(d: [u8]) -> Vec<Fault> {
+    let c: lib.Config = lib.Config.empty()
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_bytes(d)
+    let read: Result<(), lib.Pass> = try c.add_text(.Local, ".gitmodules", text)
+    if read is .Err(_) {
+        // What comes before the first section isn't about a submodule, but it has to be `KEY` or `KEY = VALUE`.
+        let from: u64 = if d.len > 0 && d[0] == '[' { 0 } else { std.num.min(std.bytes.find(d, 0, d.len, "\n[") + 1, d.len) }
+        let plain: bool = for l in std.text.from_utf8_lossy(d[0..from]).lines() {
+            let t: str = l.trim().clone()
+            if t.is_empty() || t.starts_with("#") || t.starts_with(";") { continue }
+            let key: str = t[0..std.bytes.find_byte(t, 0, t.len(), '=')].trim().clone()
+            let first: u8 = if key.is_empty() { '0' } else { key.byte(0) | 32 }
+            if first < 'a' || first > 'z' || for b in std.bytes.of_str(key) { if !(b == '-' || (b >= '0' && b <= '9') || ((b | 32) >= 'a' && (b | 32) <= 'z')) { break true } } else { false } { break false }
+        } else { true }
+        if from > 0 && plain { return if from == d.len { [] } else { modules(d[from..]) } }
+        return [fault("gitmodulesParse", "could not parse gitmodules blob")]
+    }
+    let out: Vec<Fault> = []
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len, "submodule") { continue }
+        let name: str = std.text.from_utf8_lossy(c.sub(s)).clone()
+        if name.is_empty() || for part in name.replace("\\", "/").split("/") { if part == ".." { break true } } else { false } { out.push(fault("gitmodulesName", "disallowed submodule name: $name")) }
+        let .Some(raw) = c.value(s) else { continue }
+        let value: str = std.text.from_utf8_lossy(raw).clone()
+        let key: [u8] = c.key(s)
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "url") && !fetches(value) { out.push(fault("gitmodulesUrl", "disallowed submodule url: $value")) }
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "path") && value.starts_with("-") { out.push(fault("gitmodulesPath", "disallowed submodule path: $value")) }
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len, "update") && value.starts_with("!") { out.push(fault("gitmodulesUpdate", "disallowed submodule update setting: $value")) }
+    }
+    out
+}
+
+/// Whether an address is one that can only be fetched from.
+priv fn fetches(url: str) -> bool {
+    if url.starts_with("-") { return false }
+    let small: str = low(url)
+    // `%0a` and the sign itself would end a line of what a login program reads.
+    let broken: bool = small.contains("%0a") || url.contains("\n")
+    if url.starts_with("./") || url.starts_with("../") {
+        let (k, up): (u64, bool) = (0, false)
+        while true {
+            if url[k..].starts_with("../") { k += 3; up = true } else if url[k..].starts_with("./") { k += 2 } else { break }
+        }
+        return !broken && !(up && k < url.len() && (url.byte(k) == ':' || url.byte(k) == '/'))
+    }
+    for scheme in ["http", "https", "ftp", "ftps"] {
+        let place: str = if small.starts_with("$scheme::") { url[scheme.len() + 2..].clone() } else if small.starts_with("$scheme://") { url.clone() } else { continue }
+        let from: u64 = std.bytes.find(place, 0, place.len(), "://")
+        if broken || from >= place.len() { return false }
+        let host: str = place[from + 3..].clone()
+        return !host.is_empty() && host.byte(0) != '/' && host.byte(0) != ':' && host.byte(0) != '?' && host.byte(0) != '#'
+    }
+    true
+}

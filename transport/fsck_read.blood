@@ -1,0 +1,428 @@
+/// Reads every object of a repository, loose and packed, checks each against its name and the rules, and notes what it leads to.
+/// Objects are read in parallel. What there is to say about each is kept with it, for the caller to go through in git's order.
+namespace transport.check
+
+/// What an object is as far as it could be read.
+pub const FINE: u8 = 0
+/// Not readable at all, or not what its name says.
+pub const BROKEN: u8 = 1
+/// Its content doesn't have the form of its type.
+pub const FORMLESS: u8 = 2
+/// Not an object: there is only something to say.
+pub const WORDS: u8 = 3
+
+pub const NONE: u32 = 0xffff_ffff
+
+/// `at`: its place among the others of its folder or pack. `from..to` are its links in the piece.
+@derive(Copy)
+pub struct Rec { pub obj: u32, pub at: u32, pub kind: u8, pub state: u8, pub from: u32, pub to: u32, pub note: u32 }
+
+/// `text`: what is said about reading it. `again`: what is said each time somebody else needs it, and `fatal` whether that is the end.
+/// `early`: not even its type can be read, or in a pack: others are built on it.
+/// `walk`: what is wrong with its links. `special`: files of a tree with rules of their own. `title`: the name in a tag.
+pub struct Note { pub text: str = "", pub again: str = "", pub fatal: bool = false, pub early: bool = false, pub walk: str = "", pub faults: Vec<transport.rules.Fault> = [], pub special: Vec<(u8, lib.Oid)> = [], pub title: str = "" }
+
+/// A link is a type in the upper two bits, and the number of an object. One from the number of all objects on is in `lost`.
+pub struct Piece { pub recs: Vec<Rec>, pub links: Vec<u32>, pub lost: Vec<lib.Oid>, pub notes: Vec<Note> }
+
+fn Piece.new() -> Piece { Piece { recs: [], links: [], lost: [], notes: [] } }
+
+/// The names of all objects there are, in order.
+pub struct Pool { pub oids: Vec<u8>, fan: Vec<u32> }
+
+pub fn Pool.len(p: Pool) -> u64 { p.oids.len() / 20 }
+pub fn Pool.raw(p: Pool, i: u64) -> [u8] from { p } { p.oids.view_of()[i * 20..i * 20 + 20] }
+
+pub fn Pool.find(p: Pool, id: [u8]) -> Option<u32> {
+    let (lo, hi): (u64, u64) = (p.fan[id[0].to_u64()].to_u64(), p.fan[id[0].to_u64() + 1].to_u64())
+    let key: u64 = std.bytes.load_u64_be(id, 0)
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let k: u64 = std.bytes.load_u64_be(p.oids, mid * 20)
+        if k < key { lo = mid + 1; continue }
+        if k > key { hi = mid; continue }
+        match std.bytes.cmp(p.raw(mid), id) { .Less => { lo = mid + 1 }, .Greater => { hi = mid }, .Equal => return .Some(mid.to_u32()) }
+    }
+    .None
+}
+
+pub fn Pool.of(move ids: Vec<lib.Oid>) -> Pool {
+    let ids: Vec<lib.Oid> = move ids
+    ids.sort_unstable_by({ (a: lib.Oid, b: lib.Oid) -> std.Ordering => std.bytes.cmp(a.raw, b.raw) })
+    let p: Pool = Pool { oids: Vec.with_capacity(ids.len() * 20), fan: Vec.filled(257, 0) }
+    for k in 0..ids.len() {
+        if k > 0 && ids[k] == ids[k - 1] { continue }
+        p.oids.push_bytes(ids[k].raw)
+        p.fan[ids[k].raw[0].to_u64() + 1] += 1
+    }
+    for b in 0..256 { p.fan[b + 1] += p.fan[b] }
+    p
+}
+
+/// What every reader needs to know. `whole`: names and contents are checked too, and not only what leads where.
+pub struct Job { pub pool: Pool, pub whole: bool, pub strict: bool, pub shallow: Set<lib.Oid>, pub shown: str }
+
+fn Piece.link(mut p: Piece, j: Job, id: [u8], kind: u32) {
+    let n: u32 = if j.pool.find(id) is .Some(i) { i } else { p.lost.push(lib.Oid.at(id, 0) ?? lib.NO_ID); (j.pool.len() + p.lost.len() - 1).to_u32() }
+    p.links.push(((kind - 1) << 30) | n)
+}
+
+fn hex_at(d: [u8], at: u64) -> Option<lib.Oid> { if at + 40 > d.len { .None } else { lib.Oid.from_hex(lib.lower(d[at..at + 40])) } }
+
+/// Notes what an object of a known type leads to and what is wrong with it.
+fn examine(j: Job, obj: u32, at: u32, kind: u8, d: [u8], id: lib.Oid, mut p: Piece) {
+    let from: u32 = p.links.len().to_u32()
+    let n: Note = Note {}
+    let state: u8 = FINE
+    match kind {
+        1 => {
+            let tree: Option<lib.Oid> = if lib.starts(d, b"tree ") && d.len > 45 && d[45] == '\n' { hex_at(d, 5) } else { .None }
+            if tree is .Some(t) {
+                p.link(j, t.raw, 2)
+                let k: u64 = 46
+                while lib.starts(d[k..], b"parent ") {
+                    let found: Option<lib.Oid> = if k + 47 < d.len && d[k + 47] == '\n' { hex_at(d, k + 7) } else { .None }
+                    let .Some(up) = found else { n.text = "error: bad parents in commit ${id.hex()}\n"; state = FORMLESS; break }
+                    if !j.shallow.contains(id) { p.link(j, up.raw, 1) }
+                    k += 48
+                }
+            } else { n.text = "error: bogus commit object ${id.hex()}\n"; state = FORMLESS }
+            if j.whole && state == FINE { n.faults = transport.rules.commit(d) }
+        },
+        2 => {
+            let k: u64 = 0
+            while k < d.len {
+                match transport.rules.next(d, mut k) {
+                    .Ok(e) => { let form: u32 = e.mode & 0o170000u32; if form == 0o040000u32 { p.link(j, d[k - 20..k], 2) } else if form == 0o100000u32 || form == 0o120000u32 { p.link(j, d[k - 20..k], 3) } },
+                    .Err(words) => { n.walk = "error: $words\n"; break },
+                }
+            }
+            if j.whole {
+                let special: Vec<(u8, u64)> = []
+                n.faults = transport.rules.tree(d, j.strict, mut special)
+                let k: u64 = 0
+                for (what, place) in special {
+                    while k < place { if transport.rules.next(d, mut k) is .Ok(e) { if e.to + 1 == place { n.special.push((what, lib.Oid.at(d, place) ?? lib.NO_ID)) } } else { break } }
+                }
+            }
+        },
+        4 => {
+            state = FORMLESS
+            if lib.starts(d, b"object ") && d.len > 48 && d[47] == '\n' { if hex_at(d, 7) is .Some(to) {
+                let end: u64 = std.bytes.find_byte(d, 48, d.len, '\n')
+                if lib.starts(d[48..], b"type ") && end < d.len {
+                    let word: str = std.text.from_utf8_lossy(d[53..end]).clone()
+                    let form: u32 = match word { "commit" => 1u32, "tree" => 2u32, "blob" => 3u32, "tag" => 4u32, _ => 0u32 }
+                    let stop: u64 = std.bytes.find_byte(d, end + 1, d.len, '\n')
+                    if form == 0 { n.text = "error: unknown tag type '$word' in ${id.hex()}\n" }
+                    else if lib.starts(d[end + 1..], b"tag ") && stop < d.len { state = FINE; p.link(j, to.raw, form); n.title = std.text.from_utf8_lossy(d[end + 5..stop]).clone() }
+                }
+            } }
+            if j.whole && state == FINE { n.faults = transport.rules.tag(d) }
+        },
+        _ => {},
+    }
+    let blank: bool = n.text.is_empty() && n.walk.is_empty() && n.faults.is_empty() && n.special.is_empty() && n.title.is_empty()
+    let note: u32 = if blank { NONE } else { p.notes.push(n); (p.notes.len() - 1).to_u32() }
+    p.recs.push(Rec { obj, at, kind, state, from, to: p.links.len().to_u32(), note })
+}
+
+fn Piece.say(mut p: Piece, obj: u32, at: u32, state: u8, kind: u8, move n: Note) {
+    p.notes.push(n)
+    p.recs.push(Rec { obj, at, kind, state, from: 0, to: 0, note: (p.notes.len() - 1).to_u32() })
+}
+
+// Loose objects
+
+/// One of the 256 folders. `id` is `None` for a file that has no business there.
+pub struct Shelf { pub byte: u64, pub names: Vec<(str, Option<lib.Oid>)>, pub trouble: str }
+
+fn two_digits(b: u64) -> str { let all: str = "0123456789abcdef"; "${all[b / 16..b / 16 + 1]}${all[b % 16..b % 16 + 1]}" }
+
+pub fn shelves(dir: str, shown: str) -> Vec<Shelf> needs { std.sys.Fs, std.tasks.Tasks } {
+    let all: Vec<u64> = [b for b in 0..256]
+    std.tasks.par_map_dynamic<u64, Shelf>(all, 8) { b =>
+        let two: str = "${two_digits(b)}"
+        let out: Shelf = Shelf { byte: b, names: [], trouble: "" }
+        try { for e in std.sys.Fs.list_lossless("$dir/$two")?.entries { out.names.push((e.name.clone(), if e.name.len() == 38 { lib.Oid.from_hex("$two${e.name}") } else { .None })) } } catch {
+            std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { out.trouble = "error: unable to open $shown/$two: ${kind.message()}\n" } },
+        }
+        out
+    }
+}
+
+/// Git reads this much before it knows what an object is.
+priv const HEAD: u64 = 32
+
+/// `TYPE SIZE` and a NUL at the start of an object: the type, the size and where the content starts.
+fn header(d: [u8]) -> Option<(str, u64, u64)> {
+    let end: u64 = std.bytes.find_byte(d, 0, std.num.min(d.len, HEAD), 0)
+    if end >= std.num.min(d.len, HEAD) { return .None }
+    let gap: u64 = std.bytes.find_byte(d, 0, end, ' ')
+    if gap >= end || end - gap > 20 || end == gap + 1 || (d[gap + 1] == '0' && end > gap + 2) { return .None }
+    let size: u64 = 0
+    for b in d[gap + 1..end] { if b < '0' || b > '9' { return .None }; size = size * 10 + (b - '0').to_u64() }
+    .Some((std.text.from_utf8_lossy(d[0..gap]).clone(), size, end + 1))
+}
+
+fn kind_of(word: str) -> u8 { match word { "commit" => 1, "tree" => 2, "blob" => 3, "tag" => 4, _ => 0 } }
+
+/// Why a loose file can't be read, and its type if at least that can be told.
+fn explain(raw: [u8], id: str, path: str) -> (Note, u8) {
+    let n: Note = Note { fatal: true }
+    let d: transport.why.Damage = transport.why.damage(raw, 1 << 40)
+    let inflate: str = if d.words.is_empty() { "" } else { "error: inflate: data stream error (${d.words})\n" }
+    let begins: bool = std.bytes.find_byte(d.made, 0, std.num.min(d.made.len(), HEAD), 0) < std.num.min(d.made.len(), HEAD)
+    if !d.words.is_empty() && d.made.len() < HEAD || !begins {
+        let first: str = if d.made.len() < HEAD { inflate } else { "" }
+        n.text = "${first}error: unable to unpack header of $path\n"
+        n.again = "${first}error: unable to unpack $id header\n"
+        n.early = true
+        if d.words.is_empty() && !begins && d.made.len() < HEAD { n.again = "error: header for $id too long, exceeds $HEAD bytes\n" }
+    } else if header(d.made) is .Some((_, size, from)) {
+        // It stops reading once there is more than there should be.
+        if d.made.len() - from > size { inflate = "" }
+        let what: str = if d.whole && d.made.len() - from == size && d.used < raw.len { "error: garbage at end of loose object '$id'\n" } else { "${inflate}error: corrupt loose object '$id'\n" }
+        n.text = "${what}error: unable to unpack contents of $path\n"
+        n.again = what
+    } else {
+        n.text = "error: unable to parse header of $path\n"
+        n.again = "error: unable to parse $id header\n"
+    }
+    n.text = "${n.text}error: $id: object corrupt or missing: $path\n"
+    let kind: u8 = 0
+    if begins && !n.early { if header(d.made) is .Some((word, _, _)) { kind = kind_of(word); if kind == 0 { n.text = "${n.text}error: ${lib.NO_ID.hex()}: object is of unknown type '$word': $path\n" } } }
+    (n, kind)
+}
+
+/// Reads the loose objects of a folder.
+pub fn loose(j: Job, dir: str, s: Shelf) -> Piece needs { std.sys.Fs } {
+    let p: Piece = Piece.new()
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    if !s.trouble.is_empty() { p.say(NONE, 0, WORDS, 0, Note { text: s.trouble.clone() }) }
+    let two: str = "${two_digits(s.byte)}"
+    let out: Vec<u8> = []
+    for k in 0..s.names.len() {
+        let (name, named): (str, Option<lib.Oid>) = s.names[k].clone()
+        let shown: str = "${j.shown}/$two/$name"
+        let .Some(id) = named else { if !name.starts_with("tmp_obj_") { p.say(NONE, k.to_u32(), WORDS, 0, Note { text: "bad sha1 file: $shown\n" }) }; continue }
+        let obj: u32 = j.pool.find(id.raw) ?? NONE
+        let raw: Vec<u8> = try { std.sys.Fs.read("$dir/$two/$name")? } catch { std.sys.IoError { kind, .. } => {
+            // Somebody else has packed it meanwhile.
+            if !(kind is .NotFound) { p.say(obj, k.to_u32(), BROKEN, 0, Note { text: "error: unable to mmap $shown: ${kind.message()}\nerror: ${id.hex()}: object corrupt or missing: $shown\n", again: "error: unable to mmap $shown: ${kind.message()}\n" }) }
+            continue
+        } }
+        if raw.is_empty() {
+            p.say(obj, k.to_u32(), BROKEN, 0, Note { text: "error: object file $shown is empty\nerror: unable to mmap $shown: No such file or directory\nerror: ${id.hex()}: object corrupt or missing: $shown\n", again: "error: object file $shown is empty\n", early: true })
+            continue
+        }
+        // What a file holds is of no interest then, and the start says that it is one.
+        if !j.whole { if header(transport.why.damage(raw, HEAD).made) is .Some((word, _, _)) { if word == "blob" { p.recs.push(Rec { obj, at: k.to_u32(), kind: 3, state: FINE, from: 0, to: 0, note: NONE }); continue } } }
+        out.clear()
+        let used: Option<u64> = try { .Some(std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: raw.len() * 3 }, mut scratch, mut out)?.consumed) } catch { _ => .None }
+        let read: Option<(str, u64, u64)> = if used == .Some(raw.len()) { header(out) } else { .None }
+        let good: bool = if read is .Some((_, size, from)) {
+            // What fits into the first piece is cut to its size, and nobody looks at the rest.
+            if out.len() <= HEAD && out.len() - from > size { out.truncate(from + size) }
+            out.len() - from == size
+        } else { false }
+        if !good { let (n, kind): (Note, u8) = explain(raw, id.hex(), shown); p.say(obj, k.to_u32(), BROKEN, kind, n); continue }
+        let (word, _, from): (str, u64, u64) = read ?? ("", 0, 0)
+        let kind: u8 = kind_of(word)
+        if kind == 0 { p.say(obj, k.to_u32(), BROKEN, 0, Note { text: "error: ${id.hex()}: object is of unknown type '$word': $shown\n", again: "error: unable to parse ${id.hex()} header\n", fatal: true }); continue }
+        if j.whole {
+            let sum: [u8; 20] = std.crypto.sha1(out)
+            if !std.bytes.eq(sum, id.raw) { p.say(obj, k.to_u32(), BROKEN, 0, Note { text: "error: ${lib.Oid { raw: sum }.hex()}: hash-path mismatch, found at: $shown\n", again: "error: hash mismatch ${id.hex()}\n" }); continue }
+        }
+        examine(j, obj, k.to_u32(), kind, out.view_of()[from..], id, mut p)
+    }
+    p
+}
+
+// Packs
+
+/// A pack and its index. `trouble` says why it can't be used, and `sums` what else is wrong with the files as a whole.
+pub linear struct Pack { pub base: str, pub shown: str, pub idx: std.ReadMap, pub data: std.ReadMap, pub count: u64, pub blind: bool, pub trouble: str, pub sums: str, pub promisor: bool, pub when: i64 }
+
+priv const NAMES: u64 = 1032
+
+/// Checks the frame of an index, by which everything in it is found.
+fn frame(d: [u8], shown: str) -> Result<u64, str> {
+    if d.len < 1024 + 40 { return .Err("error: index file $shown.idx is too small\n") }
+    let modern: bool = std.bytes.load_u32_be(d, 0) == 0xff74_4f63
+    if modern && std.bytes.load_u32_be(d, 4) != 2 { return .Err("error: index file $shown.idx is version ${std.bytes.load_u32_be(d, 4)} and is not supported by this binary (try upgrading GIT to a newer version)\n") }
+    let last: u32 = 0
+    for k in 0..256 { let v: u32 = std.bytes.load_u32_be(d, (if modern { 8 } else { 0 }) + k * 4); if v < last { return .Err("error: non-monotonic index $shown.idx\n") }; last = v }
+    if !modern { return .Err("") }
+    let n: u64 = last.to_u64()
+    let least: u64 = NAMES + n * 28 + 40
+    if d.len < least || d.len > least + (if n > 0 { (n - 1) * 8 } else { 0 }) || (d.len - least) % 8 != 0 { return .Err("error: wrong index v2 file size in $shown.idx\n") }
+    .Ok(n)
+}
+
+fn content(d: [u8], idx: [u8], n: u64, shown: str) -> str {
+    if d.len < 32 { return "error: file $shown.pack is far too short to be a packfile\n" }
+    if std.bytes.load_u32_be(d, 0) != 0x5041_434b { return "error: file $shown.pack is not a GIT packfile\n" }
+    let version: u32 = std.bytes.load_u32_be(d, 4)
+    if version != 2 && version != 3 { return "error: packfile $shown.pack is version $version and not supported (try upgrading GIT to a newer version)\n" }
+    if std.bytes.load_u32_be(d, 8).to_u64() != n { return "error: packfile $shown.pack claims to have ${std.bytes.load_u32_be(d, 8)} objects while index indicates $n objects\n" }
+    if !std.bytes.eq(d[d.len - 20..], idx[idx.len - 40..idx.len - 20]) { return "error: packfile $shown.pack does not match index\n" }
+    ""
+}
+
+/// Opens all packs, the newest first. Raises `Pass` for an index of the first version.
+pub fn packs(dir: str, shown: str) -> Vec<Pack> needs { std.sys.Fs } fails { lib.Pass } {
+    let bases: Vec<(str, i64)> = []
+    let names: Vec<str> = try { [e.name.clone() for e in std.sys.Fs.list_lossless("$dir/pack")?.entries] } catch { std.sys.IoError { .. } => [] }
+    for n in names {
+        if !n.ends_with(".idx") || !names.contains("${n[0..n.len() - 4]}.pack") { continue }
+        let when: i64 = try { std.sys.Fs.stat("$dir/pack/${n[0..n.len() - 4]}.pack")?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        bases.push((n[0..n.len() - 4].clone(), when / 1_000_000_000))
+    }
+    bases.sort_by { a, b => b.1.cmp(a.1) }
+    let out: Vec<Pack> = []
+    let old: bool = false
+    for (base, when) in bases {
+        let idx: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/pack/$base.idx")) catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+        let data: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/pack/$base.pack")) catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+        let (count, blind, trouble): (u64, bool, str) = (0, false, "")
+        match frame(idx.view_of(), "$shown/pack/$base") {
+            .Ok(n) => { count = n; trouble = content(data.view_of(), idx.view_of(), n, "$shown/pack/$base") },
+            .Err(words) => { blind = true; if words.is_empty() { old = true }; trouble = words },
+        }
+        out.push(Pack { base: "$dir/pack/$base", shown: "$shown/pack/$base", idx, data, count, blind, trouble, sums: "", promisor: names.contains("$base.promisor"), when })
+    }
+    if old { close(move out); fail lib.Pass {} }
+    out
+}
+
+pub fn close(move all: Vec<Pack>) {
+    Vec.drain_with(move all) { move p => let Pack { idx, data, .. } = move p; lib.unmap(move idx); lib.unmap(move data) }
+}
+
+pub fn Pack.oid(p: Pack, k: u64) -> [u8] from { p } { p.idx.view_of()[NAMES + k * 20..NAMES + k * 20 + 20] }
+
+pub fn Pack.offset(p: Pack, k: u64) -> u64 {
+    let d: [u8] = p.idx.view_of()
+    let small: u64 = NAMES + p.count * 24
+    let v: u64 = std.bytes.load_u32_be(d, small + k * 4).to_u64()
+    if v < 0x8000_0000 { return v }
+    let far: u64 = small + p.count * 4 + (v & 0x7fff_ffff) * 8
+    if far + 48 > d.len { std.u64.MAX } else { std.bytes.load_u64_be(d, far) }
+}
+
+/// What is wrong with the sums at the end of both files.
+pub fn sums(p: Pack) -> str needs { std.tasks.Tasks } {
+    let both: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>([0, 1], 1) { k =>
+        let d: [u8] = if k == 0 { p.idx.view_of() } else { p.data.view_of() }
+        d.len < 20 || std.bytes.eq(std.crypto.sha1(d[0..d.len - 20]), d[d.len - 20..])
+    }
+    "${if both[0] { "" } else { "error: Packfile index for ${p.shown}.pack hash mismatch\n" }}${if both[1] || !p.trouble.is_empty() { "" } else { "error: ${p.shown}.pack pack checksum mismatch\n" }}"
+}
+
+/// A pack in the order of its data: for each entry its place in the index, its head, and its base, first delta and next sibling.
+priv struct Layout { nth: Vec<u32>, start: Vec<u64>, heads: Vec<transport.index_pack.Head>, bad: Vec<bool>, child: Vec<u32>, next: Vec<u32>, roots: Vec<u32>, end: u64 }
+
+priv fn lay_out(p: Pack) -> Layout {
+    let d: [u8] = p.data.view_of()
+    let end: u64 = d.len - 20
+    let all: Vec<(u64, u32)> = [(p.offset(k), k.to_u32()) for k in 0..p.count]
+    all.sort_unstable_by({ (a: (u64, u32), b: (u64, u32)) -> std.Ordering => a.0.cmp(b.0) })
+    let n: u64 = p.count
+    let l: Layout = Layout { nth: [a.1 for a in all], start: [a.0 for a in all], heads: Vec.with_capacity(n), bad: Vec.filled(n, false), child: Vec.filled(n, NONE), next: Vec.filled(n, NONE), roots: [], end }
+    let names: Map<lib.Oid, u32> = Map.new()
+    let named: bool = false
+    for i in 0..n {
+        let h: transport.index_pack.Head = transport.index_pack.head_at(d[0..end], 20, l.start[i]) catch { transport.index_pack.Bad { .. } => { l.bad[i] = true; transport.index_pack.Head { kind: 0, size: 0, data: l.start[i], base: 0 } } }
+        if h.kind == 7 { named = true }
+        l.heads.push(h)
+    }
+    if named { for i in 0..n { let _ = names.insert(lib.Oid.at(p.oid(l.nth[i].to_u64()), 0) ?? lib.NO_ID, i.to_u32()) } }
+    for back in 0..n {
+        let i: u64 = n - 1 - back
+        let h: transport.index_pack.Head = l.heads[i]
+        let base: Option<u64> = if h.kind == 6 { transport.index_pack.find_offset(l.start, h.base) } else if h.kind == 7 { if names.lookup(lib.Oid.at(d, h.base) ?? lib.NO_ID) is .Some(b) { .Some(b.to_u64()) } else { .None } } else { .None }
+        if base is .Some(b) { if b != i { l.next[i] = l.child[b]; l.child[b] = i.to_u32(); continue } }
+        if h.kind > 4 { l.bad[i] = true }
+        l.roots.push(i.to_u32())
+    }
+    l.roots.reverse()
+    l
+}
+
+fn Pack.id(p: Pack, l: Layout, i: u64) -> lib.Oid { lib.Oid.at(p.oid(l.nth[i].to_u64()), 0) ?? lib.NO_ID }
+
+priv struct Level { data: Vec<u8>, child: u32, good: bool, at: u64 }
+
+/// Reads one object whole and everything built on it.
+priv fn walk(j: Job, p: Pack, l: Layout, root: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Piece) {
+    let d: [u8] = p.data.view_of()
+    let kind: u8 = l.heads[root].kind
+    let light: bool = !j.whole && kind == 3
+    let delta: Vec<u8> = []
+    let stack: Vec<Level> = [Level { data: [], child: root.to_u32(), good: true, at: std.u64.MAX }]
+    while stack.len() > 0 {
+        let top: u64 = stack.len() - 1
+        let i: u64 = stack[top].child.to_u64()
+        if i == NONE.to_u64() { stack.truncate(top); continue }
+        stack[top].child = if i == root { NONE } else { l.next[i] }
+        let id: lib.Oid = p.id(l, i)
+        let obj: u32 = j.pool.find(id.raw) ?? NONE
+        let words: str = ""
+        if light && !l.bad[i] {
+            out.recs.push(Rec { obj, at: i.to_u32(), kind, state: FINE, from: 0, to: 0, note: NONE })
+            if l.child[i] != NONE { stack.push(Level { data: [], child: l.child[i], good: true, at: i }) }
+            continue
+        }
+        if j.whole {
+            let stop: u64 = if i + 1 < l.start.len() { std.num.min(l.start[i + 1], l.end) } else { l.end }
+            let crc: u32 = std.bytes.load_u32_be(p.idx.view_of(), NAMES + p.count * 20 + l.nth[i].to_u64() * 4)
+            if l.start[i] >= stop || std.hash.crc32(d[l.start[i]..stop]) != crc { words = "error: index CRC mismatch for object ${id.hex()} from ${p.shown}.pack at offset ${l.start[i]}\n" }
+        }
+        let made: Vec<u8> = []
+        let h: transport.index_pack.Head = l.heads[i]
+        let good: bool = !l.bad[i] && stack[top].good
+        if !stack[top].good { words = "${words}error: failed to read delta base object ${p.id(l, stack[top].at).hex()} at offset ${l.start[stack[top].at]} from ${p.shown}.pack\n" }
+        if good {
+            try {
+                if i == root { let _ = transport.index_pack.inflate_at(d, l.end, h, mut scratch, mut made)? } else {
+                    let _ = transport.index_pack.inflate_at(d, l.end, h, mut scratch, mut delta)?
+                    transport.delta.apply(stack[top].data, delta, std.u64.MAX, mut made)?
+                }
+            } catch {
+                transport.index_pack.Bad { .. } => {
+                    good = false
+                    let why: str = if h.data < l.end { transport.why.damage(d[h.data..l.end], h.size).words } else { "" }
+                    if !why.is_empty() { words = "${words}error: inflate: data stream error ($why)\n" }
+                    if i != root { words = "${words}error: failed to unpack compressed delta at offset ${h.data} from ${p.shown}.pack\n" }
+                },
+                transport.delta.Bad { .. } => { good = false; words = "${words}error: failed to apply delta\n" },
+            }
+        }
+        if l.child[i] != NONE && !good { stack.push(Level { data: [], child: l.child[i], good: false, at: i }) }
+        if !good { out.say(obj, i.to_u32(), BROKEN, 0, Note { text: "${words}error: cannot unpack ${id.hex()} from ${p.shown}.pack at offset ${l.start[i]}\n", early: l.child[i] != NONE }); continue }
+        if j.whole {
+            let sum: Vec<u8> = []
+            transport.hash.object_into(20, kind, made, mut sum)
+            if !std.bytes.eq(sum, id.raw) { good = false; out.say(obj, i.to_u32(), BROKEN, 0, Note { text: "${words}error: packed ${id.hex()} from ${p.shown}.pack is corrupt\n", early: l.child[i] != NONE }) }
+        }
+        if good {
+            if !words.is_empty() { out.say(NONE, i.to_u32(), WORDS, 0, Note { text: words }) }
+            examine(j, obj, i.to_u32(), kind, made, id, mut out)
+        }
+        if l.child[i] != NONE { stack.push(Level { data: made, child: l.child[i], good: true, at: i }) }
+    }
+}
+
+/// Reads all objects of a pack.
+pub fn packed(j: Job, p: Pack) -> Vec<Piece> needs { std.tasks.Tasks } {
+    if !p.trouble.is_empty() || p.count == 0 { return [] }
+    let l: Layout = lay_out(p)
+    let parts: Vec<(u64, u64)> = [(k * 64, std.num.min(k * 64 + 64, l.roots.len())) for k in 0..(l.roots.len() + 63) / 64]
+    std.tasks.par_map_dynamic<(u64, u64), Piece>(parts, 1) { r =>
+        let out: Piece = Piece.new()
+        let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+        for k in r.0..r.1 { walk(j, p, l, l.roots[k].to_u64(), mut scratch, mut out) }
+        out
+    }
+}

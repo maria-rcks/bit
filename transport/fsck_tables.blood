@@ -1,0 +1,161 @@
+/// The tables git keeps beside its packs so that it finds things sooner: the order of a pack, the commit graph, and the index of
+/// several packs. Each has to say what the objects say.
+namespace transport.tables
+
+fn file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+
+fn sum_fits(d: [u8]) -> bool { d.len >= 20 && std.bytes.eq(std.crypto.sha1(d[0..d.len - 20]), d[d.len - 20..]) }
+
+fn hex(n: u64, big: bool) -> str { let all: str = if big { "0123456789ABCDEF" } else { "0123456789abcdef" }; let (out, m): (str, u64) = ("", n); while m > 0 || out.is_empty() { out = "${all[m & 15..(m & 15) + 1]}$out"; m = m >> 4 }; out }
+
+pub fn check(repo: lib.Repo, mut w: bit.fsck.Work, all: Vec<transport.check.Pack>) needs { bit.fsck.Sys } fails { lib.Pass, bit.fsck.Stop } {
+    for p in all { backwards(mut w, p) }
+    if repo.config.flag("core", .None, "commitgraph", true)? { graph(mut w) }
+    if repo.config.flag("core", .None, "multipackindex", true)? { multi(mut w, all)? }
+}
+
+/// `.rev`: the places of a pack's objects in its index, in the order of the pack.
+fn backwards(mut w: bit.fsck.Work, p: transport.check.Pack) needs { std.sys.Fs } {
+    let .Some(d) = file("${p.base}.rev") else { return }
+    let name: str = "${p.shown}.rev"
+    let words: str = if p.blind { p.trouble } else if d.len() != 52 + p.count * 4 { "error: reverse-index file $name is corrupt\n" } else if std.bytes.load_u32_be(d, 0) != 0x5249_4458 { "error: reverse-index file $name has unknown signature\n" }
+        else if std.bytes.load_u32_be(d, 4) != 1 { "error: reverse-index file $name has unsupported version ${std.bytes.load_u32_be(d, 4)}\n" } else if std.bytes.load_u32_be(d, 8) != 1 { "error: reverse-index file $name has unsupported hash id ${std.bytes.load_u32_be(d, 8)}\n" } else { "" }
+    if !words.is_empty() {
+        w.err.push_str("${words}error: unable to load rev-index for pack '${p.shown}.pack'\n")
+        w.status = w.status | bit.fsck.BACKWARDS
+        return
+    }
+    let bad: bool = !sum_fits(d)
+    if bad { w.err.push_str("error: invalid checksum\n") }
+    let order: Vec<(u64, u32)> = [(p.offset(k), k.to_u32()) for k in 0..p.count]
+    order.sort_unstable_by({ (a: (u64, u32), b: (u64, u32)) -> std.Ordering => a.0.cmp(b.0) })
+    for k in 0..order.len() {
+        let here: u32 = std.bytes.load_u32_be(d, 12 + k * 4)
+        // An empty pack has no places.
+        let wants: u32 = if p.data.view_of().len == 0 { 0 } else { order[k].1 }
+        if here != wants { bad = true; w.err.push_str("error: invalid rev-index position at $k: $wants != $here\n") }
+    }
+    if bad { w.err.push_str("error: invalid rev-index for pack '${p.shown}.pack'\n"); w.status = w.status | bit.fsck.BACKWARDS }
+}
+
+/// The parts of a file in git's chunk format, by name, or git's words for what is wrong with their places.
+fn chunks(d: [u8], count: u64, from: u64) -> Result<Vec<(u32, u64, u64)>, str> {
+    let out: Vec<(u32, u64, u64)> = []
+    if from + (count + 1) * 12 > d.len { return .Err("") }
+    for k in 0..count {
+        let at: u64 = from + k * 12
+        let (a, b): (u64, u64) = (std.bytes.load_u64_be(d, at + 4), std.bytes.load_u64_be(d, at + 16))
+        if b < a || b > d.len - 20 { return .Err("error: improper chunk offset(s) ${hex(a, false)} and ${hex(b, false)}\n") }
+        out.push((std.bytes.load_u32_be(d, at), a, b))
+    }
+    .Ok(out)
+}
+
+fn part(all: Vec<(u32, u64, u64)>, id: u32) -> Option<(u64, u64)> { for (i, a, b) in all { if i == id { return .Some((a, b)) } }; .None }
+
+fn graph(mut w: bit.fsck.Work) needs { std.sys.Fs } {
+    let info: str = "${w.common}/objects/info"
+    let words: str = ""
+    if file("$info/commit-graph") is .Some(d) { words = one_graph(mut w, d) } else if file("$info/commit-graphs/commit-graph-chain") is .Some(chain) {
+        for l in std.text.from_utf8_lossy(chain).lines() {
+            let .Some(d) = file("$info/commit-graphs/graph-$l.graph") else { words = "${words}warning: unable to find all commit-graph files\n"; break }
+            if !sum_fits(d) { words = "${words}the commit-graph file has incorrect checksum and is likely corrupt\n" }
+        }
+    }
+    if !words.is_empty() { w.err.push_str(words); w.status = w.status | bit.fsck.GRAPH }
+}
+
+fn twice(s: str) -> str { "error: $s\nerror: $s\n" }
+
+fn name_at(d: [u8], ids: u64, n: u64, k: u64) -> str { if k < n { (lib.Oid.at(d, ids + k * 20) ?? lib.NO_ID).hex() } else { lib.NO_ID.hex() } }
+
+fn one_graph(mut w: bit.fsck.Work, d: [u8]) -> str {
+    if d.len < 1100 { return twice("commit-graph file is too small") }
+    if std.bytes.load_u32_be(d, 0) != 0x4347_5048 { return twice("commit-graph signature ${hex(std.bytes.load_u32_be(d, 0).to_u64(), true)} does not match signature 43475048") }
+    if d[4] != 1 { return twice("commit-graph version ${hex(d[4].to_u64(), true)} does not match version 1") }
+    if d[5] != 1 { return twice("commit-graph hash version ${hex(d[5].to_u64(), true)} does not match version 1") }
+    let parts: Vec<(u32, u64, u64)> = match chunks(d, d[6].to_u64(), 8) { .Ok(p) => p, .Err(s) => return if s.is_empty() { twice("commit-graph file is too small to hold ${d[6]} chunks") } else { "$s$s" } }
+    let fan_wrong: str = "commit-graph fanout values out of order"
+    let fan_lost: str = "commit-graph required OID fanout chunk missing or corrupted"
+    let .Some((fan, _)) = part(parts, 0x4f49_4446) else { return twice(fan_lost) }
+    let last: u32 = 0
+    for k in 0..256 { let v: u32 = std.bytes.load_u32_be(d, fan + k * 4); if v < last { return "error: $fan_wrong\nerror: $fan_lost\nerror: $fan_wrong\nerror: $fan_lost\n" }; last = v }
+    let n: u64 = last.to_u64()
+    let (names, data): (Option<(u64, u64)>, Option<(u64, u64)>) = (part(parts, 0x4f49_444c), part(parts, 0x4344_4154))
+    let .Some((ids, ids_end)) = names else { return twice("commit-graph required OID lookup chunk missing or corrupted") }
+    if ids_end - ids != n * 20 { return twice("commit-graph required OID lookup chunk missing or corrupted") }
+    let .Some((commits, commits_end)) = data else { return twice("commit-graph required commit data chunk missing or corrupted") }
+    if commits_end - commits != n * 36 { return twice("commit-graph required commit data chunk missing or corrupted") }
+    let more: (u64, u64) = part(parts, 0x4544_4745) ?? (0, 0)
+    let out: str = if sum_fits(d) { "" } else { "the commit-graph file has incorrect checksum and is likely corrupt\n" }
+    for k in 0..n {
+        let id: [u8] = d[ids + k * 20..ids + k * 20 + 20]
+        if k > 0 && !(std.bytes.cmp(d[ids + k * 20 - 20..ids + k * 20], id) is .Less) { out.push("commit-graph has incorrect OID order: ${name_at(d, ids, n, k - 1)} then ${name_at(d, ids, n, k)}\n") }
+        let o: Option<u32> = w.job.pool.find(id)
+        // By what it holds. That something else took part of it for another type doesn't matter here.
+        let known: bool = if o is .Some(i) { let (p, at): (u32, u32) = w.place[i.to_u64()]; if p == transport.check.NONE { false } else { let r: transport.check.Rec = w.pieces[p.to_u64()].recs[at.to_u64()]; r.kind == 1 && r.state == transport.check.FINE } } else { false }
+        if !known && w.has(o ?? 0, bit.fsck.ASIDE) && o.is_some() { continue }
+        if !known { out.push("error: Could not read ${name_at(d, ids, n, k)}\nfailed to parse commit ${name_at(d, ids, n, k)} from object database for commit-graph\n"); continue }
+        let (piece, at): (u32, u32) = w.place[(o ?? 0).to_u64()]
+        let r: transport.check.Rec = w.pieces[piece.to_u64()].recs[at.to_u64()]
+        let row: u64 = commits + k * 36
+        let tree: str = w.hex(w.link(piece.to_u64(), r.from.to_u64()).0)
+        let noted: str = (lib.Oid.at(d, row) ?? lib.NO_ID).hex()
+        if tree != noted { out.push("root tree OID for commit ${name_at(d, ids, n, k)} in commit-graph is $noted != $tree\n") }
+        let ups: Vec<u64> = []
+        let (first, second): (u64, u64) = (std.bytes.load_u32_be(d, row + 20).to_u64(), std.bytes.load_u32_be(d, row + 24).to_u64())
+        if first != 0x7000_0000 { ups.push(first) }
+        if second & 0x8000_0000 != 0 {
+            let at: u64 = more.0 + (second & 0x7fff_ffff) * 4
+            while at + 4 <= more.1 { let v: u64 = std.bytes.load_u32_be(d, at).to_u64(); ups.push(v & 0x7fff_ffff); at += 4; if v & 0x8000_0000 != 0 { break } }
+        } else if second != 0x7000_0000 { ups.push(second) }
+        let real: Vec<str> = [w.hex(w.link(piece.to_u64(), j.to_u64()).0) for j in r.from + 1..r.to]
+        for j in 0..std.num.min(ups.len(), real.len()) { if name_at(d, ids, n, ups[j]) != real[j] { out.push("commit-graph parent for ${name_at(d, ids, n, k)} is ${name_at(d, ids, n, ups[j])} != ${real[j]}\n") } }
+        if ups.len() > real.len() { out.push("commit-graph parent list for commit ${name_at(d, ids, n, k)} is too long\n") }
+        if ups.len() < real.len() { out.push("commit-graph parent list for commit ${name_at(d, ids, n, k)} terminates early\n") }
+    }
+    out
+}
+
+fn multi(mut w: bit.fsck.Work, all: Vec<transport.check.Pack>) needs { std.sys.Fs } fails { bit.fsck.Stop } {
+    let .Some(d) = file("${w.common}/objects/pack/multi-pack-index") else { return }
+    let lost: str = "error: multi-pack-index file exists, but failed to parse\n"
+    w.status = w.status | bit.fsck.MULTI
+    if d.len() < 32 { w.err.push_str("error: multi-pack-index file ${w.job.shown}/pack/multi-pack-index is too small\n$lost"); return }
+    let sign: u32 = std.bytes.load_u32_be(d, 0)
+    if sign != 0x4d49_4458 { fail bit.fsck.Stop { text: "fatal: multi-pack-index signature 0x${bit.fsck.hex32(sign)} does not match signature 0x4d494458\n", status: 128 } }
+    if d[4] != 1 { fail bit.fsck.Stop { text: "fatal: multi-pack-index version ${d[4]} not recognized\n", status: 128 } }
+    let parts: Vec<(u32, u64, u64)> = match chunks(d, d[6].to_u64(), 12) { .Ok(p) => p, .Err(s) => { w.err.push_str("$s$lost"); return } }
+    let (names, ids, places): (Option<(u64, u64)>, Option<(u64, u64)>, Option<(u64, u64)>) = (part(parts, 0x504e_414d), part(parts, 0x4f49_444c), part(parts, 0x4f4f_4646))
+    let ((names_at, names_end), (ids_at, ids_end), (at, end)): ((u64, u64), (u64, u64), (u64, u64)) = (names ?? (0, 0), ids ?? (0, 0), places ?? (0, 0))
+    let n: u64 = (ids_end - ids_at) / 20
+    if names.is_none() || ids.is_none() || places.is_none() || end - at != n * 8 { w.err.push_str(lost); return }
+    let good: bool = sum_fits(d)
+    if !good { w.err.push_str("incorrect checksum\n") }
+    let packs: Vec<Option<u64>> = []
+    let k: u64 = names_at
+    while k < names_end && d[k] != 0 {
+        let stop: u64 = std.bytes.find_byte(d, k, names_end, 0)
+        let base: str = std.text.from_utf8_lossy(d.view_of()[k..stop]).replace(".idx", "")
+        let found: Option<u64> = for i in 0..all.len() { if all[i].base.ends_with("/$base") { break .Some(i) } } else { .None }
+        if found.is_none() { good = false; w.err.push_str("failed to load pack in position ${packs.len()}\n") }
+        if found is .Some(i) { if !all[i].trouble.is_empty() { good = false; w.err.push_str(all[i].trouble) } }
+        packs.push(found)
+        k = stop + 1
+    }
+    let far: (u64, u64) = part(parts, 0x4c4f_4646) ?? (0, 0)
+    // Each pack's own word for where its objects are.
+    let known: Vec<Map<lib.Oid, u64>> = [Map.new() for _ in packs]
+    for i in 0..packs.len() { if packs[i] is .Some(p) { if !all[p].blind { for j in 0..all[p].count { known[i].insert(lib.Oid.at(all[p].oid(j), 0) ?? lib.NO_ID, all[p].offset(j)) } } } }
+    for i in 0..n {
+        let (which, offset): (u64, u64) = (std.bytes.load_u32_be(d, at + i * 8).to_u64(), std.bytes.load_u32_be(d, at + i * 8 + 4).to_u64())
+        if which >= packs.len() { w.err.push_str("fatal: bad pack-int-id: $which (${packs.len()} total packs)\n"); return }
+        if offset & 0x8000_0000 != 0 && far.1 > 0 { let slot: u64 = far.0 + (offset & 0x7fff_ffff) * 8; offset = if slot + 8 <= far.1 { std.bytes.load_u64_be(d, slot) } else { std.u64.MAX } }
+        let id: lib.Oid = lib.Oid.at(d, ids_at + i * 20) ?? lib.NO_ID
+        if packs[which].is_none() { w.err.push_str("failed to load pack entry for oid[$i] = ${id.hex()}\n"); continue }
+        if !all[packs[which] ?? 0].trouble.is_empty() { continue }
+        let real: u64 = known[which].lookup(id) ?? 0
+        if real != offset { good = false; w.err.push_str("error: incorrect object offset for oid[$i] = ${id.hex()}: ${hex(offset, false)} != ${hex(real, false)}\n") }
+    }
+    if good { w.status = w.status & ~bit.fsck.MULTI }
+}

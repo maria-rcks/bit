@@ -1,0 +1,143 @@
+/// Why compressed data can't be read, in zlib's words, which git repeats. Only for data that is known to be damaged: it goes bit by
+/// bit and is slow.
+namespace transport.why
+
+/// `words` is empty when the data ends too early, or when nothing is wrong. `made`: how much came out before that.
+pub struct Damage { pub words: str, pub made: Vec<u8>, pub whole: bool, pub used: u64 }
+
+priv enum Stop { Early, Wrong { words: str } }
+
+priv struct Bits { at: u64 }
+
+priv fn Bits.take(mut b: Bits, d: [u8], n: u64) -> u64 fails { Stop } {
+    let out: u64 = 0
+    for k in 0..n {
+        if b.at / 8 >= d.len() { fail Stop.Early }
+        out = out | (((d[b.at / 8].to_u64() >> (b.at % 8)) & 1) << k)
+        b.at += 1
+    }
+    out
+}
+
+/// A set of codes: how many there are of each length, and their symbols in order.
+priv struct Codes { count: Vec<u64>, symbols: Vec<u64> }
+
+/// `None` when the lengths make no set. Only a single code may leave others unused, and not in the first set (`strict`).
+priv fn codes_of(lengths: [u8], strict: bool) -> Option<Codes> {
+    let count: Vec<u64> = Vec.filled(16, 0)
+    let longest: u64 = 0
+    for l in lengths { count[l.to_u64()] += 1; longest = std.num.max(longest, l.to_u64()) }
+    count[0] = 0
+    let left: i64 = 1
+    for n in 1..16 { left = left * 2 - count[n].to_i64(); if left < 0 { return .None } }
+    if left > 0 && longest > 0 && (strict || longest != 1) { return .None }
+    if strict && longest == 0 { return .None }
+    let symbols: Vec<u64> = []
+    for n in 1..16 { for k in 0..lengths.len() { if lengths[k].to_u64() == n { symbols.push(k) } } }
+    .Some(Codes { count, symbols })
+}
+
+/// The next symbol, or `None` for a code that isn't in the set.
+priv fn Codes.next(c: Codes, d: [u8], mut b: Bits) -> Option<u64> fails { Stop } {
+    let (code, first, index): (u64, u64, u64) = (0, 0, 0)
+    for n in 1..16 {
+        code = code | b.take(d, 1)?
+        if code < first + c.count[n] { return .Some(c.symbols[index + (code - first)]) }
+        index += c.count[n]
+        first = (first + c.count[n]) << 1
+        code = code << 1
+    }
+    .None
+}
+
+priv const LENGTHS: [u64; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_BITS: [u64; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const WAYS: [u64; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const WAY_BITS: [u64; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+priv fn wrong(words: str) -> Stop { Stop.Wrong { words: words.clone() } }
+
+priv fn sets(d: [u8], mut b: Bits) -> (Codes, Codes) fails { Stop } {
+    let (literals, ways, lengths): (u64, u64, u64) = (b.take(d, 5)? + 257, b.take(d, 5)? + 1, b.take(d, 4)? + 4)
+    if literals > 286 || ways > 30 { fail wrong("too many length or distance symbols") }
+    let small: Vec<u8> = Vec.filled(19, 0)
+    for k in 0..lengths { small[ORDER[k]] = b.take(d, 3)?.to_u8() }
+    let .Some(first) = codes_of(small, true) else { fail wrong("invalid code lengths set") }
+    let all: Vec<u8> = []
+    while all.len() < literals + ways {
+        let .Some(s) = first.next(d, mut b)? else { fail wrong("invalid code lengths set") }
+        if s < 16 { all.push(s.to_u8()); continue }
+        let (what, times): (u8, u64) = (0, 0)
+        if s == 16 {
+            // zlib has all bits of the repeat before it looks at what is repeated.
+            times = 3 + b.take(d, 2)?
+            if all.is_empty() { fail wrong("invalid bit length repeat") }
+            what = all[all.len() - 1]
+        } else { times = if s == 17 { 3 + b.take(d, 3)? } else { 11 + b.take(d, 7)? } }
+        if all.len() + times > literals + ways { fail wrong("invalid bit length repeat") }
+        for _ in 0..times { all.push(what) }
+    }
+    if all[256] == 0 { fail wrong("invalid code -- missing end-of-block") }
+    let .Some(a) = codes_of(all.view_of()[0..literals], false) else { fail wrong("invalid literal/lengths set") }
+    let .Some(c) = codes_of(all.view_of()[literals..], false) else { fail wrong("invalid distances set") }
+    (a, c)
+}
+
+priv fn fixed() -> (Codes, Codes) {
+    let l: Vec<u8> = []
+    for k in 0..288 { l.push(if k < 144 { 8 } else if k < 256 { 9 } else if k < 280 { 7 } else { 8 }) }
+    let none: Codes = Codes { count: Vec.filled(16, 0), symbols: [] }
+    (codes_of(l, false) ?? none.clone(), codes_of(Vec.filled<u8>(32, 5), false) ?? none)
+}
+
+priv fn unpack(d: [u8], most: u64, mut b: Bits, mut out: Vec<u8>) fails { Stop } {
+    let (x, y): (u64, u64) = (b.take(d, 8)?, b.take(d, 8)?)
+    if (x * 256 + y) % 31 != 0 { fail wrong("incorrect header check") }
+    if x & 15 != 8 { fail wrong("unknown compression method") }
+    if x >> 4 > 7 { fail wrong("invalid window size") }
+    if y & 32 != 0 { fail Stop.Early }
+    let last: bool = false
+    while !last {
+        last = b.take(d, 1)? == 1
+        let form: u64 = b.take(d, 2)?
+        if form == 3 { fail wrong("invalid block type") }
+        if form == 0 {
+            b.at = (b.at + 7) / 8 * 8
+            let (n, m): (u64, u64) = (b.take(d, 16)?, b.take(d, 16)?)
+            if n != 65535 - m { fail wrong("invalid stored block lengths") }
+            for _ in 0..n { out.push(b.take(d, 8)?.to_u8()); if out.len() > most { return } }
+            continue
+        }
+        let (letters, ways): (Codes, Codes) = if form == 1 { fixed() } else { sets(d, mut b)? }
+        while true {
+            let s: u64 = letters.next(d, mut b)? ?? { fail wrong("invalid literal/length code") }
+            if s == 256 { break }
+            if s < 256 { out.push(s.to_u8()); if out.len() > most { return }; continue }
+            if s > 285 { fail wrong("invalid literal/length code") }
+            let n: u64 = LENGTHS[s - 257] + b.take(d, LENGTH_BITS[s - 257])?
+            let w: u64 = ways.next(d, mut b)? ?? { fail wrong("invalid distance code") }
+            if w > 29 { fail wrong("invalid distance code") }
+            let far: u64 = WAYS[w] + b.take(d, WAY_BITS[w])?
+            if far > out.len() { fail wrong("invalid distance too far back") }
+            for _ in 0..n { out.push(out[out.len() - far]) }
+            if out.len() > most { return }
+        }
+    }
+    b.at = (b.at + 7) / 8 * 8
+    let sum: u64 = 0
+    for _ in 0..4 { sum = (sum << 8) | b.take(d, 8)? }
+    let (p, q): (u64, u64) = (1, 0)
+    for c in out { p = (p + c.to_u64()) % 65521; q = (q + p) % 65521 }
+    if sum != ((q << 16) | p) { fail wrong("incorrect data check") }
+}
+
+/// What is wrong with a zlib stream at the start of `d`. It stops when more than `most` bytes came out.
+pub fn damage(d: [u8], most: u64) -> Damage {
+    let b: Bits = Bits { at: 0 }
+    let out: Vec<u8> = []
+    let words: str = ""
+    let whole: bool = false
+    try { unpack(d, most, mut b, mut out)?; whole = out.len() <= most } catch { Stop.Early => {}, Stop.Wrong { words: w } => { words = w } }
+    Damage { words, made: out, whole, used: b.at / 8 }
+}
