@@ -174,9 +174,13 @@ pub fn store_all(mut ix: bit.index.Index, mut store: lib.Store, mut w: bit.objec
         for n in p.needs { ids.push(short(n.id)?) }
         let packed: Vec<Option<lib.Place>> = lib.known_all(mut store, ids)?
         let gone: Vec<u64> = []
+        let may_lack: bool = missing_ok || lib.has_companion()
         for k in 0..ids.len() {
-            if packed[k].is_some() || empty(p.needs[k].id) || w.has_loose(p.needs[k].id) || lib.is_here(mut store, ids[k])? { continue }
-            let .Some(node) = p.needs[k].node else { if missing_ok && !p.needs[k].id.is_zero() { continue }; fail lib.Pass {} }
+            if packed[k].is_some() || empty(p.needs[k].id) || w.has_loose(p.needs[k].id) { continue }
+            // In a partial clone a tree can name files that only the remote has. [[fetched]] sees to those that git wants here.
+            if p.needs[k].node.is_none() && may_lack && !p.needs[k].id.is_zero() { continue }
+            if lib.is_here(mut store, ids[k])? { continue }
+            let .Some(node) = p.needs[k].node else { fail lib.Pass {} }
             gone.push(node)
         }
         if gone.len() > 0 { drop_nodes(mut ix, gone); continue }
@@ -194,13 +198,14 @@ pub fn store_all(mut ix: bit.index.Index, mut store: lib.Store, mut w: bit.objec
     fail lib.Pass {}
 }
 
-/// Raises `Pass` in a partial clone that lacks the content of any file in the index. git fetches all of it
+/// Fetches what a partial clone lacks of the files in the index. git does that with all of them
 /// before it builds a tree, unchanged folders included, so what a commit or checkpoint names is here.
 pub fn fetched(c: lib.Config, ix: bit.index.Index, mut store: lib.Store, w: bit.objects.Writer) needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if !bit.settings.partial(c)? { return }
     let ids: Vec<lib.Oid> = []
     for e in ix.entries { if (e.mode & 0o170000u32) != 0o160000u32 { ids.push(short(e.id)?) } }
-    for k in lib.unpacked(mut store, ids)? { if !w.has_loose(git.Oid.from_sha1(ids[k].raw)) && !lib.is_here(mut store, ids[k])? { fail lib.Pass {} } }
+    let far: Vec<lib.Oid> = [ids[k] for k in lib.unpacked(mut store, ids)? if !w.has_loose(git.Oid.from_sha1(ids[k].raw)) && !lib.is_here(mut store, ids[k])?]
+    if far.len() > 0 { if !store.demand(far)? { fail lib.Pass {} } }
 }
 
 /// Works out the cached tree, and vouches only for folders whose objects are stored. Writes none.

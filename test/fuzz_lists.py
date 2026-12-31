@@ -66,6 +66,8 @@ def worker(seed):
                 j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; "HANDS" in os.environ and print("HAND", *f, *a); continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True); c[a[0] + " answered"] += 1; fuzz_log.note(c, d, w, f, x); c["~with includes"] += inc
+                # What a remote had promised and can't be had: ours names the object and the reason.
+                if b' from promisor remote\n' in j.stderr and (g.returncode, g.stdout) == (j.returncode, j.stdout): continue
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1
                     if len(bad) < int(os.environ.get("SHOW", 3)): bad.append((seed, f, a, w[len(d):], x, g.returncode, j.returncode, g.stderr[:80], j.stderr[:150], g.stdout[:200], j.stdout[:200]))

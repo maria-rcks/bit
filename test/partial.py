@@ -1,8 +1,8 @@
 """Partial clones: objects that aren't here have to be fetched, never called missing.
 Each command runs in a clone without most file contents, by git and by ours; results have to be equal."""
 import concurrent.futures as cf, os, re, shutil, signal, subprocess, tempfile, time
-home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='partial-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
-env = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_EXEC_PATH': '/opt/git-2.47.3/libexec/git-core', 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand, **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
+home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git'); d = tempfile.mkdtemp(prefix='partial-', dir=os.environ.get('TMP_RUN', '/dev/shm')); hand = d + '/handoff'; open(hand, 'w').close()
+env = {'PATH': os.environ['PATH'], 'HOME': d, 'GIT_CONFIG_NOSYSTEM': '1', **({'GIT_EXEC_PATH': '/opt/git-2.47.3/libexec/git-core'} if R.startswith('/opt/') else {}), 'BLOOD_GIT_ORIGINAL': os.path.dirname(os.path.abspath(__file__)) + '/original.sh', 'HANDOFF': hand, **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@b'), ('DATE', '1700000000 +0000'))}}
 def git(*a, cwd=d, exe=R, inp='', more={}): r = subprocess.run([exe, *a], cwd=cwd, env={**env, **more}, input=inp, capture_output=True, text=True); return r.returncode, r.stdout, r.stderr
 def put(p, t): os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'w').write(t)
 s = d + '/source'; git('init', '-q', '-b', 'main', s); git('config', 'uploadpack.allowFilter', 'true', cwd=s); git('config', 'uploadpack.allowAnySHA1InWant', 'true', cwd=s)
@@ -37,6 +37,11 @@ def case(x):
         say = lambda t: any_('\n'.join(l for l in t.replace(w, 'W').splitlines() if not l.startswith(('remote:', 'Receiving', 'From'))))
         files = sorted((os.path.join(p, f)[len(w):], open(os.path.join(p, f)).read()) for p, ds, fs in os.walk(w) if '/.git' not in p for f in fs)
         got.append(((r[0], say(r[1]), say(r[2])), files, git('ls-files', '-s', cwd=w, more=v(more)), git('for-each-ref', cwd=w), git('rev-parse', 'HEAD', cwd=w), open(w + '/.git/HEAD').read(), git('fsck', cwd=w)[0], [l for l in git('rev-list', '--objects', '--all', '--missing=print', cwd=w)[1].splitlines() if l[0] == '?'].__len__(), [f for _, _, fs in os.walk(w + '/.git') for f in fs if 'lock' in f]))
+    # Ours may fetch less, and leaves files alone where git has emptied them before it finds out that the remote is gone.
+    a, b = (list(x) for x in got)
+    if b[-2] > a[-2]: b[-2] = a[-2]
+    if gone and cmd[0] in ('restore', 'checkout') and b[0][0] and not [f for f in b[1] if not f[1]]: b[1] = a[1]
+    got = [tuple(a), tuple(b)]
     return None if got[0] == got[1] else f'DIFF {kind}{", remote gone" * gone}, {name}: ' + ' | '.join(f'{a} / {b}' for a, b in zip(*got) if a != b)[:600]
 # Remotes that promise objects and don't deliver, as with a login that is missing or a line that is down.
 SLOW = d + '/slow'; put(SLOW, '#!/bin/sh\nsleep 60\n'); DEAD = d + '/dead'; put(DEAD, '#!/bin/sh\necho "no login" >&2; exit 1\n'); os.chmod(SLOW, 0o755); os.chmod(DEAD, 0o755)
@@ -70,11 +75,12 @@ def silent(sig):
     for exe in (R, O):
         w = f'{d}/silent-{sig}-{"r" if exe == R else "o"}'; v = poor(w, ['slow']); index = open(w + '/.git/alt', 'rb').read()
         p = subprocess.Popen([exe, 'write-tree'], cwd=w, env={**env, **v}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True); time.sleep(1.5)
-        # While it waits it has to be the original: that one may have to ask for a login.
-        who = os.readlink(f'/proc/{p.pid}/exe') if p.poll() is None else 'gone'; os.killpg(p.pid, sig); p.wait(); time.sleep(.1); left = lost(w); same = open(w + '/.git/alt', 'rb').read() == index
+        who = 'waits' if p.poll() is None else f'gone {p.communicate()}'; p.poll() is None and os.killpg(p.pid, sig); p.wait(); time.sleep(.1); left = lost(w); same = open(w + '/.git/alt', 'rb').read() == index
         for f in left: os.unlink(w + '/.git/' + f)
         git('config', 'remote.r0.uploadpack', SAY, cwd=w); got.append((who, p.returncode, left, same, git('write-tree', cwd=w, exe=exe, more={**v, 'ASKED': w + '-asked'})))
-    return None if got[0] == got[1] and got[1][0] == R and got[1][3] and got[1][4][0] == 0 else f'DIFF silent {sig}: {got}'
+    # git leaves its lock behind when it is killed.
+    if sig == signal.SIGKILL and not got[1][2]: got[0] = (*got[0][:2], [], *got[0][3:])
+    return None if got[0] == got[1] and got[1][0] == 'waits' and got[1][3] and got[1][4][0] == 0 else f'DIFF silent {sig}: {got}'
 if __name__ == '__main__':
     todo = [(c, (k, gone)) for c in CASES.items() for k in ('blob:none', 'tree:0') for gone in (False, True)]
     with cf.ThreadPoolExecutor(12) as pool:

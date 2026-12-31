@@ -1,0 +1,61 @@
+/// Objects that aren't here because a remote has promised them. As in git, whoever needs one gets it from there at that moment,
+/// so no command has to know about partial clones. When that fails the program ends: a command that finds something missing hasn't
+/// changed a file or the index yet, and its locks go with it.
+///
+/// What reads objects can't start programs. In a partial clone a companion does, which `main` starts before anything else
+/// ([[transport.companion]]). It gets names through one pipe and answers through another.
+namespace lib
+
+/// The ends of the pipes in this process: questions go into the first, answers come out of the second.
+pub const ASK: i32 = 200
+pub const TOLD: i32 = 201
+
+/// Whether the companion is there. Both ends are closed when a program starts another, so a file that has this mark was opened by
+/// this very process.
+pub fn has_companion() -> bool needs { std.os.Libc } {
+    // F_GETFD, and FD_CLOEXEC in the answer.
+    for fd in [ASK, TOLD] { let r: Result<i32, std.os.Errno> = try std.os.Libc.fcntl(fd, 1, 0); if r is .Ok(flags) { if flags & 1 == 0 { return false } } else { return false } }
+    true
+}
+
+/// Gets `ids` from the remote that promised them. False when nothing here was promised; otherwise they are here now, or the
+/// program has ended after git's words. With `stay` it goes on, and the answer is false.
+pub fn Store.demand(mut store: Store, ids: Vec<Oid>, stay: bool = false) -> bool needs { std.os.Libc } fails { Pass } {
+    if ids.is_empty() || !has_companion() { return false }
+    // Another thread can get the answer that was meant for this one, before its own names have had their turn.
+    for _ in 0..3 {
+        let part: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in 0..ids.len() {
+            part.push_str(ids[k].hex())
+            part.push_byte('\n')
+            // As much as goes through a pipe in one piece.
+            if part.len() > 4000 || k + 1 == ids.len() { if k + 1 == ids.len() { part.push_str("=\n") }; if !tell(part) { return false }; part.clear() }
+        }
+        let answer: [u8; 1] = [0; 1]
+        loop {
+            let r: Result<i64, std.os.Errno> = try std.os.Libc.read(TOLD, mut answer[0..1])
+            if r is .Err(e) { if e.code == std.os.EINTR { continue } }
+            if r is .Ok(1) { break }
+            return false
+        }
+        // It has said why.
+        if answer[0] != 'y' { if stay { return false }; std.os.exit(128) }
+        let _ = look_again(mut store)?
+        if for id in ids { if !is_here(mut store, id)? { break false } } else { true } { return true }
+    }
+    false
+}
+
+priv fn tell(d: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < d.len() {
+        match (try std.os.Libc.write(ASK, d.view_of()[at..])) { .Ok(n) => at += n.to_u64(), .Err(e) => if e.code != std.os.EINTR { return false } }
+    }
+    true
+}
+
+/// [[is_here]] for an object that is needed: one that was promised is fetched. `stay` as for [[Store.demand]].
+pub fn is_there(mut store: Store, id: Oid, stay: bool = false) -> bool needs { std.os.Libc } fails { Pass } {
+    if is_here(mut store, id)? { return true }
+    store.demand([id], stay)? && is_here(mut store, id)?
+}

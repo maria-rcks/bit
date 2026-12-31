@@ -117,6 +117,12 @@ bit is also the other side, for a git elsewhere that comes through `ssh`: `uploa
 
 Proxies, client certificates, `git://`, signed pushes and submodules that go along with a push or a clone are for the original.
 
+### Partial clones
+
+In a clone with `--filter=blob:none` files come from the remote when a command needs them, as in git. A companion process, started before anything else and only in such clones, fetches what the store finds missing, all files of a step at once. When several remotes promised objects, the next is asked if one fails.
+
+If a file can't be had, because the remote is gone, no longer has it or breaks off, the command ends there with the reason and exit 128. Nothing has changed by then: `restore` and `checkout -- PATHS` in git have already emptied files at that point. `GIT_NO_LAZY_FETCH=1` turns fetching off.
+
 ### Clean-up
 
 `gc` and `maintenance run`, also `--auto`, in partial clones and with many worktrees. The commit graph, the lists for plain web servers and what `rerere` remembers are brought up to date without another git. A commit graph with filters of changed paths, or in several files, stays as it is. After the year 2106 its dates follow the documented format, where git cuts them off.

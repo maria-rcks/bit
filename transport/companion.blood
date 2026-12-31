@@ -1,0 +1,168 @@
+/// The companion of a command in a partial clone: a copy of this process that waits for names of missing objects and fetches them.
+/// It is started before anything else, while there is one thread and nothing is open, and ends when the command does.
+namespace transport.companion
+
+bundle Sys = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys, transport.sys.DetachSys }
+
+/// Commands that never need an object they don't have, or that look after missing ones themselves.
+priv const ALONE: [str; 22] = ["status", "config", "remote", "gc", "maintenance", "init", "clone", "ls-files", "ls-remote", "rev-parse", "version", "help", "upload-pack", "receive-pack", "backfill", "check-ignore", "check-ref-format", "symbolic-ref", "count-objects", "pack-refs", "blood-bring", "sparse-checkout"]
+
+pub fn start(args: Vec<std.bytes.Bytes>) needs { Sys } {
+    let .Some(common) = promised(args) else { return }
+    let (ask, told): (std.sys.PipePair, std.sys.PipePair) = (std.sys.PipePair { read: -1, write: -1 }, std.sys.PipePair { read: -1, write: -1 })
+    let made: Result<i32, std.os.Errno> = try {
+        let _ = std.sys.ProcSys.pipe(mut ask)?
+        let _ = std.sys.ProcSys.pipe(mut told)?
+        for fd in [ask.read, ask.write, told.read, told.write] { std.sys.close_on_exec(fd)? }
+        // F_DUPFD_CLOEXEC, by number: it differs between the systems.
+        let how: i32 = if std.os.target() is .Linux { 1030 } else { 67 }
+        let a: i32 = std.os.Libc.fcntl(ask.write, how, lib.ASK)?
+        let b: i32 = std.os.Libc.fcntl(told.read, how, lib.TOLD)?
+        if a != lib.ASK || b != lib.TOLD { fail std.os.Errno { code: std.os.EMFILE } }
+        transport.sys.DetachSys.fork()?
+    }
+    if made is .Ok(0) {
+        for fd in [lib.ASK, lib.TOLD, ask.write, told.read] { shut(fd) }
+        // Whoever reads what the command prints must see its end when that is over.
+        try {
+            let null: std.os.Fd = std.sys.Fs.open("/dev/null", .ReadWrite)?
+            for to in 0i32..2i32 { let _ = transport.sys.DetachSys.dup2(null.borrow().raw_fd(), to) catch { std.os.Errno { .. } => -1 } }
+            std.sys.Fs.close_quiet(move null)
+        } catch { std.sys.IoError { .. } => {} }
+        serve(common, ask.read, told.write)
+        std.os.exit(0)
+    }
+    for fd in [ask.read, told.write, ask.write, told.read] { shut(fd) }
+}
+
+priv fn shut(fd: i32) needs { std.os.Libc } { if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+/// Fetches what is asked for until nobody can ask any more.
+priv fn serve(common: str, from: i32, to: i32) needs { Sys } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(65536, 0u8)
+    loop {
+        let n: i64 = std.os.Libc.read(from, mut chunk) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return } }
+        if n <= 0 { return }
+        got.push_bytes(chunk.view_of()[0..n.to_u64()])
+        loop {
+            let at: u64 = std.bytes.find(got, 0, got.len(), b"=\n")
+            if at == got.len() { break }
+            let list: std.bytes.Bytes = std.bytes.Bytes.new()
+            list.push_bytes(got.view_range(0, at))
+            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+            rest.push_bytes(got.view_range(at + 2, got.len()))
+            got = move rest
+            let good: bool = list.len() == 0 || fetch(common, list)
+            if !good { std.sys.Stdio.eprintln("fatal: could not fetch ${std.text.from_utf8_lossy(list.view_range(0, std.num.min(40, list.len())))} from promisor remote") }
+            let _ = try std.os.Libc.write(to, if good { b"y" } else { b"n" })
+        }
+    }
+}
+
+priv fn fetch(common: str, list: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    try {
+        let cmd: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+        for a in ["blood-bring", common.clone()] { std.sys.arg(mut cmd, a) }
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        // It may be gone before it has read all.
+        let _ = try child.write_all(list)
+        child.close_stdin()
+        std.sys.IoChild.close_exit(move child)? is .Code { code: 0 }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The repository's folder, when its settings speak of a remote that has more objects. This runs before every command, so it only
+/// looks for the words.
+priv fn promised(args: Vec<std.bytes.Bytes>) -> Option<str> needs { Sys } {
+    let base: str = ""
+    let named: str = std.sys.Env.var("GIT_DIR") ?? ""
+    let k: u64 = 0
+    while k < args.len() && args[k].len() > 0 && args[k].byte(0) == '-' {
+        let a: str = args[k].to_str() ?? { return .None }
+        k += 1
+        if a.starts_with("--git-dir=") { named = a[10..].clone(); continue }
+        if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+            if k >= args.len() { return .None }
+            let v: str = args[k].to_str() ?? { return .None }
+            k += 1
+            if a == "--git-dir" { named = v.clone() } else if a == "-C" { base = if v.starts_with("/") || base.is_empty() { v.clone() } else { "$base/$v" } }
+        }
+    }
+    if k >= args.len() { return .None }
+    let word: str = args[k].to_str() ?? { return .None }
+    for w in ALONE { if w == word { return .None } }
+    if std.sys.Env.var("GIT_NO_LAZY_FETCH") is .Some(v) { if !v.is_empty() && v != "0" && v != "false" { return .None } }
+    if named.is_empty() && plain(base) { return .None }
+    let here: str = if base.starts_with("/") { base.clone() } else { let c: str = lib.cwd() catch { lib.Pass {} => return .None }; if base.is_empty() { c } else { "$c/$base" } }
+    let dir: str = if named.is_empty() { above(here) ?? { return .None } } else if named.starts_with("/") { named.clone() } else { "$here/$named" }
+    let common: str = shared(dir) catch { lib.Pass {} => return .None }
+    let d: std.bytes.Bytes = (lib.read_small("$common/config", 16_777_216) catch { lib.Pass {} => return .None }) ?? { return .None }
+    let low: std.bytes.Bytes = lib.lower(d)
+    if std.bytes.find(low, 0, low.len(), b"promisor") == low.len() && std.bytes.find(low, 0, low.len(), b"partialclone") == low.len() { return .None }
+    .Some(common)
+}
+
+/// The short way for nearly every command: at the top of a repository or a linked worktree, whose settings don't have the words.
+/// It needs no memory of its own. False when it takes a closer look.
+priv fn plain(base: str) -> bool needs { std.os.Libc } {
+    let room: [u8; 8192] = [0; 8192]
+    let at: str = if base.is_empty() { "" } else { "$base/" }
+    let n: u64 = first_part("$at.git/config", mut room) ?? 0
+    if n > 0 { return n < room.len && !speaks(room[0..n]) }
+    // A linked worktree has a file there: `gitdir: /…/.git/worktrees/NAME`.
+    let m: u64 = first_part("$at.git", mut room) ?? 0
+    let mark: [u8] = b"/worktrees/"
+    if m < 9 || m > 4096 || !lib.starts(room[0..m], b"gitdir: /") { return false }
+    let cut: u64 = std.bytes.find(room[0..m], 8, m, mark)
+    if cut == m || std.bytes.find(room[0..m], cut + 1, m, mark) != m { return false }
+    let config: str = "${lib.text(room[8..cut]) catch { lib.Pass {} => return false }}/config"
+    let k: u64 = first_part(config, mut room) ?? 0
+    k > 0 && k < room.len && !speaks(room[0..k])
+}
+
+/// Reads as much of a file as there is room for.
+priv fn first_part(path: str, mut room: [u8; 8192]) -> Option<u64> needs { std.os.Libc } {
+    let fd: i32 = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .None }
+    let n: i64 = std.os.Libc.read(fd, mut room) catch { std.os.Errno { .. } => -1 }
+    std.os.close_quiet(std.os.from_raw(fd))
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+/// Whether settings have a word that partial clones need.
+priv fn speaks(d: [u8]) -> bool {
+    for i in 0..d.len {
+        if d[i] != 'p' && d[i] != 'P' { continue }
+        for word in ["promisor", "partialclone"] { if d.len - i >= word.len() && std.bytes.eq_ignore_ascii_case(d, i, i + word.len(), word) { return true } }
+    }
+    false
+}
+
+/// The nearest `.git` from a folder upwards, or a bare repository.
+priv fn above(from: str) -> Option<str> needs { lib.StatSys } {
+    let p: str = from.clone()
+    loop {
+        if lib.named("$p/.git") { return .Some("$p/.git") }
+        if lib.named("$p/HEAD") && lib.named("$p/objects") { return .Some(p) }
+        let cut: u64 = p.len()
+        while cut > 0 && p.byte(cut - 1) != '/' { cut -= 1 }
+        if cut == 0 { return .None }
+        p = p[0..cut - 1].clone()
+        if p.is_empty() { return .None }
+    }
+}
+
+/// Where the settings and objects are: a worktree's own folder names another.
+priv fn shared(dir: str) -> str needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    let d: str = dir.clone()
+    if lib.look(d).kind is .File {
+        let t: str = lib.text(lib.read_small(d, 65536)? ?? { fail lib.Pass {} })?.trim().clone()
+        if !t.starts_with("gitdir: ") { fail lib.Pass {} }
+        let to: str = t[8..].clone()
+        let cut: u64 = d.len()
+        while cut > 0 && d.byte(cut - 1) != '/' { cut -= 1 }
+        d = if to.starts_with("/") { to } else { "${d[0..cut]}$to" }
+    }
+    if lib.read_small("$d/commondir", 65536)? is .Some(c) { let to: str = lib.text(c)?.trim().clone(); return if to.starts_with("/") { to } else { "$d/$to" } }
+    d
+}

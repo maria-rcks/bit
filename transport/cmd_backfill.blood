@@ -90,6 +90,66 @@ pub fn supply(repo: lib.Repo, from: Option<lib.Oid>, to: lib.Oid, quiet: bool) -
     } catch { lib.Pass {} => false }
 }
 
+/// `blood-bring FOLDER`: fetches the objects named on standard input into the repository whose `.git` is `FOLDER`. A store starts
+/// this for what it finds missing. What goes wrong is said here.
+pub fn bring_all(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    if args.len() != 2 { return .Original }
+    let failed: str = try {
+        let ids: Vec<lib.Oid> = []
+        for l in lib.text(std.sys.Stdio.read_all_bytes(1 << 30)?)?.lines() { if lib.Oid.from_hex(l) is .Some(id) { ids.push(id) } }
+        // The caller may be in another worktree, with an index of its own. Only the store matters here.
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] { let _ = bit.sys.ProcSys.unsetenv(lib.c_path(name)) }
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_NO_LAZY_FETCH"), lib.c_path("1"), 1)
+        let folder: str = lib.text(args[1])?
+        lib.ReadSys.chdir(lib.c_path(folder)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        let repo: lib.Repo = bit.env.open_bare()?
+        fetch_now(repo, ids)?
+    } catch { lib.Pass {} => "this repository's remote or settings are beyond this git", std.sys.IoError { .. } => "the list of objects can't be read" }
+    if failed.is_empty() { return .Done { status: 0 } }
+    std.sys.Stdio.eprintln("fatal: $failed")
+    .Done { status: 128 }
+}
+
+/// Answers what went wrong, or nothing. Of several remotes that promised objects the next one is asked when one fails.
+fn fetch_now(repo: lib.Repo, ids: Vec<lib.Oid>) -> str needs { Sys } fails { lib.Pass } {
+    let all: Vec<Source> = promisors(repo)?
+    if all.is_empty() { fail lib.Pass {} }
+    for k in 0..all.len() {
+        let why: str = try { fetch_from(repo, all[k], ids)? } catch { lib.Pass {} => "the address or the settings of the remote '${all[k].name}' are beyond this git" }
+        if why.is_empty() || k + 1 == all.len() { return why }
+        std.sys.Stdio.eprintln("fatal: $why")
+    }
+    ""
+}
+
+fn fetch_from(repo: lib.Repo, source: Source, ids: Vec<lib.Oid>) -> str needs { Sys } fails { lib.Pass } {
+    let at: transport.reach.Place = transport.reach.place(source.url)?
+    if at.start.is_empty() && transport.server.program().is_none() { return "unable to access '${source.url}': git-bit-https, which connects to servers, isn't beside this program" }
+    // A program of one's own for the other side, on this machine.
+    if repo.config.text("remote", .Some(source.name.clone()), "uploadpack")? is .Some(own) {
+        if at.start.len() != 3 || at.start[1] != "upload-pack" { fail lib.Pass {} }
+        at.start = ["/bin/sh", "-c", "${lib.text(own)?} ${transport.address.quoted(at.start[2])}"]
+    }
+    let program: str = transport.reach.helper(at, repo.config)?
+    let ends: Vec<str> = []
+    if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { ends.push(l.clone()) } }
+    let s: transport.server.Server = transport.reach.open(program, at, repo.config) catch { transport.server.Gone { why } => return "unable to access '${source.url}': $why", _ => ? }
+    transport.sys.hold_signals()
+    let any: bool = false
+    let why: str = try { request(Fill { shown: [], hidden: [], quiet: true }, repo, source, program, at, ends, ids, mut s, mut any)?; "" } catch {
+        lib.Pass {} => "the remote doesn't give single objects",
+        transport.server.Gone { why: w } => if at.origin.is_empty() { "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists." } else { "unable to access '${source.url}': $w" },
+        transport.fetch_pack.Odd { why: w } => "protocol error: $w",
+        transport.fetch_pack.Refused { why: w } => "remote error: $w",
+        transport.receive.Bad { at: n, why: w } => "the server sent $w (at byte $n of the pack)",
+        transport.land.Lost { text } => text.clone(),
+        std.sys.IoError { path, kind } => "unable to write to '$path': ${kind.message()}",
+    }
+    s.close()
+    transport.sys.release_signals()
+    why
+}
+
 /// The files of a commit that a sparse checkout has and that aren't here.
 fn there(mut store: lib.Store, to: lib.Oid, by: bit.sparse.Rules) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } {
     let ix: bit.index.Index = bit.index.Index.new(.Sha1)
@@ -152,6 +212,25 @@ fn collect(mut store: lib.Store, root: lib.Oid, mut seen: Set<lib.Oid>, mut file
             if form == 0o040000u32 { stack.push(e.id) } else if form != 0o160000u32 && seen.insert(e.id) { files.push(e.id) }
         }
     }
+}
+
+/// The remotes that promised objects, in the order git asks them: the one that `extensions.partialClone` names is the last.
+fn promisors(repo: lib.Repo) -> Vec<Source> needs { std.os.Libc } fails { lib.Pass } {
+    let named: str = if repo.config.text("extensions", .None, "partialclone")? is .Some(v) { lib.text(v)?.clone() } else { "" }
+    let (out, last): (Vec<Source>, Vec<Source>) = ([], [])
+    let c: lib.Config = repo.config
+    let seen: Set<str> = Set.new()
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, c.section(s).len, "remote") { continue }
+        let name: str = lib.text(c.sub(s))?.clone()
+        if !seen.insert(name.clone()) { continue }
+        if !(name == named || c.flag("remote", .Some(name.clone()), "promisor", false)? || c.find("remote", .Some(name.clone()), "partialclonefilter").is_some()) { continue }
+        let .Some(url) = c.text("remote", .Some(name.clone()), "url")? else { continue }
+        let one: Source = Source { name: name.clone(), url: lib.text(transport.remotes.address(c, url)?)?.clone(), plan: transport.refspec.Plan { asked: [], usual: [], merges: [], all_tags: false }, tags: .Some(false), prune: false, filter: "blob:none", lazy: true }
+        if name == named { last.push(move one) } else { out.push(move one) }
+    }
+    for s in move last { out.push(move s) }
+    out
 }
 
 /// The remote that has what is missing: the one that `extensions.partialClone` names, or else the first.

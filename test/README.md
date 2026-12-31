@@ -25,6 +25,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | `reflog.py` BIN SECONDS SEED | `reflog expire` and `delete` on logs of half a year |
 | `settings.py` BIN [read or write] [PART/PARTS] | every setting that `git help --config` lists, one at a time, against 43 commands that read or 27 that write: which make a command hand over, and which change its output in another way than git's. All parts together take a while: 6 for `read` and 60 for `write` are about a minute each or less |
 | `live.sh BIN` | which calls bit answers itself, and which go to git |
+| `partial_cut.py` BIN | commands in a partial clone whose remote is gone, has lost an object, or is cut off after any number of bytes: a message, a status, nothing changed, and it works again afterwards |
 | `race_reads.py` BIN | every reader, and everything that writes commits or moves refs (`merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `stash`, `commit`, `fetch` and more), while a clean-up moves all objects between files and packs, refs are packed and locked for a moment, and branches and worktrees come and go. strace holds each reader up at every file it opens, so the moment that matters always comes |
 | `clone.py`, `fetch.py`, `pull.py` BIN | the network commands over HTTP, from git's own http-backend on this machine (`https_server.py`); `HERE=1 pull.py BIN` does pulls, fetches and pushes that need no server |
 | `config.py` BIN SECONDS SEED | changes of config files and questions about them |
