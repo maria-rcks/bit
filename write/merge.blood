@@ -62,7 +62,9 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.
     parse(typed, mut q, repo.prefix)?
     if lib.current_branch(repo)?.is_some() && lib.named("${repo.git_dir}/MERGE_RR") { fail lib.Pass {} }
     if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
-    if bit.index.conflicts_in(bit.env.index_of(repo)?) ?? { fail lib.Pass {} } {
+    // Before the first `add` there is no index, and nothing in conflict.
+    let index: str = bit.env.index_of(repo)?
+    if lib.named(index) && (bit.index.conflicts_in(index) ?? { fail lib.Pass {} }) {
         fail bit.write.pick.Stop { text: "error: Merging is not possible because you have unmerged files.\n${if repo.config.flag("advice", .None, "resolveconflict", true)? { "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\n" } else { "" }}fatal: Exiting because of an unresolved conflict.", status: 128 }
     }
     for (file, doing) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] { if lib.named("${repo.git_dir}/$file") { fail fatal("You have not concluded your $doing ($file exists).\nPlease, commit your changes before you merge.") } }
@@ -77,7 +79,7 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.
         if q.words.len() > 1 { fail fatal("Can merge only exactly one commit into empty head") }
         if q.squash { fail fatal("Squash commit into empty head not supported yet") }
         if q.ff == .Never { fail fatal("Non-fast-forward commit does not make sense into an empty head") }
-        fail lib.Pass {}
+        return begin(repo, side(repo, q.words[0])?.commit, "initial pull")?
     }
     // Those that lead to each other count once.
     let sides: Vec<Side> = []
@@ -451,6 +453,20 @@ fn move_on(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, to
     0
 }
 
+/// Gives a branch without a commit its first one, with index and files.
+pub fn begin(repo: lib.Repo, to: lib.Oid, action: str) -> u8 needs { Sys } fails { lib.Pass } {
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let store: lib.Store = lib.open_store(repo.common)?
+    let r: Result<u8, lib.Pass> = try {
+        let id: lib.Oid = lib.peel_to_commit(mut store, to)?
+        let state: u8 = bit.write.checkout.fill(repo, mut keeper, mut store, id)?
+        if state == bit.write.checkout.REFUSED { 1 } else if state != 0 { state } else { refs(repo, mut keeper, [bit.refs.Change { name: "HEAD", new: .Some(id), message: std.bytes.of_str(action) }], who, false)? }
+    }
+    lib.close_store(move store)
+    r?
+}
+
 /// Whether `new` has `old` in its past, or is the same.
 priv fn leads_to(repo: lib.Repo, mut store: lib.Store, old: lib.Oid, new: lib.Oid) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     if old.raw == new.raw { return true }
@@ -701,7 +717,9 @@ priv fn fetched_name(repo: lib.Repo) -> str needs { std.os.Libc } fails { lib.Pa
     let text: str = lib.text(d)?
     for line in text.split("\n") {
         if line.len() < 43 || line.contains("\tnot-for-merge\t") { continue }
-        let what: str = line[42..].clone()
+        // Where it came from goes without saying for this very repository.
+        let what: str = if line.ends_with(" of .") { line[42..line.len() - 5].clone() } else { line[42..].clone() }
+        if line.ends_with(" of .") && what.starts_with("branch '") && what.split("'").len() == 3 { return what }
         // From an address without a name for it, all there is to say is the address.
         if !what.contains(" of ") && !what.contains("'") && !what.contains(" ") { return what }
         if !what.starts_with("branch '") || what.split("' of ").len() != 2 || what.ends_with(" of .") { fail lib.Pass {} }

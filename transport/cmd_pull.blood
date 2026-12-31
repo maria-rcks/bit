@@ -31,12 +31,15 @@ struct Plan {
     fork: Option<lib.Oid>
     /// Why it stops before the fetch.
     refused: str
+    /// There is no commit here yet.
+    empty: bool = false
 }
 
 bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
-    try { .Done { status: answer(args)? } } catch { lib.Pass {} => .Original }
+    let old: i32 = transport.front.stand() catch { lib.Pass {} => return .Original }
+    try { .Done { status: answer(args)? } } catch { lib.Pass {} => if transport.front.back(old) { .Original } else { .Done { status: 128 } } }
 }
 
 fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
@@ -110,35 +113,42 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
         if section == "pull" && key != "ff" && key != "rebase" { fail lib.Pass {} }
         if section == "submodule" && key == "recurse" { fail lib.Pass {} }
     }
-    let .Some(branch) = lib.current_branch(repo)? else { fail lib.Pass {} }
+    if stopped(repo)? is .Some(text) { return Plan { way: .Merge, open: false, ff: "", branch: "", follows: "", fork: .None, refused: text } }
+    let current: Option<str> = lib.current_branch(repo)?
+    let branch: str = current ?? ""
     let p: Plan = Plan { way: q.way, open: false, ff: q.ff.clone(), branch: branch.clone(), follows: "", fork: .None, refused: "" }
     if p.ff.is_empty() { if c.text("pull", .None, "ff")? is .Some(v) {
         if std.bytes.eq(v, b"only") { p.ff = if q.way == .Unsaid { "--ff-only" } else { "--ff" } }
         else { p.ff = if c.flag("pull", .None, "ff", true)? { "--ff" } else { "--no-ff" } }
     } }
-    if p.way == .Unsaid { p.way = way_of(c, "branch", .Some(branch.clone()))? }
+    if p.way == .Unsaid && !branch.is_empty() { p.way = way_of(c, "branch", .Some(branch.clone()))? }
     if p.way == .Unsaid { p.way = way_of(c, "pull", .None)? }
     if p.way == .Unsaid { p.way = .Merge; p.open = true }
 
     // What comes has to be something to join: git words it when it isn't.
-    let from: str = "origin"
-    if c.text("branch", .Some(branch.clone()), "remote")? is .Some(v) { from = lib.text(v)? }
     if q.words.len() < 2 {
-        if !q.words.is_empty() && q.words[0] != from { fail lib.Pass {} }
-        let .Some(v) = c.text("branch", .Some(branch.clone()), "merge")? else { fail lib.Pass {} }
-        p.follows = lib.text(v)?
+        let from: str = if branch.is_empty() { "" } else if c.text("branch", .Some(branch.clone()), "remote")? is .Some(v) { lib.text(v)?.clone() } else { "" }
+        if branch.is_empty() || !q.words.is_empty() && q.words[0] != from {} else if c.text("branch", .Some(branch.clone()), "merge")? is .Some(v) { p.follows = lib.text(v)?.clone() }
     } else { for w in q.words.view_of()[1..] { if w.contains("*") || w == "tag" { fail lib.Pass {} } } }
 
-    if lib.named("${repo.git_dir}/MERGE_HEAD") { fail lib.Pass {} }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     let read: Result<(Option<lib.Oid>, str, Option<lib.Oid>), lib.Pass> = try {
         // The ref that shows the other side here, by the rules `pull` has for it.
-        let seen: str = if q.words.len() < 2 { lib.upstream_of(repo, branch)? ?? "" } else { tracking(q.words[0], q.words[1]) }
+        let seen: str = if q.words.len() < 2 { if p.follows.is_empty() { "" } else { lib.upstream_of(repo, branch)? ?? "" } } else { tracking(q.words[0], q.words[1]) }
         (lib.read_ref(repo, packed, "HEAD")?, seen.clone(), if seen.is_empty() || !lib.plain_name(seen) { .None } else { lib.read_ref(repo, packed, seen)? })
     }
     lib.unmap(move packed)
     let (head, seen, last) = read?
-    let .Some(ours) = head else { fail lib.Pass {} }
+    let .Some(ours) = head else {
+        // Nothing is here to move, but what waits in the index would come on top of another commit than was thought.
+        if branch.is_empty() { fail lib.Pass {} }
+        let ix: lib.Index = lib.open_index("${repo.git_dir}/index")?
+        let some: bool = ix.count() > 0
+        lib.close_index(move ix)
+        if p.way == .Rebase && some { p.refused = "fatal: Updating an unborn branch with changes added to the index." }
+        p.empty = true
+        return p
+    }
     let stash: bool = q.stash ?? c.flag("rebase", .None, "autostash", false)?
     let (staged, kept): (bool, bool) = settled(repo, ours, p.way == .Rebase || stash)?
     let clean: bool = staged && kept
@@ -153,10 +163,35 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
         if lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply") { fail lib.Pass {} }
         if last is .Some(tip) {
             if tip == ours && ends_with("${repo.common}/logs/$seen", tip) { p.fork = .Some(ours) }
-            else { p.fork = lib.Oid.from_hex((bit.write.pick.ask(["merge-base", "--fork-point", seen, branch]) catch { bit.write.pick.Stop { .. } => "", _ => ? }).trim()) }
+            else { p.fork = lib.Oid.from_hex((bit.write.pick.ask(["merge-base", "--fork-point", seen, if branch.is_empty() { "HEAD" } else { branch }]) catch { bit.write.pick.Stop { .. } => "", _ => ? }).trim()) }
         }
     } else if stash && q.stash.is_some() && !clean { fail lib.Pass {} }
     p
+}
+
+/// Why nothing can be joined now.
+fn stopped(repo: lib.Repo) -> Option<str> needs { Sys } fails { lib.Pass } {
+    let advice: bool = repo.config.flag("advice", .None, "resolveconflict", true)?
+    let ix: lib.Index = lib.open_index("${repo.git_dir}/index")?
+    let torn: bool = for i in 0..ix.count() { if ix.entry(i).stage != 0 { break true } } else { false }
+    lib.close_index(move ix)
+    if torn { return .Some("error: Pulling is not possible because you have unmerged files.\n${if advice { "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\n" } else { "" }}fatal: Exiting because of an unresolved conflict.") }
+    if lib.named("${repo.git_dir}/MERGE_HEAD") { return .Some("error: You have not concluded your merge (MERGE_HEAD exists).\n${if advice { "hint: Please, commit your changes before merging.\n" } else { "" }}fatal: Exiting because of unfinished merge.") }
+    .None
+}
+
+/// What git says when the fetch brought nothing to join.
+fn nothing(q: Ask, p: Plan, repo: lib.Repo, rebase: bool) -> str fails { lib.Pass } {
+    let against: str = if rebase { "rebase against" } else { "merge with" }
+    if q.words.len() > 1 { return "There ${if rebase { "is no candidate for rebasing against" } else { "are no candidates for merging" }} among the refs that you just fetched.\nGenerally this means that you provided a wildcard refspec which had no\nmatches on the remote end." }
+    if !p.follows.is_empty() { return "Your configuration specifies to merge with the ref '${p.follows}'\nfrom the remote, but no such ref was fetched." }
+    let from: str = if p.branch.is_empty() { "" } else if repo.config.text("branch", .Some(p.branch.clone()), "remote")? is .Some(v) { lib.text(v)?.clone() } else { "" }
+    if q.words.len() == 1 && !p.branch.is_empty() && q.words[0] != from { return "You asked to pull from the remote '${q.words[0]}', but did not specify\na branch. Because this is not the default configured remote\nfor your current branch, you must specify a branch on the command line." }
+    let how: str = "Please specify which branch you want to $against.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n"
+    if p.branch.is_empty() { return "You are not currently on a branch.\n$how" }
+    let all: Vec<transport.remotes.Remote> = transport.remotes.list(repo.config)?
+    let one: str = if all.len() == 1 { lib.text(all[0].name)?.clone() } else { "<remote>" }
+    "There is no tracking information for the current branch.\n${how}\nIf you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=$one/<branch> ${p.branch}\n"
 }
 
 fn lower(d: [u8]) -> str { std.text.from_utf8_lossy(lib.lower(d).view_of()).clone() }
@@ -238,11 +273,14 @@ fn join(q: Ask, p: Plan, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass } 
     let theirs: Vec<lib.Oid> = fetched(repo)?
     let rebase: bool = p.way == .Rebase
     if theirs.is_empty() {
-        if p.follows.is_empty() { std.sys.Stdio.eprintln("There ${if rebase { "is no candidate for rebasing against" } else { "are no candidates for merging" }} among the refs that you just fetched.\nGenerally this means that you provided a wildcard refspec which had no\nmatches on the remote end.") }
-        else { std.sys.Stdio.eprintln("Your configuration specifies to merge with the ref '${p.follows}'\nfrom the remote, but no such ref was fetched.") }
+        std.sys.Stdio.eprintln(nothing(q, p, repo, rebase)?)
         return 1
     }
     let many: bool = theirs.len() > 1
+    if p.empty {
+        if many { return say("fatal: Cannot merge multiple branches into empty head.") }
+        return bit.write.merge.begin(repo, theirs[0], "initial pull")?
+    }
     if many && rebase { return say("fatal: Cannot rebase onto multiple branches.") }
     if many && p.ff == "--ff-only" { return say("fatal: Cannot fast-forward to multiple branches.") }
     let (forward, done): (bool, bool) = compare(repo, theirs)?

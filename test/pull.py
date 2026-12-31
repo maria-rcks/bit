@@ -1,5 +1,5 @@
 """pull: ours against git's, over HTTP from git's own http-backend. A server's repository and a clone change at random, then two copies of the clone pull the same way, one with each
-program, and everything in them is compared: refs, logs, index, files, words. Objects that nothing refers to don't count: before a merge git stores a copy of uncommitted changes, ours doesn't. Args: NEW [SECONDS] [SEED]. AFTER=200 is another test: a switch while the clean-up after a pull still runs, that many times. ONLY=N replays one case, HANDED=1 lists what the original did. In half of the worlds clocks are wrong: a commit can be older than what it is built on."""
+program, and everything in them is compared: refs, logs, index, files, words. Objects that nothing refers to don't count: before a merge git stores a copy of uncommitted changes, ours doesn't. Args: NEW [SECONDS] [SEED]. HERE=1 is another test: pulls, fetches and pushes that need no server. So is AFTER=200: a switch while the clean-up after a pull still runs, that many times. ONLY=N replays one case, HANDED=1 lists what the original did. In half of the worlds clocks are wrong: a commit can be older than what it is built on."""
 import collections, concurrent.futures as cf, os, random, re, shutil, subprocess, sys, tempfile, time
 here = os.path.dirname(os.path.abspath(__file__)); G = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); G = G if os.path.exists(G) else '/usr/bin/git'; O = os.path.abspath(sys.argv[1])
 LONG = float(sys.argv[2]) if len(sys.argv) > 2 else 50; SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6); ONLY = os.environ.get('ONLY')
@@ -110,6 +110,37 @@ def after(rounds):
     for i, name in enumerate(('git', 'ours')):
         t = [x[i] for x in all_]; bad = [x[0] for x in t if x[0]]; [print('WRONG', name, str(b)[:1500]) for b in bad[:4]]
         print(f"after a pull, {name}: {rounds} rounds, {len(bad)} wrong; the clean-up was at work after the pull had ended in {sum(x[1]['back'] for x in t)}, and still at the switch in {sum(x[1]['switch'] for x in t)}; seen as: {collections.Counter(x[1]['who'] for x in t).most_common(3)}")
+def alone():
+    """Pulls, fetches and pushes that need no server: from this very repository, into a branch without a commit, with no branch or no remote, and in the
+    middle of a merge. Each call gets a fresh copy, and output, refs, reflogs, FETCH_HEAD, index and files have to be git's."""
+    b = d + '/base'; os.makedirs(b); at_ = {f'GIT_{x}_DATE': '1700000000 +0000' for x in ('AUTHOR', 'COMMITTER')}; S = lambda t, cwd: subprocess.run(['sh', '-ec', t], cwd=cwd, env={**env, **at_, 'PATH': os.path.dirname(G) + ':/usr/bin:/bin'}, check=True, capture_output=True)
+    S("""git init -q -b main r; cd r; seq 9 >f; mkdir d; echo 2 >d/g; git add .; git commit -qm 1; git tag v1; git branch x; git checkout -q -b w; echo w >w; git add .; git commit -qm w; git checkout -q main
+        sed -i 2s/.*/m/ f; git commit -qam 2; git branch ff; sed -i 5s/.*/x/ f; git commit -qam 3; cd ..; git init -q -b main e; git clone -q e ec; git clone -q r c; git clone -q --mirror r m; git init -q -b main n; git init -q -b main nx; echo q >nx/f""", b)
+    cut = 'git checkout -q --detach'; nob = 'git checkout -q -b nob'; w = 'git checkout -q w'; ww = w + '; sed -i 2s/.*/ww/ f; git commit -qam ww'; torn = 'git checkout -q -b conf HEAD~1; echo z >f; git commit -qam z; git merge main || true'
+    T = [('r', w + p, c) for p in ('', '; git checkout -q ff', '; echo q >>f', '; echo q >>f; git add f', '; sed -i 2s/.*/ww/ f; git commit -qam ww', '; git config pull.rebase true') for c in ('pull --rebase . main', 'pull . main', 'pull --no-rebase --no-edit . main', 'pull --ff-only . main', 'pull -q --rebase . main')]
+    T += [('r', f'{ww}; git pull -q {how} . main || true', c) for how in ('--rebase', '--no-rebase') for c in ('pull --rebase . main', 'pull . main', 'pull')]
+    T += [('r', w + '; git branch -q -u main; git config pull.' + v, c) for v in ('x y', 'rebase true', 'rebase false', 'ff only') for c in ('pull --no-edit', 'pull --rebase', 'fetch', 'fetch -q')]
+    T += [('r', w, c) for c in ('pull .', 'pull --rebase . nope', 'pull --rebase . main:new', 'pull --rebase ../r main', 'pull --rebase ./ main', 'pull --rebase . main x', 'fetch .', 'fetch . main', 'fetch . main:new', 'fetch . main:x', 'fetch . w:main', 'fetch . +w:main', 'fetch . x:w', 'fetch', 'fetch --all', 'ls-remote .', 'ls-remote . main',
+        'push . HEAD:refs/heads/kept', 'push -q . main~1:refs/heads/k2 HEAD:refs/tags/t9', 'push . :x', 'push . main:w', 'push . w:main', 'push . v1:refs/remotes/origin/x', 'push --force . w:main', 'push')] + [('r', w + '; cd d', c) for c in ('pull --rebase . main', 'fetch ../r main', 'fetch ../../r main', 'ls-remote ../r', 'push ../r w:refs/heads/z')]
+    T += [('c', p, f'pull{" " if c else ""}{c}') for p in (cut, nob) for c in ('', 'origin', '--rebase origin', 'origin main', '--rebase origin main', '--ff-only', '-q origin', '-q', '.', '. main', '../r')]
+    T += [('c', f'{torn}; {x}', c) for x in ('true', 'git add f', 'git config advice.resolveConflict false') for c in ('pull ../r main', 'pull', 'pull --rebase ../r main')]
+    T += [('c', cut + '; git reset -q --hard HEAD~1; echo 7 >z; git add z; git commit -qm z', c) for c in ('pull --rebase origin main', 'pull --no-rebase --no-edit origin main')] + [('c', nob + '; git remote add two ../r', c) for c in ('pull two', 'pull', 'fetch')] + [('c', 'git remote remove origin', c) for c in ('pull', 'fetch', 'fetch --prune', 'push')]
+    T += [(n, p, c) for n in ('n', 'nx') for p in ('true', 'git remote add origin ../r', 'git config branch.main.remote origin; git config branch.main.merge refs/heads/main; git remote add origin ../r') for c in ('pull', 'pull origin main', 'pull origin', 'pull --rebase origin main', 'pull ../r main', 'pull -q ../r', 'pull --ff-only ../r main', 'pull --no-ff ../r main', 'pull ../r main x', 'pull origin main:foo')]
+    T += [('n', 'git fetch -q ../r main:zz', 'merge zz'), ('n', 'echo q >n; git add n', 'pull --rebase ../r main'), ('n', 'mkdir f; echo 2 >f/i', 'pull ../r main')]
+    T += [('ec', p, c) for p in ('true', 'git -C ../e commit -q --allow-empty -m x') for c in ('pull', 'pull -q', 'pull --rebase', 'pull origin', 'pull origin main', 'fetch')] + [('m', p, c) for p in ('true', 'git -C ../r commit -q --allow-empty -m x; git -C ../r branch -D x') for c in ('fetch', 'fetch -q', 'fetch --prune', 'remote update')]
+    def one(x):
+        k, (n, before, call) = x; got = []
+        for name, exe in (('r', G), ('o', O)):
+            top = f'{d}/alone-{k}{name}'; hand = top + '.hand'; subprocess.run(['cp', '-a', b, top], check=True); at = f'{top}/{n}'; S(f'git update-index -q --refresh || true; {before}', at); at += '/d' if before.endswith('cd d') else ''
+            p = run(exe, *call.split(), cwd=at, HANDOFF=hand, **at_); t = lambda b: b.replace(top, 'T').replace('\r', '\n'); g = lambda *a: t(run(G, *a, cwd=f'{top}/{n}').stdout); q = f'{top}/{n}' + ('' if n == 'm' else '/.git')
+            files = {f: t(open(f'{q}/{f}').read()) for f in ('FETCH_HEAD', 'ORIG_HEAD', 'config', 'HEAD', 'logs/HEAD') if os.path.exists(f'{q}/{f}')}; left = sorted(f for f in os.listdir(q) if re.search('MERGE|rebase|lock', f))
+            got.append((p.returncode, t(p.stdout), t(p.stderr), files, left, g('for-each-ref'), g('ls-files', '-s'), n != 'm' and g('status', '--porcelain'), g('fsck', '--no-dangling'))); shutil.rmtree(top)
+        return (n, before, call), got[0] == got[1], os.path.exists(hand), [(str(x)[:700], str(y)[:700]) for x, y in zip(*got) if x != y]
+    with cf.ThreadPoolExecutor(int(os.environ.get('JOBS', os.cpu_count()))) as pool: res = list(pool.map(one, enumerate(T)))
+    for x in [x for x in res if not x[1]][:int(os.environ.get('SHOW', 6))]: print('DIFF', x[0], x[3])
+    if os.environ.get('HANDED'): [print('HANDED', x[0]) for x in res if x[2]]
+    print(f'without a server: {len(T)} calls, {sum(not x[1] for x in res)} differences, {sum(x[2] for x in res)} left to the original')
+if os.environ.get('HERE'): alone(); shutil.rmtree(d); sys.exit()
 if os.environ.get('AFTER'): after(int(os.environ['AFTER'])); shutil.rmtree(d); sys.exit()
 p = subprocess.Popen([sys.executable, '-I', here + '/https_server.py', d + '/srv', '--git', G], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); port = p.stdout.readline().strip()
 end = time.time() + LONG; res = []; errors = []; J = int(os.environ.get('JOBS', os.cpu_count()))

@@ -36,6 +36,34 @@ def snap(top):
     for line in out['list'].splitlines():
         if line.startswith('worktree '): t = line[9:].replace('T', top, 1); out['status ' + line] = git('status', '--porcelain', cwd=t) if os.path.isdir(t) else 'gone'
     return out
+def beside():
+    """The commands of every day in a worktree of a bare repository, one after the other, and a branch that another worktree is on."""
+    top = [f'{d}/bare-{n}' for n in 'ro']; n = bad = 0
+    for t in top:
+        os.makedirs(t); make(t + '/src/m', 'plain'); git('clone', '-q', '--bare', 'src/m', 'b.git', cwd=t); git('-C', 'b.git', 'worktree', 'add', '-q', '../w', '-b', 'topic', cwd=t); put(t + '/w/k0/f0', 'mine\n'); put(t + '/w/new', 'n\n')
+    CALLS = """w status|w status -sb|w log --oneline --graph --all|w diff|w branch -a|w worktree list|b.git worktree list|w worktree list --porcelain|w rev-parse --show-toplevel --git-dir --git-common-dir --is-bare-repository --is-inside-work-tree
+        w config core.bare|w config --list --local|w add k0|w commit -m two|w commit -am three --allow-empty|w commit --amend --no-edit|w stash -u|w stash list|w switch -c more|w switch topic|w switch main|w merge --no-edit topic|w rebase old|w cherry-pick topic|w reset --hard HEAD~1
+        w reflog -3|w tag v1|w tag -am x v2|w fetch|w fetch origin main:refs/remotes/origin/main|w pull --no-rebase --no-edit origin main|w push origin topic|w branch -vv|w clean -nd|w grep mine|w blame k0/f0|w show --stat|w describe --tags|w worktree add -b second ../w2
+        b.git worktree add -b third ../w3|w2 status|w2 worktree remove ../w3|b.git worktree remove ../w2|b.git branch -D second|b.git log --oneline -2|b.git branch|w switch topic|b.git worktree add ../m main|m branch -vv|w branch -vv|b.git branch -vv|w checkout main|w branch -D main
+        w branch -f main HEAD|w fetch ../b.git old:main|w branch -m main other|w branch -m own|m branch -m again|b.git branch -m own last|w branch -m last|w worktree remove --force ../m|w fetch ../b.git old:again|w branch -m old older|w branch -D older|w rm -q k1/f1|w mv k1/f4 k1/f5x|w restore --staged k1|w gc -q|w fsck|w worktree prune""".replace('\n', '|').split('|')
+    for c in CALLS:
+        at, *a = c.split(); got = []; n += 1
+        for t, exe in zip(top, (R, O)):
+            r = git(*a, cwd=f'{t}/{at}', exe=exe); s = snap_of(t); got.append(((r[0], r[1].replace(t, 'T'), r[2].replace(t, 'T')), s))
+        if got[0] != got[1]:
+            bad += 1; x, y = got[0][1], got[1][1]; print(f'DIFF beside a bare repository, {c}: said {got[0][0]} / {got[1][0]}', str([(q, x.get(q), y.get(q)) for q in {**x, **y} if x.get(q) != y.get(q)][:3])[:900])
+            shutil.rmtree(top[1]); shutil.copytree(top[0], top[1], symlinks=True)
+            for p in [f'{top[1]}/{q}/.git' for q in ('w', 'w2', 'w3', 'm')] + [f'{p}/gitdir' for p, _, fs in os.walk(top[1] + '/b.git/worktrees') if 'gitdir' in fs]: os.path.exists(p) and put(p, open(p).read().replace(top[0], top[1]))
+            put(top[1] + '/b.git/config', open(top[1] + '/b.git/config').read().replace(top[0], top[1]))
+    return n, bad
+def snap_of(t):
+    out = {}
+    for p, ds, fs in os.walk(t + '/b.git'):
+        ds[:] = [x for x in ds if x not in ('objects', 'hooks', 'info')]
+        for f in fs:
+            if f not in ('index', 'FETCH_HEAD', 'COMMIT_EDITMSG', 'gc.last', 'gc.log'): out[f'{p}/{f}'.replace(t, 'T')] = open(f'{p}/{f}', errors='replace').read().replace(t, 'T')
+    for w in ('w', 'w2', 'm'): out['status ' + w] = git('status', '--porcelain', '--branch', cwd=f'{t}/{w}') if os.path.isdir(f'{t}/{w}') else 'gone'
+    return out
 def case(x):
     k, (odd, a, sub) = x; got = []
     for n, exe in (('r', R), ('o', O)):
@@ -46,4 +74,5 @@ def case(x):
 if __name__ == '__main__':
     todo = [('plain', a, s) for a in CALLS for s in (0, 1)] + [(o, a, 0) for o in ('packed', 'filter', 'crlf', 'submodule', 'hook', 'relative hooks', 'worktree config', 'sparse', 'no commit') for a in (CALLS[0], CALLS[5], CALLS[11], CALLS[16])]
     with cf.ThreadPoolExecutor(14) as pool: bad = [b for b in pool.map(case, enumerate(todo)) if b]
-    print('\n'.join(b[:1000] for b in bad[:int(os.environ.get('SHOW', 8))])); print(f'same: {len(todo)} worktrees, {len(bad)} differences; {len(open(hand).read().splitlines())} calls of the original'); shutil.rmtree(d)
+    calls, wrong = beside()
+    print('\n'.join(b[:1000] for b in bad[:int(os.environ.get('SHOW', 8))])); print(f'same: {len(todo)} worktrees, {len(bad)} differences, and {calls} calls beside a bare repository, {wrong} differences; {len(open(hand).read().splitlines())} calls of the original'); shutil.rmtree(d)

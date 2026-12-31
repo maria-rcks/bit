@@ -630,7 +630,7 @@ priv fn comes_back(home: str, branch: str) -> bool needs { std.os.Libc, lib.Stat
 
 /// Where the worktree is that [[in_use]] found.
 pub fn used_at(repo: lib.Repo, branch: str) -> str needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
-    if lib.checked_out(repo, true)?.lookup(branch) is .Some(at) { return at }
+    if lib.checked_out(repo, true)?.lookup(branch) is .Some(at) { if at != std.path.normalize(repo.common) { return at } }
     for e in lib.inside("${repo.common}/worktrees")? {
         let h: str = "${repo.common}/worktrees/${e.name}"
         if h == repo.git_dir || !comes_back(h, branch)? || lib.named("$h/rebase-merge/update-refs") { continue }
@@ -640,9 +640,26 @@ pub fn used_at(repo: lib.Repo, branch: str) -> str needs { std.os.Libc, lib.Read
     fail lib.Pass {}
 }
 
-/// Whether another worktree has the branch, or something under way that could.
-pub fn in_use(repo: lib.Repo, branch: str) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+/// The folders of the other worktrees whose `HEAD` is the branch. Raises `Pass` where one comes back to it later or gets there another way.
+pub fn homes_on(repo: lib.Repo, branch: str) -> Vec<str> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let homes: Vec<str> = [repo.common.clone()]
+    if lib.named("${repo.common}/worktrees") { for e in lib.inside("${repo.common}/worktrees")? { homes.push("${repo.common}/worktrees/${e.name}") } }
+    let out: Vec<str> = []
+    for h in homes {
+        if h == repo.git_dir { continue }
+        if comes_back(h, branch)? || bit.refs.linked("$h/HEAD") { fail lib.Pass {} }
+        let .Some(d) = lib.read_small("$h/HEAD", 8192)? else { continue }
+        let line: str = lib.text(d)?
+        if !line.starts_with("ref: refs/heads/") || !line.ends_with("\n") { continue }
+        let name: str = line[16..line.len() - 1].clone()
+        if name == branch { out.push(h.clone()) } else if lib.real_branch(repo, name)? == branch { fail lib.Pass {} }
+    }
+    out
+}
+
+/// Whether another worktree has the branch, or something under way that could. With `named` a bare repository's own `HEAD` counts too.
+pub fn in_use(repo: lib.Repo, branch: str, named: bool = false) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let homes: Vec<str> = if named || !repo.is_bare()? { [repo.common.clone()] } else { [] }
     if lib.named("${repo.common}/worktrees") {
         for e in lib.inside("${repo.common}/worktrees")? { homes.push("${repo.common}/worktrees/${e.name}") }
     }
@@ -1259,6 +1276,14 @@ pub fn advance(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store
     let old: Old = Old { branch: branch.clone(), id: .Some(from), tree: .Some(lib.read_commit(mut store, from)?.tree) }
     let next: Target = Target { name: "HEAD", id: to, tree: lib.read_commit(mut store, to)?.tree, branch: .None }
     move_files(Ask { command: .Switch, quiet: true, merging: true, opening: opening.clone() }, repo, mut keeper, mut store, old, next)?
+}
+
+/// Brings in the files of the first commit. What is there already and in its way isn't touched, and then the answer is [[REFUSED]].
+pub fn fill(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, to: lib.Oid) -> u8
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let next: Target = Target { name: "HEAD", id: to, tree: lib.read_commit(mut store, to)?.tree, branch: .None }
+    move_files(Ask { command: .Switch, quiet: true, merging: true }, repo, mut keeper, mut store, Old { branch: .None, id: .None, tree: .Some(no_tree()) }, next)?
 }
 
 /// Takes index and files from the tree `before` to a merged one, conflicts and all, and keeps local changes.

@@ -39,11 +39,12 @@ enum Stop { Pass, Failed { text: str, status: u8 } }
 bundle Sys = { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals, std.sys.Clock, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let old: i32 = transport.front.stand() catch { lib.Pass {} => return .Original }
     try {
         let q: Ask = parse(args)?
         if spread(q)? is .Some(status) { return .Done { status } }
         .Done { status: answer(q)? }
-    } catch { lib.Pass {} => .Original }
+    } catch { lib.Pass {} => if transport.front.back(old) { .Original } else { .Done { status: 128 } } }
 }
 
 /// The remotes of a group, or the one of that name.
@@ -90,7 +91,10 @@ fn spread(q: Ask) -> Option<u8> needs { Sys } fails { lib.Pass } {
         if q.words.is_empty() || repo.config.find("remotes", .None, q.words[0]).is_none() { return .None }
         names = group(repo.config, all, q.words[0])?
     }
-    if names.is_empty() { return .Some(0) }
+    if names.is_empty() {
+        if q.note && !q.append { bit.sys.write_file("${repo.git_dir}/FETCH_HEAD", []) catch { std.os.Errno { .. } => () } }
+        return .Some(0)
+    }
     // One of all there are is fetched as if it had been named.
     if names.len() == 1 && q.words.is_empty() {
         let mine: Ask = q.clone()
@@ -200,6 +204,13 @@ fn settings(c: lib.Config) fails { lib.Pass } {
 
 fn lower(d: [u8]) -> str { std.text.from_utf8_lossy(lib.lower(d).view_of()).clone() }
 
+/// Whether nothing says where to fetch from, neither the branch nor a remote with the usual name or without company.
+fn nowhere(repo: lib.Repo) -> bool needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
+    if lib.current_branch(repo)? is .Some(b) { if repo.config.find("branch", .Some(b), "remote").is_some() { return false } }
+    let all: Vec<transport.remotes.Remote> = transport.remotes.read(repo.config)?
+    all.len() != 1 && !(for r in all { if std.bytes.eq(r.name, b"origin") { break true } } else { false }) && !lib.named("${repo.common}/remotes/origin") && !lib.named("${repo.common}/branches/origin")
+}
+
 /// The remote that is meant, and what to bring from it.
 fn source(q: Ask, repo: lib.Repo) -> Source needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     let c: lib.Config = repo.config
@@ -223,9 +234,12 @@ fn source(q: Ask, repo: lib.Repo) -> Source needs { lib.StatSys, std.os.Libc } f
     let out: Source = Source { name: "", url: "", plan: transport.refspec.Plan { asked, usual: [], merges: [], all_tags: false }, tags: q.tags, prune: false, filter: "", lazy: false }
     if at == all.len() {
         // An old file can stand for a remote too.
-        if !word.contains("://") && !word.contains("/") && (lib.named("${repo.common}/remotes/$word") || lib.named("${repo.common}/branches/$word")) { fail lib.Pass {} }
+        if !word.contains("://") && !word.contains("/") && word != "." && (lib.named("${repo.common}/remotes/$word") || lib.named("${repo.common}/branches/$word")) { fail lib.Pass {} }
         out.url = lib.text(transport.remotes.address(c, std.bytes.of_str(word))?)?
         out.prune = c.flag("fetch", .None, "prune", false)?
+        if branch is .Some(b) && follows == word {
+            for s in c.settings { if c.names(s, "branch", .Some(b.clone()), "merge") { let .Some(v) = c.value(s) else { fail lib.Pass {} }; let m: str = lib.text(v)?; if !lib.plain_name(m) { fail lib.Pass {} }; out.plan.merges.push(m) } }
+        }
     } else {
         let r: transport.remotes.Remote = all[at]
         if r.odd || r.prune_tags { fail lib.Pass {} }
@@ -316,8 +330,14 @@ pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     bit.env.only_here()?
     let repo: lib.Repo = bit.env.open_bare()?
     settings(repo.config)?
+    transport.front.climb(repo)?
     // The same conditions as for every change of a ref: asked now, while the original can still do it.
     bit.refs.movable(repo)?
+    if q.words.is_empty() && !q.every && nowhere(repo)? {
+        // Without a remote there is nothing to do, and that is fine.
+        if q.note && !q.append { bit.sys.write_file("${repo.git_dir}/FETCH_HEAD", []) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+        return 0
+    }
     let from: Source = source(q, repo)?
     let file: Option<str> = transport.bundle.file_at(from.url)?
     let at: transport.reach.Place = if file is .Some(_) { transport.reach.Place { origin: "", path: repo.common.clone(), url: from.url.clone(), start: [""] } } else { transport.reach.place_for(from.url, "git-upload-pack", .Some(repo.config.clone()))? }
@@ -417,7 +437,7 @@ fn fetch(mut j: Job, program: str, first: transport.reach.Place, mut s: transpor
     j.from.plan.also(direct, mut rows)?
     rows = transport.refspec.unique(rows)?
     let stale: Vec<str> = if j.from.prune { gone(j.from.plan, rows, j.ours, j.repo)? } else { [] }
-    fits(mut rows, stale, j.ours, j.repo)?
+    fits(mut rows, stale, j.ours, j.repo, j.q.note && !j.q.append)?
 
     j.wide = width(rows, j.ours)
     let summary: u64 = 0
@@ -509,7 +529,7 @@ fn gone(p: transport.refspec.Plan, rows: [transport.refspec.Row], mine: Ours, re
 }
 
 /// Notes what our refs hold now. Raises `Pass` when one of ours can't be written the plain way.
-fn fits(mut rows: Vec<transport.refspec.Row>, stale: Vec<str>, mine: Ours, repo: lib.Repo) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+fn fits(mut rows: Vec<transport.refspec.Row>, stale: Vec<str>, mine: Ours, repo: lib.Repo, note: bool) needs { bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let left: Set<str> = Set.new<str>()
     for n in stale { let _ = left.insert(n.clone()); if !lib.plain_name(n) || n.starts_with("refs/heads/") { fail lib.Pass {} } }
     let names: Set<str> = Set.new<str>()
@@ -528,7 +548,9 @@ fn fits(mut rows: Vec<transport.refspec.Row>, stale: Vec<str>, mine: Ours, repo:
         if bit.refs.symbolic("${repo.common}/${r.to}")? { fail lib.Pass {} }
         if r.to.starts_with("refs/heads/") {
             let b: str = r.to[11..].clone()
-            if here == .Some(b.clone()) || lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply") || lib.named("${repo.git_dir}/BISECT_LOG") || bit.write.checkout.in_use(repo, b)? { fail lib.Pass {} }
+            if lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply") || lib.named("${repo.git_dir}/BISECT_LOG") { fail lib.Pass {} }
+            let at: str = if here == .Some(b.clone()) { repo.root.clone() } else if bit.write.checkout.in_use(repo, b)? { bit.write.checkout.used_at(repo, b)? } else { "" }
+            if !at.is_empty() { if note { bit.sys.write_file("${repo.git_dir}/FETCH_HEAD", []) catch { std.os.Errno { .. } => () } }; lib.die("fatal: refusing to fetch into branch '${r.to}' checked out at '$at'\n") }
         }
         if old.is_some() { continue }
         // A name can't be a folder of others too.
