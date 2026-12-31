@@ -999,7 +999,7 @@ priv fn parse_reset(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
         match word {
             "--" => { q.before = .Some(q.words.len()); split = true },
             "--hard" => { q.reach = .Hard; q.plain = false },
-            "--merge" => { q.reach = .Merge; q.force = false; q.quiet = true; q.merging = true; q.hands_over = true; q.plain = false },
+            "--merge" => { q.reach = .Merge; q.force = false; q.quiet = true; q.merging = true; q.plain = false },
             "--soft" => { q.reach = .Soft; q.plain = false },
             "--keep" => { q.reach = .Keep; q.force = false; q.quiet = true; q.plain = false },
             "--mixed" => { q.reach = .Mixed; q.plain = false },
@@ -1086,7 +1086,7 @@ priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store)
                 old.tree = .Some(lib.read_commit(mut store, was)?.tree)
             }
             if move_files(q, repo, mut keeper, mut store, old, to)? != 0 {
-                std.sys.Stdio.eprintln("fatal: Could not reset index file to revision '$word'.")
+                std.sys.Stdio.eprintln(if (std.sys.Env.var("GIT_REFLOG_ACTION") ?? "").starts_with("am --") { "fatal: failed to clean index" } else { "fatal: Could not reset index file to revision '$word'." })
                 return 128
             }
         },
@@ -1096,8 +1096,12 @@ priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store)
         if list.len() > 0 { let _ = bit.sys.say(list) }
         return 0
     }
+    // `am` comes here to put things back. It names the way back itself, and one mail left out moves nothing.
+    let action: str = std.sys.Env.var("GIT_REFLOG_ACTION") ?? ""
+    if action == "am --skip" { forget_all(repo); return 0 }
+    let mail: bool = action == "am --abort"
     let broken: Option<str> = try {
-        if head.is_some() { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: note.0.clone() }, who)? }
+        if head.is_some() && !mail { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: note.0.clone() }, who)? }
         bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(was), message: note.1.clone() }, who)?
         .None
     } catch {
@@ -1387,7 +1391,7 @@ priv fn reset_notes(word: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Env } {
             let a: Vec<u8> = v.view_of().to_vec()
             let b: Vec<u8> = a.clone()
             for c in b": updating ORIG_HEAD" { a.push(c) }
-            for c in b": updating HEAD" { b.push(c) }
+            if std.text.from_utf8_lossy(v) != "am --abort" { for c in b": updating HEAD" { b.push(c) } }
             (move a, move b)
         },
         .None => (std.bytes.of_str("reset: updating ORIG_HEAD"), std.bytes.of_str("reset: moving to $word")),
@@ -1557,21 +1561,13 @@ priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index, staged: Vec<(Vec<u8>, 
     }
 }
 
-/// Whether git was told which advice to give, other than the one about a detached `HEAD`.
-pub fn other_advice(config: lib.Config) -> bool {
-    for s in config.settings {
-        if std.bytes.eq_ignore_ascii_case(config.section(s), 0, config.section(s).len, "advice") && !config.names(s, "advice", .None, "detachedhead") { return true }
-    }
-    false
-}
-
 /// What a move answers that would have cost local work. Nothing has changed then.
 pub const REFUSED: u8 = 3
 
 /// git's words for files in the way, or nothing when there are none.
 priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec<Vec<u8>>, strange: Vec<Vec<u8>>, lost: Vec<Vec<u8>>, full: Vec<Vec<u8>>) -> str fails { lib.Pass } {
     if changed.len() + strange.len() + lost.len() + full.len() == 0 { return "" }
-    if other_advice(repo.config) { fail lib.Pass {} }
+    let advice: bool = repo.config.flag("advice", .None, "commitbeforemerge", true)?
     let what: str = if merging { "merge" } else { "checkout" }
     let after: str = if merging { "before you merge" } else { "before you switch branches" }
     let out: str = ""
@@ -1582,7 +1578,7 @@ priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec
         if names.is_empty() { continue }
         out = "${out}error: Your local changes to the following files would be overwritten by $what:\n"
         for name in names { out = "$out\t$name\n" }
-        out = "${out}Please commit your changes or stash them $after.\n"
+        out = "$out${if advice { "Please commit your changes or stash them $after." } else { "" }}\n"
     }
     if full.len() > 0 {
         out = "${out}error: Updating the following directories would lose untracked files in them:\n"
@@ -1593,7 +1589,7 @@ priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec
         if names.len() == 0 { continue }
         out = "${out}error: The following untracked working tree files would be $what_for by $what:\n"
         for name in names { out = "$out\t${lib.text(name)?}\n" }
-        out = "${out}Please move or remove them $after.\n"
+        out = "$out${if advice { "Please move or remove them $after." } else { "" }}\n"
     }
     "${out}Aborting"
 }
@@ -1675,7 +1671,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         // `saves`: git puts local changes into a commit first, and gives up when it can't read one of them.
         if saves && (bit.write.add.through_link(ix.path(ix.entries[i]), mut behind) || !bit.files.readable(ix.path(ix.entries[i]))) { fail lib.Pass {} }
         if saves && std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 { changed_here.push(ix.path(ix.entries[i]).to_vec()) }
-        if std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (ix.entries[i].mode & 0o170000u32) { fail lib.Pass {} }
+        if noted.is_none() && std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (ix.entries[i].mode & 0o170000u32) { fail lib.Pass {} }
     }
     // It has warnings about line ends then.
     for one in bit.outgoing.ends_of(repo, changed_here)? { if !(one is .Kept) { fail lib.Pass {} } }
@@ -1699,7 +1695,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
             let stays: bool = k < next.entries.len() && std.bytes.eq(next.path(next.entries[k]), name)
             if stays && next.entries[k].mode == ix.entries[i].mode && next.entries[k].id == ix.entries[i].id { continue }
             // A reset doesn't look into files: one that was only touched is in its way.
-            if noted is .Some(before) { if std.os.lstat_bytes_code(name, mut st) == 0 && !before.same_facts(before.entries[i], st) { fail lib.Pass {} } }
+            if noted is .Some(before) { if std.os.lstat_bytes_code(name, mut st) == 0 && !before.same_facts(before.entries[i], st) { changed.push(name.to_vec()); continue } }
             if stale is .Some(before) { if std.os.lstat_bytes_code(name, mut st) == 0 && !before.same_facts(before.entries[i], st) { changed.push(name.to_vec()); continue } }
             // It changes or goes: local work on it must not be lost. A missing file loses nothing.
             if !ix.fresh[i] {
@@ -1734,16 +1730,17 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     bit.files.open_to([w.path.clone() for w in writes])?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
     changed.sort_by { a, b => std.bytes.cmp(a, b) }
+    if (pure.is_some() || noted.is_some()) && changed.len() + strange.len() + lost.len() + full.len() > 0 {
+        // git stops at the first file here, and says less about it.
+        for name in strange { changed.push(name.clone()) }
+        for name in full { changed.push(name.clone()) }
+        if lost.len() > 0 || changed.is_empty() { fail lib.Pass {} }
+        changed.sort_by { a, b => std.bytes.cmp(a, b) }
+        let first: str = lib.text(changed[0])?.clone()
+        let refusal: str = if full.contains(changed[0]) { "error: Updating '$first' would lose untracked files in it" } else if strange.contains(changed[0]) { "error: Untracked working tree file '$first' would be overwritten by merge." } else if overwritten.contains(changed[0]) { "error: Entry '$first' would be overwritten by merge. Cannot merge." } else { "error: Entry '$first' not uptodate. Cannot merge." }
+        return Restore { ix: move next, writes: [], places: [], gone: [], fresh: [], refusal }
+    }
     if pure is .Some(only) {
-        if changed.len() + strange.len() + lost.len() + full.len() > 0 {
-            // git stops at the first file here, and says less about it.
-            for name in strange { changed.push(name.clone()) }
-            if lost.len() + full.len() > 0 || changed.is_empty() { fail lib.Pass {} }
-            changed.sort_by { a, b => std.bytes.cmp(a, b) }
-            let first: str = lib.text(changed[0])?.clone()
-            let refusal: str = if strange.contains(changed[0]) { "error: Untracked working tree file '$first' would be overwritten by merge." } else if overwritten.contains(changed[0]) { "error: Entry '$first' would be overwritten by merge. Cannot merge." } else { "error: Entry '$first' not uptodate. Cannot merge." }
-            return Restore { ix: move next, writes: [], places: [], gone: [], fresh: [], refusal }
-        }
         let kept: bit.index.Index = only.clone()
         if !kept.inherit(ix) { fail lib.Pass {} }
         // Files are left out as the switch before it did. What comes back only in the index isn't.

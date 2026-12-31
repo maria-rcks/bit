@@ -1,0 +1,917 @@
+/// `git am`, by git-am(1): commits from mails, with the files in `.git/rebase-apply` that let another git go on where this one stopped,
+/// and the other way round.
+///
+/// All mails are read before anything changes. Then each patch goes to index and files at once, or not at all, and the commit follows.
+namespace bit.write.am
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.DetachSys, transport.sys.SignalSys, transport.sys.PollSys }
+
+/// Ends the call. The text goes to standard error, unless it is empty.
+struct Stop { text: str, status: u8 }
+
+struct Ask {
+    act: str = ""
+    three: Option<bool> = .None
+    quiet: bool = false
+    sign: bool = false
+    /// `-k`, and `--keep-non-patch`.
+    keep: bool = false
+    keep_others: bool = false
+    named: Option<bool> = .None
+    cut: Option<bool> = .None
+    returns: Option<bool> = .None
+    own_date: bool = false
+    today: bool = false
+    verify: bool = true
+    empty: str = "stop"
+    allow_empty: bool = false
+    /// `-b`, which means nothing any more.
+    old: bool = false
+    raw: bool = true
+    /// What `apply` gets.
+    way: Vec<str> = []
+    files: Vec<str> = []
+}
+
+/// What a mail says. `patch` begins with the line that parts it from the message.
+struct Mail { name: str = "", address: str = "", subject: str = "", titled: bool = false, date: str = "", id: str = "", text: std.bytes.Bytes, patch: std.bytes.Bytes }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let k: u64 = 1
+    let split: bool = false
+    while k < args.len() {
+        let a: str = lib.text(args[k])?
+        k += 1
+        if split || !a.starts_with("-") || a == "-" { q.files.push(a); continue }
+        if a == "--" { split = true; continue }
+        let value: Option<str> = .None
+        for one in ["--whitespace", "--directory", "--exclude", "--include", "--empty", "--quoted-cr", "--patch-format"] {
+            if a == one { if k >= args.len() { fail Stop { text: "error: option `${one[2..]}' requires a value", status: 129 } }; value = .Some(lib.text(args[k])?.clone()); k += 1; break }
+            if a.starts_with("$one=") { value = .Some(a[one.len() + 1..].clone()); a = one.clone(); break }
+        }
+        for one in ["-C", "-p"] {
+            if a == one { if k >= args.len() { fail Stop { text: "error: switch `${one[1..]}' requires a value", status: 129 } }; value = .Some(lib.text(args[k])?.clone()); k += 1; break }
+            if a.starts_with(one) && !a.starts_with("--") { value = .Some(a[2..].clone()); a = one.clone(); break }
+        }
+        let v: str = value ?? ""
+        match a {
+            "--continue" | "-r" | "--resolved" => act(mut q, "continue")?, "--skip" => act(mut q, "skip")?, "--abort" => act(mut q, "abort")?, "--quit" => act(mut q, "quit")?, "--retry" => act(mut q, "retry")?,
+            "--allow-empty" => { q.allow_empty = true; if q.act.is_empty() { q.act = "continue" } },
+            "--show-current-patch" | "--show-current-patch=raw" => act(mut q, "show")?, "--show-current-patch=diff" => { act(mut q, "show")?; q.raw = false },
+            "-3" | "--3way" => { q.three = .Some(true) }, "--no-3way" => { q.three = .Some(false) },
+            "-q" | "--quiet" => { q.quiet = true }, "--no-quiet" => { q.quiet = false }, "-s" | "--signoff" => { q.sign = true }, "--no-signoff" => { q.sign = false },
+            "-k" | "--keep" => { q.keep = true; q.keep_others = false }, "--no-keep" => { q.keep = false; q.keep_others = false }, "--keep-non-patch" => { q.keep = false; q.keep_others = true },
+            "-m" | "--message-id" => { q.named = .Some(true) }, "--no-message-id" => { q.named = .Some(false) },
+            "-c" | "--scissors" => { q.cut = .Some(true) }, "--no-scissors" => { q.cut = .Some(false) },
+            "--keep-cr" => { q.returns = .Some(true) }, "--no-keep-cr" => { q.returns = .Some(false) },
+            "--committer-date-is-author-date" => { q.own_date = true }, "--ignore-date" => { q.today = true },
+            "-b" | "--binary" => { q.old = true },
+            "-n" | "--no-verify" => { q.verify = false }, "--verify" => { q.verify = true },
+            "-u" | "--utf8" | "--no-gpg-sign" | "--no-rerere-autoupdate" | "--no-interactive" => {},
+            "--patch-format" => { if v != "mbox" { fail lib.Pass {} } },
+            "--empty" => { if v != "stop" && v != "drop" && v != "keep" { fail Stop { text: "error: invalid value for '--empty': '$v'", status: 129 } }; q.empty = v },
+            "-C" | "-p" => q.way.push("$a$v"), "--whitespace" | "--directory" | "--exclude" | "--include" => q.way.push("$a=$v"),
+            "--reject" | "--ignore-space-change" | "--ignore-whitespace" => q.way.push(a.clone()),
+            "-i" | "--interactive" | "--rerere-autoupdate" => fail lib.Pass {},
+            _ => {
+                if a.starts_with("-S") || a.starts_with("--gpg-sign") { fail lib.Pass {} }
+                fail Stop { text: "error: unknown ${if a.starts_with("--") { "option `${a[2..]}'" } else { "switch `${a[1..2]}'" }}\nusage: git am [<options>] [(<mbox> | <Maildir>)...]\n   or: git am [<options>] (--continue | --skip | --abort)", status: 129 }
+            },
+        }
+    }
+    q
+}
+
+fn act(mut q: Ask, name: str) fails { Stop } {
+    if !q.act.is_empty() && q.act != name { fail Stop { text: "error: options '--$name' and '--${q.act}' cannot be used together", status: 129 } }
+    q.act = name.clone()
+}
+
+/// The files of a list that is under way. They are git's, name by name.
+struct Desk { dir: str, shown: str }
+
+fn Desk.has(d: Desk, name: str) -> bool needs { lib.StatSys } { lib.named("${d.dir}/$name") }
+
+fn Desk.put(d: Desk, name: str, text: [u8]) needs { std.os.Libc } fails { Stop } {
+    bit.sys.write_file("${d.dir}/$name", std.slice.to_vec(text)) catch { std.os.Errno { code } => fail fatal("could not open '${d.shown}/$name' for writing: ${std.sys.io_of(code, "").kind.message()}") }
+}
+
+fn Desk.line(d: Desk, name: str, text: str) needs { std.os.Libc } fails { Stop } { d.put(name, std.bytes.of_str("$text\n"))? }
+
+fn Desk.get(d: Desk, name: str) -> str needs { std.os.Libc } fails { lib.Pass } { lib.text(lib.read_small("${d.dir}/$name", 1 << 30)? ?? std.bytes.Bytes.new())?.trim_end().clone() }
+
+fn Desk.yes(d: Desk, name: str) -> bool needs { std.os.Libc } fails { lib.Pass } { d.get(name)? == "t" }
+
+fn Desk.drop(d: Desk, name: str) needs { std.os.Libc } { std.os.unlink_bytes_quiet("${d.dir}/$name") }
+
+/// Clears it all away.
+fn Desk.clear(d: Desk) needs { std.os.Libc, transport.sys.DirSys } {
+    for e in lib.inside(d.dir) catch { lib.Pass {} => return } { d.drop(e.name) }
+    transport.sys.remove_empty(d.dir)
+}
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = parse(args)?
+    let repo: lib.Repo = bit.env.open_shared()?
+    if q.old { std.sys.Stdio.eprintln("The -b/--binary option has been a no-op for long time, and\nit will be removed. Please do not use it anymore.") }
+    if repo.root.is_empty() { fail fatal("this operation must be run in a work tree") }
+    if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
+    if repo.config.flag("commit", .None, "gpgsign", false)? || repo.config.flag("rerere", .None, "enabled", false)? { fail lib.Pass {} }
+    let d: Desk = Desk { dir: "${repo.git_dir}/rebase-apply", shown: if repo.git_dir == "${repo.root}/.git" { ".git/rebase-apply" } else { "${repo.git_dir}/rebase-apply" } }
+    let there: bool = lib.named(d.dir)
+    // An apply-based rebase keeps its things in the same place.
+    if there && (d.has("rebasing") || !d.has("applying")) { fail lib.Pass {} }
+    if !q.act.is_empty() {
+        if !there { fail fatal("Resolve operation not in progress, we are not resuming.") }
+        go_top(repo)?
+        return match q.act {
+            "quit" => { d.clear(); 0 },
+            "abort" => abort(repo, d)?,
+            "show" => { let text: std.bytes.Bytes = lib.read_small("${d.dir}/${if q.raw { four(d.get("next")?) } else { "patch" }}", 1 << 30)? ?? { fail lib.Pass {} }; lib.write_out(text)? },
+            "skip" => skip(q, repo, d)?,
+            "retry" => work(q, repo, d)?,
+            _ => resolved(q, repo, d)?,
+        }
+    }
+    if there { fail fatal("previous rebase directory ${d.shown} still exists but mbox given.") }
+    let who: bool = (try bit.ident.identity(repo.config, "committer")) is .Ok(_)
+    if !who { fail lib.Pass {} }
+    let head: Option<lib.Oid> = bit.write.pick.head_if_any(repo)?
+    let mails: Vec<std.bytes.Bytes> = []
+    let returns: bool = q.returns ?? repo.config.flag("am", .None, "keepcr", false)?
+    let names: Vec<str> = if q.files.is_empty() { ["-"] } else { q.files.clone() }
+    for name in names {
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        if name == "-" { text = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail fatal("could not read standard input") } } else {
+            if lib.look(name).kind is .Dir {
+                // A Maildir has its mails in two folders. In any other there are none for git.
+                if lib.named("$name/cur") || lib.named("$name/new") { fail lib.Pass {} }
+                continue
+            }
+            std.os.read_file_bytes(name, mut text) catch { std.os.Errno { code } => fail fatal("could not open '$name' for reading: ${std.sys.io_of(code, "").kind.message()}") }
+        }
+        if !is_mail(text) { fail Stop { text: "Patch format detection failed.", status: 128 } }
+        for m in split(text, returns) { mails.push(m.clone()) }
+    }
+    if mails.is_empty() { return 0 }
+    // What this can't read is found before anything is written.
+    let cut: bool = q.cut ?? repo.config.flag("mailinfo", .None, "scissors", false)?
+    let named: bool = q.named ?? repo.config.flag("am", .None, "messageid", false)?
+    for m in mails { let _ = read(m, q.keep, q.keep_others, cut, named)? }
+    go_top(repo)?
+    let made: Result<(), std.os.Errno> = try std.os.mkdir_bytes(d.dir, 0o777u32)
+    if made is .Err(e) { fail fatal("failed to create directory '${d.shown}': ${std.sys.io_of(e.code, "").kind.message()}") }
+    let n: u64 = mails.len()
+    for k in 0..n { d.put(four("${k + 1}"), mails[k])? }
+    d.line("threeway", flag(q.three ?? repo.config.flag("am", .None, "threeway", false)?))?
+    d.line("quiet", flag(q.quiet))?
+    d.line("sign", flag(q.sign))?
+    d.line("utf8", "t")?
+    d.line("keep", if q.keep { "t" } else if q.keep_others { "b" } else { "f" })?
+    d.line("messageid", flag(named))?
+    d.put("scissors", std.bytes.of_str(if q.cut is .Some(yes) { "${flag(yes)}\n" } else { "" }))?
+    d.put("quoted-cr", b"")?
+    let way: str = ""
+    for w in q.way { way.push(" ${bit_quoted(w)}") }
+    d.put("apply-opt", std.bytes.of_str(if way.is_empty() { "" } else { "$way\n" }))?
+    d.put("applying", b"")?
+    if head is .Some(id) { d.line("abort-safety", id.hex())? } else { d.put("abort-safety", b"")? }
+    d.line("next", "1")?
+    d.line("last", "$n")?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    // Without a commit there is none to go back to.
+    if head.is_some() { let _: Option<()> = try bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "ORIG_HEAD", new: head }, bit.ident.logged(repo.config)?) } else { std.os.unlink_bytes_quiet("${repo.git_dir}/ORIG_HEAD") }
+    work(q, repo, d)?
+}
+
+fn go_top(repo: lib.Repo) needs { lib.ReadSys } fails { lib.Pass } { let _ = lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+
+fn flag(yes: bool) -> str { if yes { "t" } else { "f" } }
+
+fn four(n: str) -> str { let s: str = n.clone(); while s.len() < 4 { s = "0$s" }; s }
+
+fn bit_quoted(w: str) -> str { transport.address.quoted(w) }
+
+// Mails
+
+/// A mailbox, a mail, or what looks like the head of one.
+fn is_mail(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len && (d[at] == '\n' || d[at] == '\r') { at += 1 }
+    if at == d.len { return false }
+    if lib.starts(d[at..], b"From ") || lib.starts(d[at..], b"From: ") { return true }
+    let any: bool = false
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        if l.len == 0 || (l.len == 1 && l[0] == '\r') { return any }
+        at = end + 1
+        if any && (l[0] == ' ' || l[0] == '\t') { continue }
+        let colon: u64 = std.bytes.find_byte(l, 0, l.len, ':')
+        if colon == 0 || colon == l.len { return false }
+        for b in l[0..colon] { if b <= ' ' || b >= 0x7F { return false } }
+        any = true
+    }
+    any
+}
+
+/// The line before each mail of a mailbox: `From SOMEBODY` and a date that ends with a time and a year.
+fn begins(l: [u8]) -> bool {
+    if !lib.starts(l, b"From ") { return false }
+    let words: Vec<str> = [w.clone() for w in std.text.from_utf8_lossy(l).trim().split(" ") if !w.is_empty()]
+    if words.len() < 4 { return false }
+    for k in 2..words.len() {
+        if words[k].split(":").len() < 2 || k + 1 >= words.len() { continue }
+        for later in words.view_of()[k + 1..] { if later.len() == 4 && later.byte(0) >= '1' && later.byte(0) <= '9' { return true } }
+    }
+    false
+}
+
+fn split(d: [u8], returns: bool) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < d.len && (d[at] == '\n' || d[at] == '\r') { at += 1 }
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        let l: [u8] = d[at..end]
+        at = end
+        if out.is_empty() || begins(l) { out.push(std.bytes.Bytes.new()) }
+        let last: u64 = out.len() - 1
+        if !returns && l.len > 1 && l[l.len - 1] == '\n' && l[l.len - 2] == '\r' { out[last].push_bytes(l[0..l.len - 2]); out[last].push_byte('\n') } else { out[last].push_bytes(l) }
+    }
+    out
+}
+
+fn low(l: [u8], word: str) -> bool { l.len >= word.len() && std.bytes.eq_ignore_ascii_case(l, 0, word.len(), word) }
+
+/// The same before a blank, or the end of the line.
+fn heads(l: [u8], word: str) -> bool { low(l, word) && (l.len == word.len() || lib.is_space(l[word.len()])) }
+
+/// Takes a mail apart.
+fn read(d: [u8], keep: bool, keep_others: bool, cut: bool, named: bool) -> Mail fails { lib.Pass } {
+    let m: Mail = Mail { text: std.bytes.Bytes.new(), patch: std.bytes.Bytes.new() }
+    let at: u64 = 0
+    if lib.starts(d, b"From ") { at = std.num.min(std.bytes.find_byte(d, 0, d.len, '\n') + 1, d.len) }
+    let (coding, letters): (str, str) = ("", "")
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        if end == at { at = end + 1; break }
+        // The first line that isn't of a head belongs to the message.
+        let colon: u64 = std.bytes.find_byte(d, at, end, ':')
+        if colon == at || colon == end || for b in d[at..colon] { if b <= ' ' || b > '~' { break true } } else { false } { break }
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_bytes(d[at..end])
+        at = end + 1
+        // A line that begins with a blank goes on with the one before.
+        while at < d.len && (d[at] == ' ' || d[at] == '\t') {
+            let next: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+            while line.len() > 0 && lib.is_space(line.byte(line.len() - 1)) { line.truncate(line.len() - 1) }
+            line.push_byte(' ')
+            line.push_bytes(d[at + 1..next])
+            at = std.num.min(next + 1, d.len)
+        }
+        if low(line, "from:") { address(decoded(line.view_range(5, line.len()))?, mut m) }
+        else if low(line, "subject:") { m.titled = true; m.subject = decoded(line.view_range(8, line.len()))? }
+        else if low(line, "date:") { m.date = lib.text(line.view_range(5, line.len()))?.trim().clone() }
+        else if low(line, "message-id:") { m.id = lib.text(line.view_range(11, line.len()))?.trim().clone() }
+        else if low(line, "content-transfer-encoding:") { coding = lib.text(lib.lower(line.view_range(26, line.len())))?.trim().clone() }
+        else if low(line, "content-type:") {
+            let kind: str = lib.text(lib.lower(line.view_range(13, line.len())))?.clone()
+            if kind.contains("multipart/") || kind.contains("delsp=yes") { fail lib.Pass {} }
+            let from: u64 = std.bytes.find(kind, 0, kind.len(), "charset=")
+            if from < kind.len() { let word: str = kind[from + 8..std.bytes.find_byte(kind, from, kind.len(), ';')].clone(); letters = word.replace("\"", "").trim().clone() }
+        }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    match coding { "quoted-printable" => put_unquoted(d[std.num.min(at, d.len)..], mut body), "base64" => put_base64(d[std.num.min(at, d.len)..], mut body)?, _ => body.push_bytes(d[std.num.min(at, d.len)..]) }
+    if coding == "quoted-printable" || coding == "base64" { let plain: std.bytes.Bytes = std.bytes.Bytes.new(); for k in 0..body.len() { if !(body.byte(k) == '\r' && k + 1 < body.len() && body.byte(k + 1) == '\n') { plain.push_byte(body.byte(k)) } }; body = plain }
+    let b: [u8] = body
+    at = 0
+    // Lines like those of a head at the start of the message count for more than the head.
+    let (begun, own_head): (bool, bool) = (false, false)
+    let given: Mail = Mail { name: m.name.clone(), address: m.address.clone(), subject: m.subject.clone(), titled: m.titled, date: m.date.clone(), text: std.bytes.Bytes.new(), patch: std.bytes.Bytes.new() }
+    while at < b.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(b, at, b.len, '\n') + 1, b.len)
+        let l: [u8] = b[at..end]
+        if parts(l) { m.patch.push_bytes(b[at..]); break }
+        at = end
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_letters(l, letters, mut line)?
+        if cut && is_scissors(line) { m.text = std.bytes.Bytes.new(); begun = false; continue }
+        if !begun {
+            let blank: bool = for x in line.view_of() { if !lib.is_space(x) { break false } } else { true }
+            if blank { begun = own_head; continue }
+            own_head = true
+            let own: std.bytes.Bytes = std.bytes.Bytes.new()
+            own.push_bytes(line)
+            while at < b.len && (b[at] == ' ' || b[at] == '\t') && (heads(line, "from:") || heads(line, "subject:") || heads(line, "date:")) {
+                let next: u64 = std.num.min(std.bytes.find_byte(b, at, b.len, '\n') + 1, b.len)
+                if own.byte(own.len() - 1) == '\n' { own.truncate(own.len() - 1) }
+                own.push_bytes(b[at..next])
+                at = next
+            }
+            if heads(own, "from:") { address(decoded(own.view_range(5, own.len()))?, mut m); continue }
+            if heads(own, "subject:") { m.titled = true; m.subject = decoded(own.view_range(8, own.len()))?; continue }
+            if heads(own, "date:") { m.date = lib.text(own.view_range(5, own.len()))?.trim().clone(); continue }
+            // A line that starts as subjects do is one.
+            if lib.starts(own, b"[PATCH]") && own.len() > 7 && lib.is_space(own.byte(7)) { m.titled = true; m.subject = decoded(own)?; continue }
+            begun = true
+        }
+        m.text.push_bytes(line)
+    }
+    // Unless there is no patch.
+    if m.patch.len() == 0 { m.name = given.name; m.address = given.address; m.subject = given.subject; m.titled = given.titled; m.date = given.date }
+    if named && !m.id.is_empty() { m.text.push_str("Message-ID: ${m.id}\n") }
+    m.subject = if keep { m.subject.trim().clone() } else { spaced(shortened(m.subject, keep_others)) }
+    m
+}
+
+/// Whether a line parts a message from its patch.
+fn parts(l: [u8]) -> bool {
+    if lib.starts(l, b"diff -") || lib.starts(l, b"Index: ") { return true }
+    if !lib.starts(l, b"---") { return false }
+    if l.len > 4 && l[3] == ' ' && !lib.is_space(l[4]) { return true }
+    for b in l[3..] { if !lib.is_space(b) { return false } }
+    true
+}
+
+/// A line of dashes with `>8` or `8<` in it.
+fn is_scissors(l: [u8]) -> bool {
+    let (dashes, others, cuts, k): (u64, u64, bool, u64) = (0, 0, false, 0)
+    while k < l.len {
+        if lib.is_space(l[k]) { k += 1; continue }
+        if l[k] == '-' { dashes += 1; k += 1; continue }
+        if k + 1 < l.len && ((l[k] == '>' && (l[k + 1] == '8' || l[k + 1] == '%')) || ((l[k] == '8' || l[k] == '%') && l[k + 1] == '<')) { cuts = true; dashes += 2; k += 2; continue }
+        others += 1
+        k += 1
+    }
+    cuts && dashes >= 8 / 2 && dashes > others
+}
+
+/// A subject without `Re:` and what stands in brackets before it. With `others` only brackets that speak of a patch go.
+fn shortened(s: str, others: bool) -> str {
+    let at: u64 = 0
+    while at < s.len() {
+        let b: u8 = s.byte(at)
+        if b == ' ' || b == '\t' || b == ':' { at += 1; continue }
+        if (b == 'r' || b == 'R') && at + 2 < s.len() && (s.byte(at + 1) == 'e' || s.byte(at + 1) == 'E') && s.byte(at + 2) == ':' { at += 3; continue }
+        if b == '[' {
+            let end: u64 = std.bytes.find_byte(s, at, s.len(), ']')
+            if end < s.len() && (!others || s[at..end].contains("PATCH")) { at = end + 1; continue }
+        }
+        break
+    }
+    s[at..].clone()
+}
+
+/// One blank for every gap.
+fn spaced(s: str) -> str {
+    let out: str = ""
+    let gap: bool = false
+    for k in 0..s.len() {
+        let b: u8 = s.byte(k)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { gap = !out.is_empty(); continue }
+        if gap { out.push(" "); gap = false }
+        let from: u64 = k
+        if b >= 0x80 && b < 0xC0 { continue }
+        let size: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        out.push(s[from..from + size])
+    }
+    out
+}
+
+/// `NAME <ADDRESS>` and its other forms.
+fn address(s: str, mut m: Mail) {
+    let open: u64 = std.bytes.find_byte(s, 0, s.len(), '<')
+    let close: u64 = std.bytes.find_byte(s, open, s.len(), '>')
+    let (name, mail): (str, str) = ("", "")
+    if close < s.len() { mail = s[open + 1..close].trim().clone(); name = "${s[0..open]} ${s[close + 1..]}" } else {
+        let sign: u64 = std.bytes.find_byte(s, 0, s.len(), '@')
+        if sign == s.len() { m.name = ""; m.address = ""; return }
+        let (from, to): (u64, u64) = (sign, sign)
+        while from > 0 && s.byte(from - 1) != ' ' && s.byte(from - 1) != '(' { from -= 1 }
+        while to < s.len() && s.byte(to) != ' ' && s.byte(to) != ')' { to += 1 }
+        mail = s[from..to].clone()
+        name = "${s[0..from]} ${s[to..]}".replace("(", "").replace(")", "")
+    }
+    let plain: str = ""
+    let k: u64 = 0
+    while k < name.len() {
+        if name.byte(k) == '"' { k += 1; continue }
+        if name.byte(k) == '\\' && k + 1 < name.len() && (name.byte(k + 1) == '"' || name.byte(k + 1) == '\\') { plain.push(name[k + 1..k + 2]); k += 2; continue }
+        let end: u64 = k + 1
+        while end < name.len() && name.byte(end) >= 0x80 && name.byte(end) < 0xC0 { end += 1 }
+        plain.push(name[k..end])
+        k = end
+    }
+    plain = spaced(plain)
+    if plain.is_empty() || plain.len() > 60 || plain.contains("@") || plain.contains("<") || plain.contains(">") { plain = mail.clone() }
+    m.name = plain
+    m.address = mail
+}
+
+/// A line of a head with its encoded words by RFC 2047 as they are meant.
+fn decoded(d: [u8]) -> str fails { lib.Pass } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let after: bool = false
+    while at < d.len {
+        let from: u64 = std.bytes.find(d, at, d.len, b"=?")
+        if from + 2 >= d.len { break }
+        let a: u64 = std.bytes.find_byte(d, from + 2, d.len, '?')
+        if a + 2 >= d.len || d[a + 2] != '?' { break }
+        let end: u64 = std.bytes.find(d, a + 3, d.len, b"?=")
+        if end >= d.len { break }
+        // Blanks between two such words are of neither.
+        let blank: bool = for b in d[at..from] { if !lib.is_space(b) { break false } } else { true }
+        if !after || !blank { out.push_bytes(d[at..from]) }
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        if d[a + 1] == 'q' || d[a + 1] == 'Q' {
+            let k: u64 = a + 3
+            while k < end {
+                if d[k] == '_' { raw.push_byte(' '); k += 1; continue }
+                if d[k] == '=' && k + 2 < end + 1 { if std.enc.hex_nibble(d[k + 1]) is .Some(x) && std.enc.hex_nibble(d[k + 2]) is .Some(y) { raw.push_byte((x << 4) | y); k += 3; continue } }
+                raw.push_byte(d[k])
+                k += 1
+            }
+        } else if d[a + 1] == 'b' || d[a + 1] == 'B' { put_base64(d[a + 3..end], mut raw)? } else { fail lib.Pass {} }
+        put_letters(raw, lib.text(lib.lower(d[from + 2..a]))?.clone(), mut out)?
+        after = true
+        at = end + 2
+    }
+    out.push_bytes(d[at..])
+    lib.text(out)?.trim().clone()
+}
+
+/// Text in UTF-8, whatever it was written in.
+fn put_letters(d: [u8], from: str, mut out: std.bytes.Bytes) fails { lib.Pass } {
+    match from {
+        "" | "utf-8" | "utf8" | "us-ascii" => out.push_bytes(d),
+        "iso-8859-1" | "latin1" => { for b in d { if b < 0x80 { out.push_byte(b) } else { out.push_byte(0xC0 | (b >> 6)); out.push_byte(0x80 | (b & 0x3F)) } } },
+        _ => { if std.bytes.is_ascii(d) { out.push_bytes(d) } else { fail lib.Pass {} } },
+    }
+}
+
+fn put_unquoted(d: [u8], mut out: std.bytes.Bytes) {
+    let k: u64 = 0
+    while k < d.len {
+        if d[k] == '=' && k + 1 < d.len && d[k + 1] == '\n' { k += 2; continue }
+        if d[k] == '=' && k + 2 < d.len {
+            if d[k + 1] == '\r' && d[k + 2] == '\n' { k += 3; continue }
+            if std.enc.hex_nibble(d[k + 1]) is .Some(x) && std.enc.hex_nibble(d[k + 2]) is .Some(y) { out.push_byte((x << 4) | y); k += 3; continue }
+        }
+        out.push_byte(d[k])
+        k += 1
+    }
+}
+
+fn put_base64(d: [u8], mut out: std.bytes.Bytes) fails { lib.Pass } {
+    let (held, bits): (u64, u64) = (0, 0)
+    for b in d {
+        let v: u64 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() } else if b >= 'a' && b <= 'z' { (b - 'a').to_u64() + 26 } else if b >= '0' && b <= '9' { (b - '0').to_u64() + 52 } else if b == '+' { 62 } else if b == '/' { 63 } else if b == '=' { break } else if lib.is_space(b) { continue } else { fail lib.Pass {} }
+        held = (held << 6 | v) & 0xFFFFFF
+        bits += 6
+        if bits >= 8 { bits -= 8; out.push_byte(((held >> bits) & 255).to_u8()) }
+    }
+}
+
+// The work
+
+/// Another command of ours, heard or not. Answers its status.
+fn own(words: Vec<str>, heard: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let c: std.sys.Command = std.sys.command(std.sys.Process.self_path()?)
+        for a in words { std.sys.arg(mut c, a) }
+        c.stdout = if heard { .Inherit } else { .Null }
+        c.stderr = if heard { .Inherit } else { .Null }
+        if std.sys.Process.run_status(c)?.status is .Code(code) { code } else { 128 }
+    } catch { std.sys.IoError { .. } => 128 }
+}
+
+fn ask(words: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { lib.Pass, Stop } {
+    bit.write.pick.ask(words) catch { bit.write.pick.Stop { text, status } => { if text.is_empty() { fail lib.Pass {} }; fail Stop { text, status } }, _ => ? }
+}
+
+fn say(quiet: bool, text: str) needs { std.sys.Stdio } { if !quiet { let _ = bit.sys.say("$text\n") } }
+
+/// What to do now, and the end.
+fn give_up(repo: lib.Repo, bare: bool) -> Stop fails { lib.Pass } {
+    if !repo.config.flag("advice", .None, "mergeconflict", true)? { return Stop { text: "", status: 128 } }
+    let more: str = if bare { "hint: To record the empty patch as an empty commit, run \"git am --allow-empty\".\n" } else { "" }
+    Stop { text: "hint: When you have resolved this problem, run \"git am --continue\".\nhint: If you prefer to skip this patch, run \"git am --skip\" instead.\n${more}hint: To restore the original branch and stop patching, run \"git am --abort\".\nhint: Disable this message with \"git config advice.mergeConflict false\"", status: 128 }
+}
+
+fn words_in(way: str) -> Vec<str> {
+    // As [[bit_quoted]] wrote them.
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let one: str = ""
+    let (inside, any): (bool, bool) = (false, false)
+    while at < way.len() {
+        let b: u8 = way.byte(at)
+        if b == '\'' { inside = !inside; any = true; at += 1; continue }
+        if b == '\\' && !inside && at + 1 < way.len() { one.push(way[at + 1..at + 2]); at += 2; continue }
+        if b == ' ' && !inside { if any { out.push(one.clone()) }; one = ""; any = false; at += 1; continue }
+        let end: u64 = at + 1
+        while end < way.len() && way.byte(end) >= 0x80 && way.byte(end) < 0xC0 { end += 1 }
+        one.push(way[at..end])
+        any = true
+        at = end
+    }
+    if any { out.push(one) }
+    out
+}
+
+/// What is staged beside the last commit.
+fn staged(repo: lib.Repo) -> Vec<str> needs { std.sys.Process, std.sys.Stdio, std.os.Libc } fails { lib.Pass, Stop } { [l.clone() for l in ask(if bit.write.pick.head_if_any(repo)?.is_some() { ["diff-index", "--cached", "--name-only", "HEAD"] } else { ["ls-files"] })?.lines() if !l.is_empty()] }
+
+/// Takes the mails that are left, one after the other.
+fn work(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let quiet: bool = q.quiet || d.yes("quiet")?
+    let last: u64 = std.num.parse_u64(d.get("last")?) catch { _ => fail lib.Pass {} }
+    // Files that only look changed must not stop a patch.
+    let _ = own(["update-index", "-q", "--refresh"], false)
+    let dirty: Vec<str> = staged(repo)?
+    if !dirty.is_empty() {
+        d.line("dirtyindex", "t")?
+        let all: str = ""
+        for one in dirty { all.push(" $one") }
+        fail fatal("Dirty index: cannot apply patches (dirty:$all)")
+    }
+    d.drop("dirtyindex")
+    loop {
+        let n: u64 = std.num.parse_u64(d.get("next")?) catch { _ => fail lib.Pass {} }
+        if n > last { break }
+        let mail: std.bytes.Bytes = lib.read_small("${d.dir}/${four("$n")}", 1 << 30)? ?? { d.line("next", "${n + 1}")?; continue }
+        let keep: str = d.get("keep")?
+        let cut: str = d.get("scissors")?
+        let m: Mail = read(mail, keep == "t", keep == "b", if cut.is_empty() { repo.config.flag("mailinfo", .None, "scissors", false)? } else { cut == "t" }, d.yes("messageid")?)?
+        let info: str = ""
+        for (key, value) in [("Author", m.name.clone()), ("Email", m.address.clone()), ("Subject", m.subject.clone()), ("Date", m.date.clone())] { if !value.is_empty() || key == "Subject" && m.titled { info.push("$key: $value\n") } }
+        d.put("info", std.bytes.of_str("$info\n"))?
+        d.put("msg", m.text)?
+        d.put("patch", m.patch)?
+        d.put("author-script", std.bytes.of_str("GIT_AUTHOR_NAME=${bit_quoted(m.name)}\nGIT_AUTHOR_EMAIL=${bit_quoted(m.address)}\nGIT_AUTHOR_DATE=${bit_quoted(m.date)}\n"))?
+        let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+        whole.push_str("${m.subject}\n\n")
+        whole.push_bytes(m.text)
+        let text: std.bytes.Bytes = bit.messages.tidy(whole)
+        if q.sign || d.yes("sign")? {
+            let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+            bit.trailers.sign(mut text, who.view_range(0, std.bytes.find_byte(who, 0, who.len(), '>') + 1))
+        }
+        d.put("final-commit", text)?
+        if m.patch.len() == 0 {
+            if q.empty == "drop" { say(quiet, "Skipping: ${title(text)}"); next(d, n)?; continue }
+            if q.empty == "keep" { say(quiet, "Creating an empty commit: ${title(text)}"); commit(q, repo, d)?; next(d, n)?; continue }
+            say(false, "Patch is empty.")
+            fail give_up(repo, true)?
+        }
+        if q.verify && bit.hooks.run(repo, "applypatch-msg", ["${d.shown}/final-commit"], [], false)? != 0 { return 1 }
+        say(quiet, "Applying: ${first_line(d)?}")
+        let words: Vec<str> = ["apply", "--index"]
+        for w in words_in(d.get("apply-opt")?) { words.push(w.clone()) }
+        words.push("${d.dir}/patch")
+        let three: bool = q.three ?? d.yes("threeway")?
+        let fine: bool = own(words, !three) == 0
+        if !fine && three {
+            fine = merge(repo, d, quiet)?
+            if fine && staged(repo)?.is_empty() { say(quiet, "No changes -- Patch already applied."); next(d, n)?; continue }
+        }
+        if !fine {
+            say(false, "Patch failed at ${four("$n")} ${first_line(d)?}")
+            if repo.config.flag("advice", .None, "amworkdir", true)? { std.sys.Stdio.eprintln("hint: Use 'git am --show-current-patch=diff' to see the failed patch") }
+            fail give_up(repo, false)?
+        }
+        commit(q, repo, d)?
+        next(d, n)?
+    }
+    d.clear()
+    bit.write.commit.maintain(repo, quiet)
+    0
+}
+
+fn title(text: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(text.view_range(0, std.bytes.find_byte(text, 0, text.len(), '\n'))).clone() }
+
+fn first_line(d: Desk) -> str needs { std.os.Libc } fails { lib.Pass } { title(lib.read_small("${d.dir}/final-commit", 1 << 30)? ?? std.bytes.Bytes.new()) }
+
+fn next(d: Desk, n: u64) needs { std.os.Libc } fails { lib.Pass, Stop } {
+    for name in ["info", "msg", "patch", "author-script", "final-commit", "original-commit", "patch-merge-index"] { d.drop(name) }
+    d.line("next", "${n + 1}")?
+}
+
+/// Commits what is staged, by the author of the mail.
+fn commit(q: Ask, repo: lib.Repo, d: Desk) needs { Sys } fails { lib.Pass, Stop } {
+    if q.verify && bit.hooks.run(repo, "pre-applypatch", [], [], false)? != 0 { fail Stop { text: "", status: 1 } }
+    let script: str = d.get("author-script")?
+    let (name, mail, date): (str, str, str) = ("", "", "")
+    for l in script.lines() {
+        let cut: u64 = std.bytes.find_byte(l, 0, l.len(), '=')
+        if cut == l.len() { fail lib.Pass {} }
+        let all: Vec<str> = words_in(l[cut + 1..])
+        let v: str = if all.is_empty() { "" } else { all[0].clone() }
+        match l[0..cut] { "GIT_AUTHOR_NAME" => { name = v }, "GIT_AUTHOR_EMAIL" => { mail = v }, "GIT_AUTHOR_DATE" => { date = v }, _ => {} }
+    }
+    if name.is_empty() { fail fatal("empty ident name (for <$mail>) not allowed") }
+    let author: std.bytes.Bytes = bit.ident.compose(name, mail, if q.today { "" } else { date }) catch { lib.Pass {} => fail fatal("invalid date format: $date") }
+    if q.own_date { let p: lib.Person = lib.person(author)?; let _ = lib.ReadSys.setenv(lib.c_path("GIT_COMMITTER_DATE"), lib.c_path(std.text.from_utf8_lossy(author.view_range(p.mail_to + 2, author.len()))), 1) }
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let tree: lib.Oid = lib.Oid.from_hex(ask(["write-tree"])?.trim()) ?? { fail lib.Pass {} }
+    let head: Option<lib.Oid> = bit.write.pick.head_if_any(repo)?
+    let parents: Vec<lib.Oid> = []
+    if head is .Some(id) { parents.push(id) } else if !q.quiet && !d.yes("quiet")? { std.sys.Stdio.eprintln("applying to an empty history") }
+    let text: std.bytes.Bytes = lib.read_small("${d.dir}/final-commit", 1 << 30)? ?? std.bytes.Bytes.new()
+    let sync: bool = bit.settings.sync_of(repo.config)?.loose
+    let store: lib.Store = lib.open_store(repo.common)?
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let made: Result<lib.Oid, Stop> = try { .Ok(bit.write.pick.record(repo, mut keeper, mut store, mut w, head ?? lib.NO_ID, tree, parents, author, who, text, "am", false)?) } catch { bit.write.pick.Stop { text: t, status } => .Err(Stop { text: t, status }), lib.Pass {} => .Err(fatal("failed to write commit object")) }
+    lib.close_store(move store)
+    let id: lib.Oid = made?
+    d.line("abort-safety", id.hex())?
+    let _ = try bit.hooks.run(repo, "post-applypatch", [], [], false)
+}
+
+/// One file that a patch starts from.
+struct Base { path: str, id: str, mode: str }
+
+/// Nothing for a file that is new. One that only moved, or changed its mode, comes without the name of what it was.
+fn base(path: str, id: str, mode: str) -> Option<Base> {
+    if path.is_empty() || !id.is_empty() && for b in std.bytes.of_str(id) { if b != '0' { break false } } else { true } { return .None }
+    .Some(Base { path: path.clone(), id: id.clone(), mode: if mode.is_empty() { "100644" } else { mode.clone() } })
+}
+
+/// What the patch was made from, as far as it says.
+fn bases(d: [u8]) -> Vec<Base> fails { lib.Pass } {
+    let out: Vec<Base> = []
+    let (path, id, mode, next_name): (str, str, str, str) = ("", "", "", "")
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        if lib.starts(l, b"diff --git ") {
+            if base(if path.is_empty() { next_name } else { path }, id, mode) is .Some(b) { out.push(b) }
+            path = ""; id = ""; mode = ""; next_name = ""
+            let rest: str = lib.text(l[11..])?.clone()
+            // Both names are the same when nothing else names them.
+            let half: u64 = rest.len() / 2
+            if rest.len() % 2 == 1 && rest.byte(half) == ' ' {
+                let (one, two): (str, str) = (named(rest[0..half].clone())?, named(rest[half + 1..].clone())?)
+                if one.starts_with("a/") && two.starts_with("b/") && one[2..] == two[2..] { next_name = one[2..].clone() }
+            }
+        }
+        else if lib.starts(l, b"index ") {
+            let words: Vec<str> = [w.clone() for w in lib.text(l[6..])?.split(" ")]
+            id = words[0].split("..")[0].clone()
+            if words.len() > 1 { mode = words[1].clone() }
+        }
+        else if lib.starts(l, b"old mode ") { mode = lib.text(l[9..])?.trim().clone() }
+        else if lib.starts(l, b"deleted file mode ") { mode = lib.text(l[18..])?.trim().clone() }
+        else if lib.starts(l, b"rename from ") { path = named(lib.text(l[12..])?)? }
+        else if lib.starts(l, b"copy from ") { path = named(lib.text(l[10..])?)? }
+        else if lib.starts(l, b"--- ") && path.is_empty() && !id.is_empty() { let n: str = named(lib.text(l[4..])?.split("\t")[0].clone())?; if n.starts_with("a/") { path = n[2..].clone() } }
+    }
+    if base(if path.is_empty() { next_name } else { path }, id, mode) is .Some(b) { out.push(b) }
+    out
+}
+
+/// A name that may stand in quotes, letter by letter.
+fn named(s: str) -> str fails { lib.Pass } {
+    if !s.starts_with("\"") { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let k: u64 = 1
+    while k < d.len && d[k] != '"' {
+        if d[k] != '\\' || k + 1 >= d.len { out.push_byte(d[k]); k += 1; continue }
+        let b: u8 = d[k + 1]
+        if b >= '0' && b <= '3' && k + 3 < d.len { out.push_byte(((b - '0') << 6) | ((d[k + 2] - '0') << 3) | (d[k + 3] - '0')); k += 4; continue }
+        out.push_byte(match b { 'n' => '\n', 't' => '\t', 'r' => '\r', 'a' => 7u8, 'b' => 8u8, 'f' => 12u8, 'v' => 11u8, _ => b })
+        k += 2
+    }
+    lib.text(out)?.clone()
+}
+
+/// `-3`: puts together what the patch was made from, changes that, and merges the change into what is here.
+fn merge(repo: lib.Repo, d: Desk, quiet: bool) -> bool needs { Sys } fails { lib.Pass, Stop } {
+    let patch: std.bytes.Bytes = lib.read_small("${d.dir}/patch", 1 << 30)? ?? { fail lib.Pass {} }
+    let index: str = "${d.dir}/patch-merge-index"
+    let first: Option<lib.Oid> = bit.write.pick.head_if_any(repo)?
+    let add: Vec<str> = ["update-index", "--add"]
+    let list: Vec<Base> = bases(patch)?
+    let store: lib.Store = lib.open_store(repo.common)?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
+    let h: lib.History = lib.open_history(repo)
+    let lacking: Option<str> = .None
+    // What `lacking` is told with.
+    let moved: bool = false
+    for b in list {
+        let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, if b.id.is_empty() { "HEAD:${b.path}" } else { b.id.clone() })?.id) } catch { _ => .None }
+        let here: bool = if id is .Some(one) { lib.is_here(mut store, one) ?? false } else { false }
+        if id is .Some(one) && here { add.push("--cacheinfo"); add.push("${b.mode},${one.hex()},${b.path}") } else { lacking = .Some(b.path.clone()); moved = b.id.is_empty(); break }
+    }
+    lib.unmap(move packed)
+    if lacking.is_some() {
+        lib.close_store(move store)
+        std.sys.Stdio.eprintln("${if lacking is .Some(path) { if moved { "error: mode change for $path, which is not in current HEAD\n" } else { "error: sha1 information is lacking or useless ($path).\n" } } else { "" }}error: could not build fake ancestor")
+        return false
+    }
+    // Nothing but new files starts from nothing.
+    if add.len() == 2 { add = ["read-tree", "--empty"] }
+    lib.close_store(move store)
+    let head: lib.Oid = first ?? { fail lib.Pass {} }
+    // An index of its own, seen by the next few commands.
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_INDEX_FILE"), lib.c_path(index), 1)
+    let trees: Result<Option<(str, str)>, Stop> = try {
+        if own(add, false) != 0 { std.sys.Stdio.eprintln("error: could not build fake ancestor"); .Ok(.None) } else {
+            let before: str = ask(["write-tree"])?.trim().clone()
+            say(quiet, "Using index info to reconstruct a base tree...")
+            if !quiet {
+                // Only with this index in place: what the patch starts from, against what is here.
+                let list: str = ask(["diff-index", "--cached", "--name-status", "--diff-filter=AM", head.hex()])?
+                if !list.is_empty() { say(false, list.trim_end()) }
+            }
+            let words: Vec<str> = ["apply", "--cached"]
+            for w in words_in(d.get("apply-opt")?) { words.push(w.clone()) }
+            words.push("${d.dir}/patch")
+            if own(words, true) != 0 { std.sys.Stdio.eprintln("error: Did you hand edit your patch?\nIt does not apply to blobs recorded in its index."); .Ok(.None) } else { .Ok(.Some((before, ask(["write-tree"])?.trim().clone()))) }
+        }
+    } catch { Stop { text, status } => .Err(Stop { text, status }), lib.Pass {} => .Err(fatal("could not put together what the patch was made from")) }
+    let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_INDEX_FILE"))
+    let .Some((before, after)) = trees? else { return false }
+    say(quiet, "Falling back to patching base and 3-way merge...")
+    let (old, theirs): (lib.Oid, lib.Oid) = (lib.Oid.from_hex(before) ?? { fail lib.Pass {} }, lib.Oid.from_hex(after) ?? { fail lib.Pass {} })
+    let s: lib.Store = lib.open_store(repo.common)?
+    let words: Option<str> = .None
+    let r: Result<bool, lib.Pass> = try {
+        let mine: lib.Oid = lib.read_commit(mut s, head)?.tree
+        let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+        let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+        w.sync = bit.settings.sync_of(repo.config)?.loose
+        let names: bit.ort.Names = bit.ort.Names { theirs: first_line(d)?, old: "constructed merge base" }
+        if bit.write.merge_file.style_of(repo.config)? is .Some(style) { names.style = style }
+        let m: bit.ort.Merged = bit.ort.merge(repo, mut s, mut w, mut ix, old, mine, theirs, names)?
+        let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+        let state: u8 = bit.write.checkout.bring(repo, mut keeper, mut s, head, mine, m.tree, m.clashes)?
+        if !quiet && state != bit.write.checkout.REFUSED { words = .Some(m.words.clone()) }
+        if !m.clashes.is_empty() || state != 0 { false } else { true }
+    }
+    lib.close_store(move s)
+    let fine: bool = r?
+    if words is .Some(w) { let _ = bit.sys.say(backwards(w, first_line(d)?, before, after, head)?) }
+    if !fine { std.sys.Stdio.eprintln("error: Failed to merge in the changes.") }
+    fine
+}
+
+/// What became of a file: where it is now, or nowhere, and what it holds.
+struct Move { from: str, to: str, id: str, changed: bool }
+
+fn moves(old: str, new: str) -> Vec<Move> needs { Sys } fails { lib.Pass, Stop } {
+    let out: Vec<Move> = []
+    let words: Vec<str> = [w.clone() for w in ask(["diff-tree", "-r", "-M", "--raw", "-z", old.clone(), new.clone()])?.split("\0")]
+    let k: u64 = 0
+    while k + 1 < words.len() {
+        // `:MODE MODE ID ID LETTER`, and a name or two.
+        let facts: Vec<str> = [f.clone() for f in words[k].split(" ")]
+        if facts.len() < 5 { fail lib.Pass {} }
+        let two: bool = facts[4].starts_with("R") || facts[4].starts_with("C")
+        let (from, to): (str, str) = (words[k + 1].clone(), if two { words[k + 2].clone() } else if facts[4] == "D" { "" } else { words[k + 1].clone() })
+        k += if two { 3 } else { 2 }
+        if facts[4] != "A" { out.push(Move { from, to, id: facts[3].clone(), changed: facts[2] != facts[3] }) }
+    }
+    out
+}
+
+/// What the merge says, as `am` says it: the last file first, with those it removes, and one blank between sentences.
+fn backwards(words: str, title: str, before: str, after: str, head: lib.Oid) -> str needs { Sys } fails { lib.Pass, Stop } {
+    let groups: Vec<(str, str)> = []
+    for l in words.lines() {
+        if l.starts_with("warning: Cannot merge binary files: ") { std.sys.Stdio.eprintln(l); continue }
+        let line: str = l.replace(".  Version ", ". Version ")
+        if l.starts_with("CONFLICT (rename/rename): ") {
+            let (a, b, c): (u64, u64, u64) = (std.bytes.find(l, 0, l.len(), " renamed to "), std.bytes.find(l, 0, l.len(), " in HEAD and to "), std.bytes.find(l, 0, l.len(), " in $title"))
+            if a < b && b < c && c < l.len() { line = "CONFLICT (rename/rename): Rename \"${l[26..a]}\"->\"${l[a + 12..b]}\" in branch \"HEAD\" rename \"${l[26..a]}\"->\"${l[b + 16..c]}\" in \"$title\"" }
+        }
+        let path: str = if l.starts_with("Auto-merging ") { l[13..].clone() } else if l.contains("): Merge conflict in ") { l[std.bytes.find(l, 0, l.len(), "): Merge conflict in ") + 21..].clone() }
+            else if l.starts_with("CONFLICT (modify/delete): ") { l[26..std.bytes.find(l, 0, l.len(), " deleted in ")].clone() }
+            // Moves come before everything else.
+            else if l.starts_with("CONFLICT (rename/rename): ") { "\u{10ffff}" } else { "" }
+        let last: u64 = groups.len()
+        if last > 0 && groups[last - 1].0 == path {
+            let so_far: str = groups[last - 1].1.clone()
+            groups[last - 1] = (path, if line.starts_with("CONFLICT (add/add)") { "$line\n$so_far" } else { "$so_far$line\n" })
+        } else { groups.push((path, "$line\n")) }
+    }
+    let (mine, theirs): (Vec<Move>, Vec<Move>) = (moves(before, "${head.hex()}^{tree}")?, moves(before, after)?)
+    for t in theirs {
+        let same: Option<Move> = for m in mine { if m.from == t.from { break .Some(m.clone()) } } else { .None }
+        if same is .Some(m) {
+            // Both sides came to the same, but it had to look.
+            if m.id == t.id && t.changed && (m.to != m.from || t.to != t.from) && m.to != "" && t.to != "" { let to: str = if m.to != m.from { m.to.clone() } else { t.to.clone() }; if !(for g in groups { if g.0 == to { break true } } else { false }) { groups.push((to.clone(), "Auto-merging $to\n")) } }
+        } else if t.to.is_empty() { groups.push((t.from.clone(), "Removing ${t.from}\n")) }
+    }
+    groups.sort_by { a, b => std.bytes.cmp(b.0, a.0) }
+    let out: str = ""
+    for g in groups { out.push(g.1) }
+    out
+}
+
+/// Goes on after somebody has put it right.
+fn resolved(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let quiet: bool = q.quiet || d.yes("quiet")?
+    if !d.has("final-commit") { fail fatal("cannot resume: ${d.shown}/final-commit does not exist.") }
+    say(quiet, "Applying: ${first_line(d)?}")
+    if bit.index.conflicts_in(bit.env.index_of(repo)?) ?? { fail lib.Pass {} } {
+        say(false, "You still have unmerged paths in your index.\nYou should 'git add' each file with resolved conflicts to mark them as such.\nYou might run `git rm` on a file to accept \"deleted by them\" for it.")
+        fail give_up(repo, false)?
+    }
+    if staged(repo)?.is_empty() {
+        let bare: bool = (lib.read_small("${d.dir}/patch", 1 << 30)? ?? std.bytes.Bytes.new()).len() == 0
+        if q.allow_empty && bare { say(false, "No changes - recorded it as an empty commit.") } else {
+            say(false, "No changes - did you forget to use 'git add'?\nIf there is nothing left to stage, chances are that something else\nalready introduced the same changes; you might want to skip this patch.")
+            fail give_up(repo, bare)?
+        }
+    }
+    commit(q, repo, d)?
+    next(d, std.num.parse_u64(d.get("next")?) catch { _ => fail lib.Pass {} })?
+    let rest: Ask = q.clone()
+    // From here on it is as it was when it began.
+    rest.quiet = false
+    rest.sign = false
+    rest.three = .None
+    work(rest, repo, d)?
+}
+
+/// Puts files and index back to a commit, as far as this has changed them. `note` is what `reset` hears it is for.
+fn back_to(to: str, note: str) needs { Sys } fails { lib.Pass, Stop } {
+    let old: Option<std.bytes.Bytes> = std.os.env_bytes("GIT_REFLOG_ACTION")
+    // Otherwise a file that was only touched is in the way.
+    let _ = own(["update-index", "-q", "--refresh"], false)
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_REFLOG_ACTION"), lib.c_path(note), 1)
+    let done: bit.Outcome = bit.write.checkout.run(.Reset, bit.sys.words(["reset", "-q", "--merge", to.clone()]))
+    if old is .Some(v) { let _ = lib.ReadSys.setenv(lib.c_path("GIT_REFLOG_ACTION"), lib.c_path(std.text.from_utf8_lossy(v)), 1) } else { let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_REFLOG_ACTION")) }
+    let status: u8 = match done { .Done { status } => status, .Original => fail lib.Pass {} }
+    if status != 0 {
+        // By then git has already put back what was in conflict.
+        let torn: Vec<str> = []
+        for e in ask(["ls-files", "-u", "-z"])?.split("\0") { let cut: u64 = std.bytes.find_byte(e, 0, e.len(), '\t'); if cut < e.len() && !torn.contains(e[cut + 1..].clone()) { torn.push(e[cut + 1..].clone()) } }
+        if !torn.is_empty() {
+            let list: Vec<str> = ["ls-tree", "-r", "--name-only", "-z", "HEAD", "--"]
+            for t in torn { list.push(t.clone()) }
+            let known: Vec<str> = [p.clone() for p in ask(list)?.split("\0")]
+            let (back, gone): (Vec<str>, Vec<str>) = (["restore", "--source=HEAD", "--staged", "--worktree", "--"], ["rm", "-q", "-f", "--"])
+            for t in torn { if known.contains(t.clone()) { back.push(t.clone()) } else { gone.push(t.clone()) } }
+            for words in [back, gone] { if words[words.len() - 1] != "--" { let _ = own(words, false) } }
+        }
+        fail Stop { text: "", status: 128 }
+    }
+}
+
+/// Back to a branch without commits, and to no files.
+fn to_nothing(repo: lib.Repo, head: Option<lib.Oid>) needs { Sys } fails { lib.Pass, Stop } {
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    if head is .Some(id) {
+        back_to(id.hex(), "am --skip")?
+        let store: lib.Store = lib.open_store(repo.common)?
+        let done: Result<u8, lib.Pass> = try { let tree: lib.Oid = lib.read_commit(mut store, id)?.tree; bit.write.checkout.bring(repo, mut keeper, mut store, id, tree, bit.ort.EMPTY, [])? }
+        lib.close_store(move store)
+        if done? != 0 { fail Stop { text: "", status: 128 } }
+    } else {
+        let there: Vec<str> = staged(repo)?
+        if !there.is_empty() { let _ = own(["rm", "-r", "-q", "--cached", "--", "."], false) }
+        for name in there { std.os.unlink_bytes_quiet(name) }
+    }
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "HEAD", new: .None, old: head }, who) catch { bit.refs.Broken { text } => fail fatal(text), lib.Pass {} => fail fatal("could not delete the branch") }
+}
+
+fn skip(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if bit.write.pick.head_if_any(repo)? is .Some(id) { back_to(id.hex(), "am --skip")? } else { to_nothing(repo, .None)? }
+    next(d, std.num.parse_u64(d.get("next")?) catch { _ => fail lib.Pass {} })?
+    work(q, repo, d)?
+}
+
+fn abort(repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if d.has("dirtyindex") { d.clear(); return 0 }
+    let here: Option<lib.Oid> = bit.write.pick.head_if_any(repo)?
+    if d.get("abort-safety")? != (if here is .Some(id) { id.hex().clone() } else { "" }) {
+        std.sys.Stdio.eprintln("warning: You seem to have moved HEAD since the last 'am' failure.\nNot rewinding to ORIG_HEAD")
+        d.clear()
+        return 0
+    }
+    if lib.read_small("${repo.git_dir}/ORIG_HEAD", 4096)? is .Some(to) { back_to(lib.text(to)?.trim().clone(), "am --abort")? } else { to_nothing(repo, here)? }
+    d.clear()
+    0
+}
