@@ -120,8 +120,51 @@ priv fn guard(move rd: std.os.Fd) needs { std.os.Libc } {
     }
 }
 
-/// Takes `<path>.lock`. The caller resolves symbolic links in `path` first when git would.
-pub fn Keeper.take(mut k: Keeper, path: str, mode: u32) -> Lock
+/// How long to wait for the lock of a ref. A clean-up holds those for a moment, one after the other. git waits a tenth of that for a
+/// single ref and as long for `packed-refs`; on a busy machine the shorter time isn't always enough.
+priv const PATIENCE: u64 = 1_000_000_000
+
+/// Whether the lock is one that others hold only for a moment: of a ref, a log, `packed-refs` or `shallow`. Nobody waits for the
+/// index: who holds that may be an editor.
+priv fn is_brief(path: str) -> bool {
+    !path.ends_with("/index") && (path.ends_with("HEAD") || path.ends_with("/packed-refs") || path.ends_with("/shallow") || std.bytes.find(path, 0, path.len(), "/refs/") < path.len())
+}
+
+/// Lets `ms` milliseconds pass.
+priv fn rest(ms: i32) needs { std.os.Libc } { let none: std.os.PollBatch = std.os.poll_batch(-1, 0); let _ = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), ms) }
+
+/// Whether nobody holds the lock of `path`, after some patience. Every look at a ref's lock goes through here or through
+/// [[Keeper.take]]: one that finds it held once and gives up fails whenever a clean-up runs beside it.
+pub fn is_free(path: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let start: u64 = std.perf.now_ns()
+    let ms: i32 = 1
+    while std.os.lstat_bytes_code("$path.lock", mut st) == 0 {
+        if std.perf.now_ns() - start > PATIENCE { return false }
+        rest(ms)
+        ms = std.num.min(ms * 2, 20)
+    }
+    true
+}
+
+/// Takes `<path>.lock`, and waits for that of a ref unless `wait` is off. The caller resolves symbolic links in `path` first when
+/// git would.
+pub fn Keeper.take(mut k: Keeper, path: str, mode: u32, wait: bool = true) -> Lock
+    needs { LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } fails { Error }
+{
+    let start: u64 = std.perf.now_ns()
+    let ms: i32 = 1
+    loop {
+        match move (try k.take_once(path, mode)) {
+            .Ok(l) => return l,
+            .Err(e) => { if !(e is .Held { .. }) || !wait || !is_brief(path) || std.perf.now_ns() - start > PATIENCE { fail e } },
+        }
+        rest(ms)
+        ms = std.num.min(ms * 2, 20)
+    }
+}
+
+priv fn Keeper.take_once(mut k: Keeper, path: str, mode: u32) -> Lock
     needs { LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } fails { Error }
 {
     let name: str = "$path.lock"

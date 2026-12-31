@@ -618,16 +618,37 @@ priv fn describe(repo: lib.Repo, mut store: lib.Store, before: str, id: lib.Oid)
     "$before ${short(repo, id)?} ${lib.text(subject)?}"
 }
 
+/// Whether a rebase or a search in a worktree will come back to the branch. Its `HEAD` is detached meanwhile.
+priv fn comes_back(home: str, branch: str) -> bool needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    // A rebase that moves other branches along, too.
+    if lib.named("$home/rebase-merge/update-refs") { return true }
+    for f in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"] {
+        if lib.read_small("$home/$f", 8192)? is .Some(d) { let name: str = lib.text(d)?.trim().clone(); if name == "refs/heads/$branch" || name == branch { return true } }
+    }
+    false
+}
+
+/// Where the worktree is that [[in_use]] found.
+pub fn used_at(repo: lib.Repo, branch: str) -> str needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if lib.checked_out(repo, true)?.lookup(branch) is .Some(at) { return at }
+    for e in lib.inside("${repo.common}/worktrees")? {
+        let h: str = "${repo.common}/worktrees/${e.name}"
+        if h == repo.git_dir || !comes_back(h, branch)? || lib.named("$h/rebase-merge/update-refs") { continue }
+        let link: str = lib.text(lib.read_small("$h/gitdir", 65536)? ?? { continue })?.trim().clone()
+        if link.starts_with("/") && link.ends_with("/.git") { return link[0..link.len() - 5].clone() }
+    }
+    fail lib.Pass {}
+}
+
 /// Whether another worktree has the branch, or something under way that could.
 pub fn in_use(repo: lib.Repo, branch: str) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let homes: Vec<str> = [repo.common.clone()]
     if lib.named("${repo.common}/worktrees") {
-        let listing: std.os.DirListing = std.os.list_dir_lossless("${repo.common}/worktrees") catch { std.os.Errno { .. } => fail lib.Pass {} }
-        for e in listing.entries { homes.push("${repo.common}/worktrees/${e.name}") }
+        for e in lib.inside("${repo.common}/worktrees")? { homes.push("${repo.common}/worktrees/${e.name}") }
     }
     for h in homes {
         if h == repo.git_dir { continue }
-        for f in ["rebase-merge", "rebase-apply", "BISECT_LOG"] { if lib.named("$h/$f") { return true } }
+        if comes_back(h, branch)? { return true }
         // As a link it names its branch in another way.
         if bit.refs.linked("$h/HEAD") { return true }
         if lib.read_small("$h/HEAD", 8192)? is .Some(d) {
@@ -747,7 +768,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
         if to.branch is .None && q.command is .Switch && !(to.name == "HEAD") { fail lib.Pass {} }
         if to.branch is .Some(b) {
             if !(branch == .Some(b.clone())) && in_use(repo, b)? {
-                let at: str = lib.checked_out(repo, true)?.lookup(b) ?? { fail lib.Pass {} }
+                let at: str = used_at(repo, b)?
                 std.sys.Stdio.eprintln("fatal: '$b' is already used by worktree at '$at'")
                 fail Quit { status: 128 }
             }
@@ -1041,7 +1062,7 @@ priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store)
     let note: (Vec<u8>, Vec<u8>) = reset_notes(word)
     // Whoever holds one now, git says so after its work.
     if bit.refs.blocked(repo, branch, .None).is_some() { fail lib.Pass {} }
-    if lib.named("${repo.git_dir}/ORIG_HEAD.lock") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
+    if !bit.lock.is_free("${repo.git_dir}/ORIG_HEAD") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     let list: std.bytes.Bytes = std.bytes.Bytes.new()
     match q.reach {

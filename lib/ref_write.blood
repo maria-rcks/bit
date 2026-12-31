@@ -69,9 +69,8 @@ pub fn blocked(repo: lib.Repo, branch: Option<str>, other: Option<str>) -> Optio
     let tries: Vec<(str, str)> = [("HEAD", "${repo.git_dir}/HEAD")]
     if branch is .Some(b) { tries.push(("HEAD", "${repo.common}/refs/heads/$b")) }
     if other is .Some(b) { tries.push(("refs/heads/$b", "${repo.common}/refs/heads/$b")) }
-    let st: std.sys.CStat = std.sys.zero_stat()
     for (name, path) in tries {
-        if std.os.lstat_bytes_code("$path.lock", mut st) == 0 { return .Some("cannot lock ref '$name': ${bit.lock.Error.text(bit.lock.Error.Held { path: path.clone() })}") }
+        if !bit.lock.is_free(path) { return .Some("cannot lock ref '$name': ${bit.lock.Error.text(bit.lock.Error.Held { path: path.clone() })}") }
     }
     .None
 }
@@ -297,7 +296,7 @@ pub fn movable(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, li
     let _ = log_of(repo, "HEAD", false)?
     if lib.current_branch(repo)? is .Some(b) { files.push("${repo.common}/refs/heads/$b"); let _ = log_of(repo, "refs/heads/$b", false)? }
     bit.files.open_to([std.slice.to_vec(std.bytes.of_str(f)) for f in files])?
-    if lib.named("${repo.git_dir}/HEAD.lock") { fail lib.Pass {} }
+    if !bit.lock.is_free("${repo.git_dir}/HEAD") { fail lib.Pass {} }
     let _ = target(repo, "HEAD")?
 }
 
@@ -317,9 +316,8 @@ pub fn point(repo: lib.Repo, mut keeper: bit.lock.Keeper, name: str, to: str, me
     if name != "HEAD" {
         if !name.starts_with("refs/") || !lib.plain_name(name) { fail lib.Pass {} }
         if lib.look(path).kind is .Dir && !clear(path) { fail lib.Pass {} }
-        make_parents(path)?
     }
-    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
+    let l: bit.lock.Lock = take_ref(mut keeper, path)?
     let ids: Result<(lib.Oid, Option<lib.Oid>), lib.Pass> = try {
         let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
         let r: Result<(lib.Oid, Option<lib.Oid>), lib.Pass> = try {
@@ -472,11 +470,22 @@ priv fn hold(repo: lib.Repo, c: Change, mut steps: Vec<Step>, mut keeper: bit.lo
     cut?
 }
 
+/// Takes the lock of a ref. Packing refs deletes folders that have become empty, also one that was made a moment ago.
+priv fn take_ref(mut keeper: bit.lock.Keeper, path: str) -> bit.lock.Lock needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc } fails { lib.Pass } {
+    for _ in 0..50 {
+        make_parents(path)?
+        match move (try keeper.take(path, 0o666u32)) {
+            .Ok(l) => return l,
+            .Err(e) => { if !(e is .Failed { code: 2, .. }) { fail lib.Pass {} } },
+        }
+    }
+    fail lib.Pass {}
+}
+
 priv fn lock_steps(repo: lib.Repo, steps: Vec<Step>, mut keeper: bit.lock.Keeper, mut locks: Vec<bit.lock.Lock>) needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.os.Libc } fails { lib.Pass } {
     for i in 0..steps.len() {
         let path: str = "${folder(repo, steps[i].name)}/${steps[i].name}"
-        make_parents(path)?
-        locks.push_linear(try { keeper.take(path, 0o666u32)? } catch { _ => fail lib.Pass {} })
+        locks.push_linear(take_ref(mut keeper, path)?)
     }
 }
 

@@ -21,7 +21,7 @@ One program. It answers a command itself or hands the whole call to the git that
 
 ## Rules for commands that write
 
-1. Take git's own lock, read again under it, write, rename. Never write a live file in place.
+1. Take git's own lock, read again under it, write, rename. Never write a live file in place. The lock of a ref, `packed-refs` or `shallow` is waited for, up to a second, because a clean-up holds those for a moment. That of the index isn't.
 2. Objects first, then the index, then refs with their reflogs. A crash may leave objects nobody needs, and nothing else.
 3. A lock goes away on every way out. A forked guardian removes it even after `SIGKILL`.
 
