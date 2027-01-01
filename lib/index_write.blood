@@ -580,6 +580,64 @@ pub fn Index.same_facts(ix: Index, e: Entry, st: std.sys.CStat) -> bool {
 /// shares an index has to follow the coarsest rule, or one of them misses a change.
 pub fn Index.doubtful(ix: Index, e: Entry) -> bool { ix.stamp_s != 0 && ix.stamp_s <= e.mtime_s }
 
+/// The conflicts that were settled, by path, each with its three sides.
+pub fn Index.settled_before(ix: Index) -> Map<Vec<u8>, [(u32, git.Oid); 3]> fails { lib.Pass } {
+    for x in ix.extras { if std.bytes.eq(x.tag, b"REUC") { return notes(x.data)? } }
+    Map.new()
+}
+
+/// Drops what is noted about these, or about all.
+pub fn Index.unsettle(mut ix: Index, names: Option<Set<Vec<u8>>>) fails { lib.Pass } {
+    let all: Map<Vec<u8>, [(u32, git.Oid); 3]> = ix.settled_before()?
+    if names is .Some(some) { for n in some.items_view() { let _ = all.remove(n.clone()) } } else { all = Map.new() }
+    let kept: Vec<Extra> = [Extra { tag: x.tag, data: x.data.clone() } for x in ix.extras if !std.bytes.eq(x.tag, b"REUC")]
+    if all.len() > 0 { kept.push(Extra { tag: [82u8, 69u8, 85u8, 67u8], data: noted(all)? }) }
+    ix.extras = move kept
+}
+
+priv fn notes(old: Vec<u8>) -> Map<Vec<u8>, [(u32, git.Oid); 3]> fails { lib.Pass } {
+    let known: Map<Vec<u8>, [(u32, git.Oid); 3]> = Map.new()
+    let none: (u32, git.Oid) = (0u32, git.Oid.from_sha1([0u8; 20]))
+    let at: u64 = 0
+    while at < old.len() {
+        let end: u64 = std.bytes.find_byte(old, at, old.len(), 0u8)
+        let name: Vec<u8> = old.view_of()[at..end].to_vec()
+        at = end + 1
+        let sides: [(u32, git.Oid); 3] = [none, none, none]
+        for s in 0..3 {
+            let mode: u32 = 0
+            while at < old.len() && old[at] != 0u8 { if old[at] < '0' || old[at] > '7' { fail lib.Pass {} }; mode = mode * 8 + (old[at] - '0').to_u32(); at += 1 }
+            at += 1
+            sides[s] = (mode, none.1)
+        }
+        for s in 0..3 {
+            if sides[s].0 == 0 { continue }
+            if at + 20 > old.len() { fail lib.Pass {} }
+            let raw: [u8; 20] = [0u8; 20]
+            for k in 0..20 { raw[k] = old[at + k] }
+            sides[s] = (sides[s].0, git.Oid.from_sha1(raw))
+            at += 20
+        }
+        known.insert(name, sides)
+    }
+    known
+}
+
+priv fn noted(known: Map<Vec<u8>, [(u32, git.Oid); 3]>) -> Vec<u8> fails { lib.Pass } {
+    let none: (u32, git.Oid) = (0u32, git.Oid.from_sha1([0u8; 20]))
+    let names: Vec<Vec<u8>> = [n.clone() for n in known.keys_view()]
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    let data: Vec<u8> = []
+    for name in names {
+        let sides: [(u32, git.Oid); 3] = known.lookup(name) ?? [none, none, none]
+        data.push_bytes(name)
+        data.push(0u8)
+        for s in 0..3 { data.push_str(if sides[s].0 == 0 { "0" } else { bit.trees.octal(sides[s].0) }); data.push(0u8) }
+        for s in 0..3 { if sides[s].0 != 0 { let id: lib.Oid = bit.trees.short(sides[s].1)?; data.push_bytes(id.raw) } }
+    }
+    data
+}
+
 /// Takes the entries in conflict that `specs` cover out of the index, and notes their sides in the extension that
 /// `checkout -m` reads, as git does when somebody settles a conflict. Answers their paths.
 pub fn Index.settle(mut ix: Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> fails { lib.Pass } {
@@ -604,39 +662,9 @@ pub fn Index.settle(mut ix: Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> fails {
     let kept: Vec<Extra> = []
     for x in ix.extras { if std.bytes.eq(x.tag, b"REUC") { old = x.data.clone() } else { kept.push(Extra { tag: x.tag, data: x.data.clone() }) } }
     // What was noted before stays, unless it is about the same file.
-    let at: u64 = 0
-    while at < old.len() {
-        let end: u64 = std.bytes.find_byte(old, at, old.len(), 0u8)
-        let name: Vec<u8> = old.view_of()[at..end].to_vec()
-        at = end + 1
-        let sides: [(u32, git.Oid); 3] = [none, none, none]
-        for s in 0..3 {
-            let mode: u32 = 0
-            while at < old.len() && old[at] != 0u8 { if old[at] < '0' || old[at] > '7' { fail lib.Pass {} }; mode = mode * 8 + (old[at] - '0').to_u32(); at += 1 }
-            at += 1
-            sides[s] = (mode, none.1)
-        }
-        for s in 0..3 {
-            if sides[s].0 == 0 { continue }
-            if at + 20 > old.len() { fail lib.Pass {} }
-            let raw: [u8; 20] = [0u8; 20]
-            for k in 0..20 { raw[k] = old[at + k] }
-            sides[s] = (sides[s].0, git.Oid.from_sha1(raw))
-            at += 20
-        }
-        if !known.contains(name) { known.insert(name, sides) }
-    }
-    let names: Vec<Vec<u8>> = [n.clone() for n in known.keys_view()]
-    names.sort_by { a, b => std.bytes.cmp(a, b) }
-    let data: Vec<u8> = []
-    for name in names {
-        let sides: [(u32, git.Oid); 3] = known.lookup(name) ?? [none, none, none]
-        data.push_bytes(name)
-        data.push(0u8)
-        for s in 0..3 { data.push_str(if sides[s].0 == 0 { "0" } else { bit.trees.octal(sides[s].0) }); data.push(0u8) }
-        for s in 0..3 { if sides[s].0 != 0 { let id: lib.Oid = bit.trees.short(sides[s].1)?; data.push_bytes(id.raw) } }
-    }
-    kept.push(Extra { tag: [82u8, 69u8, 85u8, 67u8], data: move data })
+    let before: Map<Vec<u8>, [(u32, git.Oid); 3]> = notes(old)?
+    for name in before.keys_view() { if !known.contains(name.clone()) { known.insert(name.clone(), before.lookup(name.clone()) ?? [none, none, none]) } }
+    kept.push(Extra { tag: [82u8, 69u8, 85u8, 67u8], data: noted(known)? })
     ix.extras = move kept
     if !ix.merge(gone, []) { fail lib.Pass {} }
     torn

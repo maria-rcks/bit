@@ -12,6 +12,8 @@ pub struct FilesAsk {
     /// `--eol`: how the lines end.
     ends: bool = false
     nul: bool = false, whole_names: bool = false, strict: bool = false, once: bool = false, inner: bool = false
+    /// `--resolve-undo`: conflicts that are settled.
+    undone: bool = false
     abbrev: Option<u64> = .None, format: Option<str> = .None
     paths: Vec<str> = []
     /// Names beyond ASCII in quotes.
@@ -51,7 +53,8 @@ fn parse_files(words: Vec<str>) -> FilesAsk needs { lib.ReadSys, std.os.Libc } f
     if q.ignored && !q.others && !q.cached { q.wrong = "fatal: ls-files -i must be used with either -o or -c\n" }
     if q.ignored && q.wrong.is_empty() && !q.standard && q.typed.is_empty() { q.wrong = "fatal: ls-files --ignored needs some exclude pattern\n" }
     if q.ignored && (!q.typed.is_empty() && q.folders || (q.others && q.cached)) { fail lib.Pass {} }
-    if !(q.stage || q.deleted || q.others || q.modified || q.unmerged) { q.cached = true }
+    if q.undone { if q.stage || q.deleted || q.others || q.modified || q.cached || q.ignored || q.ends || q.inner || q.strict || q.format.is_some() || q.abbrev.is_some() { fail lib.Pass {} } }
+    else if !(q.stage || q.deleted || q.others || q.modified || q.unmerged) { q.cached = true }
     q
 }
 
@@ -65,6 +68,7 @@ priv fn FilesAsk.take(mut q: FilesAsk, w: str) -> bool {
         "-t" => { q.tags = true }, "-v" => { q.marks = true }, "-z" => { q.nul = true }, "--full-name" => { q.whole_names = true },
         "--error-unmatch" => { q.strict = true }, "--eol" => { q.ends = true }, "--no-eol" => { q.ends = false }, "--deduplicate" => { q.once = true },
         "--recurse-submodules" => { q.inner = true }, "--no-recurse-submodules" => { q.inner = false },
+        "--resolve-undo" => { q.undone = true },
         "--sparse" => {},
         _ => return false,
     }
@@ -83,6 +87,7 @@ priv fn files(repo: lib.Repo, ask: FilesAsk) -> u8 needs { bit.sys.ProcSys, std.
     let common: u64 = if asked { lib.shared_folder(specs).len() } else { repo.prefix.len() }
     for s in specs { if s.exclude && (s.text.len() <= common || (!asked && common > 0)) { fail lib.Pass {} } }
     if repo.no_files() && (q.others || q.modified || q.deleted) { fail lib.Pass {} }
+    if q.undone { return settled(repo, q, specs)? }
     // From the top for everything that looks at files.
     let index: lib.Index = lib.open_index_of(repo)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -104,6 +109,25 @@ priv fn files(repo: lib.Repo, ask: FilesAsk) -> u8 needs { bit.sys.ProcSys, std.
     if out.len() == 0 { return status }
     let wrote: u8 = lib.write_out(out)?
     if wrote != 0 { wrote } else { status }
+}
+
+/// The three sides of every conflict that is settled.
+priv fn settled(repo: lib.Repo, q: FilesAsk, specs: Vec<lib.Spec>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    let all: Map<Vec<u8>, [(u32, git.Oid); 3]> = ix.settled_before()?
+    let names: Vec<Vec<u8>> = [n.clone() for n in all.keys_view() if lib.covers(specs, n) && lib.starts(n, repo.prefix)]
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for n in names {
+        let .Some(sides) = all.lookup(n.clone()) else { continue }
+        for s in 0..3 {
+            if sides[s].0 == 0 { continue }
+            if q.tags { out.push_str("U ") }
+            out.push_str("${bit.trees.octal(sides[s].0)} ${sides[s].1.to_hex()} ${s + 1}\t")
+            put_shown(n, if q.whole_names { "" } else { repo.prefix.clone() }, q.nul, q.high, mut out)
+        }
+    }
+    if out.len() == 0 { 0 } else { lib.write_out(out)? }
 }
 
 /// Lists everything, and answers which of the paths found something.

@@ -106,6 +106,7 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
     let said: str = ""
     let gone: Vec<Vec<u8>> = []
+    let told: Vec<Vec<u8>> = []
     let links: Vec<str> = []
     // Paths that name only what a sparse checkout leaves out.
     let unmet: Vec<str> = []
@@ -131,7 +132,21 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
             if said.is_empty() && !q.dry { for n in links { if said.is_empty() { if bit.write.submodule.absorb(repo, n)? is .Some(why) { said = "fatal: $why" } } } }
         }
         if said.is_empty() && !q.force && !gone.is_empty() { said = dirty(q, repo, ix, hit)? }
-        if said.is_empty() { if !ix.merge(hit, []) { fail lib.Pass {} } }
+        if said.is_empty() {
+            // Named by itself a file in conflict is told once, and otherwise for each of its sides.
+            for i in 0..ix.entries.len() {
+                if !hit[i] { continue }
+                let e: bit.index.Entry = ix.entries[i]
+                let again: bool = i > 0 && hit[i - 1] && std.bytes.eq(ix.path(ix.entries[i - 1]), ix.path(e))
+                if !again || !(for s in specs { if std.bytes.eq(s.text, ix.path(e)) { break true } } else { false }) { told.push(ix.path(e).to_vec()) }
+            }
+            if (for i in 0..hit.len() { if hit[i] && ix.entries[i].stage() != 0 { break true } } else { false }) {
+                if bit.sparse.of(repo)?.is_some() { fail lib.Pass {} }
+                let _ = ix.settle(specs)?
+                hit = [lib.covers(specs, ix.path(e)) for e in ix.entries]
+            }
+            if !ix.merge(hit, []) { fail lib.Pass {} }
+        }
         ix
     }
     match move plan {
@@ -142,7 +157,7 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
             let status: u8 = if unmet.is_empty() { 0 } else { 1 }
             if gone.is_empty() { keeper.abandon(move l); return status }
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            if !q.quiet { for g in gone { out.push_str("rm '"); out.push_bytes(g); out.push_str("'\n") } }
+            if !q.quiet { for g in told { out.push_str("rm '"); out.push_bytes(g); out.push_str("'\n") } }
             if q.dry { keeper.abandon(move l); let _ = bit.sys.say(out); return status }
             for n in links { if lib.look(n).kind is .Dir { if bit.files.clear_away(n, 0) is .Some(why) { std.sys.Stdio.eprintln("error: could not remove '$n': $why") } } }
             let bad: Vec<str> = if q.cached { [] } else { bit.files.remove(gone) }
@@ -158,9 +173,13 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
 }
 
 /// Why some of these files shouldn't be deleted: their content is nowhere else. Nothing when all can go.
-fn dirty(q: Ask, repo: lib.Repo, ix: bit.index.Index, hit: Vec<bool>) -> str needs { std.sys.Process, Sys } fails { lib.Pass } {
+fn dirty(q: Ask, repo: lib.Repo, all: bit.index.Index, chosen: Vec<bool>) -> str needs { std.sys.Process, Sys } fails { lib.Pass } {
+    for i in 0..all.entries.len() { if all.entries[i].stage() != 0 && chosen[i] && bit.modules.is_one(all.entries[i].mode) { fail lib.Pass {} } }
+    // What is in conflict may go, whatever is in the file.
+    let ix: bit.index.Index = all.clone()
+    let _ = ix.settle([])?
+    let hit: Vec<bool> = [if all.at(ix.path(e)) is .Some(i) { chosen[i] } else { false } for e in ix.entries]
     let now: bit.index.Index = ix.clone()
-    for e in now.entries { if e.stage() != 0 { fail lib.Pass {} } }
     let _ = now.refresh(repo)?
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     let read: Result<Option<lib.Oid>, lib.Pass> = try { lib.read_ref(repo, packed, "HEAD")? }

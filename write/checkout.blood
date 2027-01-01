@@ -139,7 +139,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
                 else if c == 'f' && !restore { q.force = true }
                 else if c == 'd' && !restore { q.detach = true }
                 else if c == 't' && !restore { q.track = "direct" }
-                else if c == 'm' && !restore { q.joins = true }
+                else if c == 'm' { q.joins = true }
                 else if c == 'l' && checkout { q.log = true }
                 else if c == 'S' && restore { q.staged = true }
                 else if c == 'W' && restore { q.worktree = true }
@@ -166,9 +166,9 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
         else if word == "--detach" && !restore { q.detach = true }
         else if (word == "--no-track" || word == "--track" || word == "--track=direct" || word == "--track=inherit") && !restore { q.track = if word == "--no-track" { "no" } else if word == "--track=inherit" { "inherit" } else { "direct" } }
         else if word == "--guess" && !restore { q.guess = true }
-        else if word == "--merge" && !restore { q.joins = true }
+        else if word == "--merge" { q.joins = true }
         else if word == "--discard-changes" && switch && (for w in args { if (w.to_str() ?? "") == "-m" || (w.to_str() ?? "") == "--merge" { break true } } else { false }) { std.sys.Stdio.eprintln("fatal: '--discard-changes' cannot be used with '--merge'"); fail Quit { status: 128 } }
-        else if (word == "--conflict" || word.starts_with("--conflict=")) && !restore {
+        else if (word == "--conflict" || word.starts_with("--conflict=")) {
             if word == "--conflict" { if k >= args.len() { fail lib.Pass {} }; q.style = lib.text(args[k])?.clone(); k += 1 } else { q.style = word[11..].clone() }
             if q.style != "merge" && q.style != "diff3" && q.style != "zdiff3" { std.sys.Stdio.eprintln("error: unknown conflict style '${q.style}'"); fail Quit { status: 129 } }
             q.joins = true
@@ -195,7 +195,6 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
             if restore { q.source = .Some(value) } else { if q.create.is_some() { fail lib.Pass {} }; q.create = .Some(value) }
         } else { fail lib.Pass {} }
     }
-    if q.joins && q.force { std.sys.Stdio.eprintln("fatal: '-f' cannot be used with '-m'"); fail Quit { status: 128 } }
     // Without a name the new branch has that of the one it follows.
     if q.track == "direct" && q.create.is_none() && !q.detach {
         if q.words.is_empty() { std.sys.Stdio.eprintln("fatal: --track needs a branch name"); fail Quit { status: 128 } }
@@ -505,7 +504,8 @@ priv fn bring_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<l
     needs { std.sys.Fs, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     if q.log { std.sys.Stdio.eprintln("fatal: '-l' cannot be used with updating paths"); return 128 }
-    if q.joins { fail lib.Pass {} }
+    if q.joins && q.staged { std.sys.Stdio.eprintln("fatal: '--merge' or '--conflict' cannot be used with --staged"); return 128 }
+    if q.joins && (q.side != 0 || q.force) && tree.is_none() { std.sys.Stdio.eprintln("fatal: git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index."); return 128 }
     let specs: Vec<lib.Spec> = []
     for t in typed {
         let s: lib.Spec = repo.spec(t)?
@@ -513,7 +513,7 @@ priv fn bring_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<l
         specs.push(s)
     }
     let from: str = if !tell { "" } else if tree is .Some(t) { short(repo, t)? } else { "the index" }
-    if q.side != 0 && tree.is_some() { std.sys.Stdio.eprintln("fatal: '--merge', '--ours', or '--theirs' cannot be used when checking out of a tree"); return 128 }
+    if (q.side != 0 || q.joins) && tree.is_some() { std.sys.Stdio.eprintln("fatal: '--merge', '--ours', or '--theirs' cannot be used when checking out of a tree"); return 128 }
     let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
     let path: str = bit.env.index_of(repo)?
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
@@ -541,24 +541,26 @@ priv fn bring_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<l
             if to_disk && q.modules == 'y' { let _ = try bit.write.submodule.bring_back(repo, p.ix, specs) }
             let errors: Vec<str> = bit.files.remove(p.gone)
             for c in p.clear { if bit.files.clear_away(std.text.from_utf8_lossy(c).clone(), 0) is .Some(why) { errors.push("warning: unable to remove '${std.text.from_utf8_lossy(c)}': $why") } }
-            let count: u64 = p.writes.len()
+            let joined: u64 = p.joined
+            let count: u64 = p.writes.len() - joined
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             let failed: bool = false
             for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i); if phantom(mut store, p.writes[k]) { p.ix.entries[i].size = 0 } } } }
             for e in w.errors { errors.push(e.clone()); failed = true }
             for e in errors { std.sys.Stdio.eprintln(e) }
-            if tell {
+            if tell && joined > 0 { std.sys.Stdio.eprintln("Recreated $joined merge conflict${if joined == 1 { "" } else { "s" }}") }
+            if tell && (joined == 0 || count > 0) {
                 let s: str = if count == 1 { "" } else { "s" }
                 std.sys.Stdio.eprintln("Updated $count path$s from $from")
             }
             if !to_index { keeper.abandon(move l); return if failed { 1 } else { 0 } }
-            save(repo, keeper, move l, mut p.ix, p.fresh, sync.index, failed, [])
+            save(repo, keeper, move l, mut p.ix, p.fresh, sync.index, failed, p.clashes)
         },
     }
 }
 
 /// What restoring files takes: the new index, files to write and files to delete.
-struct Restore { ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64>, modules: Vec<u64> = [], clear: Vec<Vec<u8>> = [], refusal: str = "", missed: Vec<u64> = [], notes: Vec<str> = [], torn: Vec<str> = [], staged: Vec<(Vec<u8>, u8)> = [] }
+struct Restore { joined: u64 = 0, clashes: Vec<bit.index.Clash> = [], ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64>, modules: Vec<u64> = [], clear: Vec<Vec<u8>> = [], refusal: str = "", missed: Vec<u64> = [], notes: Vec<str> = [], torn: Vec<str> = [], staged: Vec<(Vec<u8>, u8)> = [] }
 
 /// Saving compares files changed right before the index was written, byte by byte. Where a filter or
 /// line endings come in between that isn't enough, and it has to be known before files change.
@@ -601,7 +603,7 @@ priv fn rules_back(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, ch
 }
 
 priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, specs: Vec<lib.Spec>, path: str, to_disk: bool) -> Restore
-    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Fs, bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
@@ -686,6 +688,20 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             for e in ix.entries { if lib.starts(ix.path(e), below) { break false } } else { true }
         }
     }
+    // Conflicts that are settled come back too.
+    let redone: Map<Vec<u8>, [(u32, git.Oid); 3]> = Map.new()
+    let clashes: Vec<bit.index.Clash> = []
+    let joined: u64 = 0
+    if q.joins && tree.is_none() {
+        let before: Map<Vec<u8>, [(u32, git.Oid); 3]> = ix.settled_before()?
+        let names: Set<Vec<u8>> = Set.new()
+        for n in before.keys_view() {
+            if !lib.covers(specs, n) { continue }
+            if ix.at(n).is_none() { fail lib.Pass {} }
+            if before.lookup(n.clone()) is .Some(s) { redone.insert(n.clone(), s); let _ = names.insert(n.clone()) }
+        }
+        if names.len() > 0 { ix.unsettle(.Some(names))? }
+    }
     let clear: Vec<Vec<u8>> = []
     let course: bit.outgoing.Course = bit.outgoing.Course.new(repo, ix, parting)?
     let rules: Vec<bit.outgoing.Rule> = []
@@ -698,6 +714,14 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         while passed < parting.len() && std.bytes.cmp(parting[passed].0, ix.path(e)) is .Less { course.turn(parting[passed].0); passed += 1 }
         if e.stage() != 0 {
             let first: bool = i == 0 || !std.bytes.eq(ix.path(ix.entries[i - 1]), ix.path(e))
+            if q.joins {
+                if !first { continue }
+                let name: Vec<u8> = ix.path(e).to_vec()
+                let sides: [(u32, git.Oid); 3] = [(0u32, e.id); 3]
+                for j in i..std.num.min(i + 3, ix.entries.len()) { if std.bytes.eq(ix.path(ix.entries[j]), name) { sides[ix.entries[j].stage().to_u64() - 1] = (ix.entries[j].mode, ix.entries[j].id) } }
+                if anew(q, repo, mut store, name, sides)? is .Some(w) { writes.push(w); rules.push(course.rule(repo, name)?); joined += 1 } else { torn.push("path '${lib.text(name)?}' does not have all necessary versions") }
+                continue
+            }
             if q.side == 0 || q.force || q.over { if first { torn.push("path '${lib.text(ix.path(e))?}' is unmerged") }; continue }
             if first {
                 let j: u64 = i
@@ -707,6 +731,12 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             if e.stage() != q.side { continue }
             // Nothing of a submodule is written here.
             if bit.modules.is_one(e.mode) { continue }
+        }
+        if redone.lookup(ix.path(e).to_vec()) is .Some(sides) {
+            let name: Vec<u8> = ix.path(e).to_vec()
+            if anew(q, repo, mut store, name, sides)? is .Some(w) { writes.push(w); rules.push(course.rule(repo, name)?); joined += 1 } else { torn.push("path '${lib.text(name)?}' does not have all necessary versions") }
+            clashes.push(bit.index.Clash { path: name, old: if sides[0].0 == 0 { .None } else { .Some(sides[0]) }, ours: if sides[1].0 == 0 { .None } else { .Some(sides[1]) }, theirs: if sides[2].0 == 0 { .None } else { .Some(sides[2]) } })
+            continue
         }
         if in_the_way(ix.path(e), leaving) is .Some(other) { if !clear.contains(other) { clear.push(other) } }
         if !q.back && e.stage() == 0 && intact(repo, mut store, ix, e, mut raw, mut course)? { fresh.push(i); continue }
@@ -726,7 +756,29 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
     let going: bit.outgoing.Going = bit.outgoing.Going { rules: move rules, filters: if q.back { move filters } else { course.filters.clone() } }
     bit.files.prepare(repo, mut store, mut writes, going)?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
-    Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, clear: move clear, torn }
+    Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, clear: move clear, torn, joined, clashes: move clashes }
+}
+
+/// A file in conflict as the merge left it, or nothing when one of the two sides doesn't have it.
+priv fn anew(q: Ask, repo: lib.Repo, mut store: lib.Store, name: Vec<u8>, sides: [(u32, git.Oid); 3]) -> Option<bit.files.Write>
+    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+{
+    if sides[1].0 == 0 || sides[2].0 == 0 { return .None }
+    let texts: Vec<Vec<u8>> = []
+    for (mode, id) in sides {
+        if mode == 0 { texts.push([]); continue }
+        if (mode & 0o170000u32) != 0o100000u32 { fail lib.Pass {} }
+        let o: lib.Object = lib.read_object(mut store, bit.trees.short(id)?)?
+        let d: Vec<u8> = o.data.view_of().to_vec()
+        if std.bytes.find_byte(d, 0, std.num.min(d.len(), 8000), 0u8) < std.num.min(d.len(), 8000) { fail lib.Pass {} }
+        texts.push(d)
+    }
+    let way: lib.MergeWay = lib.MergeWay { ours: .Some(std.slice.to_vec(b"ours")), old: .Some(std.slice.to_vec(b"base")), theirs: .Some(std.slice.to_vec(b"theirs")) }
+    if q.style == "diff3" { way.style = .Diff3 } else if q.style == "zdiff3" { way.style = .Zealous } else if q.style.is_empty() { if bit.write.merge_file.style_of(repo.config)? is .Some(s) { way.style = s } }
+    let (data, _): (Vec<u8>, u64) = lib.merge_lines(texts[0], texts[1], texts[2], way)
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    let id: git.Oid = w.put_shared(mut store, .Blob, data) catch { _ => fail lib.Pass {} }
+    .Some(bit.files.Write { path: name.clone(), mode: sides[1].0, id: bit.trees.short(id)? })
 }
 
 /// Saves the index after files changed. Nothing can go back now, so failures are reported.
@@ -923,6 +975,7 @@ priv fn torn_away(torn: Vec<Vec<u8>>, links: Vec<Vec<u8>>, next: bit.index.Index
 priv fn switch(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>) -> u8
     needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
+    if q.joins && q.force { std.sys.Stdio.eprintln("fatal: '-f' cannot be used with '-m'"); return 128 }
     if q.lays { std.sys.Stdio.eprintln("fatal: '--[no]-overlay' cannot be used with switching branches"); return 128 }
     let list: std.bytes.Bytes = std.bytes.Bytes.new()
     let r: Result<u8, Quit> = try { .Ok(switch_to(q, repo, packed, mut store, word, mut list)?) } catch { Quit { status } => .Err(Quit { status }), _ => ? }
