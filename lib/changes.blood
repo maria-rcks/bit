@@ -12,6 +12,9 @@ pub struct Version {
     pub hashed: bool = false
     /// It came through a pipe, and its `id` is never shown.
     pub piped: bool = false
+    /// Of a submodule in the working tree: whether it is at another commit than the index says, and what [[bit.modules.State]] calls `dirt`.
+    pub moved: bool = false
+    pub dirt: u8 = 0
 }
 
 /// A file that differs. The name is `changes.name(i)`, and `changes.old_name(i)` before a rename.
@@ -47,6 +50,12 @@ pub struct Changes {
     pub said: Map<Vec<u8>, str> = Map.new()
     /// Files outside a repository: lists call the missing side of one `/dev/null`.
     pub outside: bool = false
+    /// What of submodules doesn't count: by the command line, and without a word about it.
+    pub asked: str = ""
+    pub usual: str = "none"
+    pub modules: Map<Vec<u8>, bit.modules.State> = Map.new()
+    /// Files that nobody knows don't count in submodules either.
+    pub known_only: bool = false
 }
 
 pub const NOTHING: Version = Version { mode: 0, id: Oid { raw: [0; 20] }, on_disk: false }
@@ -268,14 +277,21 @@ priv fn names_folder(specs: Vec<Spec>, name: [u8]) -> bool {
 priv fn any_version(e: Option<Entry>) -> Version { if e is .Some(x) { Version { mode: x.mode, id: x.id, on_disk: false } } else { NOTHING } }
 
 /// Files whose times are others than the index remembers, whatever is in them, and those that are gone.
-pub fn disk_by_times(index: Index, specs: Vec<Spec>, mut out: Changes) needs { std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
+pub fn disk_by_times(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) needs { bit.sys.ProcSys, lib.ReadSys, std.sys.Env, std.sys.Process, std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
     let states: Vec<u8> = look_at_disk(index.rows, index.bytes(), specs)
+    if for s in states { if s == MODULE { break true } } else { false } {
+        // Submodules are asked the same way everywhere.
+        let only: Vec<u8> = [if s == MODULE { MODULE } else { SAME } for s in states]
+        let asked: Vec<u8> = settle_states(repo, index, only, mut out)?
+        for i in 0..states.len() { if states[i] == MODULE { states[i] = asked[i] } }
+    }
     let st: std.sys.CStat = std.sys.zero_stat()
     for i in 0..states.len() {
         if states[i] == SAME || states[i] == EQUAL { continue }
         let e: IndexEntry = index.entry(i)
         let old: Version = Version { mode: e.mode, id: e.id, on_disk: false }
         if states[i] == GONE || states[i] == DIRECTORY { out.add(index.name(i), old, NOTHING); continue }
+        if states[i] == MODULE { if out.modules.lookup(std.slice.to_vec(index.name(i))) is .Some(s) { out.add(index.name(i), old, Version { mode: 0xE000, id: s.head, on_disk: false, moved: s.head != e.id, dirt: s.dirt }) }; continue }
         if std.os.lstat_bytes_code(index.name(i), mut st) != 0 { fail Pass {} }
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0xF000
         if kind != 0x8000 && kind != 0xA000 || e.mode & 0xF000 == 0xE000 { fail Pass {} }
@@ -349,17 +365,22 @@ priv fn entry_changed(mut store: Store, was: Option<Entry>, is_now: Option<Entry
         compare_trees(mut store, old, new, below, specs, mut out)?
         return
     }
-    // A slash after a submodule's name means the submodule itself.
-    if ((was is .Some(e) && e.mode == 0xE000) || (is_now is .Some(f) && f.mode == 0xE000)) && enters(specs, path) { fail Pass {} }
-    if !covers(specs, path) { return }
+    let module: bool = (was is .Some(e) && e.mode == 0xE000) || (is_now is .Some(f) && f.mode == 0xE000)
+    if !(if module { covers_module(specs, path) } else { covers(specs, path) }) { return }
     out.add(path, version_of(was)?, version_of(is_now)?)
+}
+
+/// Whether paths cover a submodule. A slash after its name means the submodule itself.
+pub fn covers_module(specs: Vec<Spec>, path: [u8]) -> bool {
+    if covers(specs, path) { return true }
+    for s in specs { if !s.exclude && s.folder && std.bytes.eq(s.text, path) { return true } }
+    false
 }
 
 priv fn version_of(e: Option<Entry>) -> Version fails { Pass } {
     let .Some(entry) = e else { return NOTHING }
     let kind: u32 = entry.mode & 0xF000
-    // Submodules print differently.
-    if kind != 0x8000 && kind != 0xA000 { fail Pass {} }
+    if kind != 0x8000 && kind != 0xA000 && kind != 0xE000 { fail Pass {} }
     Version { mode: entry.mode, id: entry.id, on_disk: false }
 }
 
@@ -377,6 +398,11 @@ pub fn Changes.add_disk(mut out: Changes, index: Index, states: Vec<u8>) -> bool
         let e: IndexEntry = index.entry(i)
         let old: Version = Version { mode: e.mode, id: e.id, on_disk: false }
         if states[i] == SAME { continue }
+        if states[i] == MODULE {
+            let s: bit.modules.State = out.modules.lookup(std.slice.to_vec(index.name(i))) ?? { continue }
+            out.add(index.name(i), old, Version { mode: 0xE000, id: s.head, on_disk: false, moved: s.head != e.id, dirt: s.dirt })
+            continue
+        }
         if states[i] == GONE || states[i] == DIRECTORY {
             if states[i] == DIRECTORY { replaced = true }
             out.add(index.name(i), old, NOTHING)
@@ -401,6 +427,8 @@ priv const TOUCHED: u8 = 5
 pub const DIRECTORY: u8 = 6
 /// Compared by content and the same, with the times the index remembers.
 priv const EQUAL: u8 = 7
+/// A submodule that is checked out.
+pub const MODULE: u8 = 8
 
 /// Looks at every entry's file. An entry whose file has other facts than the index remembers is
 /// compared by content.
@@ -446,9 +474,30 @@ pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Ch
     }
     let unsure: bool = for s in states { if s == DOUBT { break true } } else { false }
     if unsure { settle_doubt(repo, index, mut states)? }
+    let modules: Vec<u64> = [i for i in 0..states.len() if states[i] == MODULE]
+    if !modules.is_empty() {
+        let known: Map<str, str> = bit.modules.levels(repo, out.asked, out.usual)?
+        let (paths, ways, asked): (Vec<str>, Vec<str>, Vec<u64>) = ([], [], [])
+        for i in modules {
+            let path: str = text(index.name(i))?.clone()
+            let how: str = bit.modules.level(repo, known, path, out.asked, out.usual)?
+            if how == "all" { states[i] = SAME; continue }
+            if out.known_only && how == "none" { how = "untracked" }
+            paths.push(path)
+            ways.push(how)
+            asked.push(i)
+        }
+        let found: Vec<bit.modules.State> = bit.modules.look(repo, paths, ways)?
+        for k in 0..asked.len() {
+            let i: u64 = asked[k]
+            // One without a commit can't be anywhere else.
+            if found[k].head == NO_ID { found[k].head = index.entry(i).id }
+            if found[k].head == index.entry(i).id && found[k].dirt == 0 { states[i] = SAME } else { out.modules.insert(std.slice.to_vec(index.name(i)), found[k]) }
+        }
+    }
     for i in 0..states.len() {
         if states[i] == TOUCHED || states[i] == EQUAL { out.stale = true }
-        if states[i] != SAME && states[i] != GONE && states[i] != DIRECTORY { out.looked.push(text(index.name(i))?) }
+        if states[i] != SAME && states[i] != GONE && states[i] != DIRECTORY && states[i] != MODULE { out.looked.push(text(index.name(i))?) }
         if states[i] == TOUCHED || states[i] == EQUAL { states[i] = SAME }
     }
     states
@@ -484,8 +533,8 @@ priv fn settle_doubt(repo: Repo, index: Index, mut states: Vec<u8>) needs { bit.
 
 priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: std.bytes.Bytes) -> u8 needs { std.os.Libc, StatSys } {
     let name: [u8] = rows.name(d, i)
-    if !covers(specs, name) { return SAME }
     let e: IndexEntry = rows.entry(d, i)
+    if !(if e.mode & 0xF000 == 0xE000 { covers_module(specs, name) } else { covers(specs, name) }) { return SAME }
     // Files in conflict are listed as that, whatever is on disk.
     if e.stage != 0 { return SAME }
     let path: str = try { text(name)? } catch { Pass {} => return DOUBT }
@@ -507,7 +556,7 @@ priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: st
     if e.mode & 0xF000 != 0xE000 && rows.unchanged(d, e, st) { return SAME }
     // A submodule that isn't checked out always counts as unchanged. In one that is, git runs itself.
     if e.mode & 0xF000 == 0xE000 {
-        return if std.sys.stat_mode(st) & 0xF000 == 0x4000 && !named("$path/.git") { SAME } else { DOUBT }
+        return if std.sys.stat_mode(st) & 0xF000 != 0x4000 { DOUBT } else if named("$path/.git") { MODULE } else { SAME }
     }
     // A link that is as new as the index. Its content is where it points.
     if e.mode & 0xF000 == 0xA000 && rows.same_facts(d, e, st) && rows.fact(d, e, 36) < 4096 {
@@ -585,8 +634,7 @@ pub fn compare_index(mut store: Store, tree: Object, index: Index, specs: Vec<Sp
             run += 1
             continue
         }
-        if j < index.count() && !covers(specs, index.name(j)) {
-            if index.entry(j).mode & 0xF000 == 0xE000 && enters(specs, index.name(j)) { fail Pass {} }
+        if j < index.count() && !(if index.entry(j).mode & 0xF000 == 0xE000 { covers_module(specs, index.name(j)) } else { covers(specs, index.name(j)) }) {
             j += 1
             continue
         }
@@ -606,7 +654,6 @@ pub fn compare_index(mut store: Store, tree: Object, index: Index, specs: Vec<Sp
         let new: Version = if side is .Less { NOTHING } else { Version { mode: index.entry(j).mode, id: index.entry(j).id, on_disk: false } }
         if !(side is .Less) && (index.entry(j).stage != 0 || index.entry(j).intent_to_add) { fail Pass {} }
         if old.mode != new.mode || old.id != new.id {
-            for v in [old, new] { if v.mode & 0xF000 == 0xE000 { fail Pass {} } }
             if side is .Greater { out.add(index.name(j), old, new) } else { out.add(files.name(i), old, new) }
         }
         if !(side is .Greater) { i += 1 }

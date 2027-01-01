@@ -1,0 +1,148 @@
+/// Submodules: other repositories inside this one, by gitsubmodules(7). The index has the commit each should be at.
+namespace bit.modules
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+pub fn is_one(mode: u32) -> bool { mode & 0xF000 == 0xE000 }
+
+/// What became of one that is checked out: where it is, and whether it has changes (1) or files nobody knows (2).
+@derive(Copy)
+pub struct State { pub head: lib.Oid, pub dirt: u8 }
+
+/// One in `.gitmodules`, with what the settings say instead.
+pub struct Module { pub name: str, pub path: str, pub url: str = "", pub branch: str = "", pub update: str = "", pub ignore: str = "", pub shallow: bool = false }
+
+/// Reads `.gitmodules`, from the working tree or the index.
+pub fn all(repo: lib.Repo) -> Vec<Module> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let c: lib.Config = lib.Config.empty()
+    let path: str = "${repo.root}/.gitmodules"
+    if lib.named(path) { let _ = c.add_file(.Local, path)? } else {
+        let index: lib.Index = lib.open_index_of(repo)?
+        let (at, here): (u64, bool) = index.search(b".gitmodules")
+        let id: lib.Oid = if here { index.entry(at).id } else { lib.NO_ID }
+        lib.close_index(move index)
+        if !here { return [] }
+        let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+        let o: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, id)
+        lib.close_store(move store)
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.push_bytes(o?.data)
+        c.add_plain(.Local, ".gitmodules", move d)?
+    }
+    from(c)?
+}
+
+/// Those that some settings name, in order of their paths.
+pub fn from(c: lib.Config) -> Vec<Module> fails { lib.Pass } {
+    let out: Vec<Module> = []
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq(lib.lower(c.section(s)), b"submodule") { continue }
+        let name: str = lib.text(c.sub(s))?.clone()
+        if for m in out { if m.name == name { break true } } else { false } { continue }
+        let m: Module = Module { name: name.clone(), path: "" }
+        let get: [(str, u8); 5] = [("path", 'p'), ("url", 'u'), ("branch", 'b'), ("update", 'd'), ("ignore", 'i')]
+        for (key, which) in get {
+            let .Some(v) = c.text("submodule", .Some(name.clone()), key)? else { continue }
+            let t: str = lib.text(v)?.clone()
+            match which { 'p' => { m.path = t }, 'u' => { m.url = t }, 'b' => { m.branch = t }, 'd' => { m.update = t }, _ => { m.ignore = t } }
+        }
+        m.shallow = c.flag("submodule", .Some(name.clone()), "shallow", false)?
+        out.push(m)
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.path, b.path) }
+    out
+}
+
+/// What of a submodule doesn't count: `none` of it, `untracked` files, what is `dirty`, or `all`. `asked` is from the command line.
+pub fn levels(repo: lib.Repo, asked: str, usual: str) -> Map<str, str> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let out: Map<str, str> = Map.new()
+    if !asked.is_empty() { return out }
+    for m in all(repo)? {
+        let how: str = m.ignore.clone()
+        if repo.config.text("submodule", .Some(m.name.clone()), "ignore")? is .Some(v) { how = lib.text(v)?.clone() }
+        if how.is_empty() { how = if repo.config.text("diff", .None, "ignoresubmodules")? is .Some(v) { lib.text(v)?.clone() } else { usual.clone() } }
+        out.insert(m.path.clone(), how)
+    }
+    out
+}
+
+/// The level for one that `.gitmodules` may not know.
+pub fn level(repo: lib.Repo, known: Map<str, str>, path: str, asked: str, usual: str) -> str fails { lib.Pass } {
+    if !asked.is_empty() { return asked.clone() }
+    if known.lookup(path) is .Some(how) { return how }
+    if repo.config.text("diff", .None, "ignoresubmodules")? is .Some(v) { lib.text(v)?.clone() } else { usual.clone() }
+}
+
+/// The environment of a command in another repository: nothing that names this one.
+pub fn environment() -> std.sys.EnvMap needs { std.sys.Env } fails { lib.Pass } {
+    let e: std.sys.EnvMap = std.sys.EnvMap.empty()
+    for one in std.os.environ_bytes() {
+        let eq: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+        let name: str = std.text.from_utf8_lossy(one.view_range(0, eq)).clone()
+        if eq == one.len() || for w in OURS { if name == w { break true } } else { false } { continue }
+        let value: std.bytes.Bytes = std.bytes.Bytes.new()
+        value.push_bytes(one.view_range(eq + 1, one.len()))
+        e = e.set_bytes(name, value) catch { std.Malformed { .. } => fail lib.Pass {} }
+    }
+    e
+}
+
+/// Variables that are about one repository.
+priv const OURS: [str; 13] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_INTERNAL_SUPER_PREFIX", "BLOOD_GIT_INDEX", "BLOOD_GIT_AGAINST", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"]
+
+/// Asks each of some submodules what became of it, several at once. `ways` has the level of each. Ends the program when one can't be asked, as git does.
+pub fn look(repo: lib.Repo, paths: Vec<str>, ways: Vec<str>) -> Vec<State> needs { Sys } fails { lib.Pass } {
+    let calls: Vec<std.sys.RawCommand> = []
+    let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    for k in 0..paths.len() {
+        let words: Vec<str> = [me.clone(), "status", "--porcelain=v2", "--branch", "--no-ahead-behind", if ways[k] == "none" { "-unormal" } else { "-uno" }]
+        if ways[k] == "dirty" { words.push("--ignore-submodules=all") }
+        let c: std.sys.RawCommand = std.sys.RawCommand.new(bit.sys.words(words))
+        c.cwd = "${repo.root}/${paths[k]}"
+        let e: std.sys.EnvMap = environment()?
+        c.env = .Some(try { e.set("GIT_OPTIONAL_LOCKS", "0")? } catch { std.Malformed { .. } => fail lib.Pass {} })
+        calls.push(c)
+    }
+    let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch(calls, 8) catch { _ => fail lib.Pass {} }
+    let out: Vec<State> = []
+    for k in 0..all.len() {
+        let fine: bool = if all[k].status is .Code(code) { code == 0 } else { false }
+        if !fine { let _ = lib.complain(std.text.from_utf8_lossy(all[k].stderr)); lib.die("fatal: 'git status --porcelain=2' failed in submodule ${paths[k]}\n") }
+        let s: State = State { head: lib.NO_ID, dirt: 0 }
+        for l in lib.text(all[k].stdout)?.split("\n") {
+            if l.starts_with("# branch.oid ") { s.head = lib.Oid.from_hex(std.bytes.of_str(l[13..])) ?? lib.NO_ID }
+            else if l.starts_with("?") { s.dirt = s.dirt | 2 }
+            else if l.starts_with("1") || l.starts_with("2") || l.starts_with("u") {
+                // One inside that has only files nobody knows has no changes of its own.
+                let f: Vec<str> = l.split(" ")
+                s.dirt = s.dirt | (if f.len() > 2 && f[1] == ".M" && f[2] == "S..U" { 2u8 } else { 1 })
+            }
+        }
+        if ways[k] == "dirty" { s.dirt = 0 } else if ways[k] == "untracked" { s.dirt = s.dirt & 1 }
+        out.push(s)
+    }
+    out
+}
+
+/// What stands for it where a patch shows the content of a file.
+pub fn line(id: lib.Oid, dirty: bool) -> Vec<u8> { std.bytes.of_str("Subproject commit ${id.hex()}${if dirty { "-dirty" } else { "" }}\n") }
+
+/// The top folder of the repository this one is a submodule of, if it is one.
+pub fn super_of(repo: lib.Repo) -> Option<str> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if repo.root.len() < 2 { return .None }
+    let back: i32 = try { std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let found: Option<str> = try {
+        lib.ReadSys.chdir(lib.c_path("${repo.root}/.."))?
+        let outer: lib.Repo = lib.open_repo()?
+        if !repo.root.starts_with("${outer.root}/") { .None } else {
+            let index: lib.Index = lib.open_index_of(outer)?
+            let (at, here): (u64, bool) = index.search(std.bytes.of_str(repo.root[outer.root.len() + 1..]))
+            let module: bool = here && is_one(index.entry(at).mode)
+            lib.close_index(move index)
+            if module { .Some(outer.root.clone()) } else { .None }
+        }
+    } catch { _ => .None }
+    let _ = try lib.ReadSys.fchdir(back)
+    std.os.close_quiet(std.os.from_raw(back))
+    found
+}

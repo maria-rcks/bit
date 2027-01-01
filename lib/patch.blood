@@ -150,7 +150,7 @@ priv const IN_A_ROW: u64 = 12
 
 /// [[load]] into `out`, remembering what the object is built on.
 priv fn load_kept(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut kept: Kept, mut out: Vec<u8>, c: Changes) needs { std.os.Libc } fails { Pass } {
-    if v.mode != 0 && !v.on_disk && source.places[k].pack != LOOSE && hold_at(packs[source.places[k].pack], source.places[k], mut kept)? is .Some(held) {
+    if v.is_stored() && source.places[k].pack != LOOSE && hold_at(packs[source.places[k].pack], source.places[k], mut kept)? is .Some(held) {
         if !held.is_blob() { fail Pass {} }
         out.clear()
         out.push_bytes(kept.view(held))
@@ -209,7 +209,7 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
                 out.push_byte(' ')
                 put_mode(e.new.mode, mut out)
                 for v in [e.old, e.new] {
-                    let id: Oid = if v.on_disk && !v.hashed { NO_ID } else { v.id }
+                    let id: Oid = if v.on_disk && !v.hashed || v.moved { NO_ID } else { v.id }
                     out.push_byte(' ')
                     out.push_str(id.hex()[0..if usual >= 40 || id == NO_ID { std.num.min(usual, 40) } else { store.unique_length(id, usual)? }])
                 }
@@ -359,8 +359,11 @@ pub fn Changes.only(mut c: Changes, filter: str) {
 
 /// A file whose content turned out equal and whose mode is the same has nothing to show.
 priv fn skips(e: Changed, piece: Piece) -> bool {
-    !e.clash && e.score == 0 && e.old.mode == e.new.mode && !piece.binary && piece.added == 0 && piece.removed == 0
+    !e.clash && e.new.dirt == 0 && e.score == 0 && e.old.mode == e.new.mode && !piece.binary && piece.added == 0 && piece.removed == 0
 }
+
+/// Whether its content is an object here. A submodule's is somewhere else.
+priv fn Version.is_stored(v: Version) -> bool { v.mode != 0 && !v.on_disk && !bit.modules.is_one(v.mode) }
 
 priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let ids: Vec<Oid> = []
@@ -368,9 +371,9 @@ priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Lib
     let new: Vec<u64> = []
     for e in c.list {
         old.push(ids.len())
-        if e.old.mode != 0 && !e.old.on_disk { ids.push(e.old.id) }
+        if e.old.is_stored() { ids.push(e.old.id) }
         new.push(ids.len())
-        if e.new.mode != 0 && !e.new.on_disk { ids.push(e.new.id) }
+        if e.new.is_stored() { ids.push(e.new.id) }
     }
     let places: Vec<Place> = place_all(mut store, ids)?
     // In large comparisons different workers can need the same long chain. Decode
@@ -383,7 +386,7 @@ priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Lib
         links = Vec.filled(places.len(), 0u64)
         for i in 0..c.list.len() {
             let e: Changed = c.list[i]
-            if e.old.mode == 0 || e.new.mode == 0 || e.old.on_disk || e.new.on_disk { continue }
+            if !e.old.is_stored() || !e.new.is_stored() { continue }
             let a: Place = places[old[i]]
             let b: Place = places[new[i]]
             if a.pack == LOOSE || b.pack == LOOSE { continue }
@@ -429,7 +432,7 @@ priv fn make_pieces(packs: Vec<Pack>, dir: str, source: Source, c: Changes, part
 priv fn load_pair(packs: Vec<Pack>, dir: str, source: Source, c: Changes, i: u64, mut scratch: std.compress.deflate.InflateScratch) -> Pair needs { std.os.Libc } {
     let e: Changed = c.list[i]
     try {
-        if e.old.mode != 0 && e.new.mode != 0 && !e.old.on_disk && !e.new.on_disk {
+        if e.old.is_stored() && e.new.is_stored() {
             let old: Place = source.places[source.old[i]]
             let new: Place = source.places[source.new[i]]
             if old.pack != LOOSE && old.pack == new.pack {
@@ -444,6 +447,7 @@ priv fn load_pair(packs: Vec<Pack>, dir: str, source: Source, c: Changes, i: u64
 
 priv fn load(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut scratch: std.compress.deflate.InflateScratch, c: Changes) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
     if v.mode == 0 { return [] }
+    if bit.modules.is_one(v.mode) { return bit.modules.line(v.id, v.dirt & 1 != 0) }
     if v.on_disk { return c.disk(name)? }
     let at: Place = source.places[k]
     let object: Object = if at.pack == LOOSE { loose_object(dir, v.id, mut scratch)? } else {
@@ -505,7 +509,8 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
         piece.bad = true
         return piece
     }
-    if same { return piece }
+    // Changes in a submodule are only told in a patch.
+    if same || style.format != .Patch && bit.modules.is_one(e.old.mode) && bit.modules.is_one(e.new.mode) && e.old.id == e.new.id { return piece }
     // Without context git first cuts off an equal end, which can change the result.
     let cut: u64 = if style.context == 0 && !style.whole { equal_end(a, b) } else { 0 }
     let x: [u8] = a[0..a.len - cut]

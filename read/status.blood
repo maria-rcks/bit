@@ -3,6 +3,8 @@ namespace read
 
 /// `form`: `l` for people, `s` for short, `1` and `2` for scripts.
 pub struct StatusQuery {
+    /// `--ignore-submodules`.
+    modules: str = ""
     form: u8 = 'l'
     branch: Option<bool> = .None
     /// `n` for folders, `a` for every file, `-` for none; 0 leaves it to the setting.
@@ -73,8 +75,7 @@ pub fn parse_status(args: Vec<std.bytes.Bytes>, from: u64) -> StatusQuery fails 
         else if name == "no-renames" && plain { q.renames = .Some(false) }
         else if name == "verbose" && plain { q.verbose = true }
         else if name == "column" || name == "no-column" { if !(try { q.columns.option(a)? } catch { lib.BadColumns.Word { .. } => fail lib.Pass {} }) { fail lib.Pass {} } }
-        // A submodule that is checked out is git's anyway.
-        else if name == "ignore-submodules" { if value is .Some(v) { if v != "none" && v != "untracked" && v != "dirty" && v != "all" { fail lib.Pass {} } } }
+        else if name == "ignore-submodules" { if value is .Some(v) { if v != "none" && v != "untracked" && v != "dirty" && v != "all" { fail lib.Pass {} }; q.modules = v.clone() } else { q.modules = "all" } }
         else { fail lib.Pass {} }
     }
     if q.nul && q.form == 'l' { q.form = '1'; q.asked = true }
@@ -117,6 +118,9 @@ priv struct Row {
     head: lib.Version = lib.NOTHING
     index: lib.Version = lib.NOTHING
     mode: u32 = 0
+    /// What became of a submodule: whether it is at another commit, and its `dirt`.
+    moved: bool = false
+    dirt: u8 = 0
     score: u64 = 0
 }
 
@@ -125,7 +129,7 @@ pub fn status(mut q: StatusQuery, start: lib.Start) -> u8 needs { std.sys.Proces
     // Which times and owners count is for git to say, and a yes or no that is neither.
     if !repo.config.flag("core", .None, "trustctime", true)? || (repo.config.text("core", .None, "checkstat")? is .Some(raw) && !std.bytes.eq_ignore_ascii_case(raw, 0, raw.len(), "default")) { fail lib.Pass {} }
     for key in ["ignorecase", "preloadindex", "commitgraph"] { let _ = repo.config.flag("core", .None, key, false)? }
-    repo.config.plain(if lib.named(repo.on_disk(".gitmodules")) { "diff.ignoresubmodules submodule disk" } else { "disk" })?
+    repo.config.plain("disk")?
     repo.config.plain_disk()?
     q.settle(repo.config)?
     if q.form == 'l' { q.columns = q.columns.settled(repo.config, "status")? }
@@ -207,6 +211,8 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     // Three questions that don't need each other's answers: the files on disk, the unknown ones, and what is staged.
     let staged: lib.Changes = lib.Changes.new()
     let disk: lib.Changes = lib.Changes.new()
+    disk.asked = q.modules.clone()
+    disk.known_only = q.untracked == '-'
     let unknown: Vec<Vec<u8>> = []
     if index.rows.odd() { fail lib.Pass {} }
     // Tracked files named one by one have nothing untracked beside them, unless a folder took a file's place.
@@ -234,8 +240,9 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     for i in 0..disk.list.len() {
         let name: Vec<u8> = std.slice.to_vec(disk.name(i))
         let code: u8 = disk.list[i].letter()
-        let mode: u32 = disk.list[i].new.mode
-        if known.lookup(name) is .Some(at) { rows[at].disk = code; rows[at].mode = mode } else { rows.push(Row { name, from: .None, staged: ' ', disk: code, clash: 0, head: disk.list[i].old, index: disk.list[i].old, mode }) }
+        let now: lib.Version = disk.list[i].new
+        let mode: u32 = now.mode
+        if known.lookup(name) is .Some(at) { rows[at].disk = code; rows[at].mode = mode; rows[at].moved = now.moved; rows[at].dirt = now.dirt } else { rows.push(Row { name, from: .None, staged: ' ', disk: code, clash: 0, head: disk.list[i].old, index: disk.list[i].old, mode, moved: now.moved, dirt: now.dirt }) }
     }
     if index.rows.unmerged { add_clashes(index, mut rows) }
     rows.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
@@ -283,7 +290,7 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
                 put_mark(paint, "status.unmerged", both, mut out)
             } else {
                 if row.staged == ' ' { out.push_byte(' ') } else { put_mark(paint, "status.updated", [row.staged], mut out) }
-                if row.disk == ' ' { out.push_byte(' ') } else { put_mark(paint, "status.changed", [row.disk], mut out) }
+                if row.disk == ' ' { out.push_byte(' ') } else { put_mark(paint, "status.changed", [if q.form == '1' || row.moved || row.dirt == 0 { row.disk } else if row.dirt & 1 != 0 { 'm' } else { '?' }], mut out) }
             }
             out.push_byte(' ')
             if q.nul {
@@ -383,7 +390,7 @@ priv fn put_second(paint: lib.Paint, row: Row, nul: bool, from: str, mut out: st
     out.push_byte(if row.disk == ' ' { '.' } else { row.disk })
     // A submodule says what became of it.
     let module: bool = for m in [row.head.mode, row.index.mode, row.mode] { if m & 0xF000 == 0xE000 { break true } } else { false }
-    out.push_str(if module { " S... " } else { " N... " })
+    out.push_str(if module { " S${if row.moved { "C" } else { "." }}${if row.dirt & 1 != 0 { "M" } else { "." }}${if row.dirt & 2 != 0 { "U" } else { "." }} " } else { " N... " })
     for m in [row.head.mode, row.index.mode, row.mode] { put_octal(m, mut out); out.push_byte(' ') }
     out.push_str("${row.head.id.hex()} ${row.index.id.hex()} ")
     if row.from.is_some() { out.push_str("R${row.score * 100 / lib.FULL_SCORE} ") }
@@ -528,6 +535,7 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
         out.push_str("Changes not staged for commit:\n  (use \"git add")
         if deleted { out.push_str("/rm") }
         out.push_str(" <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n")
+        if for row in rows { if row.dirt != 0 && row.disk != ' ' { break true } } else { false } { out.push_str("  (commit or discard the untracked or modified content in submodules)\n") }
         for row in rows {
             if row.disk == ' ' || row.clash != 0 { continue }
             let line: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -535,6 +543,11 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
             lib.put_name("", lib.relative(row.name, prefix), paint.high, mut line)
             out.push_byte('\t')
             put_mark(paint, "status.changed", line, mut out)
+            if row.moved || row.dirt != 0 {
+                let words: str = ""
+                for (so, what) in [(row.moved, "new commits"), (row.dirt & 1 != 0, "modified content"), (row.dirt & 2 != 0, "untracked content")] { if so { words.push(if words.is_empty() { what.clone() } else { ", $what" }) } }
+                out.push_str(" ($words)")
+            }
             out.push_byte('\n')
         }
         out.push_byte('\n')

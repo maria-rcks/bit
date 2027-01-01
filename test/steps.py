@@ -9,8 +9,11 @@ def shell(line, d, git, env): return subprocess.run(['bash', '-c', f'git() {{ {g
 def state(d):
     if not os.path.isdir(d + '/.git'): return []
     g = lambda *a: subprocess.run([GIT, *a], cwd=d, env={**E, 'GIT_NO_REPLACE_OBJECTS': '1'}, capture_output=True).stdout
-    return [g('for-each-ref'), open(d + '/.git/HEAD').read(), g('status', '-s'), g('reflog', '--all', '--format=%gd %gs'), g('config', '-l', '--local'), sorted(x for x in os.listdir(d + '/.git') if x != 'index'), sorted(os.listdir(d))]
+    return [g('for-each-ref'), open(d + '/.git/HEAD').read(), g('status', '-s'), g('reflog', '--all', '--format=%gd %gs'), flat(g('config', '-l', '--local')), g('submodule', 'status') if os.path.exists(d + '/.gitmodules') else b'', g('ls-files', '-s'), sorted(x for x in os.listdir(d + '/.git') if x != 'index'), sorted(os.listdir(d))]
+# Where either repository is makes no difference.
+flat = lambda t: re.sub(re.escape(D).encode() + rb'/\w+/[go]\b', b'@', t)
 bad = n = 0
+open(D + '/.gitconfig', 'w').write('[protocol "file"]\n\tallow = always\n[init]\n\tdefaultBranch = main\n[gc]\n\tauto = 0\n')
 for name in sys.argv[2:] or LISTS:
     g, o = (f'{D}/{name}/{x}/r' for x in 'go'); [os.makedirs(x) for x in (g, o)]
     for line in LISTS[name]:
@@ -18,7 +21,7 @@ for name in sys.argv[2:] or LISTS:
         if line[0] == '!': [shell(line[1:], x, GIT, {}) for x in (g, o)]; continue
         n += 1; a = shell(line, g, GIT, {}); b = shell(line, o, BIN, {'BLOOD_GIT_ORIGINAL': '/bin/false', 'BLOOD_GIT_SLOW': '1'}); s, t = state(g), state(o)
         # How a command is used is told in our own words.
-        said = lambda x, d: (x.returncode, x.stdout.replace(d.encode(), b'@'), x.stderr.split(b'usage: ')[0].replace(d.encode(), b'@'))
+        said = lambda x, d: (x.returncode, flat(x.stdout), flat(x.stderr.split(b'usage: ')[0]))
         x, y = said(a, g), said(b, o)
         if (x, s) == (y, t): continue
         bad += 1; print(f'DIFF {name}: {line}\n   git  {x}\n   ours {y}'); [print('   ', p, '|', q) for p, q in zip(s, t) if p != q]
