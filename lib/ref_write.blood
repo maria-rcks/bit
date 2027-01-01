@@ -209,7 +209,7 @@ pub fn rename(repo: lib.Repo, mut keeper: bit.lock.Keeper, from: str, to: str, i
         if made is .Err(b) {
             let back: Change = Change { name: from.clone(), new: .Some(id), old: .Some(ZERO), itself: true, aside: true }
             let _ = apply(repo, mut keeper, back, who) catch { _ => {} }
-            if log is .Some(d) { put_log("$base/logs/$from", d) }
+            if log is .Some(d) { put_log("$base/logs/$from", d, syncs(repo)) }
             fail b
         }
     } else { apply(repo, mut keeper, make, who)? }
@@ -220,36 +220,37 @@ pub fn rename(repo: lib.Repo, mut keeper: bit.lock.Keeper, from: str, to: str, i
         all.push_str("${id.hex()} ${id.hex()} ")
         all.push_bytes(who)
         all.push_str("\t$words\n")
-        put_log("$base/logs/$to", all)
+        put_log("$base/logs/$to", all, syncs(repo))
     } else if lib.look("$base/logs/$to").kind is .File {
         // Without a past the name still didn't come out of nothing.
-        put_log("$base/logs/$to", std.bytes.of_str("${id.hex()} ${id.hex()} ${lib.text(std.slice.to_vec(who)) catch { lib.Pass {} => "" }}\t$words\n"))
+        put_log("$base/logs/$to", std.bytes.of_str("${id.hex()} ${id.hex()} ${lib.text(std.slice.to_vec(who)) catch { lib.Pass {} => "" }}\t$words\n"), syncs(repo))
     }
     if current && !copies {
         point_head(repo, mut keeper, to[11..].clone(), std.bytes.of_str(words), who, false)?
         // As git tells it: the old branch went, and the new one came.
-        if log_of(repo, "HEAD", false)? is .Some(path) { append_log(path, id, ZERO, who, std.bytes.of_str(words))?; append_log(path, ZERO, id, who, std.bytes.of_str(words))? }
+        if log_of(repo, "HEAD", false)? is .Some(path) { append_log(path, id, ZERO, who, std.bytes.of_str(words), syncs(repo))?; append_log(path, ZERO, id, who, std.bytes.of_str(words), syncs(repo))? }
     }
     if !copies && !nested { apply(repo, mut keeper, drop, who)? }
 }
 
 /// A ref that gets the name it has: only the reflogs hear of it.
 pub fn rename_to_itself(repo: lib.Repo, name: str, id: lib.Oid, who: [u8], words: str, current: bool) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass, Broken } {
-    if log_of(repo, name, false)? is .Some(path) { append_log(path, id, id, who, std.bytes.of_str(words))? }
+    if log_of(repo, name, false)? is .Some(path) { append_log(path, id, id, who, std.bytes.of_str(words), syncs(repo))? }
     if !current { return }
-    if log_of(repo, "HEAD", false)? is .Some(path) { append_log(path, id, ZERO, who, std.bytes.of_str(words))?; append_log(path, id, id, who, std.bytes.of_str(words))? }
+    if log_of(repo, "HEAD", false)? is .Some(path) { append_log(path, id, ZERO, who, std.bytes.of_str(words), syncs(repo))?; append_log(path, id, id, who, std.bytes.of_str(words), syncs(repo))? }
 }
 
 /// Puts a whole reflog in place at once.
-priv fn put_log(path: str, d: [u8]) needs { std.os.Libc } {
+priv fn put_log(path: str, d: [u8], sync: bool) needs { std.os.Libc } {
     let side: str = "$path.new"
     let done: Result<(), std.os.Errno> = try {
         make_parents(path) catch { lib.Pass {} => fail std.os.Errno { code: std.os.ENOTDIR } }
         let fd: std.os.Fd = std.os.open_bytes(side, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666u32)?
-        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, d)
+        let wrote: Result<(), std.os.Errno> = try { std.os.write_all(fd, d)?; if sync { std.os.sync(fd)? } }
         std.os.close(move fd)?
         wrote?
         std.os.rename_bytes(side, path)?
+        if sync { bit.lock.keep_name(path)? }
     }
     if done is .Err(_) { std.os.unlink_bytes_quiet(side) }
 }
@@ -275,7 +276,7 @@ priv fn change(repo: lib.Repo, mut keeper: bit.lock.Keeper, c: Change, who: [u8]
                 if moves is .Some(list) {
                     let log: Option<str> = .None
                     for s in mut steps { if s.name == "HEAD" { log = s.log.clone(); s.log = .None } }
-                    if log is .Some(path) { for m in list { append_log(path, m.from, m.to, who, m.why)? } }
+                    if log is .Some(path) { for m in list { append_log(path, m.from, m.to, who, m.why, syncs(repo))? } }
                 }
                 finish(repo, c, steps, keeper, packed, who, mut locks)?
             }
@@ -312,7 +313,7 @@ pub fn follow(repo: lib.Repo, mut keeper: bit.lock.Keeper, home: str, branch: st
     let there: lib.Repo = repo.clone()
     there.git_dir = home.clone()
     point_head(there, mut keeper, branch, words, who, false)?
-    if log_of(there, "HEAD", false)? is .Some(path) { append_log(path, ZERO, id, who, words)? }
+    if log_of(there, "HEAD", false)? is .Some(path) { append_log(path, ZERO, id, who, words, syncs(repo))? }
 }
 
 /// Makes `name` stand for another ref, as [[point_head]] does with `HEAD`.
@@ -345,7 +346,7 @@ pub fn point(repo: lib.Repo, mut keeper: bit.lock.Keeper, name: str, to: str, me
             if wrote is .Err(_) { keeper.abandon(move l); fail lib.Pass {} }
             // A branch without a commit leaves no trace, as in git.
             if after is .Some(id) && logs { if log is .Some(path) {
-                let logged: Result<(), Broken> = try append_log(path, before, id, who, message)
+                let logged: Result<(), Broken> = try append_log(path, before, id, who, message, sync)
                 if logged is .Err(b) { bad = .Some(b.text.clone()) }
             } }
             if bad is .Some(text) { keeper.abandon(move l); fail Broken { text: text.clone() } }
@@ -412,11 +413,11 @@ pub fn hold_all(repo: lib.Repo, mut keeper: bit.lock.Keeper, all: Vec<Change>, k
 }
 
 /// Makes the changes. `Broken` when that broke off halfway.
-pub fn Held.go(move h: Held, repo: lib.Repo, keeper: bit.lock.Keeper, who: [u8]) needs { std.os.Libc } fails { Broken } {
+pub fn Held.go(move h: Held, repo: lib.Repo, keeper: bit.lock.Keeper, who: [u8]) needs { lib.StatSys, std.os.Libc } fails { Broken } {
     let Held { all, keep, plans, locks, starts, away, packed } = move h
     let done: Result<(), Broken> = try {
         for n in 0..all.len() { if all[n].new.is_some() { put_new(repo, all[n], plans[n], keeper, who, mut locks, starts[n])? } }
-        for n in 0..all.len() { if all[n].new.is_none() && !keep[n] { note_gone(all[n], plans[n], who)? } }
+        for n in 0..all.len() { if all[n].new.is_none() && !keep[n] { note_gone(repo, all[n], plans[n], who)? } }
         if away.len() > 0 { take_away(repo, away, keeper, packed)? }
     }
     Vec.drain_with(move locks) { move l => keeper.abandon(move l) }
@@ -596,7 +597,8 @@ priv fn without(d: [u8], name: str) -> Option<std.bytes.Bytes> fails { lib.Pass 
     .Some(out)
 }
 
-priv fn append_log(path: str, before: lib.Oid, after: lib.Oid, who: [u8], message: [u8]) needs { std.os.Libc } fails { Broken } {
+/// `sync`: the line is on the disk before anything that comes after it, and so is the name of a new file.
+priv fn append_log(path: str, before: lib.Oid, after: lib.Oid, who: [u8], message: [u8], sync: bool) needs { lib.StatSys, std.os.Libc } fails { Broken } {
     let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
     line.push_str("${before.hex()} ${after.hex()} ")
     line.push_bytes(who)
@@ -605,31 +607,33 @@ priv fn append_log(path: str, before: lib.Oid, after: lib.Oid, who: [u8], messag
     line.push_byte('\n')
     let code: i32 = try {
         make_parents(path) catch { lib.Pass {} => fail std.os.Errno { code: std.os.ENOTDIR } }
+        let fresh: bool = sync && !lib.named(path)
         let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o666u32)?
-        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, line)
+        let wrote: Result<(), std.os.Errno> = try { std.os.write_all(fd, line)?; if sync { std.os.sync(fd)? } }
         std.os.close(move fd)?
+        if fresh { bit.lock.keep_name(path)? }
         if wrote is .Err(e) { e.code } else { 0 }
     } catch { std.os.Errno { code } => code }
     if code != 0 { fail Broken { text: "unable to append to '$path': ${std.sys.io_of(code, "").kind.message()}" } }
 }
 
 priv fn finish(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Keeper, packed: Option<std.bytes.Bytes>, who: [u8], mut locks: Vec<bit.lock.Lock>)
-    needs { std.os.Libc } fails { Broken }
+    needs { lib.StatSys, std.os.Libc } fails { Broken }
 {
     if c.new.is_some() { put_new(repo, c, steps, keeper, who, mut locks, 0)?; return }
-    note_gone(c, steps, who)?
+    note_gone(repo, c, steps, who)?
     take_away(repo, [value_name(steps)], keeper, packed)?
 }
 
 /// `HEAD` and other refs that stand for a deleted one keep their reflogs, and say there that it is gone.
-priv fn note_gone(c: Change, steps: Vec<Step>, who: [u8]) needs { std.os.Libc } fails { Broken } {
-    for s in steps { if !s.value && s.write && !is_zero(s.before) { if s.log is .Some(path) { append_log(path, s.before, ZERO, who, c.message) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } } } } }
+priv fn note_gone(repo: lib.Repo, c: Change, steps: Vec<Step>, who: [u8]) needs { lib.StatSys, std.os.Libc } fails { Broken } {
+    for s in steps { if !s.value && s.write && !is_zero(s.before) { if s.log is .Some(path) { append_log(path, s.before, ZERO, who, c.message, syncs(repo)) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } } } } }
 }
 
 priv fn syncs(repo: lib.Repo) -> bool { (bit.settings.sync_of(repo.config) ?? bit.settings.Sync { loose: false, index: false, refs: true }).refs }
 
 /// Writes the new value and the reflogs. The locks of `steps` begin at `from`.
-priv fn put_new(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Keeper, who: [u8], mut locks: Vec<bit.lock.Lock>, from: u64) needs { std.os.Libc } fails { Broken } {
+priv fn put_new(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Keeper, who: [u8], mut locks: Vec<bit.lock.Lock>, from: u64) needs { lib.StatSys, std.os.Libc } fails { Broken } {
     let after: lib.Oid = c.new ?? ZERO
     let name: str = value_name(steps)
     let sync: bool = syncs(repo)
@@ -637,7 +641,7 @@ priv fn put_new(repo: lib.Repo, c: Change, steps: Vec<Step>, keeper: bit.lock.Ke
         let s: view Step = steps[i]
         if !s.write { continue }
         if s.log is .Some(path) {
-            append_log(path, s.before, after, who, c.message) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } }
+            append_log(path, s.before, after, who, c.message, sync) catch { Broken { text } => fail Broken { text: "cannot update the ref '${s.name}': $text" } }
         }
         if !s.value { continue }
         locks[from + i].write("${after.hex()}\n") catch { _ => fail Broken { text: "couldn't write '$name'" } }

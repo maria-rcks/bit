@@ -22,4 +22,12 @@ for value in (None, 'objects,reference', 'all', 'none', 'loose-object', 'index',
                 for k, v in (('core.fsync', value), ('core.fsyncMethod', method)): v is not None and run(R, 'config', k, v, cwd=w)
                 r = run('strace', '-y', '-f', '-o', d + '/log', exe, *cmd, cwd=w); got.append((r.returncode, r.stdout, r.stderr, kinds(d + '/log')))
             if got[0][:3] != got[1][:3] or got[0][3] - got[1][3]: bad += 1; print('DIFF', value, method, cmd, got)
+# Ours alone: with refs to be flushed, the line in the reflog is on the disk before the ref has its new name, and a reflog that is written anew before it has its own.
+for cmd, log, ref in ((['stash', '-q'], 'logs/refs/stash', 'refs/stash'), (['stash', 'drop', '-q', 'stash@{1}'], 'logs/refs/stash.lock', 'logs/refs/stash'), (['stash', 'pop', '-q'], 'logs/refs/stash.lock', 'logs/refs/stash'), (['commit', '-qam', 'x'], 'logs/refs/heads/main', 'refs/heads/main'), (['commit', '-qam', 'x'], 'logs/HEAD', 'refs/heads/main')):
+    for value in ('committed', 'none'):
+        w = d + '/w'; shutil.rmtree(w, ignore_errors=True); shutil.copytree(b, w); run(R, 'config', 'core.fsync', value, cwd=w); n += 1
+        for k in range(3 if cmd[0] == 'stash' and len(cmd) > 2 else 1): open(w + '/a', 'w').write(f'again {k}'); cmd[0] == 'stash' and len(cmd) > 2 and run(R, 'stash', '-q', cwd=w)
+        open(w + '/n9', 'w').write('x'); len(cmd) > 2 and cmd[1] == 'drop' or open(w + '/a', 'a').write(''); r = run('strace', '-y', '-f', '-o', d + '/log', O, *cmd, cwd=w); lines = open(d + '/log', errors='replace').read().splitlines()
+        flushed = next((i for i, l in enumerate(lines) if re.search(r'f(data)?sync\(\d+<[^>]*/\.git/' + (re.escape(log) if not log.endswith('.lock') else r'logs/refs/\.?[^/>]*\.lock') + '>', l)), None); named = next((i for i, l in enumerate(lines) if 'rename' in l and l.split('"')[-2].endswith('.git/' + ref)), None)
+        if r.returncode or named is None or (value == 'none') != (flushed is None) or flushed is not None and flushed > named: bad += 1; print('DIFF ours', value, cmd, r.returncode, r.stderr, log, flushed, named)
 print(f'same: {n} fsync cases, {bad} differences; {len(open(hand).read().splitlines())} handed to the original'); shutil.rmtree(d)
