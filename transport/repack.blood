@@ -753,12 +753,20 @@ priv fn loosen(t: transport.odb.Table, g: transport.graph.Graph, r: transport.gr
         let fresh: str = "$folder/tmp_obj_${path[path.len() - 12..]}"
         let whole: std.bytes.Bytes = bit.objects.header(match g.info[i].kind { 1 => .Commit, 2 => .Tree, 4 => .Tag, _ => .Blob }, data.len())
         whole.push_bytes(data)
-        std.sys.Fs.write(fresh, std.compress.deflate.deflate_zlib_level(whole, opt.level))?
+        // On disk before its pack goes: after a power cut an empty file under this name would pass for the object.
+        let wrote: Result<(), std.os.Errno> = try {
+            let fd: std.os.Fd = std.os.open_bytes(fresh, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o444u32)?
+            let r: Result<(), std.os.Errno> = try { std.os.write_all(fd, std.compress.deflate.deflate_zlib_level(whole, opt.level))?; std.os.sync(fd)? }
+            std.os.close(move fd)?
+            r?
+        }
+        if wrote is .Err(e) { remove(fresh); fail std.sys.io_of(e.code, fresh) }
         transport.sys.set_time(fresh, t.secs[i].to_i64())
         std.sys.Fs.rename(fresh, path)?
         folders.insert(folder)
     }
     for f in folders.items_view() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f))? }
+    if folders.len() > 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(t.dir))? }
 }
 
 /// Deletes the packs and loose files the new packs replace. An object that was to be dropped but
