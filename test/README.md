@@ -6,7 +6,7 @@ Run them on a machine you can throw away: some fill a disk, kill processes at ev
 test/setup.sh   # Ubuntu 24.04: packages, Blood, git 2.47.3 in /opt/git-2.47.3
 ./build.sh dist/git https
 test/all.sh     # about three minutes on 16 cores
-test/suite.sh   # git's own tests. It sets GIT_TEST_EXEC_PATH, with which bit hands over, so it says little about bit
+test/suite.sh   # git's own tests, with bit alone and with git: how many pass without git's help. About seven minutes on 4 cores
 ```
 
 Every test runs real git and bit on the same made-up repository and compares. `BIT` names another program to test, `GIT` another git.
