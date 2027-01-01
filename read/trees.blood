@@ -2,7 +2,33 @@
 /// renames unless told to, and take a file whose times changed for a changed one.
 namespace read
 
-fn compare_plain(repo: lib.Repo, words: Vec<str>) -> u8 needs { bit.sys.ProcSys, std.sys.Process, Small } fails { lib.Pass } {
+/// A word that stands for more than one object, or for one to leave out: `A..B`, `A...B`, `^A`, `A^!`, `A^@` and `A^-`.
+fn several(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, w: str) -> Option<Vec<(lib.Oid, bool)>> needs { std.tasks.Tasks, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { lib.Pass } {
+    let out: Vec<(lib.Oid, bool)> = []
+    try {
+        let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
+        if w.starts_with("^") { let at: lib.Oid = lib.name_rev(repo, packed, mut store, mut h, w[1..].clone())?.id; out.push((at, true)) }
+        else if w.ends_with("^!") || w.ends_with("^@") || w.ends_with("^-") {
+            let named: lib.Oid = lib.name_rev(repo, packed, mut store, mut h, w[0..w.len() - 2].clone())?.id
+            let id: lib.Oid = lib.peel(mut store, named)?
+            let whole: bool = w.ends_with("^@")
+            if !whole { out.push((id, false)) }
+            for p in lib.read_commit(mut store, id)?.parents { out.push((p, !whole)); if w.ends_with("^-") { break } }
+        } else if dots < w.len() && w != ".." {
+            let wide: bool = w[dots..].starts_with("...")
+            let (left, right): (str, str) = (w[0..dots].clone(), w[dots + if wide { 3 } else { 2 }..].clone())
+            let a: lib.Oid = lib.name_rev(repo, packed, mut store, mut h, if left.is_empty() { "HEAD" } else { left })?.id
+            let b: lib.Oid = lib.name_rev(repo, packed, mut store, mut h, if right.is_empty() { "HEAD" } else { right })?.id
+            // With what both have in common there are three.
+            if wide { fail lib.Pass {} }
+            out.push((a, true))
+            out.push((b, false))
+        } else { return .None }
+    } catch { lib.NoName { .. } => return .None, _ => ? }
+    .Some(out)
+}
+
+fn compare_plain(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Fs, bit.sys.ProcSys, std.sys.Process, Small } fails { lib.Pass } {
     let trees: bool = words[0] == "diff-tree"
     let shape: Shape = Shape.new(false)
     // The plumbing doesn't look at the terminal.
@@ -42,12 +68,18 @@ fn compare_plain(repo: lib.Repo, words: Vec<str>) -> u8 needs { bit.sys.ProcSys,
         let h: lib.History = lib.open_history(repo)
         let ids: Vec<lib.Oid> = []
         let specs: Vec<lib.Spec> = []
+        // Whether the last tree is one to start from, as `A` in `A..B`.
+        let last: bool = false
         let in_paths: bool = false
         for w in named {
-            let most: u64 = if trees { 2 } else if words[0] == "diff-index" { 1 } else { 0 }
+            if trees && !in_paths { if several(repo, packed, mut store, mut h, w)? is .Some(found) {
+                for (id, less) in found { ids.push(id); last = less }
+                continue
+            } }
+            let most: u64 = if trees { 99 } else if words[0] == "diff-index" { 1 } else { 0 }
             if !in_paths && ids.len() < most {
                 let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, w)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
-                if id is .Some(at) { ids.push(at); continue }
+                if id is .Some(at) { ids.push(at); last = false; continue }
             }
             // From here on they are paths, which have to be there.
             if split { fail lib.Pass {} }
@@ -68,7 +100,8 @@ fn compare_plain(repo: lib.Repo, words: Vec<str>) -> u8 needs { bit.sys.ProcSys,
         shape.basics(repo.config)?
         shape.colours(repo.config)?
         if trees {
-            if ids.is_empty() { fail lib.Pass {} }
+            if ids.is_empty() || ids.len() > 2 || (ids.len() == 1 && last) { fail lib.Pass {} }
+            if last { ids = [ids[1], ids[0]] }
             let (old, new): (Option<lib.Oid>, Option<lib.Oid>) = (.None, .None)
             if ids.len() == 2 { old = .Some(lib.peel_to_tree(mut store, ids[0])?); new = .Some(lib.peel_to_tree(mut store, ids[1])?) } else {
                 let top: lib.Oid = lib.peel(mut store, ids[0])?

@@ -433,12 +433,6 @@ pub fn holds_repository(dir: str, depth: u64) -> bool needs { std.os.Libc } fail
     false
 }
 
-/// Whether a tree has something in a folder of this name.
-priv fn holds_below(ix: bit.index.Index, name: Vec<u8>) -> bool {
-    for e in ix.entries { let p: [u8] = ix.path(e); if p.len > name.len() && p[name.len()] == '/' && std.bytes.eq(p[0..name.len()], name) { return true } }
-    false
-}
-
 /// Raises `Pass` when a folder on the way to `path` is a link or a file. git would replace it.
 priv fn clear_way(path: [u8], mut known: std.bytes.Bytes, gone: Set<Vec<u8>>) needs { std.os.Libc } fails { lib.Pass } {
     let end: u64 = 0
@@ -663,6 +657,15 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         }
         if !missed.is_empty() { return Restore { ix: move ix, writes: [], places: [], gone: [], fresh: [], missed } }
         if !open.is_empty() { return Restore { ix: move ix, writes: [], places: [], gone: [], fresh: [], torn: move open } }
+        // What comes takes the place of a folder or file of its name.
+        let (come, above): (Set<Vec<u8>>, Set<Vec<u8>>) = (Set.new(), Set.new())
+        for p in puts { let _ = come.insert(p.path.clone()); for k in 1..p.path.len() { if p.path[k] == '/' { let _ = above.insert(p.path.view_of()[0..k].to_vec()) } } }
+        for i in 0..ix.entries.len() {
+            let name: [u8] = ix.path(ix.entries[i])
+            if drop[i] || !(above.contains(name.to_vec()) || for k in 1..name.len { if name[k] == '/' && come.contains(name[0..k].to_vec()) { break true } } else { false }) { continue }
+            drop[i] = true
+            if gone.len() == 0 || !std.bytes.eq(gone[gone.len() - 1], name) { gone.push(name.to_vec()) }
+        }
         if !ix.merge(drop, puts) { fail lib.Pass {} }
         if to_disk { for e in ix.entries { chosen.push(!bit.sparse.skips(e) && lib.covers(near, ix.path(e)) && from.at(ix.path(e)).is_some()) } }
     } else {
@@ -920,12 +923,13 @@ priv fn calm(repo: lib.Repo) needs { lib.StatSys } fails { lib.Pass } {
 priv fn noted(repo: lib.Repo, file: str) -> bool needs { lib.StatSys } { lib.named("${repo.git_dir}/$file") }
 
 /// `switch` refuses while a merge or the like is under way. `checkout` ends it: this is what it says then.
-priv fn under_way(q: Ask, repo: lib.Repo) -> str needs { std.sys.Stdio, lib.StatSys } fails { lib.Pass, Quit } {
+priv fn under_way(q: Ask, repo: lib.Repo) -> str needs { std.sys.Stdio, lib.StatSys, std.os.Libc } fails { lib.Pass, Quit } {
     if noted(repo, "MERGE_AUTOSTASH") { fail lib.Pass {} }
     let (merge, am, rebase): (bool, bool, bool) = (noted(repo, "MERGE_HEAD"), noted(repo, "rebase-apply/applying"), noted(repo, "rebase-merge") || noted(repo, "rebase-apply"))
     let (pick, back): (bool, bool) = (noted(repo, "CHERRY_PICK_HEAD"), noted(repo, "REVERT_HEAD"))
-    if noted(repo, "sequencer") && !pick && !back { fail lib.Pass {} }
     if q.command is .Switch {
+        // Between two of several picks only the list is there.
+        if !pick && !back { if lib.read_small("${repo.git_dir}/sequencer/todo", 67108864)? is .Some(d) { if lib.starts(d, b"revert ") { back = true } else { pick = true } } }
         for (is_so, doing, name) in [(merge, "while merging", "merge"), (am, "in the middle of an am session", "am"), (rebase, "while rebasing", "rebase"), (pick, "while cherry-picking", "cherry-pick"), (back, "while reverting", "revert")] {
             if !is_so { continue }
             lib.report("fatal: cannot switch branch $doing\nConsider \"git $name --quit\" or \"git worktree add\".")
@@ -2016,14 +2020,18 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
             let (h, i, m): (Option<u64>, Option<u64>, Option<u64>) = (was.at(name), ix.at(name), next.at(name))
             if alike(ix, i, next, m) { if i.is_none() && left_over(repo, name)? { lost.push(name.clone()) }; continue }
             if !alike(was, h, next, m) { changed.push(name.clone()); let _ = overwritten.insert(name.clone()); continue }
-            // A new file that is staged where the other commit has a folder of its name. And one in a folder that is a file there, which git loses without a word.
-            if i.is_some() && m.is_none() {
-                if holds_below(next, name) { strange.push(name.clone()); continue }
-                if for k in 1..name.len() { if name[k] == '/' && next.at(name.view_of()[0..k]).is_some() { break true } } else { false } { changed.push(name.clone()); let _ = overwritten.insert(name.clone()); continue }
-            }
             staged.push((name.clone(), if m.is_none() { 'A' } else if i.is_none() { 'D' } else if kind_at(was, h) != kind_at(ix, i) { 'T' } else { 'M' }))
             if i is .Some(k) { puts.push(bit.index.Put { path: name.clone(), mode: ix.entries[k].mode, id: ix.entries[k].id, st: std.sys.zero_stat() }) } else if m is .Some(k) { gone[k] = true }
         }
+        // A new file that is staged where the other commit has a folder of its name. And one in a folder that is a file there, which git loses without
+        // a word. Where the other one is staged as gone, both come along.
+        let odd: Set<Vec<u8>> = Set.new()
+        for p in puts {
+            if was.at(p.path).is_some() || next.at(p.path).is_some() { continue }
+            if for k in 0..next.entries.len() { let n: [u8] = next.path(next.entries[k]); if !gone[k] && n.len > p.path.len() && n[p.path.len()] == '/' && lib.starts(n, p.path) { break true } } else { false } { strange.push(p.path.clone()); let _ = odd.insert(p.path.clone()) }
+            else if for k in 1..p.path.len() { if p.path[k] == '/' && (if next.at(p.path.view_of()[0..k]) is .Some(f) { !gone[f] } else { false }) { break true } } else { false } { changed.push(p.path.clone()); let _ = overwritten.insert(p.path.clone()); let _ = odd.insert(p.path.clone()) }
+        }
+        if !odd.is_empty() { puts.retain { p => !odd.contains(p.path) }; staged.retain { x => !odd.contains(x.0) } }
         if !next.merge(gone, puts) { fail lib.Pass {} }
         if staged.len() > 0 { bit.trees.repair(mut next, mut store, bit.objects.Writer.at("${repo.common}/objects", .Sha1))? }
     }
@@ -2072,7 +2080,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
                 let code: i32 = std.os.lstat_bytes_code(name, mut st)
                 if code == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 && !bit.write.add.through_link(name, mut known) { changed.push(name.to_vec()) }
                 else if code == 0 && !bit.write.add.through_link(name, mut known) && !lib.named("${lib.text(name)?}/.git") && holds_work(repo, lib.text(name)?, leaving, 0)? { full.push(name.to_vec()); continue }
-                else if code != std.os.ENOENT { fail lib.Pass {} }
+                else if code != std.os.ENOENT && code != std.os.ENOTDIR { fail lib.Pass {} }
             }
             if !stays { gone.push(name.to_vec()); leaving.insert(name.to_vec()) }
         }

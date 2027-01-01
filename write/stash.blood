@@ -347,25 +347,21 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
         if kind != 0o100000u32 && kind != 0o120000u32 { fail lib.Pass {} }
         items.push(bit.write.add.Item { path: p.path.clone(), st })
     }
-    // git would delete it when it puts back what the commit has, and it is in no stash.
+    // What is in the way of something in the last commit. git deletes it and has it in no stash. Here it goes into the stash like the files of `-u`.
     let list_lost: Vec<str> = []
     if !q.untracked && !q.staged && !q.aside {
         let known: Set<Vec<u8>> = Set.new()
         for e in ix.entries { let _ = known.insert(ix.path(e).to_vec()) }
         for name in taken {
-            if bit.write.checkout.in_the_way(name, known) is .Some(other) { let t: str = lib.text(other)?.clone(); if !lib.ignored(repo, other, false)? && !list_lost.contains(t) { list_lost.push(t) } }
-            else if std.os.lstat_bytes_code(name, mut folder) == 0 && bit.write.add.is_folder(folder) && bit.write.checkout.holds_work(repo, lib.text(name)?, known, 0)? { list_lost.push(lib.text(name)?.clone()) }
-        }
-        if specs.is_empty() && !list_lost.is_empty() {
-            let text: str = "error: The following untracked files are where the last commit has something else, and would be lost:\n"
-            for t in list_lost { text.push("\t$t\n") }
-            lib.report("${text}Please move them, or stash them too with -u.")
-            return 1
+            if bit.write.checkout.in_the_way(name, known) is .Some(other) { let t: str = lib.text(other)?.clone(); if !list_lost.contains(t) { list_lost.push(t) } }
+            else if std.os.lstat_bytes_code(name, mut folder) == 0 && bit.write.add.is_folder(folder) && bit.write.checkout.holds_work(repo, lib.text(name)?, known, 0)? { strangers(lib.text(name)?, known, mut list_lost)? }
         }
     }
     bit.outgoing.sound(repo, ix)?
     let lost: Option<str> = .None
     let new: Vec<Vec<u8>> = []
+    let extra: bool = specs.is_empty() && !list_lost.is_empty()
+    if extra { for t in list_lost { new.push(std.slice.to_vec(std.bytes.of_str(t))) }; new.sort_by { a, b => std.bytes.cmp(a, b) } }
     let empty: Vec<Vec<u8>> = []
     if q.untracked {
         // It would be untracked itself, with its lock beside it.
@@ -392,7 +388,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     // Git stores them first, and so it says first how their lines end.
     let other: bit.index.Index = bit.index.Index.new(.Sha1)
     let files: Vec<bit.index.Put> = []
-    if q.untracked {
+    if q.untracked || extra {
         let list: Vec<bit.write.add.Item> = []
         for n in new { list.push(bit.write.add.Item { path: n.clone(), st: std.os.lstat_bytes(n) catch { std.os.Errno { .. } => fail lib.Pass {} } }) }
         // They go into an index of their own, which has no attributes files.
@@ -438,7 +434,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     let _ = lib.put_subject(bit.messages.body_of(lib.message_of(commit)), 0, mut on)
     let first: lib.Oid = record(mut store, mut w, staged, [head], author, who, b"index on ", on, true)?
     let parents: Vec<lib.Oid> = [head, first]
-    if q.untracked {
+    if q.untracked || extra {
         if !other.merge([], files) { fail lib.Pass {} }
         let tree: lib.Oid = bit.trees.short(bit.trees.store_shared(mut other, mut store, mut w)?)?
         parents.push(record(mut store, mut w, tree, [], author, who, b"untracked files on ", on, true)?)
@@ -467,6 +463,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     // From here on everything is safe in the stash.
     if lost is .Some(text) { let _ = lib.complain(text) }
     if !q.quiet { let _ = bit.sys.say("Saved working directory and index state "); let _ = bit.sys.say(title); let _ = bit.sys.say("\n") }
+    if extra && !q.quiet { for t in list_lost { lib.report("hint: '$t' was untracked and in the way; it is in this stash too, as stash@{0}^3:$t") } }
     if !specs.is_empty() && !q.staged { return take_out(q, head, staged, handed, list_lost.is_empty()) }
     // With paths git takes files away one by one, and has no eye for folders.
     if specs.is_empty() { for e in empty { new.push(e.clone()) } }
@@ -490,8 +487,18 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
         if settle(.Reset, ["reset", "-q"]) != 0 { return stuck() }
     }
     if !q.keep { return 0 }
+    // Without a file there is nothing to put back.
+    if staged.hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" { return 0 }
     // What was staged comes back, in the index and in the files.
     if settle(.Restore, ["restore", "--source=${first.hex()}", "--staged", "--worktree", "--", ":(top)"]) != 0 { lib.report("error: could not put back what was staged. All of your changes are safe in stash@{0}."); 1 } else { 0 }
+}
+
+/// Files in a folder that the index doesn't know.
+priv fn strangers(dir: str, known: Set<Vec<u8>>, mut out: Vec<str>) needs { std.os.Libc } fails { lib.Pass } {
+    for e in lib.inside(dir)? {
+        let path: str = "$dir/${e.name}"
+        if e.kind is .Dir { strangers(path, known, mut out)? } else if !known.contains(std.slice.to_vec(std.bytes.of_str(path))) && !out.contains(path) { out.push(path) }
+    }
 }
 
 priv fn before_has(before: Vec<bit.index.Put>, path: [u8]) -> bool { for p in before { if std.bytes.eq(p.path, path) { break true } } else { false } }

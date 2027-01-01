@@ -186,7 +186,7 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop 
         }
         if q.format == "stgit" { mails.push(from_stgit(text)); continue }
         if q.format == "hg" { mails.push(from_hg(text)?); continue }
-        for m in split(text, returns) { mails.push(m.clone()) }
+        for m in split(text, returns) { if mails.is_empty() && is_note(m) { continue }; mails.push(m.clone()) }
     }
     if mails.is_empty() { return 0 }
     // What this can't read is found before anything is written.
@@ -232,7 +232,7 @@ fn bit_quoted(w: str) -> str { transport.address.quoted(w) }
 /// A mailbox, a mail, or what looks like the head of one.
 fn is_mail(d: [u8]) -> bool {
     let at: u64 = 0
-    while at < d.len && (d[at] == '\n' || d[at] == '\r') { at += 1 }
+    while at < d.len && lib.is_space(d[at]) { at += 1 }
     if at == d.len { return false }
     if lib.starts(d[at..], b"From ") || lib.starts(d[at..], b"From: ") { return true }
     let any: bool = false
@@ -267,7 +267,7 @@ fn last_slash(s: str) -> u64 { let k: u64 = s.len(); while k > 0 { k -= 1; if s.
 /// What kind of patch a file holds, by its first lines. Nothing where that isn't clear.
 fn format_of(d: [u8]) -> str {
     let at: u64 = 0
-    while at < d.len && (d[at] == '\n' || d[at] == '\r') { at += 1 }
+    while at < d.len && lib.is_space(d[at]) { at += 1 }
     if lib.starts(d[at..], b"From ") || lib.starts(d[at..], b"From: ") { return "mbox" }
     if lib.starts(d[at..], b"# This series applies on GIT commit") { return "stgit-series" }
     if lib.starts(d[at..], b"# HG changeset patch") { return "hg" }
@@ -329,7 +329,7 @@ fn from_hg(d: [u8]) -> std.bytes.Bytes fails { lib.Pass, Stop } {
 fn split(d: [u8], returns: bool) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
     let at: u64 = 0
-    while at < d.len && (d[at] == '\n' || d[at] == '\r') { at += 1 }
+    while at < d.len && lib.is_space(d[at]) { at += 1 }
     while at < d.len {
         let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
         let l: [u8] = d[at..end]
@@ -345,6 +345,12 @@ fn low(l: [u8], word: str) -> bool { l.len >= word.len() && std.bytes.eq_ignore_
 
 /// The same before a blank, or the end of the line.
 fn heads(l: [u8], word: str) -> bool { low(l, word) && (l.len == word.len() || lib.is_space(l[word.len()])) }
+
+/// The first mail of a mailbox of Pine, which is for Pine itself.
+fn is_note(d: [u8]) -> bool {
+    let head: [u8] = d[0..std.num.min(std.bytes.find(d, 0, d.len, "\n\n"), d.len)]
+    lib.starts(head, b"From MAILER-DAEMON ") && std.bytes.find(head, 0, head.len, "\nSubject: DON'T DELETE THIS MESSAGE -- FOLDER INTERNAL DATA") < head.len
+}
 
 /// Takes a mail apart.
 fn read(d: [u8], keep: bool, keep_others: bool, cut: bool, named: bool) -> Mail fails { lib.Pass } {
@@ -392,7 +398,7 @@ fn read(d: [u8], keep: bool, keep_others: bool, cut: bool, named: bool) -> Mail 
     while at < b.len {
         let end: u64 = std.num.min(std.bytes.find_byte(b, at, b.len, '\n') + 1, b.len)
         let l: [u8] = b[at..end]
-        if parts(l) { m.patch.push_bytes(b[at..]); break }
+        if !(cut && is_scissors(l)) && parts(l) { m.patch.push_bytes(b[at..]); break }
         at = end
         let line: std.bytes.Bytes = std.bytes.Bytes.new()
         put_letters(l, letters, mut line)?
@@ -434,17 +440,20 @@ fn parts(l: [u8]) -> bool {
     true
 }
 
-/// A line of dashes with `>8` or `8<` in it.
+/// A line that is mostly dashes with `>8` or `8<` in it, at least eight wide. Blanks behind a mark count as marks, as long as they
+/// are fewer than half of them.
 fn is_scissors(l: [u8]) -> bool {
-    let (dashes, others, cuts, k): (u64, u64, bool, u64) = (0, 0, false, 0)
+    let (marks, blanks, cuts, on, first, last): (u64, u64, bool, bool, u64, u64) = (0, 0, false, false, l.len, 0)
+    let k: u64 = 0
     while k < l.len {
-        if lib.is_space(l[k]) { k += 1; continue }
-        if l[k] == '-' { dashes += 1; k += 1; continue }
-        if k + 1 < l.len && ((l[k] == '>' && (l[k + 1] == '8' || l[k + 1] == '%')) || ((l[k] == '8' || l[k] == '%') && l[k + 1] == '<')) { cuts = true; dashes += 2; k += 2; continue }
-        others += 1
-        k += 1
+        if lib.is_space(l[k]) { if on { blanks += 1 }; k += 1; continue }
+        if first == l.len { first = k }
+        last = k
+        if l[k] == '-' { marks += 1; on = true; k += 1 }
+        else if k + 1 < l.len && ((l[k] == '>' && (l[k + 1] == '8' || l[k + 1] == '%')) || ((l[k] == '8' || l[k] == '%') && l[k + 1] == '<')) { marks += 2; cuts = true; on = true; k += 2 }
+        else { on = false; k += 1 }
     }
-    cuts && dashes >= 8 / 2 && dashes > others
+    cuts && last + 1 >= first + 8 && (marks + blanks) * 3 > last + 1 - first && blanks < marks
 }
 
 /// A subject without `Re:` and what stands in brackets before it. With `others` only brackets that speak of a patch go.
