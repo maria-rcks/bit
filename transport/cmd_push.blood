@@ -9,6 +9,8 @@ pub struct Ask {
     lease: bool = false
     /// `--force-with-lease=REF[:OBJECT]`; without an object it is what our copy of the ref says.
     leases: Vec<(str, Option<str>)> = []
+    /// `--force-if-includes`, or not, where it is said.
+    includes: Option<bool> = .None
     all: bool = false
     mirror: bool = false
     tags: bool = false
@@ -91,6 +93,8 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "-f" | "--force" => { q.force = true },
             "--no-force" => { q.force = false },
             "--force-with-lease" => { q.lease = true },
+            "--force-if-includes" => { q.includes = .Some(true) },
+            "--no-force-if-includes" => { q.includes = .Some(false) },
             "--no-force-with-lease" => { q.lease = false; q.leases = [] },
             "--all" | "--branches" => { q.all = true },
             "--mirror" => { q.mirror = true },
@@ -348,7 +352,7 @@ fn talk(q: Ask, o: Ours, specs: Vec<Spec>, from: Vec<(str, Option<lib.Oid>)>, na
     if q.verify {
         let said: str = ""
         for i in items {
-            if i.state == .Same || (i.state == .Rejected && (i.note == "non-fast-forward" || i.note == "stale info")) { continue }
+            if i.state == .Same || (i.state == .Rejected && (i.note == "non-fast-forward" || i.note == "stale info" || i.note == UNSEEN)) { continue }
             said.push("${if i.new.is_none() { "(delete)" } else { i.full }} ${(i.new ?? lib.NO_ID).hex()} ${i.name} ${(i.old ?? lib.NO_ID).hex()}\n")
         }
         if bit.hooks.run(o.repo, "pre-push", [name.clone(), url.clone()], std.bytes.of_str(said), true)? != 0 { if s.piped { let _ = try s.tell("0000") }; fail failed(shown) }
@@ -364,7 +368,7 @@ fn talk(q: Ask, o: Ours, specs: Vec<Spec>, from: Vec<(str, Option<lib.Oid>)>, na
         if !there.able("atomic") { fail die("the receiving end does not support --atomic push") }
         for i in items {
             if i.state != .Rejected { continue }
-            let n: u64 = if i.note == "non-fast-forward" { 2 } else if i.note == "already exists" { 3 } else if i.note == "fetch first" { 5 } else if i.note == "needs force" { 6 } else { 7 }
+            let n: u64 = if i.note == "non-fast-forward" { 2 } else if i.note == "already exists" { 3 } else if i.note == "fetch first" { 5 } else if i.note == "needs force" { 6 } else if i.note == UNSEEN { 9 } else { 7 }
             std.sys.Stdio.eprintln("error: atomic push failed for ref ${i.name}. status: $n")
             for k in 0..items.len() { if items[k].state == .Ready { items[k].state = .Rejected; items[k].note = "atomic push failed" } }
             // Nothing more to come. It may have something to say about that.
@@ -503,6 +507,21 @@ fn follow_tags(o: Ours, theirs: Map<str, u64>, mut made: Vec<Item>, mut taken: S
 /// Our ref that follows `name` of the other side.
 fn copy_of(copies: Vec<transport.refspec.Spec>, name: str) -> Option<str> { for s in copies { if through(s.from, name, s.to) is .Some(t) { if !t.is_empty() { return .Some(t) } } }; .None }
 
+/// The refusal of `--force-if-includes`.
+const UNSEEN: str = "remote ref updated since checkout"
+
+/// Whether our branch of this name has ever had a commit in it, by its reflog.
+fn has_had(repo: lib.Repo, mut store: lib.Store, mut h: lib.History, name: str, id: lib.Oid) -> bool needs { Sys } fails { lib.Pass } {
+    let lines: Vec<lib.LogLine> = lib.read_reflog(repo, name)? ?? []
+    let seen: Set<lib.Oid> = Set.new()
+    for k in 0..lines.len() {
+        let one: lib.Oid = lines[lines.len() - 1 - k].new
+        if one == lib.NO_ID || !seen.insert(one) || !lib.is_here(mut store, one)? { continue }
+        if one == id || lib.leads_to(mut store, mut h, one, id)? { return true }
+    }
+    false
+}
+
 /// Finds out which changes the other side would lose something by. `web` says that it is reached over HTTP.
 fn judge(q: Ask, o: Ours, there: transport.advert.Advert, copies: Vec<transport.refspec.Spec>, web: bool, mut items: Vec<Item>, mut store: lib.Store, mut h: lib.History) needs { Sys } fails { lib.Pass, Stop } {
     // What each ref over there has to be, by `--force-with-lease`.
@@ -510,7 +529,11 @@ fn judge(q: Ask, o: Ours, there: transport.advert.Advert, copies: Vec<transport.
     let names: Set<str> = Set.new<str>()
     for i in items { let _ = names.insert(i.name.clone()) }
     if q.lease { for i in items { due.insert(i.name.clone(), if copy_of(copies, i.name) is .Some(t) { .Some(o.ids.lookup(t) ?? lib.NO_ID) } else { .Some(lib.NO_ID) }) } }
+    // Those that only count when our branch has had in it what we know of theirs.
+    let ours: Set<str> = Set.new<str>()
+    if q.lease { for n in names.items_view() { let _ = ours.insert(n.clone()) } }
     for (word, want) in q.leases {
+        for n in meant(names, word) { if want.is_some() { let _ = ours.remove(n) } else { let _ = ours.insert(n.clone()) } }
         let id: Option<lib.Oid> = .None
         if want is .Some(w) { if w.is_empty() { id = .Some(lib.NO_ID) } else {
             let packed: std.ReadMap = lib.map_file("${o.repo.common}/packed-refs")? ?? std.ReadMap.empty()
@@ -521,6 +544,7 @@ fn judge(q: Ask, o: Ours, there: transport.advert.Advert, copies: Vec<transport.
         } }
         for n in meant(names, word) { due.insert(n.clone(), if want.is_some() { id } else if copy_of(copies, n) is .Some(t) { .Some(o.ids.lookup(t) ?? lib.NO_ID) } else { .Some(lib.NO_ID) }) }
     }
+    let strict: bool = q.includes ?? o.repo.config.flag("push", .None, "useforceifincludes", false)?
     for k in 0..items.len() {
         let i: Item = items[k].clone()
         if i.new.is_some() && i.new == i.old { items[k].state = .Same; continue }
@@ -529,7 +553,9 @@ fn judge(q: Ask, o: Ours, there: transport.advert.Advert, copies: Vec<transport.
         let why: str = ""
         if due.contains(i.name) {
             let want: Option<lib.Oid> = due.lookup(i.name) ?? .None
-            if want is .Some(w) && w == (i.old ?? lib.NO_ID) { force = true } else {
+            if want is .Some(w) && w == (i.old ?? lib.NO_ID) {
+                if strict && ours.contains(i.name) && copy_of(copies, i.name).is_some() && w != lib.NO_ID && !has_had(o.repo, mut store, mut h, i.name, w)? { why = UNSEEN } else { force = true }
+            } else {
                 why = "stale info"
                 // `-f` counts for more than the lease, except when a ref is deleted over HTTP.
                 if web && i.new.is_none() { force = false }
@@ -727,12 +753,14 @@ fn report(q: Ask, o: Ours, there: transport.advert.Advert, items: Vec<Item>, sho
 /// Why the first refusals happened and what helps.
 fn advise(o: Ours, items: Vec<Item>, c: lib.Config) needs { std.sys.Stdio } fails { lib.Pass } {
     let (own, other, exists, first, force): (bool, bool, bool, bool, bool) = (false, false, false, false, false)
+    let unseen: bool = false
     for i in items {
         if i.state != .Rejected { continue }
         if i.note == "non-fast-forward" { if o.branch is .Some(b) && i.name == "refs/heads/$b" { own = true } else { other = true } }
         if i.note == "already exists" { exists = true }
         if i.note == "fetch first" { first = true }
         if i.note == "needs force" { force = true }
+        if i.note == UNSEEN { unseen = true }
     }
     if !c.flag("advice", .None, "pushupdaterejected", true)? || !c.flag("advice", .None, "pushnonfastforward", true)? { return }
     let note: str = "\nhint: See the 'Note about fast-forwards' in 'git push --help' for details."
@@ -741,6 +769,7 @@ fn advise(o: Ours, items: Vec<Item>, c: lib.Config) needs { std.sys.Stdio } fail
         else if exists { ("pushalreadyexists", "hint: Updates were rejected because the tag already exists in the remote.") }
         else if first { ("pushfetchfirst", "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.$note") }
         else if force { ("pushneedsforce", "hint: You cannot update a remote ref that points at a non-commit object,\nhint: or update a remote ref to make it point at a non-commit object,\nhint: without using the '--force' option.") }
+        else if unseen { ("pushrefneedsupdate", "hint: Updates were rejected because the tip of the remote-tracking branch has\nhint: been updated since the last checkout. If you want to integrate the\nhint: remote changes, use 'git pull' before pushing again.$note") }
         else { return }
     if c.flag("advice", .None, key, true)? { std.sys.Stdio.eprintln(text) }
 }

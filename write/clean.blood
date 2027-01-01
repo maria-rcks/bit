@@ -78,15 +78,32 @@ fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     bit.sparse.settle(repo, mut ix)?
     for e in ix.entries { if bit.sparse.odd(e, sparse) { fail lib.Pass {} } }
     let s: Search = Search { q: q.clone(), repo: repo.clone(), index: ix, specs, skip, items: [] }
-    // Where nothing around us is tracked, git first says that it won't delete the folder we are in.
-    if !repo.prefix.is_empty() && !s.knows(repo.prefix) { fail lib.Pass {} }
     s.look("", !q.words.is_empty())?
     s.items.sort_by { a, b => std.bytes.cmp(a, b) }
     let here: str = repo.prefix.clone()
     let bad: bool = false
-    for name in s.items {
-        // The folder we were started in can't go.
-        if name[name.len() - 1] == '/' && here.starts_with(lib.text(name)?) { fail lib.Pass {} }
+    let shown: Map<Vec<u8>, Vec<u8>> = Map.new()
+    // The folder the user is in stays, and with it those around it. What else is in them goes one by one.
+    let stood: str = bit.files.start_folder()
+    if !stood.is_empty() {
+        let list: Vec<Vec<u8>> = []
+        let spared: bool = false
+        for name in s.items { if name[name.len() - 1] == '/' && "$stood/".starts_with(lib.text(name)?) {
+            spared = true
+            let from: u64 = list.len()
+            around(lib.text(name)?.clone(), stood, mut list)?
+            // These are shown as seen from that folder, and folders without a slash.
+            let lead: std.bytes.Bytes = lib.relative(name, here)
+            for k in from..list.len() {
+                let t: Vec<u8> = list[k].view_of()[name.len()..].to_vec()
+                if t[t.len() - 1] == '/' { t.truncate(t.len() - 1) }
+                let w: Vec<u8> = lead.view_of().to_vec()
+                w.push_bytes(t)
+                shown.insert(list[k].clone(), move w)
+            }
+        } else { list.push(name.clone()) } }
+        if spared { let _ = bit.sys.say("${if q.dry { "Would refuse" } else { "Refusing" }} to remove current working directory\n") }
+        s.items = move list
     }
     for name in s.items {
         let line: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -96,7 +113,8 @@ fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
             if !q.quiet { let _ = bit.sys.say("${if q.dry { "Would skip" } else { "Skipping" }} repository ${lib.text(line)?}\n") }
             continue
         }
-        lib.put_name("", lib.relative(name, here), repo.config.flag("core", .None, "quotepath", true)?, mut line)
+        let seen: Vec<u8> = shown.lookup(name.clone()) ?? lib.relative(name, here).view_of().to_vec()
+        lib.put_name("", seen, repo.config.flag("core", .None, "quotepath", true)?, mut line)
         if q.dry { let out: std.bytes.Bytes = std.bytes.Bytes.new(); out.push_str("Would remove "); out.push_bytes(line); out.push_byte('\n'); let _ = bit.sys.say(out); continue }
         let trouble: Option<str> = if name[name.len() - 1] == '/' { bit.files.clear_away(lib.text(name)?[0..name.len() - 1].clone(), 0) } else {
             let r: Result<(), std.os.Errno> = try std.os.unlink_bytes(name)
@@ -106,6 +124,18 @@ fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
         if !q.quiet { let out: std.bytes.Bytes = std.bytes.Bytes.new(); out.push_str("Removing "); out.push_bytes(line); out.push_byte('\n'); let _ = bit.sys.say(out) }
     }
     if bad { 1 } else { 0 }
+}
+
+/// What is in `folder` but isn't on the way to where the user is. Both are seen from the top, and `folder` ends in a slash.
+fn around(folder: str, stood: str, mut list: Vec<Vec<u8>>) needs { Sys } fails { lib.Pass } {
+    let l: std.os.DirListing = std.os.list_dir_lossless(folder[0..folder.len() - 1].clone()) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if l.invalid.len() > 0 { fail lib.Pass {} }
+    for e in l.entries {
+        let path: str = "$folder${e.name}"
+        if !(e.kind is .Dir) { list.push(std.slice.to_vec(std.bytes.of_str(path))) }
+        else if "$stood/".starts_with("$path/") { around("$path/", stood, mut list)? }
+        else { list.push(std.slice.to_vec(std.bytes.of_str("$path/"))) }
+    }
 }
 
 /// Whether the index has something in a folder, whose name ends in a slash.

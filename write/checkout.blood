@@ -31,6 +31,9 @@ struct Ask {
     orphan: bool = false
     /// Set for a branch that comes from such a word: what it was made of.
     guessed: bool = false
+    /// `-l`, which is for a new branch, and `--overlay`, which is for files. git refuses either where it means nothing.
+    log: bool = false
+    lays: bool = false
     source: Option<str> = .None
     staged: bool = false
     worktree: bool = false
@@ -126,7 +129,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
                 else if c == 'f' && !restore { q.force = true }
                 else if c == 'd' && !restore { q.detach = true }
                 else if c == 't' && !restore { q.track = "direct" }
-                else if c == 'l' && checkout { }
+                else if c == 'l' && checkout { q.log = true }
                 else if c == 'S' && restore { q.staged = true }
                 else if c == 'W' && restore { q.worktree = true }
                 else if (checkout && (c == 'b' || c == 'B')) || (switch && (c == 'c' || c == 'C')) || (restore && c == 's') {
@@ -153,7 +156,9 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
         else if (word == "--no-track" || word == "--track" || word == "--track=direct" || word == "--track=inherit") && !restore { q.track = if word == "--no-track" { "no" } else if word == "--track=inherit" { "inherit" } else { "direct" } }
         else if word == "--guess" && !restore { q.guess = true }
         else if word == "--no-guess" && !restore { q.guess = false }
-        else if (word == "--no-progress" || word == "--overwrite-ignore" || word == "--overlay") && !restore { }
+        else if (word == "--no-progress" || word == "--overwrite-ignore") && !restore { }
+        else if word == "--overlay" && checkout { q.lays = true }
+        else if word == "--overlay" && !restore { fail lib.Pass {} }
         else if (word == "--ours" || word == "--theirs") && !switch { q.side = if word == "--ours" { 2 } else { 3 } }
         else if word == "--ignore-unmerged" && restore { q.over = true }
         else if word == "--staged" && restore { q.staged = true }
@@ -247,20 +252,29 @@ priv fn answer(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store
     let word: str = lib.text(q.words[0])?
     if q.create.is_some() || q.detach {
         if q.words.len() > 1 { fail lib.Pass {} }
+        if q.detach && q.create.is_none() && lib.named("${repo.prefix}$word") && guessed_at(q, repo, packed, mut store, word)?.is_some() { refuse_both(word)? }
         if q.detach && !(q.create.is_some()) && guessed_at(q, repo, packed, mut store, word)?.is_some() { std.sys.Stdio.eprintln("fatal: '--detach' cannot be used with '-b/-B/--orphan'"); fail Quit { status: 128 } }
         return switch(q, repo, packed, mut store, .Some(word))?
     }
-    let commit: bool = is_commit(repo, packed, mut store, word)?
+    let commit: bool = is_commit(repo, packed, mut store, word, q.words.len() == 1)?
     if commit {
         if q.words.len() == 1 { return switch(q, repo, packed, mut store, .Some(word))? }
         let tree: lib.Oid = source_of(repo, packed, mut store, word, false)?
         return paths(q, repo, mut store, .Some(tree), rest(q.words), true, true, !q.quiet)?
     }
-    // A single word can also be the short name of a remote's branch, unless a file has it.
-    if q.words.len() == 1 && q.guess && !lib.named("${repo.prefix}$word") {
-        if far_branch(repo, packed, word)? is .Some(full) { return follow_far(q, repo, packed, mut store, word, full)? }
+    // A single word can also be the short name of a remote's branch. Where a file has it too, somebody has to say which is meant: the file may hold work.
+    if q.words.len() == 1 && q.guess {
+        if far_branch(repo, packed, word)? is .Some(full) {
+            if lib.named("${repo.prefix}$word") { refuse_both(word)? }
+            return follow_far(q, repo, packed, mut store, word, full)?
+        }
     }
     paths(q, repo, mut store, .None, q.words, true, true, !q.quiet)?
+}
+
+priv fn refuse_both(word: str) needs { std.sys.Stdio } fails { Quit } {
+    std.sys.Stdio.eprintln("fatal: '$word' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate")
+    fail Quit { status: 128 }
 }
 
 /// The one branch of a remote that a short name can mean, by its whole name. Several are for `checkout.defaultRemote` to tell apart.
@@ -337,12 +351,13 @@ priv fn source_of(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, wor
 priv fn rest(words: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> { [words[k].clone() for k in 1..words.len()] }
 
 /// Whether a word names an object. One that is a file as well is refused.
-priv fn is_commit(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> bool needs { lib.ReadSys, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, lib.StatSys } fails { lib.Pass, Quit } {
+priv fn is_commit(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str, alone: bool) -> bool needs { lib.ReadSys, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, lib.StatSys } fails { lib.Pass, Quit } {
     if word == "-" || word.starts_with("@{-") || word.contains("...") { return true }
     if word.is_empty() || word == "." || word.starts_with("./") || word.starts_with("../") || word.starts_with("/") { return false }
     let h: lib.History = lib.open_history(repo)
     let known: bool = provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, word)?; true } catch { lib.NoName { said } => { if said.starts_with("log for ") { std.sys.Stdio.eprintln("fatal: $said"); fail Quit { status: 128 } }; false }, _ => ? } }
-    if known && !repo.no_files() && lib.named("${repo.prefix}$word") {
+    // With nothing behind it, git takes it for the branch.
+    if known && !alone && !repo.no_files() && lib.named("${repo.prefix}$word") {
         std.sys.Stdio.eprintln("fatal: ambiguous argument '$word': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'")
         fail Quit { status: 128 }
     }
@@ -457,6 +472,7 @@ priv fn holds_work(repo: lib.Repo, dir: str, gone: Set<Vec<u8>>, depth: u64) -> 
 priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, typed: Vec<std.bytes.Bytes>, to_disk: bool, to_index: bool, tell: bool) -> u8
     needs { std.sys.Fs, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
+    if q.log { std.sys.Stdio.eprintln("fatal: '-l' cannot be used with updating paths"); return 128 }
     let specs: Vec<lib.Spec> = []
     for t in typed {
         let s: lib.Spec = repo.spec(t)?
@@ -490,7 +506,7 @@ priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid
             for t in p.torn { std.sys.Stdio.eprintln("warning: $t") }
             // From here on files change.
             if to_disk && q.modules == 'y' { let _ = try bit.write.submodule.bring_back(repo, p.ix, specs) }
-            let errors: Vec<str> = bit.files.remove(p.gone, b"")
+            let errors: Vec<str> = bit.files.remove(p.gone)
             for c in p.clear { if bit.files.clear_away(std.text.from_utf8_lossy(c).clone(), 0) is .Some(why) { errors.push("warning: unable to remove '${std.text.from_utf8_lossy(c)}': $why") } }
             let count: u64 = p.writes.len()
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
@@ -853,6 +869,7 @@ priv fn torn_away(torn: Vec<Vec<u8>>, next: bit.index.Index) -> Vec<Vec<u8>> nee
 priv fn switch(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>) -> u8
     needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
+    if q.lays { std.sys.Stdio.eprintln("fatal: '--[no]-overlay' cannot be used with switching branches"); return 128 }
     let list: std.bytes.Bytes = std.bytes.Bytes.new()
     let r: Result<u8, Quit> = try { .Ok(switch_to(q, repo, packed, mut store, word, mut list)?) } catch { Quit { status } => .Err(Quit { status }), _ => ? }
     // git's list of changed files leaves its buffer last, and at once only on a terminal.
@@ -1128,7 +1145,7 @@ priv fn parse_reset(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
         let word: str = lib.text(args[k])?
         if split || !word.starts_with("-") || word == "-" { if word.is_empty() { fail lib.Pass {} }; q.words.push(args[k].clone()); continue }
         // Of two ways git takes the last, and says what goes with it.
-        if q.merging && (word == "--hard" || word == "--soft" || word == "--mixed") { fail lib.Pass {} }
+        if (q.merging || q.reach is .Keep) && (word == "--hard" || word == "--soft" || word == "--mixed") { fail lib.Pass {} }
         match word {
             "--" => { q.before = .Some(q.words.len()); split = true },
             "--hard" => { q.reach = .Hard; q.plain = false },
@@ -1448,7 +1465,7 @@ pub fn thin(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, r
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
         .Ok(p) => {
             if dry { keeper.abandon(move l); return 0 }
-            let errors: Vec<str> = bit.files.remove(p.gone, std.bytes.of_str(repo.prefix))
+            let errors: Vec<str> = bit.files.remove(p.gone)
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i); if phantom(mut store, p.writes[k]) { p.ix.entries[i].size = 0 } } } }
             for e in w.errors { errors.push(e.clone()) }
@@ -1617,7 +1634,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
                 along.retain { m => !m.new.is_empty() }
             }
             let errors: Vec<str> = p.notes.clone()
-            for e in bit.files.remove(p.gone, std.bytes.of_str(repo.prefix)) { errors.push(e.clone()) }
+            for e in bit.files.remove(p.gone) { errors.push(e.clone()) }
             for c in p.clear { if bit.files.clear_away(std.text.from_utf8_lossy(c).clone(), 0) is .Some(why) { errors.push("warning: unable to remove '${std.text.from_utf8_lossy(c)}': $why") } }
             let failed: bool = false
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)

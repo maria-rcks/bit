@@ -64,9 +64,40 @@ pub fn open_to(paths: Vec<Vec<u8>>) needs { lib.StatSys } fails { lib.Pass } {
     }
 }
 
+/// The number under which the folder is kept open that the command was started in, before any `-C`.
+priv const START: i32 = 210
+
+/// Remembers the current folder as the one the user is in. Called once, before a command goes anywhere else.
+pub fn note_start() needs { std.os.Libc } {
+    let here: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return }
+    // F_DUPFD_CLOEXEC, by number: it differs between the systems.
+    let _ = try std.os.Libc.fcntl(here, if std.os.target() is .Linux { 1030 } else { 67 }, START)
+    std.os.close_quiet(std.os.from_raw(here))
+}
+
+/// The folder the user is in, as seen from the current one, or nothing when it isn't below that. git never deletes it: a shell would be left nowhere.
+pub fn start_folder() -> str needs { lib.StatSys, std.os.Libc, lib.ReadSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    // Somebody else may have left us this number. Then ours is the next one.
+    let fd: i32 = START
+    while fd < START + 8 && ((try std.os.Libc.fstat(fd, mut st)).is_err() || std.sys.stat_mode(st).to_u32() & 0o170000u32 != 0o040000u32) { fd += 1 }
+    if fd == START + 8 { return "" }
+    let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return "" }
+    defer std.os.close_quiet(std.os.from_raw(back))
+    try {
+        let top: str = lib.cwd()?
+        lib.ReadSys.fchdir(fd) catch { std.os.Errno { .. } => return "" }
+        let there: Result<str, lib.Pass> = try lib.cwd()
+        if (try lib.ReadSys.fchdir(back)).is_err() { std.os.exit(128) }
+        let t: str = there?
+        if t.starts_with(if top.ends_with("/") { top } else { "$top/" }) { t[(if top.ends_with("/") { top.len() } else { top.len() + 1 })..].clone() } else { "" }
+    } catch { lib.Pass {} => "" }
+}
+
 /// Deletes files, then the folders that became empty. A name that ends in a slash is an empty folder. The
-/// folder `stand`, where the user is, stays.
-pub fn remove(paths: Vec<Vec<u8>>, stand: [u8]) -> Vec<str> needs { std.os.Libc } {
+/// folder where the user is stays, unless `all`.
+pub fn remove(paths: Vec<Vec<u8>>, all: bool = false) -> Vec<str> needs { lib.StatSys, std.os.Libc, lib.ReadSys } {
+    if paths.is_empty() { return [] }
     let errors: Vec<str> = []
     let known: std.bytes.Bytes = std.bytes.Bytes.new()
     let folders: Set<Vec<u8>> = Set.new()
@@ -87,8 +118,8 @@ pub fn remove(paths: Vec<Vec<u8>>, stand: [u8]) -> Vec<str> needs { std.os.Libc 
     }
     let list: Vec<Vec<u8>> = [f.clone() for f in folders.items_view()]
     list.sort_by { a, b => std.Ord.cmp(b.len(), a.len()) }
-    let here: [u8] = if stand.len > 0 && stand[stand.len - 1] == '/' { stand[0..stand.len - 1] } else { stand }
-    for f in list { if !std.bytes.eq(f, here) { let _ = try std.os.rmdir_bytes(f) } }
+    let here: str = if all { "" } else { start_folder() }
+    for f in list { if !std.bytes.eq(f, std.bytes.of_str(here)) { let _ = try std.os.rmdir_bytes(f) } }
     errors
 }
 
