@@ -89,7 +89,7 @@ priv fn atom_of(text: str) -> Atom needs { std.os.Libc, lib.ReadSys } fails { li
     if eq < name.len() { name = name[0..eq].clone(); cut = eq }
     let known: bool = for f in FIELDS { if f == name { break true } } else { false }
     if !known { lib.die("fatal: unknown field name: $text\n") }
-    for odd in ["raw", "trailers", "deltabase", "flag", "signature", "describe", "is-base", "import"] { if name == odd { fail lib.Pass {} } }
+    for odd in ["raw", "deltabase", "flag", "signature", "describe", "is-base", "import"] { if name == odd { fail lib.Pass {} } }
     Atom { name, deep, more: if cut < t.len() { t[cut + 1..].clone() } else { "" } }
 }
 
@@ -177,7 +177,7 @@ priv fn message_at(o: lib.Object) -> (u64, u64) {
 }
 
 /// The value of one field, as bytes.
-priv fn RefTable.value(mut t: RefTable, a: Atom, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> Vec<u8> needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn RefTable.value(mut t: RefTable, a: Atom, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> Vec<u8> needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let words: str = match a.name {
         "refname" => { if r.alone { return std.slice.to_vec(std.bytes.of_str(r.full)) }; t.named(packed, r.full, a.more)? },
         "symref" => if r.link is .Some(to) { t.named(packed, to, a.more)? } else { "" },
@@ -198,7 +198,7 @@ priv fn RefTable.value(mut t: RefTable, a: Atom, r: RefRow, packed: std.ReadMap,
 }
 
 /// A field that comes from the object, or with a star from what a tag is for.
-priv fn RefTable.fact(mut t: RefTable, a: Atom, r: RefRow, mut store: lib.Store) -> Vec<u8> needs { std.os.Libc } fails { lib.Pass } {
+priv fn RefTable.fact(mut t: RefTable, a: Atom, r: RefRow, mut store: lib.Store) -> Vec<u8> needs { lib.ReadSys, std.sys.Clock, std.os.Libc } fails { lib.Pass } {
     let id: lib.Oid = r.id
     if a.deep {
         if !(t.object(mut store, id)?.kind is .Tag) { return [] }
@@ -231,6 +231,7 @@ priv fn RefTable.fact(mut t: RefTable, a: Atom, r: RefRow, mut store: lib.Store)
         }
         let pattern: str = ""
         let look: lib.Look = lib.Look { dates: lib.parse_dates(if a.more.is_empty() { "default" } else { a.more }, mut pattern)?, pattern: "", now: t.now, marks: .None, people: .None }
+        look.zones = lib.zones_for(look.dates, pattern)?
         look.pattern = pattern
         look.put_time(p.time, p.zone, mut out)?
         return std.slice.to_vec(out)
@@ -256,7 +257,7 @@ priv fn RefTable.fact(mut t: RefTable, a: Atom, r: RefRow, mut store: lib.Store)
             if !(o.kind is .Tag) { return [] }
             if lib.header_of(d, std.bytes.of_str("${a.name} ")) is .Some(l) { out.push_bytes(l) }
         },
-        "subject" | "body" | "contents" => {
+        "subject" | "body" | "contents" | "trailers" => {
             if !(o.kind is .Tag) && !(o.kind is .Commit) { return [] }
             if lib.header_of(d, b"encoding ").is_some() { fail lib.Pass {} }
             let (from, end): (u64, u64) = message_at(o)
@@ -269,6 +270,12 @@ priv fn RefTable.fact(mut t: RefTable, a: Atom, r: RefRow, mut store: lib.Store)
             while rest < sign && (m[rest] == '\n' || (m[rest] == '\r' && rest + 1 < sign && m[rest + 1] == '\n')) { rest += 1 }
             while stop > 0 && m[stop - 1] == '\r' { stop -= 1 }
             let what: str = if a.name == "contents" { a.more.clone() } else { a.name.clone() }
+            if a.name == "trailers" || what == "trailers" || what.starts_with("trailers:") {
+                let options: str = if a.name == "trailers" { if a.more.is_empty() { "" } else { ":${a.more}" } } else { what[8..].clone() }
+                let .Some(form) = bit.trailers.Form.parse(options) else { fail lib.Pass {} }
+                out.push_bytes(form.show(m[0..sign], if t.repo.config.text("trailer", .None, "separators")? is .Some(v) { lib.text(v)?.clone() } else { ":" }))
+                return std.slice.to_vec(out)
+            }
             if a.name == "body" && !a.more.is_empty() { fail lib.Pass {} }
             if what.is_empty() { out.push_bytes(m) }
             else if what == "subject" {
@@ -382,7 +389,7 @@ priv fn RefTable.follows(t: RefTable, a: Atom, r: RefRow, packed: std.ReadMap, m
 priv struct Open { kind: u8, out: std.bytes.Bytes, a: Atom, state: u8 = 0, yes: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 /// One line of the list.
-priv fn RefTable.line(mut t: RefTable, parts: Vec<RefPart>, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> std.bytes.Bytes needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn RefTable.line(mut t: RefTable, parts: Vec<RefPart>, r: RefRow, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) -> std.bytes.Bytes needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let open: Vec<Open> = []
     let painted: bool = false
@@ -516,7 +523,7 @@ pub fn RefTable.choose(mut t: RefTable, q: RefAsk, mut rows: Vec<RefRow>, packed
 }
 
 /// Brings the rows in order. `usual` are the keys when none were typed.
-pub fn RefTable.arrange(mut t: RefTable, q: RefAsk, usual: Vec<str>, mut rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn RefTable.arrange(mut t: RefTable, q: RefAsk, usual: Vec<str>, mut rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History) needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let keys: Vec<str> = if q.sorts.is_empty() { usual.clone() } else { q.sorts.clone() }
     if keys.is_empty() && q.fold { keys.push("refname") }
     if keys.is_empty() || (keys.len() == 1 && keys[0] == "refname" && !q.fold) { return }
@@ -565,7 +572,7 @@ pub fn RefTable.arrange(mut t: RefTable, q: RefAsk, usual: Vec<str>, mut rows: V
 }
 
 /// Prints the rows in the words of `format`.
-pub fn RefTable.put(mut t: RefTable, q: RefAsk, format: str, rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, mut out: std.bytes.Bytes) needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn RefTable.put(mut t: RefTable, q: RefAsk, format: str, rows: Vec<RefRow>, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let parts: Vec<RefPart> = parts_of(format)?
     for p in parts { if p is .Field { a } { if a.name == "ahead-behind" { let _ = lib.name_rev(t.repo, packed, mut store, mut h, a.more) catch { lib.NoName { .. } => { lib.die("fatal: failed to find '${a.more}'\n"); fail lib.Pass {} }, _ => ? } } } }
     for r in rows {

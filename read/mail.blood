@@ -78,7 +78,7 @@ fn letters(repo: lib.Repo, words: Vec<str>) -> u8 needs { bit.sys.ProcSys, Post 
             "--numbered-files" => { q.plain = true }, "--signature" => { q.signature = v }, "--no-signature" => { q.signature = "" },
             "--subject-prefix" => { q.prefix = v; q.given = true }, "--rfc" => { q.rfc = "RFC" }, "--no-rfc" => { q.rfc = "" },
             "-q" | "--quiet" => { q.quiet = true }, "--zero-commit" => { q.zero = true },
-            "--to" => { q.to.push(v) }, "--cc" => { q.copy.push(v) }, "--add-header" => { q.lines.push(v) }, "--no-to" => { q.to = [] }, "--no-cc" => { q.copy = [] }, "--no-add-header" => { q.lines = [] },
+            "--to" => { q.to.push(v) }, "--cc" => { q.copy.push(v) }, "--add-header" => { q.header(v) }, "--no-to" => { q.to = [] }, "--no-cc" => { q.copy = [] }, "--no-add-header" => { q.lines = [] },
             "--in-reply-to" => { q.reply = v }, "--cover-letter" => { q.cover = true }, "--no-cover-letter" => { q.cover = false },
             "--thread" | "--thread=shallow" => { q.thread = true }, "--no-thread" => { q.thread = false }, "--filename-max-length" => { q.longest = number(v)? }, "--max-count" => { q.most = "-n$v" },
             "--from" => { q.sender = .Some("") }, "--no-from" => { q.sender = .None }, "--root" => { q.root = true },
@@ -185,7 +185,7 @@ fn post_settings(c: lib.Config, mut q: Letters) fails { lib.Pass } {
             "numbered" => { q.counted = if low == "auto" { .None } else if yes { .Some(true) } else if no { .Some(false) } else { fail lib.Pass {} } },
             "signoff" => { q.sign = yes }, "coverletter" => { q.cover = yes; q.cover_many = low == "auto" },
             "from" => { q.sender = if no { .None } else if yes { .Some("") } else { .Some(v) } },
-            "to" => { q.to.push(v) }, "cc" => { q.copy.push(v) }, "headers" => { q.lines.push(v.trim_end().clone()) },
+            "to" => { q.to.push(v) }, "cc" => { q.copy.push(v) }, "headers" => { q.header(v) },
             "thread" => { q.thread = yes || low == "shallow"; if low == "deep" { fail lib.Pass {} } },
             "filenamemaxlength" => { q.longest = number(v)? }, "outputdirectory" | "pretty" | "notes" | "noprefix" => {},
             "useautobase" | "forceinbodyfrom" | "mboxrd" => { if !no { fail lib.Pass {} } }, "encodeemailheaders" => { if !yes { fail lib.Pass {} } },
@@ -257,8 +257,9 @@ fn write_letters(q: Letters, repo: lib.Repo, mut store: lib.Store, ids: Vec<lib.
         if q.thread {
             let own: str = "${c.id.hex()}.$time.git.$mail"
             text.push_str("Message-ID: <$own>\n")
-            if top.is_empty() { put_reply(q.reply, mut text); top = own } else {
-                text.push_str("In-Reply-To: <$top>\nReferences: ${if q.reply.is_empty() { "" } else { "${bracketed(q.reply)} " }}<$top>\n")
+            // The first that is answered is the cover letter, the mail that was named, or the first patch.
+            if top.is_empty() { put_reply(q.reply, mut text); if q.reply.is_empty() { top = own } } else {
+                text.push_str("In-Reply-To: <$top>\nReferences: ${if q.reply.is_empty() { "" } else { "${bracketed(q.reply)}\n\t" }}<$top>\n")
             }
         } else { put_reply(q.reply, mut text) }
         let .Some(line) = lib.header_line(c, b"author ") else { fail lib.Pass {} }
@@ -307,7 +308,7 @@ fn write_letters(q: Letters, repo: lib.Repo, mut store: lib.Store, ids: Vec<lib.
         if !q.plain {
             let digits: str = "$n"
             while digits.len() < 4 { digits = "0$digits" }
-            name = "$stem$digits-${file_words(lib.text(title)?)}"
+            name = "$stem$digits-${file_words(lib.text(message.view_range(0, std.bytes.find_byte(message, 0, message.len(), '\n')))?)}"
             let room: u64 = q.longest - std.num.min(q.longest, q.suffix.len() + 1)
             if name.len() > room { name = name[0..room].clone() }
             name.push(q.suffix)
@@ -342,6 +343,13 @@ fn bracketed(id: str) -> str { let t: str = id.trim().clone(); if t.starts_with(
 fn put_reply(id: str, mut out: std.bytes.Bytes) { if !id.is_empty() { let b: str = bracketed(id); out.push_str("In-Reply-To: $b\nReferences: $b\n") } }
 
 /// `--add-header`, `--to` and `--cc`, which stand last.
+/// Adds a line to the head. People join the others of their kind.
+fn Letters.header(mut q: Letters, line: str) {
+    let l: str = line.trim_end().clone()
+    let low: str = l.lower()
+    if low.starts_with("to: ") { q.to.push(l[4..].trim().clone()) } else if low.starts_with("cc: ") { q.copy.push(l[4..].trim().clone()) } else { q.lines.push(l) }
+}
+
 fn headers(q: Letters) -> str {
     let out: str = ""
     for l in q.lines { out.push("$l\n") }

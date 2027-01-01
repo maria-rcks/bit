@@ -31,7 +31,7 @@ fn parse_short(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { lib.ReadSys
             _ => {
                 if a.starts_with("--group=") {
                     let by: str = a[8..].clone()
-                    if by == "author" { s.key("a") } else if by == "committer" { s.key("c") } else if by.starts_with("format:") && !by.contains("%n") && !by.contains("%x") { s.key(by[7..].clone()) } else if by.contains("%") && !by.starts_with("trailer:") && !by.contains("%n") && !by.contains("%x") { s.key(by) } else { fail lib.Pass {} }
+                    if by == "author" { s.key("a") } else if by == "committer" { s.key("c") } else if by.starts_with("trailer:") && by.len() > 8 && !by.contains(",") && !by.contains(")") { s.key("%(trailers:key=${by[8..]},valueonly,unfold,separator=%x1D)") } else if by.starts_with("format:") && !by.contains("%n") && !by.contains("%x") { s.key(by[7..].clone()) } else if by.contains("%") && !by.starts_with("trailer:") && !by.contains("%n") && !by.contains("%x") { s.key(by) } else { fail lib.Pass {} }
                 }
                 else if a.starts_with("--format=") || a.starts_with("--pretty=") {
                     form = a[9..].clone()
@@ -93,7 +93,7 @@ priv fn ShortAsk.wrap(mut s: ShortAsk, text: str) fails { lib.Pass } {
 }
 
 /// Puts the entries of a log together.
-fn ShortAsk.gather(s: ShortAsk, d: [u8]) -> std.bytes.Bytes {
+fn ShortAsk.gather(s: ShortAsk, d: [u8], people: Option<lib.MailMap>) -> std.bytes.Bytes {
     let found: Map<str, Vec<str>> = Map.new()
     let at: u64 = 0
     while at < d.len {
@@ -102,17 +102,31 @@ fn ShortAsk.gather(s: ShortAsk, d: [u8]) -> std.bytes.Bytes {
         at = end + 2
         let from: u64 = 0
         let names: Vec<str> = []
-        for _ in 0..s.keys.len() {
+        for k in 0..s.keys.len() {
             let cut: u64 = std.bytes.find_byte(entry, from, entry.len, PART)
-            let name: str = std.text.from_utf8_lossy(entry[from..cut]).clone()
+            let field: str = std.text.from_utf8_lossy(entry[from..cut]).clone()
+            if s.keys[k].starts_with("%(trailers:") {
+                for v in field.split("\x1D") { let name: str = s.person(v.clone(), people); if !name.is_empty() && !names.contains(name) { names.push(name) } }
+            }
             // One that is both is counted once.
-            if !names.contains(name) { names.push(name) }
+            else if !names.contains(field) { names.push(field) }
             from = cut + 1
         }
         let title: str = titled(entry[from..])
         for n in names { s.note(n, title, mut found) }
     }
     s.show(found)
+}
+
+/// Someone in a trailer, by name as the authors are. What is no `NAME <ADDRESS>` stays as it is.
+priv fn ShortAsk.person(s: ShortAsk, v: str, people: Option<lib.MailMap>) -> str {
+    let open: u64 = std.bytes.find(v, 0, v.len(), " <")
+    if open == v.len() || !v.ends_with(">") { return v.clone() }
+    let (name, mail): (Vec<u8>, Vec<u8>) = (std.slice.to_vec(v[0..open].trim()), std.slice.to_vec(v[open + 2..v.len() - 1]))
+    if people is .Some(map) { let (x, y) = map.find(name, mail); name = std.slice.to_vec(x); mail = std.slice.to_vec(y) }
+    let out: str = std.text.from_utf8_lossy(name).clone()
+    if s.mail { out.push(" <${std.text.from_utf8_lossy(mail)}>") }
+    out
 }
 
 priv fn ShortAsk.note(s: ShortAsk, name: str, title: str, mut found: Map<str, Vec<str>>) {

@@ -3,7 +3,7 @@ namespace lib
 
 /// How `--date` asks for dates.
 @derive(Copy, Eq)
-pub enum Dates { Usual, Short, Iso, Strict, Rfc, Unix, Raw, Relative, Pattern }
+pub enum Dates { Usual, Short, Iso, Strict, Rfc, Unix, Raw, Relative, Pattern, Human }
 
 /// What a commit is printed with besides its own text.
 pub struct Look {
@@ -19,9 +19,62 @@ pub struct Look {
     pub paint: Paint = Paint.new()
     /// What is noted about commits.
     pub notes: Option<ShownNotes> = .None
+    /// For dates in the time zone here.
+    pub zones: Zones = Zones {}
+    /// What separates the key of a trailer from its value.
+    pub colons: str = ":"
+    /// The start that `%S` names, where there is only one.
+    pub source: Option<str> = .None
+    /// How wide the terminal is.
+    pub columns: u64 = 80
 }
 
-pub fn parse_dates(value: str, mut pattern: str) -> Dates fails { Pass } {
+/// The time zones that held here, each with the moment it began.
+pub struct Zones { from: Vec<i64> = [], zone: Vec<i64> = [] }
+
+/// Finds them out. Zones change at most every few weeks.
+pub fn zones_here() -> Zones needs { std.sys.Clock } fails { Pass } {
+    let z: Zones = Zones {}
+    let (at, last): (i64, i64) = (0, bit.dates.here(0) ?? { fail Pass {} })
+    z.from.push(0)
+    z.zone.push(last)
+    while at < 4_102_444_800 {
+        let next: i64 = at + 1_209_600
+        let there: i64 = bit.dates.here(next) ?? { fail Pass {} }
+        if there != last {
+            let (low, high): (i64, i64) = (at, next)
+            while high - low > 1 { let mid: i64 = (low + high) / 2; if (bit.dates.here(mid) ?? { fail Pass {} }) == last { low = mid } else { high = mid } }
+            z.from.push(high)
+            z.zone.push(there)
+            last = there
+        }
+        at = next
+    }
+    z
+}
+
+/// The time zones here, where dates need them.
+pub fn zones_for(dates: Dates, pattern: str) -> Zones needs { std.sys.Clock } fails { Pass } { if dates == .Human || pattern.starts_with("\x01") { zones_here()? } else { Zones {} } }
+
+/// The zone here at a moment, as commits have it: hours and minutes.
+priv fn Zones.at(z: Zones, time: u64) -> i64 fails { Pass } {
+    if z.from.is_empty() { fail Pass {} }
+    let (low, high): (u64, u64) = (0, z.from.len())
+    while high - low > 1 { let mid: u64 = (low + high) / 2; if z.from[mid] <= time.to_i64() { low = mid } else { high = mid } }
+    let m: i64 = z.zone[low]
+    m / 60 * 100 + m % 60
+}
+
+/// Reads the name of a form. `-local` behind it leaves a mark before the pattern.
+pub fn parse_dates(value: str, mut pattern: str) -> Dates needs { lib.ReadSys, std.os.Libc } fails { Pass } {
+    if value.starts_with("format-local:") { pattern = "\x01${value[13..]}"; return .Pattern }
+    if value == "local" { pattern = "\x01"; return .Usual }
+    if value.ends_with("-local") && !value.starts_with("format:") {
+        let d: Dates = parse_dates(value[0..value.len() - 6], mut pattern)?
+        pattern = "\x01"
+        return d
+    }
+    pattern = ""
     if value.starts_with("format:") {
         pattern = value[7..].clone()
         return .Pattern
@@ -35,14 +88,22 @@ pub fn parse_dates(value: str, mut pattern: str) -> Dates fails { Pass } {
         "unix" => .Unix,
         "raw" => .Raw,
         "relative" => .Relative,
-        _ => fail Pass {},
+        "human" => .Human,
+        _ => {
+            // Git makes more of some of these, such as `auto:` and short forms.
+            for one in ["auto", "format", "local", "default", "short", "iso", "rfc", "unix", "raw", "relative", "human"] { if value.starts_with(one) { fail Pass {} } }
+            die("fatal: unknown date format $value\n")
+            .Usual
+        }
     }
 }
 
 /// Writes a date the way `look` asks for.
-pub fn Look.put_time(look: Look, time: u64, zone: i64, mut out: std.bytes.Bytes) fails { Pass } {
+pub fn Look.put_time(look: Look, time: u64, zone_there: i64, mut out: std.bytes.Bytes) fails { Pass } {
+    let here: bool = look.pattern.starts_with("\x01")
+    let zone: i64 = if here { look.zones.at(time)? } else { zone_there }
     match look.dates {
-        .Usual => put_date(time, zone, mut out)?,
+        .Usual => if here { let all: std.bytes.Bytes = std.bytes.Bytes.new(); put_date(time, zone, mut all)?; out.push_bytes(all.view_range(0, all.len() - 6)) } else { put_date(time, zone, mut out)? },
         .Short => put_iso(time, zone, 's', mut out)?,
         .Iso => put_iso(time, zone, 'i', mut out)?,
         .Strict => put_iso(time, zone, 'I', mut out)?,
@@ -54,8 +115,25 @@ pub fn Look.put_time(look: Look, time: u64, zone: i64, mut out: std.bytes.Bytes)
             put_zone(zone, false, mut out)
         }
         .Relative => put_ago(time, look.now, mut out)?,
-        .Pattern => put_pattern(time, zone, look.pattern, mut out)?,
+        .Pattern => put_pattern(time, zone, if here { look.pattern[1..] } else { look.pattern }, mut out)?,
+        .Human => look.put_human(time, zone, mut out)?,
     }
+}
+
+/// A date with no more than it takes, as someone here would say it now: how long ago for today, the day of the week and the time for
+/// the last days, and no time for other years. The zone is there when it isn't the one here.
+pub fn Look.put_human(look: Look, time: u64, zone: i64, mut out: std.bytes.Bytes) fails { Pass } {
+    let here: i64 = look.zones.at(look.now)?
+    let (w, n): (Wall, Wall) = (wall(time, zone)?, wall(look.now, here)?)
+    if w.year != n.year { out.push_str("${MONTHS[w.month - 1]} ${w.day} ${w.year}"); return }
+    let near: bool = w.month == n.month && w.day <= n.day && w.day + 5 > n.day
+    if near && w.day == n.day { return put_ago(time, look.now, mut out)? }
+    out.push_str("${DAYS[w.weekday]} ")
+    if !near { out.push_str("${MONTHS[w.month - 1]} ${w.day} ") }
+    put_two(w.hour, mut out)
+    out.push_byte(':')
+    put_two(w.minute, mut out)
+    if zone != here && !look.pattern.starts_with("\x01") { out.push_byte(' '); put_zone(zone, false, mut out) }
 }
 
 /// `2 hours ago`, in the largest unit that still says enough.

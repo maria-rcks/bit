@@ -147,3 +147,80 @@ pub fn put(mut text: std.bytes.Bytes, typed: str) -> bool {
     text.push_bytes(rest)
     true
 }
+
+/// A line of the last paragraph: its key and value, or with an empty key anything else.
+struct Item { key: str, value: str }
+
+fn items(d: [u8], marks: str) -> Vec<Item> {
+    let all: Vec<Item> = []
+    let at: u64 = 0
+    while at < d.len {
+        let to: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..to]
+        at = to + 1
+        if l.len > 0 && l[0] == '#' { continue }
+        let t: str = std.text.from_utf8_lossy(l).clone()
+        if l.len > 0 && (l[0] == ' ' || l[0] == '\t') && !all.is_empty() && !all[all.len() - 1].key.is_empty() { all[all.len() - 1].value.push("\n$t"); continue }
+        if !is_one(l, marks) { all.push(Item { key: "", value: t }); continue }
+        let cut: u64 = 0
+        while std.bytes.find_byte(marks, 0, marks.len(), l[cut]) == marks.len() { cut += 1 }
+        all.push(Item { key: t[0..cut].trim().clone(), value: t[cut + 1..].trim().clone() })
+    }
+    all
+}
+
+/// What `%(trailers:...)` shows of them.
+pub struct Form { only: bool = false, unfold: bool = false, keys: Vec<str> = [], key_only: bool = false, value_only: bool = false, between: Option<str> = .None, joint: str = ": ", whole: bool = true }
+
+/// Reads the options, with the colon before them. `None` for what isn't one.
+pub fn Form.parse(options: str) -> Option<Form> {
+    let f: Form = Form {}
+    if options.is_empty() { return .Some(f) }
+    if !options.starts_with(":") { return .None }
+    let said: Option<bool> = .None
+    let rest: str = options[1..].clone(); let parts: Vec<str> = [x.clone() for x in rest.split(",")]
+    for one in parts {
+        if one.is_empty() { continue }
+        let eq: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+        let value: str = if eq < one.len() { one[eq + 1..].clone() } else { "" }
+        let raw: std.bytes.Bytes = lib.option_text(value)
+        let text: str = std.text.from_utf8_lossy(raw).clone()
+        let name: str = one[0..eq].clone()
+        match name {
+            "only" | "unfold" | "keyonly" | "valueonly" => {
+                let low: std.bytes.Bytes = lib.lower(value)
+                let on: bool = eq == one.len() || (match std.text.from_utf8_lossy(low).clone() { "true" | "yes" | "on" | "1" => true, "false" | "no" | "off" | "0" | "" => false, _ => return .None })
+                match name { "only" => { said = .Some(on) }, "unfold" => { f.unfold = on }, "keyonly" => { f.key_only = on }, _ => { f.value_only = on } }
+            },
+            "key" if eq < one.len() => { f.keys.push(if value.ends_with(":") { value[0..value.len() - 1].clone() } else { value }) },
+            "separator" if eq < one.len() => { f.between = .Some(text) },
+            "key_value_separator" if eq < one.len() => { f.joint = text },
+            _ => return .None,
+        }
+    }
+    f.only = said ?? !f.keys.is_empty()
+    f.whole = !f.only && !f.unfold && f.keys.is_empty() && !f.key_only && !f.value_only && f.between.is_none() && f.joint == ": "
+    .Some(f)
+}
+
+pub fn Form.show(f: Form, message: [u8], marks: str) -> std.bytes.Bytes {
+    let (first, last): (u64, u64) = block(message, marks)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if f.whole { out.push_bytes(message[first..last]); return out }
+    for x in items(message[first..last], marks) {
+        let line: str = ""
+        if x.key.is_empty() {
+            if f.only { continue }
+            line = x.value.clone()
+        } else {
+            if !f.keys.is_empty() && !(for k in f.keys { if k.len() == x.key.len() && std.bytes.eq_ignore_ascii_case(x.key, 0, k.len(), k) { break true } } else { false }) { continue }
+            let value: str = x.value.trim_end().clone()
+            if f.unfold { let flat: str = ""; for part in value.split("\n") { if !flat.is_empty() { flat.push(" ") }; flat.push(part.trim()) }; value = flat }
+            if !f.value_only { line.push(x.key) }
+            if !f.value_only && !f.key_only { line.push(f.joint) }
+            if !f.key_only { line.push(value) }
+        }
+        if f.between is .Some(b) { if out.len() > 0 { out.push_str(b) }; out.push_str(line.trim_end()) } else { out.push_str("$line\n") }
+    }
+    out
+}

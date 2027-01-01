@@ -8,7 +8,7 @@ priv const RARE: u32 = 64
 
 /// The diff merges look at: by histogram or by the usual search, and without regard for indentation.
 pub fn diff_for_merge(a: [u8], b: [u8], minimal: bool, histogram: bool) -> Diff {
-    if histogram { return diff_lines_by_histogram(a, b, minimal) }
+    if histogram { return diff_by_landmarks(a, b, a, b, minimal, false, .Histogram) }
     let guess: u64 = (a.len + b.len) / 32 + 16
     let size: u64 = 16
     while size < guess { size *= 2 }
@@ -24,14 +24,79 @@ pub fn diff_for_merge(a: [u8], b: [u8], minimal: bool, histogram: bool) -> Diff 
     Diff { a: x, b: y, changes }
 }
 
-priv fn diff_lines_by_histogram(a: [u8], b: [u8], minimal: bool) -> Diff {
+/// The histogram and the patience diff. `a` and `b` are what is compared, and `old` and `new` the files they come from, line by line.
+fn diff_by_landmarks(a: [u8], b: [u8], old: [u8], new: [u8], minimal: bool, nice: bool, way: Finder) -> Diff {
     let guess: u64 = (a.len + b.len) / 32 + 16
     let size: u64 = 16
     while size < guess { size *= 2 }
     let c: Classes = Classes { heads: Vec.filled(size, NONE), next: [], hash: [], side: [], at: [], end: [], first: [], second: [] }
     let x: Side = split_lines(a, b, 0, mut c)
     let y: Side = split_lines(a, b, 1, mut c)
-    let t: Table = Table { record: Vec.filled(c.hash.len(), NONE), at: [], count: [], next: Vec.filled(x.class.len() + 1, 0) }
+    if way == .Patience { by_patience(a, b, c.hash.len(), minimal, mut x, mut y) } else { by_histogram(a, b, c.hash.len(), minimal, mut x, mut y) }
+    x.starts = line_starts(old)
+    y.starts = line_starts(new)
+    slide_by(mut x, mut y, old, nice)
+    slide_by(mut y, mut x, new, nice)
+    let changes: Vec<Change> = collect(x, y)
+    Diff { a: x, b: y, changes }
+}
+
+/// Lines that are there once in both files hold them together: of those the longest row that keeps its order. Between two of them it
+/// goes on, and where there are none the usual search does.
+priv fn by_patience(a: [u8], b: [u8], classes: u64, minimal: bool, mut x: Side, mut y: Side) {
+    // For each line how often it is in this part of both files, and where.
+    let (in_a, in_b, place): (Vec<u32>, Vec<u32>, Vec<u32>) = (Vec.filled(classes, 0), Vec.filled(classes, 0), Vec.filled(classes, 0))
+    let todo: Vec<(u64, u64, u64, u64)> = [(0, x.class.len(), 0, y.class.len())]
+    while todo.len() > 0 {
+        let (a1, a2, b1, b2) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if a1 == a2 || b1 == b2 {
+            for k in a1..a2 { x.changed[k + 1] = 1 }
+            for k in b1..b2 { y.changed[k + 1] = 1 }
+            continue
+        }
+        for k in a1..a2 { in_a[x.class[k].to_u64()] += 1 }
+        let shared: bool = false
+        for k in b1..b2 { let n: u64 = y.class[k].to_u64(); in_b[n] += 1; place[n] = k.to_u32(); if in_a[n] > 0 { shared = true } }
+        // The rows so far by their length: the last line of each, and the one before each line.
+        let (ends, rows, before): (Vec<u64>, Vec<(u64, u64)>, Vec<u64>) = ([], [], [])
+        for k in a1..a2 {
+            let n: u64 = x.class[k].to_u64()
+            if in_a[n] != 1 || in_b[n] != 1 { continue }
+            let p: u64 = place[n].to_u64()
+            let (low, high): (u64, u64) = (0, ends.len())
+            while low < high { let mid: u64 = (low + high) / 2; if rows[ends[mid]].1 < p { low = mid + 1 } else { high = mid } }
+            rows.push((k, p))
+            before.push(if low == 0 { std.u64.MAX } else { ends[low - 1] })
+            if low == ends.len() { ends.push(rows.len() - 1) } else { ends[low] = rows.len() - 1 }
+        }
+        for k in a1..a2 { in_a[x.class[k].to_u64()] = 0 }
+        for k in b1..b2 { in_b[y.class[k].to_u64()] = 0 }
+        if ends.is_empty() {
+            if shared { classic(a[x.starts[a1]..x.starts[a2]], b[y.starts[b1]..y.starts[b2]], minimal, mut x, a1 + 1, mut y, b1 + 1) } else {
+                for k in a1..a2 { x.changed[k + 1] = 1 }
+                for k in b1..b2 { y.changed[k + 1] = 1 }
+            }
+            continue
+        }
+        let row: Vec<(u64, u64)> = []
+        let k: u64 = ends[ends.len() - 1]
+        while k != std.u64.MAX { row.push(rows[k]); k = before[k] }
+        let (p, q): (u64, u64) = (a1, b1)
+        for r in 0..row.len() + 1 {
+            let (u, v): (u64, u64) = if r < row.len() { row[row.len() - 1 - r] } else { (a2, b2) }
+            let (s, t): (u64, u64) = (u, v)
+            if r < row.len() { while s > p && t > q && x.class[s - 1] == y.class[t - 1] { s -= 1; t -= 1 } }
+            while p < s && q < t && x.class[p] == y.class[q] { p += 1; q += 1 }
+            if s > p || t > q { todo.push((p, s, q, t)) }
+            p = u + 1
+            q = v + 1
+        }
+    }
+}
+
+priv fn by_histogram(a: [u8], b: [u8], classes: u64, minimal: bool, mut x: Side, mut y: Side) {
+    let t: Table = Table { record: Vec.filled(classes, NONE), at: [], count: [], next: Vec.filled(x.class.len() + 1, 0) }
     // Lines count from 1 here, as in the original; 0 is no line.
     let todo: Vec<(u64, u64, u64, u64)> = [(1, x.class.len(), 1, y.class.len())]
     while todo.len() > 0 {
@@ -60,10 +125,6 @@ priv fn diff_lines_by_histogram(a: [u8], b: [u8], minimal: bool) -> Diff {
             },
         }
     }
-    slide_by(mut x, mut y, a, false)
-    slide_by(mut y, mut x, b, false)
-    let changes: Vec<Change> = collect(x, y)
-    Diff { a: x, b: y, changes }
 }
 
 /// `record` leads from a line's number to its first place and count in the part of the first file being

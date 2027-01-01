@@ -49,7 +49,7 @@ pub struct BlameQuery {
 /// Nothing stands for the usual score.
 priv fn score_or(n: u64, usual: u64) -> u64 { if n == 0 { usual } else { n } }
 
-pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64, old_form: bool = false) -> BlameQuery fails { lib.Pass } {
+pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64, old_form: bool = false) -> BlameQuery needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
     let q: BlameQuery = BlameQuery {
         words: [], path: .None, asked: [], incremental: false, whole: false, bare: false, mail: false, numbers: false, named: false, root: false, dates: .Iso, pattern: "", how: lib.Blaming {},
     }
@@ -95,7 +95,7 @@ pub fn parse_blame(args: Vec<std.bytes.Bytes>, from: u64, old_form: bool = false
         }
         else if a.eq("--color-lines") { q.repeats = true }
         else if a.eq("--color-by-age") { q.ages = true }
-        else if a.eq("--no-progress") || a.eq("--minimal") && false { }
+        else if a.eq("--no-progress") || a.eq("--minimal") { }
         else if a.starts_with("--since=") || a.starts_with("--after=") { q.since = .Some(a[8..].clone()) }
         else if a.starts_with("--contents=") { q.instead = .Some(a[11..].clone()) }
         else if a.eq("--contents") { if k >= args.len() { fail lib.Pass {} }; k += 1; q.instead = .Some(lib.text(args[k - 1])?.clone()) }
@@ -127,7 +127,7 @@ priv fn zone_here(time: u64) -> i64 needs { std.sys.Clock } fails { lib.Pass } {
 
 pub fn blame(move q: BlameQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_anywhere(start)?
-    repo.config.plain("disk mailmap i18n diff.algorithm short")?
+    repo.config.plain("disk mailmap i18n short")?
     repo.config.plain_disk()?
     // The files of the settings come first. An empty name takes back those before it.
     let named: Vec<str> = []
@@ -426,7 +426,7 @@ priv struct Shown { name: str, wide: u64, time: std.bytes.Bytes, root: bool, hue
 
 priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame, file: [u8], ends: Vec<u64>) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let time: u64 = now()
-    let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: q.dates, pattern: q.pattern.clone(), now: time, marks: .None }
+    let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: q.dates, pattern: q.pattern.clone(), now: time, marks: .None, zones: lib.zones_for(q.dates, q.pattern)? }
     let shown: Map<u64, Shown> = Map.new()
     let ages: Vec<(str, u64)> = if q.ages { ages_of(repo.config, time)? } else { [] }
     let again: str = if q.repeats { lib.colour(if repo.config.text("color", .Some("blame"), "repeatedlines")? is .Some(c) { lib.text(c)?.clone() } else { "cyan" })? } else { "" }
@@ -436,8 +436,8 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
     let wide: u64 = 0
     // Git gives each form of a date a width of its own, however long the dates are.
     let long: u64 = match q.dates {
-        .Usual => 30, .Short | .Unix => 10, .Iso | .Strict => 25, .Rfc => 31, .Raw => 16, .Relative => 22,
-        .Pattern => fail lib.Pass {},
+        .Usual => 30, .Short | .Unix => 10, .Iso | .Strict => 25, .Rfc => 31, .Raw => 16, .Relative => 22, .Human => 16,
+        .Pattern => { let first: std.bytes.Bytes = std.bytes.Bytes.new(); look.put_time(0, 0, mut first)?; lib.columns_of(first) }
     }
     let path_wide: u64 = 0
     let most: u64 = 0
@@ -465,6 +465,14 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
             digits = std.num.max(digits, store.short_length(c.id)?)
         }
         s.wide = columns_of(s.name)?
+        // One by a pattern is as wide as that of 1970, and then to the right of ten columns.
+        if q.dates == .Pattern {
+            while lib.columns_of(s.time) < long { s.time.push_byte(' ') }
+            let gap: std.bytes.Bytes = std.bytes.Bytes.new()
+            for _ in std.num.min(lib.columns_of(s.time), 10)..10 { gap.push_byte(' ') }
+            gap.push_bytes(s.time)
+            s.time = gap
+        }
         wide = std.num.max(wide, s.wide)
         shown.insert(one.commit, move s)
     }

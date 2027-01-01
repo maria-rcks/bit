@@ -87,7 +87,7 @@ pub fn put_rfc(time: u64, zone: i64, mut out: std.bytes.Bytes) fails { Pass } {
 pub fn put_pattern(time: u64, zone: i64, pattern: str, mut out: std.bytes.Bytes) fails { Pass } {
     let w: Wall = wall(time, zone)?
     let p: [u8] = pattern
-    if p.len == 0 || w.year < 1000 || w.year > 9999 { fail Pass {} }
+    if w.year < 1000 || w.year > 9999 { fail Pass {} }
     let i: u64 = 0
     while i < p.len {
         if p[i] != '%' {
@@ -117,9 +117,58 @@ pub fn put_pattern(time: u64, zone: i64, pattern: str, mut out: std.bytes.Bytes)
         else if k == 's' { out.push_u64(time) }
         else if k == 'z' { put_zone(zone, false, mut out) }
         else if k == '%' { out.push_byte('%') }
+        else if k == 'h' { out.push_str(MONTHS[w.month - 1]) }
+        else if k == 'A' { out.push_str(["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][w.weekday]) }
+        else if k == 'B' { out.push_str(["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][w.month - 1]) }
+        else if k == 'e' { put_narrow(w.day, mut out) }
+        else if k == 'k' { put_narrow(w.hour, mut out) }
+        else if k == 'l' { put_narrow((w.hour + 11) % 12 + 1, mut out) }
+        else if k == 'I' { put_two((w.hour + 11) % 12 + 1, mut out) }
+        else if k == 'p' { out.push_str(if w.hour < 12 { "AM" } else { "PM" }) }
+        else if k == 'P' { out.push_str(if w.hour < 12 { "am" } else { "pm" }) }
+        else if k == 'X' { put_clock(w, mut out) }
+        else if k == 'x' || k == 'D' { put_two(w.month, mut out); out.push_byte('/'); put_two(w.day, mut out); out.push_byte('/'); put_two(w.year % 100, mut out) }
+        else if k == 'r' { put_two((w.hour + 11) % 12 + 1, mut out); out.push_byte(':'); put_two(w.minute, mut out); out.push_byte(':'); put_two(w.second, mut out); out.push_str(if w.hour < 12 { " AM" } else { " PM" }) }
+        else if k == 'c' { out.push_str("${DAYS[w.weekday]} ${MONTHS[w.month - 1]} "); put_narrow(w.day, mut out); out.push_byte(' '); put_clock(w, mut out); out.push_str(" ${w.year}") }
+        else if k == 'C' { put_two(w.year / 100, mut out) }
+        else if k == 'u' { out.push_u64((w.weekday + 6) % 7 + 1) }
+        else if k == 'w' { out.push_u64(w.weekday) }
+        else if k == 't' { out.push_byte('\t') }
+        else if k == 'n' { out.push_byte('\n') }
+        else if k == 'j' { let n: u64 = w.year_day() + 1; out.push_u64(n / 100); put_two(n % 100, mut out) }
+        // The week the first Sunday or Monday of the year starts is the first.
+        else if k == 'U' { put_two((w.year_day() + 7 - w.weekday) / 7, mut out) }
+        else if k == 'W' { put_two((w.year_day() + 7 - (w.weekday + 6) % 7) / 7, mut out) }
+        else if k == 'V' || k == 'G' || k == 'g' {
+            let (year, week): (u64, u64) = w.iso_week()
+            if k == 'V' { put_two(week, mut out) } else if k == 'G' { out.push_u64(year) } else { put_two(year % 100, mut out) }
+        }
         else { fail Pass {} }
     }
 }
+
+priv fn is_leap(year: u64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+/// Days since the first of January.
+priv fn Wall.year_day(w: Wall) -> u64 {
+    let n: u64 = w.day - 1
+    for m in 1..w.month { n += if m == 2 { if is_leap(w.year) { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+    n
+}
+
+/// The week with the year it belongs to: where most of its days are.
+priv fn Wall.iso_week(w: Wall) -> (u64, u64) {
+    // The Thursday of this week, counted from the first of January.
+    let day: u64 = (w.weekday + 6) % 7
+    let thursday: i64 = w.year_day().to_i64() + 3 - day.to_i64()
+    let length: i64 = if is_leap(w.year) { 366 } else { 365 }
+    if thursday < 0 { return (w.year - 1, ((thursday + (if is_leap(w.year - 1) { 366 } else { 365 })) / 7 + 1).to_u64()) }
+    if thursday >= length { return (w.year + 1, 1) }
+    (w.year, (thursday / 7 + 1).to_u64())
+}
+
+/// Two columns, the first empty below ten.
+priv fn put_narrow(n: u64, mut out: std.bytes.Bytes) { if n < 10 { out.push_byte(' ') }; out.push_u64(n) }
 
 /// The line of a commit's header that starts with `key`, without it.
 pub fn header_line(c: Commit, key: [u8]) -> Option<[u8]> from { c } { header_of(c.text.view_of(), key) }
@@ -291,110 +340,379 @@ priv fn put_person(what: str, line: [u8], layout: Layout, look: Look, mut out: s
 /// The reflog entry a commit was reached by.
 pub struct Note { pub name: str, pub text: str, pub full: str = "", pub who: str = "" }
 
+/// How the next placeholder is set: `%<(20,trunc)` and its kin.
+priv struct Pad { side: u8, size: i64, cut: u8, until: bool, steals: bool }
+
+/// What a `--format` string has said so far about what follows.
+priv struct Way {
+    /// After `%C(auto)` names have their own colours.
+    tinted: bool = false,
+    pad: Option<Pad> = .None,
+    /// Where the text starts that is broken into lines, how wide they are, and how far the first and the others are indented.
+    from: u64, width: u64 = 0, first: u64 = 0, others: u64 = 0,
+}
+
 /// Prints one commit by a `--format` string.
 pub fn put_custom(mut store: Store, c: Commit, format: [u8], look: Look, note: Option<Note>, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { Pass } {
-    let message: [u8] = message_of(c)
-    let start: u64 = skip_blank(message, 0)
     let i: u64 = 0
-    // After `%C(auto)` names have their own colours.
-    let tinted: bool = false
     let begun: u64 = out.len()
+    let w: Way = Way { from: begun }
     while i < format.len {
         let b: u8 = format[i]
         i += 1
-        if b != '%' {
-            out.push_byte(b)
-            continue
-        }
-        if i >= format.len { fail Pass {} }
-        let k: u8 = format[i]
-        i += 1
-        if k == '%' { out.push_byte('%') }
-        else if k == 'n' { out.push_byte('\n') }
-        else if k == 'x' {
-            if i + 2 > format.len { fail Pass {} }
-            let .Some(x) = std.enc.hex_nibble(format[i]) else { fail Pass {} }
-            let .Some(y) = std.enc.hex_nibble(format[i + 1]) else { fail Pass {} }
-            out.push_byte((x << 4) | y)
-            i += 2
-        }
-        else if k == 'H' || k == 'h' {
-            let shown: str = c.id.hex()[0..if k == 'H' { 40 } else { store.short_length(c.id)? }].clone()
-            if tinted { look.paint.put("diff.commit", shown, mut out) } else { out.push_str(shown) }
-        }
-        else if k == 'T' { out.push_str(c.tree.hex()) }
-        else if k == 't' { out.push_str(c.tree.hex()[0..store.short_length(c.tree)?]) }
-        else if k == 'P' || k == 'p' {
-            for n in 0..c.parents.len() {
-                if n > 0 { out.push_byte(' ') }
-                let hex: str = c.parents[n].hex()
-                let length: u64 = if k == 'P' { 40 } else { store.short_length(c.parents[n])? }
-                out.push_str(hex[0..length])
+        if b != '%' { out.push_byte(b); continue }
+        let back: u64 = i
+        let sign: u8 = if i < format.len && (format[i] == '+' || format[i] == '-' || format[i] == ' ') { format[i] } else { 0 }
+        if sign != 0 { i += 1 }
+        let had: u64 = out.len()
+        let known: bool = if sign != 0 && i < format.len && format[i] == 'w' { false } else if w.pad is .Some(pad) {
+            let text: std.bytes.Bytes = std.bytes.Bytes.new()
+            let known: bool = put_field(mut store, c, format, mut i, look, note, begun, mut w, mut text)?
+            // A colour goes along with what it is for.
+            while known && format[i - 1] != '%' && w.pad.is_some() && is_colour(format, back + (if sign != 0 { 1 } else { 0 })) && i + 1 < format.len && format[i] == '%' {
+                back = i + 1
+                sign = 0
+                i += 1
+                if !put_field(mut store, c, format, mut i, look, note, begun, mut w, mut text)? { i = back - 1; break }
             }
+            if known { w.pad = .None; put_aligned(text, pad, begun, mut out) }
+            known
+        } else { put_field(mut store, c, format, mut i, look, note, begun, mut w, mut out)? }
+        if !known { i = back; out.push_byte('%'); continue }
+        if sign == 0 { continue }
+        if out.len() == had {
+            if sign == '-' { let n: u64 = had; while n > begun && out.byte(n - 1) == '\n' { n -= 1 }; out.truncate(n) }
+        } else if sign != '-' && out.len() > had {
+            let text: std.bytes.Bytes = std.bytes.Bytes.new()
+            text.push_bytes(out.view_range(had, out.len()))
+            out.truncate(had)
+            out.push_byte(if sign == '+' { '\n' } else { ' ' })
+            out.push_bytes(text)
         }
-        else if k == 's' { put_subject(message, start, mut out) }
-        else if k == 'B' { out.push_bytes(message) }
-        else if k == 'b' {
-            let skipped: std.bytes.Bytes = std.bytes.Bytes.new()
-            out.push_bytes(message[skip_blank(message, put_subject(message, start, mut skipped))..])
-        }
-        else if k == 'a' || k == 'c' {
-            if i >= format.len { fail Pass {} }
-            let key: str = if k == 'a' { "author " } else { "committer " }
-            let .Some(line) = header_line(c, key) else { fail Pass {} }
-            let p: Person = person(line)?
-            let f: u8 = format[i]
-            i += 1
-            if (f == 'N' || f == 'E') && look.people is .Some(map) {
-                let (name, mail) = map.find(line[0..p.name_to], line[p.mail_from..p.mail_to])
-                out.push_bytes(if f == 'N' { name } else { mail })
-            }
-            else if f == 'n' || f == 'N' { out.push_bytes(line[0..p.name_to]) }
-            else if f == 'e' || f == 'E' { out.push_bytes(line[p.mail_from..p.mail_to]) }
-            else if f == 't' { out.push_u64(p.time) }
-            else if f == 'd' { look.put_time(p.time, p.zone, mut out)? }
-            else if f == 'r' { put_ago(p.time, look.now, mut out)? }
-            else if f == 'D' { put_rfc(p.time, p.zone, mut out)? }
-            else if f == 'i' || f == 'I' || f == 's' { put_iso(p.time, p.zone, f, mut out)? }
-            else { fail Pass {} }
-        }
-        else if k == 'N' { if look.notes is .Some(n) { n.raw(mut store, c.id, mut out)? } }
-        else if k == 'd' || k == 'D' {
-            let .Some(marks) = look.marks else { fail Pass {} }
-            marks.put(c.id, if k == 'd' { " (" } else { "" }, if k == 'd' { ")" } else { "" }, if tinted { look.paint } else { Paint.new() }, mut out)
-        }
-        else if k == 'g' {
-            if i >= format.len { fail Pass {} }
-            let .Some(entry) = note else { fail Pass {} }
-            if format[i] == 'd' { out.push_str(entry.name) } else if format[i] == 's' { out.push_str(entry.text) } else if format[i] == 'D' && !entry.full.is_empty() { out.push_str(entry.full) } else if !entry.who.is_empty() && (format[i] == 'n' || format[i] == 'e') {
-                let cut: u64 = std.bytes.find(entry.who, 0, entry.who.len(), " <")
-                if cut + 2 > entry.who.len() { fail Pass {} }
-                out.push_str(if format[i] == 'n' { entry.who[0..cut] } else { entry.who[cut + 2..entry.who.len() - 1] })
-            } else { fail Pass {} }
-            i += 1
-        }
-        else if k == 'C' {
-            let rest: [u8] = format[i..]
-            let words: str = ""
-            let always: bool = false
-            if rest.len > 0 && rest[0] == '(' {
-                let end: u64 = std.bytes.find_byte(rest, 0, rest.len, ')')
-                if end == rest.len { fail Pass {} }
-                words = text(rest[1..end])?.clone()
-                i += end + 1
-                if words == "auto" { tinted = true; if look.paint.on && out.len() > begun { out.push_str("\x1b[m") }; continue }
-                if words.starts_with("auto,") { words = words[5..].clone() } else if words.starts_with("always,") { words = words[7..].clone(); always = true }
-            } else {
-                for word in ["red", "green", "blue", "reset"] { if starts(rest, word) { words = word.clone(); break } }
-                if words.is_empty() { fail Pass {} }
-                i += words.len()
-            }
-            // A colour by name ends the automatic ones.
-            tinted = false
-            if look.paint.on || always { out.push_str(colour(words)?) }
-        }
-        else { fail Pass {} }
     }
+    rewrap(mut w, mut out)
+}
+
+priv fn is_colour(format: [u8], at: u64) -> bool { at < format.len && format[at] == 'C' }
+
+/// Breaks what came since the last `%w` into lines.
+priv fn rewrap(mut w: Way, mut out: std.bytes.Bytes) {
+    if w.width > 0 || w.first > 0 || w.others > 0 {
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        text.push_bytes(out.view_range(w.from, out.len()))
+        out.truncate(w.from)
+        put_wrapped(text, w.width, w.first, w.others, mut out)
+    }
+    w.from = out.len()
+}
+
+/// Text in lines of a width, the first and the others indented. Zero doesn't break lines and only indents them. A line that starts
+/// with something else than a letter or a digit stays on its own, and so do paragraphs. A tab goes to the next eighth column.
+pub fn put_wrapped(d: [u8], width: u64, first: u64, others: u64, mut out: std.bytes.Bytes) {
+    if width == 0 {
+        let at: u64 = 0
+        while at < d.len {
+            let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+            for _ in 0..if at == 0 { first } else { others } { out.push_byte(' ') }
+            out.push_bytes(d[at..end])
+            at = end
+        }
+        return
+    }
+    let (w, lead): (u64, u64) = (first, first)
+    // Nothing is on this line yet.
+    let fresh: bool = true
+    let (at, from): (u64, u64) = (0, 0)
+    while true {
+        let end: u64 = at
+        while end < d.len && !is_space(d[end]) { end += 1 }
+        if fresh {
+            if end == at && end == d.len { return }
+            for _ in 0..lead { out.push_byte(' ') }
+            out.push_bytes(d[at..end])
+            w = lead + columns_of(d[at..end])
+        } else {
+            let next: u64 = w
+            for b in d[from..at] { next = if b == '\t' { (next | 7) + 1 } else { next + 1 } }
+            let wide: u64 = columns_of(d[at..end])
+            if next + wide > width {
+                out.push_byte('\n')
+                for _ in 0..others { out.push_byte(' ') }
+                next = others
+            } else { out.push_bytes(d[from..at]) }
+            out.push_bytes(d[at..end])
+            w = next + wide
+        }
+        if end == d.len { return }
+        fresh = false
+        from = end
+        at = end + 1
+        if d[end] != '\n' { continue }
+        if at < d.len && d[at] == '\n' { out.push_str("\n\n"); at += 1 }
+        else if at == d.len || !is_word(d[at]) { out.push_byte('\n'); if at < d.len && is_space(d[at]) { at += 1 } }
+        // The space for the end of a line is there even where the next word starts a new one.
+        else { out.push_byte(' '); w += 1; from = at; continue }
+        fresh = true
+        lead = others
+    }
+}
+
+priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
+
+/// `text` without the columns from `from` to `to`, which two dots stand for.
+priv fn put_cut(text: [u8], from: i64, to: i64, mut out: std.bytes.Bytes) {
+    let at: i64 = 0
+    let dotted: bool = false
+    let i: u64 = 0
+    while i < text.len {
+        let end: u64 = i + 1
+        if text[i] == 0x1b { while end < text.len && text[end] != 'm' { end += 1 }; end = std.num.min(end + 1, text.len) } else { while end < text.len && text[end] & 0xC0 == 0x80 { end += 1 } }
+        let wide: i64 = columns_of(text[i..end]).to_i64()
+        if wide > 0 && at >= from && at < to { if !dotted { out.push_str(".."); dotted = true } } else { out.push_bytes(text[i..end]) }
+        at += wide
+        i = end
+    }
+}
+
+priv fn put_aligned(text: std.bytes.Bytes, p: Pad, begun: u64, mut out: std.bytes.Bytes) {
+    let size: i64 = p.size
+    if p.until {
+        let from: u64 = out.len()
+        while from > begun && out.byte(from - 1) != '\n' { from -= 1 }
+        size -= columns_of(out.view_range(from, out.len())).to_i64()
+    }
+    let long: i64 = columns_of(text).to_i64()
+    if p.steals && long > size { let n: u64 = out.len(); while n > begun && long > size && out.byte(n - 1) == ' ' { n -= 1; size += 1 }; out.truncate(n) }
+    if long > size && p.cut != 0 && size > 0 {
+        let gone: i64 = long - (size - 2)
+        let from: i64 = if p.cut == 'l' { 0 } else if p.cut == 'm' { size / 2 - 1 } else { size - 2 }
+        put_cut(text, from, from + gone, mut out)
+        return
+    }
+    let gap: i64 = std.num.max(size - long, 0)
+    let before: i64 = if p.side == '<' { 0 } else if p.side == '>' { gap } else { gap / 2 }
+    for _ in 0..before { out.push_byte(' ') }
+    out.push_bytes(text)
+    for _ in before..gap { out.push_byte(' ') }
+}
+
+/// The words between brackets at `i`, which goes behind them.
+priv fn bracketed(format: [u8], mut i: u64) -> Option<str> {
+    if i >= format.len || format[i] != '(' { return .None }
+    let end: u64 = std.bytes.find_byte(format, i, format.len, ')')
+    if end == format.len { return .None }
+    let inner: str = std.text.from_utf8_lossy(format[i + 1..end]).clone()
+    i = end + 1
+    .Some(inner)
+}
+
+priv fn number_of(s: str) -> Option<i64> {
+    let digits: str = if s.starts_with("-") { s[1..].clone() } else { s.clone() }
+    let n: u64 = std.num.parse_u64(digits) ?? { return .None }
+    if n > 16_777_216 { return .None }
+    .Some(if s.starts_with("-") { -n.to_i64() } else { n.to_i64() })
+}
+
+/// Reads how the next placeholder is set, behind its first letter.
+priv fn pad_of(format: [u8], k: u8, mut i: u64, columns: u64) -> Option<Pad> {
+    let p: Pad = Pad { side: k, size: 0, cut: 0, until: false, steals: false }
+    if k == '>' && i < format.len && format[i] == '<' { p.side = 'c'; i += 1 } else if k == '>' && i < format.len && format[i] == '>' { p.steals = true; i += 1 }
+    if i < format.len && format[i] == '|' { p.until = true; i += 1 }
+    let words: Vec<str> = [x.clone() for x in bracketed(format, mut i)?.split(",")]
+    p.size = number_of(words[0].trim())?
+    if p.size == 0 || p.size < 0 && !p.until || words.len() > 2 { return .None }
+    if p.size < 0 { p.size += columns.to_i64(); if p.size < 0 { return .None } }
+    if words.len() == 2 { p.cut = match words[1] { "trunc" => 't', "ltrunc" => 'l', "mtrunc" => 'm', _ => '?' } }
+    .Some(p)
+}
+
+/// The value of `name=` in a list of options, with `%n`, `%%` and `%x2C` read.
+pub fn option_text(v: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d: [u8] = v
+    let i: u64 = 0
+    while i < d.len {
+        if d[i] == '%' && i + 1 < d.len {
+            if d[i + 1] == 'n' || d[i + 1] == '%' { out.push_byte(if d[i + 1] == 'n' { '\n' } else { '%' }); i += 2; continue }
+            if d[i + 1] == 'x' && i + 3 < d.len { if std.enc.hex_nibble(d[i + 2]) is .Some(x) { if std.enc.hex_nibble(d[i + 3]) is .Some(y) { out.push_byte((x << 4) | y); i += 4; continue } } }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out
+}
+
+/// `%(decorate:prefix=[,suffix=])`
+priv fn put_names(marks: Marks, id: Oid, options: str, p: Paint, mut out: std.bytes.Bytes) -> bool {
+    let t: Trim = Trim {}
+    if options.starts_with(":") { let rest: str = options[1..].clone(); let parts: Vec<str> = [x.clone() for x in rest.split(",")]; for one in parts {
+        let eq: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+        let raw: std.bytes.Bytes = option_text(if eq < one.len() { one[eq + 1..] } else { "" })
+        let v: str = std.text.from_utf8_lossy(raw).clone()
+        let name: str = one[0..eq].clone()
+        match name { "prefix" => { t.before = v }, "suffix" => { t.after = v }, "separator" => { t.between = v }, "pointer" => { t.pointer = v }, "tag" => { t.tag = v }, _ => return false }
+    } } else if !options.is_empty() { return false }
+    marks.put_as(id, t, p, mut out)
+    true
+}
+
+/// Whether a format has a placeholder that starts with one of `letters`, and then, if there are any, with one of `next`.
+pub fn asks(format: [u8], letters: str, next: str = "") -> bool {
+    let k: u64 = 0
+    while k + 1 < format.len {
+        if format[k] != '%' { k += 1; continue }
+        k += 1
+        if k + 1 < format.len && (format[k] == '+' || format[k] == '-' || format[k] == ' ') { k += 1 }
+        if std.bytes.find_byte(letters, 0, letters.len(), format[k]) < letters.len() && (next.is_empty() || k + 1 < format.len && std.bytes.find_byte(next, 0, next.len(), format[k + 1]) < next.len()) { return true }
+        k += 1
+    }
+    false
+}
+
+/// Puts one placeholder, whose letter is at `i`, and goes behind it. `false` for what is none: it stays as it was typed.
+priv fn put_field(mut store: Store, c: Commit, format: [u8], mut i: u64, look: Look, note: Option<Note>, begun: u64, mut w: Way, mut out: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { Pass } {
+    if i >= format.len { return false }
+    let message: [u8] = message_of(c)
+    let start: u64 = skip_blank(message, 0)
+    let k: u8 = format[i]
+    i += 1
+    if k == '%' { out.push_byte('%') }
+    else if k == 'n' { out.push_byte('\n') }
+    // Text that was found out before stands between two of these.
+    else if k == 1 {
+        let end: u64 = std.bytes.find_byte(format, i, format.len, 1)
+        if end == format.len { return false }
+        out.push_bytes(format[i..end])
+        i = end + 1
+    }
+    else if k == 'x' {
+        if i + 2 > format.len { return false }
+        let .Some(x) = std.enc.hex_nibble(format[i]) else { return false }
+        let .Some(y) = std.enc.hex_nibble(format[i + 1]) else { return false }
+        out.push_byte((x << 4) | y)
+        i += 2
+    }
+    else if k == '<' || k == '>' {
+        let .Some(p) = pad_of(format, k, mut i, look.columns) else { return false }
+        w.pad = .Some(p.clone())
+        // With a word it doesn't know git goes by the width and leaves all of it there too.
+        if p.cut == '?' { w.pad = .Some(Pad { side: p.side, size: p.size, cut: 0, until: p.until, steals: p.steals }); return false }
+    }
+    else if k == 'w' {
+        let .Some(inner) = bracketed(format, mut i) else { return false }
+        let all: Vec<u64> = []
+        if !inner.is_empty() { for one in inner.split(",") { let .Some(n) = number_of(if one.is_empty() { "0" } else { one.trim() }) else { return false }; if n < 0 { return false }; all.push(n.to_u64()) } }
+        if all.len() > 3 { return false }
+        if w.pad.is_some() { fail Pass {} }
+        rewrap(mut w, mut out)
+        w.width = if all.len() > 0 { all[0] } else { 0 }
+        w.first = if all.len() > 1 { all[1] } else { 0 }
+        w.others = if all.len() > 2 { all[2] } else { 0 }
+    }
+    else if k == '(' {
+        i -= 1
+        let .Some(inner) = bracketed(format, mut i) else { return false }
+        if inner.starts_with("trailers") {
+            let .Some(form) = bit.trailers.Form.parse(inner[8..]) else { return false }
+            out.push_bytes(form.show(message, look.colons))
+        } else if inner.starts_with("decorate") {
+            let .Some(marks) = look.marks else { fail Pass {} }
+            return put_names(marks, c.id, inner[8..], if w.tinted { look.paint } else { Paint.new() }, mut out)
+        } else { return false }
+    }
+    else if k == 'H' || k == 'h' {
+        let shown: str = c.id.hex()[0..if k == 'H' { 40 } else { store.short_length(c.id)? }].clone()
+        if w.tinted { look.paint.put("diff.commit", shown, mut out) } else { out.push_str(shown) }
+    }
+    else if k == 'T' { out.push_str(c.tree.hex()) }
+    else if k == 't' { out.push_str(c.tree.hex()[0..store.short_length(c.tree)?]) }
+    else if k == 'P' || k == 'p' {
+        for n in 0..c.parents.len() {
+            if n > 0 { out.push_byte(' ') }
+            let hex: str = c.parents[n].hex()
+            let length: u64 = if k == 'P' { 40 } else { store.short_length(c.parents[n])? }
+            out.push_str(hex[0..length])
+        }
+    }
+    else if k == 's' { put_subject(message, start, mut out) }
+    else if k == 'f' {
+        let title: std.bytes.Bytes = std.bytes.Bytes.new()
+        title.push_bytes(message[start..std.bytes.find_byte(message, start, message.len, '\n')])
+        read.put_file_name(title, mut out)
+    }
+    else if k == 'e' { if header_line(c, b"encoding ") is .Some(l) { out.push_bytes(l) } }
+    else if k == 'B' { out.push_bytes(message) }
+    else if k == 'b' {
+        let skipped: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_bytes(message[skip_blank(message, put_subject(message, start, mut skipped))..])
+    }
+    else if k == 'a' || k == 'c' {
+        if i >= format.len { return false }
+        let key: str = if k == 'a' { "author " } else { "committer " }
+        let .Some(line) = header_line(c, key) else { fail Pass {} }
+        let p: Person = person(line)?
+        let f: u8 = format[i]
+        i += 1
+        let (name, mail): ([u8], [u8]) = (line[0..p.name_to], line[p.mail_from..p.mail_to])
+        if f == 'n' { out.push_bytes(name) }
+        else if f == 'e' { out.push_bytes(mail) }
+        else if f == 'l' { out.push_bytes(mail[0..std.bytes.find_byte(mail, 0, mail.len, '@')]) }
+        else if f == 'N' || f == 'E' || f == 'L' {
+            let (n, m): (Vec<u8>, Vec<u8>) = (std.slice.to_vec(name), std.slice.to_vec(mail))
+            if look.people is .Some(map) { let (x, y) = map.find(name, mail); n = std.slice.to_vec(x); m = std.slice.to_vec(y) }
+            if f == 'N' { out.push_bytes(n) } else { out.push_bytes(m.view_of()[0..if f == 'E' { m.len() } else { std.bytes.find_byte(m, 0, m.len(), '@') }]) }
+        }
+        else if f == 't' { out.push_u64(p.time) }
+        else if f == 'd' { look.put_time(p.time, p.zone, mut out)? }
+        else if f == 'r' { put_ago(p.time, look.now, mut out)? }
+        else if f == 'D' { put_rfc(p.time, p.zone, mut out)? }
+        else if f == 'h' { look.put_human(p.time, p.zone, mut out)? }
+        else if f == 'i' || f == 'I' || f == 's' { put_iso(p.time, p.zone, f, mut out)? }
+        else { return false }
+    }
+    else if k == 'N' { if look.notes is .Some(n) { n.raw(mut store, c.id, mut out)? } }
+    else if k == 'd' || k == 'D' {
+        let .Some(marks) = look.marks else { fail Pass {} }
+        marks.put(c.id, if k == 'd' { " (" } else { "" }, if k == 'd' { ")" } else { "" }, if w.tinted { look.paint } else { Paint.new() }, mut out)
+    }
+    else if k == 'g' {
+        if i >= format.len { return false }
+        let f: u8 = format[i]
+        i += 1
+        if std.bytes.find_byte(b"dDsnNeE", 0, 7, f) == 7 { return false }
+        let .Some(entry) = note else { return true }
+        if f == 'd' { out.push_str(entry.name) } else if f == 's' { out.push_str(entry.text) } else if f == 'D' && !entry.full.is_empty() { out.push_str(entry.full) } else if !entry.who.is_empty() && f != 'D' {
+            let cut: u64 = std.bytes.find(entry.who, 0, entry.who.len(), " <")
+            if cut + 2 > entry.who.len() { fail Pass {} }
+            let (name, mail): (str, str) = (entry.who[0..cut].clone(), entry.who[cut + 2..entry.who.len() - 1].clone())
+            if f == 'N' || f == 'E' { if look.people is .Some(map) { let (x, y) = map.find(name, mail); name = text(x)?.clone(); mail = text(y)?.clone() } }
+            out.push_str(if f == 'n' || f == 'N' { name } else { mail })
+        } else { fail Pass {} }
+    }
+    else if k == 'C' {
+        let rest: [u8] = format[i..]
+        let words: str = ""
+        let always: bool = false
+        if rest.len > 0 && rest[0] == '(' {
+            let end: u64 = std.bytes.find_byte(rest, 0, rest.len, ')')
+            if end == rest.len { return false }
+            words = text(rest[1..end])?.clone()
+            i += end + 1
+            if words == "auto" { w.tinted = true; if look.paint.on && out.len() > begun { out.push_str("\x1b[m") }; return true }
+            if words.starts_with("auto,") { words = words[5..].clone() } else if words.starts_with("always,") { words = words[7..].clone(); always = true }
+        } else {
+            for word in ["red", "green", "blue", "reset"] { if starts(rest, word) { words = word.clone(); break } }
+            if words.is_empty() { return false }
+            i += words.len()
+        }
+        // A colour by name ends the automatic ones.
+        w.tinted = false
+        if look.paint.on || always { out.push_str(colour(words)?) }
+    }
+    else if k == 'S' { if note.is_some() { return false }; if look.source is .Some(s) { out.push_str(s) } else { fail Pass {} } }
+    else if k == 'G' || k == 'm' { fail Pass {} }
+    else { return false }
+    true
 }
 
 /// Who wrote a commit, by the line of its header, with the mail map: name, address, time and time zone.

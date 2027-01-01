@@ -4,21 +4,40 @@ namespace lib
 /// For each commit, its names as git lists them, ready to print.
 pub struct Marks { of: Map<Oid, Vec<str>>, remotes: Set<str> }
 
+/// Which refs count: all, or those of the usual kinds, and by patterns. `left` is what a setting leaves out.
+pub struct Chosen { pub all: bool = false, pub only: Vec<str> = [], pub none: Vec<str> = [], pub left: Vec<str> = [] }
+
+/// Whether a pattern is for a ref. Without wildcards it also covers what is below it, and `refs/` can be left out.
+priv fn meant(pattern: str, name: str) -> bool {
+    let p: str = if pattern.starts_with("refs/") || pattern == "HEAD" { pattern.clone() } else { "refs/$pattern" }
+    if p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    if is_pattern(p) { return wildmatch(p, name, false, false) }
+    name == p || name.starts_with("$p/")
+}
+
+fn Chosen.has(c: Chosen, name: str) -> bool {
+    for p in c.none { if meant(p, name) { return false } }
+    if !c.only.is_empty() { for p in c.only { if meant(p, name) { return true } }; return false }
+    for p in c.left { if meant(p, name) { return false } }
+    c.all || !c.none.is_empty() || !c.left.is_empty() || name == "HEAD" || name == "refs/stash" || name.starts_with("refs/heads/") || name.starts_with("refs/tags/") || name.starts_with("refs/remotes/")
+}
+
 /// Collects branches, tags, remote branches and the stash, and where `HEAD` is. With `whole`, full names.
-pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool) -> Marks needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool, chosen: Chosen = Chosen {}) -> Marks needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let m: Marks = Marks { of: Map.new(), remotes: Set.new() }
     let refs: Refs = list_refs(repo, packed, "refs/")?
     let branch: Option<str> = current_branch(repo)?
     let current: str = if branch is .Some(name) { "refs/heads/$name" } else { "" }
     let unborn: bool = unborn_branch(repo, packed)?.is_some()
     let head: Oid = if unborn { NO_ID } else { resolve(repo, packed, mut store, "HEAD")? }
+    let with_head: bool = chosen.has("HEAD")
     // Git adds each name in front of those a commit already has, and `HEAD` last.
     for i in 0..refs.list.len() {
         let name: str = text(refs.name(i))?
         if store.swaps.len() > 0 && name.starts_with("refs/replace/") { if Oid.from_hex(std.bytes.of_str(name[13..])) is .Some(id) { m.add(id, "replaced") }; continue }
         let tag: bool = name.starts_with("refs/tags/")
-        if !tag && !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") && !name.eq("refs/stash") { continue }
-        if name.eq(current) { continue }
+        if !chosen.has(name) { continue }
+        if name.eq(current) && with_head { continue }
         let cut: u64 = if whole { 0 } else if tag { 10 } else if name.starts_with("refs/heads/") { 11 } else if name.starts_with("refs/remotes/") { 13 } else { 0 }
         let shown: str = name[cut..].clone()
         if name.starts_with("refs/remotes/") { let _ = m.remotes.insert(shown.clone()) }
@@ -29,7 +48,7 @@ pub fn read_marks(repo: Repo, packed: std.ReadMap, mut store: Store, whole: bool
         if annotated { id = peel(mut store, id)? }
         m.add(id, if tag || annotated { "tag: $shown" } else { shown })
     }
-    if unborn {} else if branch is .Some(name) { m.add(head, if whole { "HEAD -> refs/heads/$name" } else { "HEAD -> $name" }) } else { m.add(head, "HEAD") }
+    if unborn || !with_head {} else if branch is .Some(name) && chosen.has(current) { m.add(head, if whole { "HEAD -> refs/heads/$name" } else { "HEAD -> $name" }) } else { m.add(head, "HEAD") }
     // Where the history of a shallow clone was cut off. No ref can have a name with this sign.
     if read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in text(d)?.lines() { if Oid.from_hex(l) is .Some(id) { m.add(id, "~grafted") } } }
     m
@@ -42,24 +61,31 @@ priv fn Marks.add(mut m: Marks, id: Oid, move name: str) {
 }
 
 /// Writes a commit's names between `before` and `after`, or nothing when it has none.
-pub fn Marks.put(m: Marks, id: Oid, before: str, after: str, p: Paint, mut out: std.bytes.Bytes) {
+pub fn Marks.put(m: Marks, id: Oid, before: str, after: str, p: Paint, mut out: std.bytes.Bytes) { m.put_as(id, Trim { before: before.clone(), after: after.clone() }, p, mut out) }
+
+/// What stands around and between the names.
+pub struct Trim { before: str = " (", after: str = ")", between: str = ", ", pointer: str = " -> ", tag: str = "tag: " }
+
+pub fn Marks.put_as(m: Marks, id: Oid, t: Trim, p: Paint, mut out: std.bytes.Bytes) {
+    let (before, after): (str, str) = (t.before.clone(), t.after.clone())
     let .Some(names) = m.of.get_view(id) else { return }
     if !before.is_empty() { p.put("diff.commit", before, mut out) }
     for k in 0..names.len() {
-        if k > 0 { p.put("diff.commit", ", ", mut out) }
+        if k > 0 { p.put("diff.commit", t.between, mut out) }
         let name: str = names[names.len() - 1 - k].clone()
         if name == "~grafted" { p.put("decorate.grafted", "grafted", mut out); continue }
-        if !p.on { out.push_str(name); continue }
+        if !p.on { if name.starts_with("HEAD -> ") { out.push_str("HEAD${t.pointer}${name[8..]}") } else if name.starts_with("tag: ") { out.push_str("${t.tag}${name[5..]}") } else { out.push_str(name) }; continue }
         let bare: str = if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() }
         if name.starts_with("HEAD -> ") {
             p.put("decorate.head", "HEAD", mut out)
-            p.put("diff.commit", " -> ", mut out)
+            p.put("diff.commit", t.pointer, mut out)
             p.put("decorate.branch", name[8..], mut out)
         }
         else if name == "HEAD" { p.put("decorate.head", name, mut out) }
-        else if name.starts_with("tag: ") { p.put("decorate.tag", "tag: ", mut out); p.put("decorate.tag", name[5..], mut out) }
+        else if name.starts_with("tag: ") { p.put("decorate.tag", t.tag, mut out); p.put("decorate.tag", name[5..], mut out) }
         else if name == "refs/stash" { p.put("decorate.stash", name, mut out) }
         else if m.remotes.contains(name) { p.put("decorate.remotebranch", name, mut out) }
+        else if name.starts_with("refs/") && !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") { out.push_str("\x1b[m$name\x1b[m") }
         else { let _ = bare; p.put("decorate.branch", name, mut out) }
     }
     if !after.is_empty() { p.put("diff.commit", after, mut out) }
