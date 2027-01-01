@@ -44,6 +44,9 @@ pub struct Changes {
     pub looked: Vec<str>
     /// Whether the index remembers old times of files that are as it has them.
     pub stale: bool = false
+    /// Then these are the files that were read and are the same, and those that have to be read once more to tell what the index should say.
+    pub seen: Vec<ReadFile> = []
+    pub again: Vec<u64> = []
     /// What git makes of files on disk whose line ends are converted, by their paths.
     pub turned: Map<Vec<u8>, Vec<u8>> = Map.new()
     /// What git says about their line ends, for each file: to be said once it is certain that the original isn't asked.
@@ -127,7 +130,7 @@ pub fn Changes.turn_disk(mut c: Changes, repo: Repo, mut store: Store, index: In
         let had: bool = r.turns == 'a' && if id is .Some(i) { bit.outgoing.had_crlf(mut store, i)? } else { false }
         let said: str = turns.complaint(d, r, had, n)
         if !said.is_empty() { c.said.insert(n.clone(), said) }
-        if bit.outgoing.clean(d, r, had) is .Some(t) { c.turned.insert(n.clone(), t) }
+        if bit.outgoing.clean(d, r, had) is .Some(t) { c.turned.insert(n.clone(), t) } else if r.filter == 0 { if id is .Some(i) { if hash_blob(d) == i { let _ = c.alike.insert(n.clone()) } } }
     }
 }
 
@@ -303,11 +306,11 @@ priv fn any_version(e: Option<Entry>) -> Version { if e is .Some(x) { Version { 
 
 /// Files whose times are others than the index remembers, whatever is in them, and those that are gone.
 pub fn disk_by_times(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) needs { bit.sys.ProcSys, lib.ReadSys, std.sys.Env, std.sys.Process, std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
-    let states: Vec<u8> = look_at_disk(index.rows, index.bytes(), specs)
+    let states: Vec<u8> = [if s >= WITH_CR { DOUBT } else { s } for s in look_at_disk(index.rows, index.bytes(), specs).states]
     if for s in states { if s == MODULE { break true } } else { false } {
         // Submodules are asked the same way everywhere.
         let only: Vec<u8> = [if s == MODULE { MODULE } else { SAME } for s in states]
-        let asked: Vec<u8> = settle_states(repo, index, only, mut out)?
+        let asked: Vec<u8> = settle_states(repo, index, Looks { states: only, seen: [] }, mut out)?
         for i in 0..states.len() { if states[i] == MODULE { states[i] = asked[i] } }
     }
     let st: std.sys.CStat = std.sys.zero_stat()
@@ -465,6 +468,18 @@ pub const LINK: u8 = 9
 /// The bytes of the object, in a file that should have another size.
 priv const SIZED: u8 = 10
 priv const SIZED_RUNS: u8 = 11
+/// In a file with CRLF: its bytes are those of the object, or they are once it has lone LF, or neither. The rules say which counts.
+priv const WITH_CR: u8 = 12
+priv const WITHOUT_CR: u8 = 13
+priv const NEITHER: u8 = 14
+
+/// A file that was read and found to be what the index says, with what the disk said about it just before. `named`: it has `$Id` in it.
+@derive(Copy)
+pub struct ReadFile { pub at: u64, pub st: std.sys.CStat, named: bool }
+
+/// What [[look_at_disk]] found: a state for every entry, and the files that were read and are the same.
+pub struct Looks { states: Vec<u8>, seen: Vec<ReadFile> }
+pub fn Looks.none() -> Looks { Looks { states: [], seen: [] } }
 
 /// Looks at every entry's file. An entry whose file has other facts than the index remembers is
 /// compared by content.
@@ -479,37 +494,67 @@ pub fn disk_states(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes)
 pub fn is_small(rows: Rows) -> bool { rows.count() <= 512 }
 
 /// The part of [[disk_states]] that takes the time. It can run beside other work.
-pub fn look_at_disk(rows: Rows, d: [u8], specs: Vec<Spec>) -> Vec<u8> needs { std.os.Libc, StatSys, std.tasks.Tasks } {
-    let states: Vec<u8> = Vec.filled(rows.count(), SAME)
-    std.tasks.par_for_chunks_mut(mut states, 512) { part, mut chunk =>
-        // The folder of the file before, once it is known to be a real one.
-        let folder: std.bytes.Bytes = std.bytes.Bytes.new()
-        for k in 0..chunk.len { chunk[k] = disk_state(rows, d, specs, part * 512 + k, mut folder) }
-    }
-    states
+pub fn look_at_disk(rows: Rows, d: [u8], specs: Vec<Spec>) -> Looks needs { std.os.Libc, StatSys, std.tasks.Tasks } {
+    let count: u64 = rows.count()
+    if count <= 512 { return look_at_part(rows, d, specs, 0, count) }
+    let parts: Vec<u64> = [part for part in 0..(count + 511) / 512]
+    let found: Vec<Looks> = std.tasks.par_map_dynamic(parts, 1) { part => look_at_part(rows, d, specs, part * 512, std.num.min(part * 512 + 512, count)) }
+    let out: Looks = Looks { states: Vec.with_capacity(count), seen: [] }
+    for f in found { out.states.push_bytes(f.states); for s in f.seen { out.seen.push(s) } }
+    out
+}
+
+priv fn look_at_part(rows: Rows, d: [u8], specs: Vec<Spec>, from: u64, to: u64) -> Looks needs { std.os.Libc, StatSys } {
+    let out: Looks = Looks { states: Vec.with_capacity(to - from), seen: [] }
+    // The folder of the file before, once it is known to be a real one.
+    let folder: std.bytes.Bytes = std.bytes.Bytes.new()
+    for k in from..to { out.states.push(disk_state(rows, d, specs, k, mut folder, mut out.seen)) }
+    out
 }
 
 /// Whether every file is as the index has it, whatever its times say. Raises [[Pass]] where only git can tell.
 pub fn same_on_disk(index: Index) -> bool needs { std.os.Libc, StatSys, std.tasks.Tasks } fails { Pass } {
     if index.rows.skips && index.rows.sparse.is_none() { fail Pass {} }
     let all: bool = true
-    for s in look_at_disk(index.rows, index.bytes(), []) {
-        if s == DOUBT || s == DIRECTORY { fail Pass {} }
+    for s in look_at_disk(index.rows, index.bytes(), []).states {
+        if s == DOUBT || s == DIRECTORY || s >= WITH_CR { fail Pass {} }
         if s != SAME && s != TOUCHED && s != EQUAL && s != MODULE { all = false }
     }
     all
 }
 
 /// What is left to say about the files [[look_at_disk]] had to read.
-pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Changes) -> Vec<u8> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
-    // A filter or `ident` can make another file of what was read.
-    let some: Vec<u64> = [i for i in 0..states.len() if states[i] == PLAIN || states[i] == RUNS || states[i] == TOUCHED || states[i] == EQUAL || states[i] == SIZED || states[i] == SIZED_RUNS]
+pub fn settle_states(repo: Repo, index: Index, move looks: Looks, mut out: Changes) -> Vec<u8> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    let Looks { states, seen } = move looks
+    // A filter or `ident` can make another file of what was read, and the rules for line ends say which bytes count.
+    let some: Vec<u64> = [i for i in 0..states.len() if states[i] == PLAIN || states[i] == RUNS || states[i] == TOUCHED || states[i] == EQUAL || states[i] == DOUBT || states[i] >= SIZED]
+    // Files that nothing converts.
+    let plainly: Set<u64> = Set.new()
     if !some.is_empty() {
         let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [std.slice.to_vec(index.name(i)) for i in some])?
-        if !turns.none() { for i in some { let r: bit.outgoing.Rule = turns.rule(index.name(i))?; if r.filter != 0 || r.ident { states[i] = DOUBT } } }
+        let none: bool = turns.none()
+        let next: u64 = 0
+        for i in some {
+            while next < seen.len() && seen[next].at < i { next += 1 }
+            let r: bit.outgoing.Rule = if none { bit.outgoing.Rule { turns: '-', crlf: false } } else { turns.rule(index.name(i))? }
+            let plain: bool = next < seen.len() && seen[next].at == i && !seen[next].named
+            if states[i] == DOUBT && r.idle() { let _ = plainly.insert(i) }
+            if r.filter != 0 || r.ident && !plain { states[i] = DOUBT; continue }
+            if states[i] < WITH_CR { continue }
+            let same: bool = if r.turns == '-' { states[i] == WITH_CR } else if r.turns == 't' && states[i] != WITH_CR { states[i] == WITHOUT_CR } else { states[i] = DOUBT; continue }
+            states[i] = if same { TOUCHED } else if index.entry(i).mode & 0x40 != 0 { RUNS } else { PLAIN }
+        }
     }
+    let unsettled: Vec<u64> = [i for i in 0..states.len() if states[i] == DOUBT]
     let unsure: bool = for s in states { if s == DOUBT { break true } } else { false }
     if unsure { settle_doubt(repo, index, mut states)? }
+    // Of these git also goes by the size it remembers.
+    for i in unsettled {
+        let e: IndexEntry = index.entry(i)
+        if states[i] != PLAIN && states[i] != RUNS || !plainly.contains(i) || e.mode & 0xF000 != 0x8000 || (states[i] == RUNS) != (e.mode & 0x40 != 0) { continue }
+        let .Some(data) = read_small(text(index.name(i))?, 268435456)? else { continue }
+        if hash_blob(data) == e.id { states[i] = if states[i] == RUNS { SIZED_RUNS } else { SIZED } }
+    }
     let modules: Vec<u64> = [i for i in 0..states.len() if states[i] == MODULE]
     if !modules.is_empty() {
         let known: Map<str, str> = bit.modules.levels(repo, out.asked, out.usual)?
@@ -535,8 +580,13 @@ pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Ch
         if states[i] == SIZED || states[i] == SIZED_RUNS { let _ = out.alike.insert(std.slice.to_vec(index.name(i))); states[i] = if states[i] == SIZED { PLAIN } else { RUNS } }
         if states[i] == TOUCHED || states[i] == EQUAL { out.stale = true }
         if states[i] != SAME && states[i] != GONE && states[i] != DIRECTORY && states[i] != MODULE { out.looked.push(text(index.name(i))?) }
-        if states[i] == TOUCHED || states[i] == EQUAL { states[i] = SAME }
     }
+    // What the next index can have without another look, and what has to be looked at again for it.
+    if out.stale {
+        out.seen = [s for s in seen if states[s.at] == TOUCHED || states[s.at] == EQUAL]
+        out.again = [i for i in unsettled if states[i] == TOUCHED]
+    }
+    for i in 0..states.len() { if states[i] == TOUCHED || states[i] == EQUAL { states[i] = SAME } }
     states
 }
 
@@ -577,7 +627,7 @@ priv fn settle_doubt(repo: Repo, index: Index, mut states: Vec<u8>) needs { bit.
     }
 }
 
-priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: std.bytes.Bytes) -> u8 needs { std.os.Libc, StatSys } {
+priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: std.bytes.Bytes, mut seen: Vec<ReadFile>) -> u8 needs { std.os.Libc, StatSys } {
     let name: [u8] = rows.name(d, i)
     let e: IndexEntry = rows.entry(d, i)
     if !(if e.mode & 0xF000 == 0xE000 { covers_module(specs, name) } else { covers(specs, name) }) { return SAME }
@@ -617,10 +667,16 @@ priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: st
     if e.mode & 0xF000 != 0x8000 || std.sys.stat_mode(st) & 0xF000 != 0x8000 { return DOUBT }
     let runs: bool = rows.runs(e, st)
     let changed: u8 = if runs { RUNS } else { PLAIN }
-    let data: std.bytes.Bytes = try { read_small(path, 268435456)? ?? { return DOUBT } } catch { Pass {} => return DOUBT }
-    // Line ends may be converted on the way in.
-    if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { return DOUBT }
+    let data: std.bytes.Bytes = try { read_known(path, std.sys.stat_size(st).to_u64(), 268435456)? ?? { return DOUBT } } catch { Pass {} => return DOUBT }
     if runs != (e.mode & 0x40 != 0) { return changed }
+    // Line ends may be converted on the way in.
+    if std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() {
+        // Of these git also goes by the size it remembers.
+        if rows.fact(d, e, 36) != 0 && rows.fact(d, e, 36) != data.len() || rows.same_seconds(d, e, st) && rows.fact(d, e, 8) < rows.mtime || std.bytes.find(data, 0, data.len(), b"\r\n") >= data.len() - 1 { return DOUBT }
+        let state: u8 = if hash_blob(data) == e.id { WITH_CR } else if hash_blob(without_cr(data)) == e.id { WITHOUT_CR } else { return NEITHER }
+        seen.push(ReadFile { at: i, st, named: std.bytes.find(data, 0, data.len(), b"$Id") < data.len() })
+        return state
+    }
     if hash_blob(data) != e.id {
         // A git built without nanoseconds can trust the old entry here without reading the file, even though its
         // content is another one.
@@ -631,7 +687,21 @@ priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: st
     }
     // Where line ends are converted the bytes of the object aren't those a file should have. git goes by the size it remembers.
     if rows.fact(d, e, 36) != 0 && rows.fact(d, e, 36) != data.len() { return if runs { SIZED_RUNS } else { SIZED } }
+    seen.push(ReadFile { at: i, st, named: std.bytes.find(data, 0, data.len(), b"$Id") < data.len() })
     if rows.same_facts(d, e, st) { EQUAL } else { TOUCHED }
+}
+
+/// A text with a lone LF wherever it has CRLF.
+priv fn without_cr(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len)
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\r')
+        out.push_bytes(d[at..end])
+        if end < d.len && !(end + 1 < d.len && d[end + 1] == '\n') { out.push('\r') }
+        at = end + 1
+    }
+    out
 }
 
 /// Whether any part of `folder` is a link. `known` is a folder without one.
