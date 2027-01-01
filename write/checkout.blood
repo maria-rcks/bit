@@ -61,6 +61,8 @@ struct Ask {
     side: u16 = 0
     /// Files in conflict are passed over.
     over: bool = false
+    /// `--recurse-submodules`: 'y', 'n', or what the settings say.
+    modules: u8 = 0
 }
 
 /// Where a switch leads.
@@ -81,6 +83,7 @@ pub fn run(command: Command, args: Vec<std.bytes.Bytes>) -> bit.Outcome
             lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
         }
         check(repo)?
+        if q.modules == 0 && repo.config.flag("submodule", .None, "recurse", false)? { q.modules = 'y' }
         let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
         let r: Result<u8, lib.Pass> = try {
             let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
@@ -147,7 +150,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
         else if (word == "--no-track" || word == "--track" || word == "--track=direct" || word == "--track=inherit") && !restore { q.track = if word == "--no-track" { "no" } else if word == "--track=inherit" { "inherit" } else { "direct" } }
         else if word == "--guess" && !restore { q.guess = true }
         else if word == "--no-guess" && !restore { q.guess = false }
-        else if (word == "--no-progress" || word == "--overwrite-ignore" || word == "--no-recurse-submodules" || word == "--overlay") && !restore { }
+        else if (word == "--no-progress" || word == "--overwrite-ignore" || word == "--overlay") && !restore { }
         else if (word == "--ours" || word == "--theirs") && !switch { q.side = if word == "--ours" { 2 } else { 3 } }
         else if word == "--ignore-unmerged" && restore { q.over = true }
         else if word == "--staged" && restore { q.staged = true }
@@ -157,6 +160,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
             if word == "--orphan" { if k >= args.len() { fail lib.Pass {} }; q.create = .Some(lib.text(args[k])?); k += 1 } else { q.create = .Some(word[9..].clone()) }
             q.orphan = true
         }
+        else if word == "--recurse-submodules" || word == "--no-recurse-submodules" { q.modules = if word.starts_with("--no") { 'n' } else { 'y' } }
         else if word.starts_with("--source=") && restore { q.source = .Some(word[9..].clone()) }
         else if (word == "--source" && restore) || (word == "--create" && switch) {
             if k >= args.len() { fail lib.Pass {} }
@@ -190,7 +194,6 @@ priv fn check(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib
     let modules: bool = lib.named(repo.on_disk(".gitmodules")) || lib.named("${repo.common}/modules")
     for s in repo.config.settings {
         let section: [u8] = repo.config.section(s)
-        if modules && std.bytes.eq_ignore_ascii_case(section, 0, section.len, "submodule") && repo.config.names(s, "submodule", .None, "recurse") && repo.config.flag("submodule", .None, "recurse", false)? { fail lib.Pass {} }
         if modules && repo.config.names(s, "diff", .None, "ignoresubmodules") { fail lib.Pass {} }
         if repo.config.names(s, "checkout", .None, "guess") { let _ = repo.config.flag("checkout", .None, "guess", true)? }
     }
@@ -361,6 +364,7 @@ priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit
     let st: std.sys.CStat = std.sys.zero_stat()
     let name: [u8] = ix.path(e)
     if std.os.lstat_bytes_code(name, mut st) != 0 { return false }
+    if bit.modules.is_one(e.mode) { return (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 }
     // An entry of size 0 has been marked to be looked at again, so the size says nothing.
     let as_marked: bit.index.Entry = e
     if e.size == 0 { as_marked.size = (std.sys.stat_size(st) & 0xFFFFFFFF).to_u32() }
@@ -374,6 +378,24 @@ priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit
     let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
     if bit.outgoing.taken_in(repo, mut store, name, raw.view_of()[from..], .Some(bit.trees.short(e.id)?))? is .Some(d) { return git.Oid.hash_object(.Sha1, .Blob, d) == e.id }
     git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
+}
+
+/// A link or file where a folder on the way to `path` has to be, unless this very checkout removes it.
+priv fn in_the_way(path: [u8], gone: Set<Vec<u8>>) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for k in 1..path.len {
+        if path[k] != '/' { continue }
+        if std.os.lstat_bytes_code(path[0..k], mut st) != 0 { return .None }
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { return if gone.contains(path[0..k].to_vec()) { .None } else { .Some(path[0..k].to_vec()) } }
+    }
+    .None
+}
+
+/// Whether a repository is somewhere in a folder.
+priv fn holds_repository(dir: str, depth: u64) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    if depth > 200 { fail lib.Pass {} }
+    for e in lib.inside(dir)? { if e.name.eq(".git") || e.kind is .Dir && holds_repository("$dir/${std.text.from_utf8_lossy(e.name)}", depth + 1)? { return true } }
+    false
 }
 
 /// Raises `Pass` when a folder on the way to `path` is a link or a file. git would replace it.
@@ -430,7 +452,7 @@ priv fn holds_work(repo: lib.Repo, dir: str, gone: Set<Vec<u8>>, depth: u64) -> 
 
 /// Files from the index or a tree.
 priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, typed: Vec<std.bytes.Bytes>, to_disk: bool, to_index: bool, tell: bool) -> u8
-    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Fs, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let specs: Vec<lib.Spec> = []
     for t in typed {
@@ -450,6 +472,10 @@ priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid
         .Ok(p) => {
             if !p.missed.is_empty() {
                 keeper.abandon(move l)
+                if typed.len() == 1 && q.words.len() == 1 && q.guess && q.before.is_none() && q.command is .Checkout {
+                    let word: str = std.text.from_utf8_lossy(typed[0]).clone()
+                    if !lib.plain_name("refs/heads/$word") && has_remotes() { std.sys.Stdio.eprintln(no_branch(word)); return 128 }
+                }
                 for k in p.missed { std.sys.Stdio.eprintln("error: pathspec '${std.text.from_utf8_lossy(typed[k])}' did not match any file(s) known to git") }
                 return 1
             }
@@ -460,7 +486,9 @@ priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid
             }
             for t in p.torn { std.sys.Stdio.eprintln("warning: $t") }
             // From here on files change.
+            if to_disk && q.modules == 'y' { let _ = try bit.write.submodule.bring_back(repo, p.ix, specs) }
             let errors: Vec<str> = bit.files.remove(p.gone, b"")
+            for c in p.clear { if bit.files.clear_away(std.text.from_utf8_lossy(c).clone(), 0) is .Some(why) { errors.push("warning: unable to remove '${std.text.from_utf8_lossy(c)}': $why") } }
             let count: u64 = p.writes.len()
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             let failed: bool = false
@@ -478,7 +506,7 @@ priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid
 }
 
 /// What restoring files takes: the new index, files to write and files to delete.
-struct Restore { ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64>, modules: Vec<u64> = [], refusal: str = "", missed: Vec<u64> = [], notes: Vec<str> = [], torn: Vec<str> = [], staged: Vec<(Vec<u8>, u8)> = [] }
+struct Restore { ix: bit.index.Index, writes: Vec<bit.files.Write>, places: Vec<lib.Place>, gone: Vec<Vec<u8>>, fresh: Vec<u64>, modules: Vec<u64> = [], clear: Vec<Vec<u8>> = [], refusal: str = "", missed: Vec<u64> = [], notes: Vec<str> = [], torn: Vec<str> = [], staged: Vec<(Vec<u8>, u8)> = [] }
 
 /// Saving compares files changed right before the index was written, byte by byte. Where a filter or
 /// line endings come in between that isn't enough, and it has to be known before files change.
@@ -508,7 +536,7 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
     bit.sparse.settle(repo, mut ix)?
     for e in ix.entries {
         if !lib.covers(specs, ix.path(e)) { continue }
-        if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
+        if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} }
     }
     let gone: Vec<Vec<u8>> = []
     let missed: Vec<u64> = []
@@ -521,7 +549,6 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         for e in from.entries {
             let name: [u8] = from.path(e)
             if !lib.covers(specs, name) { continue }
-            if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
             // An equal entry stays, with what it knows about its file.
             if ix.at(name) is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
             // From a tree git also changes what is left out, in ways of its own.
@@ -582,6 +609,7 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             for e in ix.entries { if lib.starts(ix.path(e), below) { break false } } else { true }
         }
     }
+    let clear: Vec<Vec<u8>> = []
     for i in 0..ix.entries.len() {
         if !chosen[i] { continue }
         let e: bit.index.Entry = ix.entries[i]
@@ -594,11 +622,16 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
                 if j == ix.entries.len() || !std.bytes.eq(ix.path(ix.entries[j]), ix.path(e)) { torn.push("path '${lib.text(ix.path(e))?}' does not have ${if q.side == 2 { "our" } else { "their" }} version") }
             }
             if e.stage() != q.side { continue }
+            // Nothing of a submodule is written here.
+            if bit.modules.is_one(e.mode) { continue }
         }
-        clear_way(ix.path(e), mut known, leaving)?
+        if in_the_way(ix.path(e), leaving) is .Some(other) { if !clear.contains(other) { clear.push(other) } }
         if e.stage() == 0 && intact(repo, mut store, ix, e, mut raw)? { fresh.push(i); continue }
         // git would delete a whole folder to make room for a file.
-        if std.os.lstat_bytes_code(ix.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { fail lib.Pass {} }
+        if std.os.lstat_bytes_code(ix.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !bit.modules.is_one(e.mode) {
+            if holds_repository(lib.text(ix.path(e))?, 0)? { fail lib.Pass {} }
+            clear.push(ix.path(e).to_vec())
+        }
         writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
     }
     // Files that go are removed after the others are written, so their rules still count.
@@ -607,7 +640,7 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
     let going: bit.outgoing.Going = bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?
     bit.files.prepare(repo, mut store, mut writes, going)?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
-    Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, torn }
+    Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, clear: move clear, torn }
 }
 
 /// Saves the index after files changed. Nothing can go back now, so failures are reported.
@@ -762,12 +795,17 @@ priv fn drop_torn(mut ix: bit.index.Index) -> Vec<Vec<u8>> fails { lib.Pass } {
 }
 
 /// Files of `torn` that `next` doesn't have and that have to go. Raises `Pass` where one is a folder now.
-priv fn torn_away(torn: Vec<Vec<u8>>, next: bit.index.Index) -> Vec<Vec<u8>> needs { std.os.Libc } fails { lib.Pass } {
+priv fn torn_away(torn: Vec<Vec<u8>>, next: bit.index.Index) -> Vec<Vec<u8>> needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     let out: Vec<Vec<u8>> = []
     let st: std.sys.CStat = std.sys.zero_stat()
     for name in torn {
         if std.os.lstat_bytes_code(name, mut st) != 0 { continue }
-        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { fail lib.Pass {} }
+        // The folder of a submodule stays where one belongs, and otherwise goes if it can.
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 {
+            let own: bool = lib.named("${std.text.from_utf8_lossy(name)}/.git") || next.at(name).is_some() || lib.inside(std.text.from_utf8_lossy(name).clone())?.is_empty()
+            if !own { fail lib.Pass {} }
+            if next.at(name) is .Some(k) { if bit.modules.is_one(next.entries[k].mode) { continue } }
+        }
         if next.at(name).is_none() { out.push(name.clone()) }
     }
     out
@@ -817,7 +855,6 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
     }
     // Plain `HEAD`: files are looked at, and nothing moves.
     let stays_put: bool = q.create.is_none() && !q.detach && to.branch.is_none() && (word.is_none() || to.name == "HEAD")
-    if stays_put && q.force { fail lib.Pass {} }
     let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
     // Which branch the new one follows, found out before anything changes.
     let start: str = if q.guessed { if word is .Some(w) { w.clone() } else { "" } } else if to.name == "HEAD" { branch.clone() ?? "HEAD" } else { to.name.clone() }
@@ -919,7 +956,7 @@ pub fn detached_words(name: str) -> str {
     "Note: switching to '$name'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n"
 }
 
-priv fn target(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>, head: lib.Oid, current: Option<str>) -> Target needs { lib.ReadSys, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { lib.Pass, Quit } {
+priv fn target(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>, head: lib.Oid, current: Option<str>) -> Target needs { bit.sys.ProcSys, lib.StatSys, std.sys.Env, lib.ReadSys, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { lib.Pass, Quit } {
     let .Some(typed) = word else { return Target { name: "HEAD", id: head, tree: lib.read_commit(mut store, head)?.tree, branch: .None } }
     let name: str = if typed == "@" { "HEAD" } else { typed.clone() }
     if name.is_empty() { fail lib.Pass {} }
@@ -971,12 +1008,26 @@ priv fn target(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store
     Target { name, id: commit, tree: lib.read_commit(mut store, commit)?.tree, branch: .None }
 }
 
+fn no_branch(typed: str) -> str { "fatal: '$typed' is not a valid branch name\nhint: See `man git check-ref-format`\nhint: Disable this message with \"git config advice.refSyntax false\"" }
+
+fn has_remotes() -> bool needs { bit.sys.ProcSys, std.os.Libc, lib.ReadSys, lib.StatSys, std.sys.Env } {
+    let r: Result<lib.Repo, lib.Pass> = try bit.env.open_shared()
+    let .Ok(c) = r else { return false }
+    for s in c.config.settings { if s.has_sub && std.bytes.eq(lib.lower(c.config.section(s)), b"remote") { return true } }
+    false
+}
+
 /// Says that a word names no commit. `typed` is the word, `meant` what it stands for.
-priv fn unknown(q: Ask, typed: str, meant: str) -> Quit needs { std.sys.Stdio } {
+priv fn unknown(q: Ask, typed: str, meant: str) -> Quit needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc, std.sys.Stdio } {
     let ended: bool = q.before.is_some()
     if q.command is .Switch || ended { std.sys.Stdio.eprintln("fatal: invalid reference: $meant"); return Quit { status: 128 } }
     if q.create is .Some(new) { std.sys.Stdio.eprintln("fatal: '$typed' is not a commit and a branch '$new' cannot be created from it"); return Quit { status: 128 } }
     if q.detach { std.sys.Stdio.eprintln("fatal: git checkout: --detach does not take a path argument '$typed'"); return Quit { status: 128 } }
+    // Where there are remotes git takes it for the name of a branch by then.
+    if q.guess && !lib.plain_name("refs/heads/$typed") && has_remotes() {
+        std.sys.Stdio.eprintln(no_branch(typed))
+        return Quit { status: 128 }
+    }
     std.sys.Stdio.eprintln("error: pathspec '$typed' did not match any file(s) known to git")
     Quit { status: 1 }
 }
@@ -1050,6 +1101,7 @@ priv fn parse_reset(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "-q" | "--quiet" => { q.quiet = true },
             "--no-quiet" => { q.quiet = false },
             "--refresh" => {},
+            "--recurse-submodules" => { q.modules = 'y' }, "--no-recurse-submodules" => { q.modules = 'n' },
             "--no-refresh" => { q.quiet = true },
             _ => fail lib.Pass {},
         }
@@ -1188,18 +1240,19 @@ priv fn commit_of(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, wor
 }
 
 /// What a mixed reset leaves changed on disk, as git lists it.
-priv fn unstaged(ix: bit.index.Index, mut out: std.bytes.Bytes) needs { std.os.Libc } {
+priv fn unstaged(repo: lib.Repo, ix: bit.index.Index, mut out: std.bytes.Bytes) needs { bit.modules.Sys } {
+    let moved: Set<Vec<u8>> = bit.modules.moved(repo, ix, "dirty", "dirty")
     let st: std.sys.CStat = std.sys.zero_stat()
     let known: std.bytes.Bytes = std.bytes.Bytes.new()
     let last: Vec<u8> = []
     for i in 0..ix.entries.len() {
-        if ix.fresh[i] { continue }
+        if ix.fresh[i] && !moved.contains(ix.path(ix.entries[i]).to_vec()) { continue }
         let e: bit.index.Entry = ix.entries[i]
         let name: [u8] = ix.path(e)
         // Behind a link it isn't there, and behind a file something else is.
         let code: i32 = std.os.lstat_bytes_code(name, mut st)
         let gone: bool = code == std.os.ENOENT || bit.write.add.through_link(name, mut known)
-        let letter: u8 = if e.stage() != 0 { 'U' } else if (e.ext & bit.index.INTENT_TO_ADD) != 0 { 'A' } else if gone { 'D' } else if code == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (e.mode & 0o170000u32) { 'T' } else { 'M' }
+        let letter: u8 = if e.stage() != 0 { 'U' } else if (e.ext & bit.index.INTENT_TO_ADD) != 0 { 'A' } else if gone { 'D' } else if code == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (if bit.modules.is_one(e.mode) { 0o040000u32 } else { e.mode & 0o170000u32 }) { 'T' } else { 'M' }
         if letter == 'U' { if std.bytes.eq(last, name) { continue }; last = name.to_vec() }
         if out.len() == 0 { out.push_str("Unstaged changes after reset:\n") }
         out.push_byte(letter)
@@ -1226,7 +1279,7 @@ priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typ
         let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
         bit.sparse.settle(repo, mut ix)?
         let was: bit.index.Index = if rules.is_some() { ix.clone() } else { bit.index.Index.new(.Sha1) }
-        for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} } }
         let from: bit.index.Index = bit.index.Index.new(.Sha1)
         let whole: bool = for s in specs { if s.text.len() == 0 || s.fixed < s.text.len() { break true } } else { false }
         if tree != no_tree() { if whole { bit.trees.read_beside(mut from, mut store, tree, ix)? } else { bit.trees.read_covered(mut from, mut store, tree, specs)? } }
@@ -1234,7 +1287,6 @@ priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typ
         for e in from.entries {
             let name: [u8] = from.path(e)
             if !lib.covers(specs, name) { continue }
-            if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} }
             if ix.at(name) is .Some(i) { if ix.entries[i].stage() == 0 && ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
             puts.push(bit.index.Put { path: name.to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() })
         }
@@ -1249,7 +1301,7 @@ priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typ
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
         .Ok(ix) => {
             let list: std.bytes.Bytes = std.bytes.Bytes.new()
-            if !q.quiet { unstaged(ix, mut list) }
+            if !q.quiet { unstaged(repo, ix, mut list) }
             let status: u8 = save(repo, keeper, move l, mut ix, [], sync, false, [])
             if status != 0 { return status }
             if list.len() > 0 { if !bit.sys.say(list) { return 128 } }
@@ -1375,7 +1427,7 @@ priv fn plan_thin(repo: lib.Repo, mut store: lib.Store, rules: Option<bit.sparse
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     bit.sparse.find_there(mut ix)
-    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, true) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, true) { fail lib.Pass {} } }
     let before: bit.index.Index = ix.clone()
     let _ = ix.refresh(repo)?
     let gone: Vec<Vec<u8>> = []
@@ -1465,9 +1517,8 @@ priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.
         let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
         bit.sparse.settle(repo, mut ix)?
         let was: bit.index.Index = if rules.is_some() { ix.clone() } else { bit.index.Index.new(.Sha1) }
-        for e in ix.entries { if e.flags != 0 || (e.ext & ~bit.index.INTENT_TO_ADD & (if rules.is_some() { ~bit.index.SKIP_WORKTREE } else { 0xffffu16 })) != 0 || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+        for e in ix.entries { if e.flags != 0 || (e.ext & ~bit.index.INTENT_TO_ADD & (if rules.is_some() { ~bit.index.SKIP_WORKTREE } else { 0xffffu16 })) != 0 { fail lib.Pass {} } }
         let (gone, puts): (Vec<bool>, Vec<bit.index.Put>) = if to.tree == no_tree() { (Vec.filled(ix.entries.len(), true), []) } else { bit.trees.changes(ix, mut store, to.tree)? }
-        for p in puts { if (p.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
         if puts.len() > 0 || gone.contains(true) { if !ix.merge(gone, puts) { fail lib.Pass {} } }
         if rules is .Some(r) { r.keep_out(was, mut ix, puts) }
         let _ = ix.refresh(repo)?
@@ -1476,7 +1527,7 @@ priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.
     }
     match move plan {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
-        .Ok(ix) => { if !q.quiet { unstaged(ix, mut list) }; save(repo, keeper, move l, mut ix, [], sync, false, []) },
+        .Ok(ix) => { if !q.quiet { unstaged(repo, ix, mut list) }; save(repo, keeper, move l, mut ix, [], sync, false, []) },
     }
 }
 
@@ -1512,8 +1563,24 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
             if p.refusal.len() > 0 && q.hands_over { keeper.abandon(move l); fail lib.Pass {} }
             if p.refusal.len() > 0 && q.opening.len() > 0 { let _ = bit.sys.say(q.opening) }
             if p.refusal.len() > 0 { keeper.abandon(move l); std.sys.Stdio.eprintln(p.refusal); return REFUSED }
+            let along: Vec<bit.write.submodule.Move> = []
+            let before: Vec<bit.modules.Module> = []
+            if q.modules == 'y' {
+                let why: Result<str, lib.Pass> = try {
+                    let was: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+                    along = bit.write.submodule.moves(was, p.ix, q.force)?
+                    if !along.is_empty() { before = bit.modules.all(repo)? }
+                    if q.force { "" } else { bit.write.submodule.stuck(repo, along)? }
+                }
+                if why is .Ok(text) { if !text.is_empty() { keeper.abandon(move l); std.sys.Stdio.eprintln(text); return REFUSED } } else { keeper.abandon(move l); fail lib.Pass {} }
+                // Those that go empty their folder themselves.
+                let leave: Vec<bit.write.submodule.Move> = [bit.write.submodule.Move { path: m.path.clone(), old: m.old.clone(), new: "" } for m in along if m.new.is_empty()]
+                if !leave.is_empty() { let _ = try bit.write.submodule.carry(repo, leave, before, q.force) }
+                along.retain { m => !m.new.is_empty() }
+            }
             let errors: Vec<str> = p.notes.clone()
             for e in bit.files.remove(p.gone, std.bytes.of_str(repo.prefix)) { errors.push(e.clone()) }
+            for c in p.clear { if bit.files.clear_away(std.text.from_utf8_lossy(c).clone(), 0) is .Some(why) { errors.push("warning: unable to remove '${std.text.from_utf8_lossy(c)}': $why") } }
             let failed: bool = false
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i); if phantom(mut store, p.writes[k]) { p.ix.entries[i].size = 0 } } } }
@@ -1532,6 +1599,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
                 if !p.ix.merge(Vec.filled(p.ix.entries.len(), false), q.unstaged) { errors.push("error: could not write index"); std.sys.Stdio.eprintln("error: could not write index"); failed = true }
             }
             let status: u8 = save(repo, keeper, move l, mut p.ix, p.fresh, sync, failed, q.clashes)
+            if !along.is_empty() && status < 128 { if !(bit.write.submodule.carry(repo, along, before, q.force) ?? false) { status = 1 } }
             if status < 128 && !q.force && !q.quiet && !(q.orphan && q.command is .Switch) { tell_changes(repo, p.ix, p.staged, mut list) }
             status
         },
@@ -1588,7 +1656,8 @@ priv fn differing(a: bit.index.Index, b: bit.index.Index) -> Vec<Vec<u8>> {
 }
 
 /// Lists files that differ from the new commit, as git does after a switch: changed ones, and those in `staged`.
-priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index, staged: Vec<(Vec<u8>, u8)>, mut out: std.bytes.Bytes) needs { std.os.Libc } {
+priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index, staged: Vec<(Vec<u8>, u8)>, mut out: std.bytes.Bytes) needs { bit.modules.Sys } {
+    let moved: Set<Vec<u8>> = bit.modules.moved(repo, ix, "none")
     let high: bool = repo.config.flag("core", .None, "quotepath", true) ?? true
     let st: std.sys.CStat = std.sys.zero_stat()
     let known: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1596,11 +1665,12 @@ priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index, staged: Vec<(Vec<u8>, 
     let named: Set<Vec<u8>> = Set.new()
     for (name, _) in staged { let _ = named.insert(name.clone()) }
     for i in 0..ix.entries.len() {
-        if ix.fresh[i] || bit.sparse.skips(ix.entries[i]) { continue }
+        if ix.fresh[i] && !moved.contains(ix.path(ix.entries[i]).to_vec()) || bit.sparse.skips(ix.entries[i]) { continue }
         let name: [u8] = ix.path(ix.entries[i])
         let gone: bool = std.os.lstat_bytes_code(name, mut st) != 0 || bit.write.add.through_link(name, mut known)
         if named.contains(name.to_vec()) { if gone { for r in mut rows { if std.bytes.eq(r.0, name) { r.1 = if r.1 == 'A' { ' ' } else { 'D' } } } }; continue }
-        rows.push((name.to_vec(), if gone { 'D' } else { 'M' }))
+        let (kind, was): (u32, u32) = (std.sys.stat_mode(st).to_u32() & 0o170000u32, ix.entries[i].mode & 0o170000u32)
+        rows.push((name.to_vec(), if gone || kind == 0o040000u32 && !bit.modules.is_one(was) { 'D' } else if kind != was && !bit.modules.is_one(was) { 'T' } else { 'M' }))
     }
     rows.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
     for (name, letter) in rows {
@@ -1705,7 +1775,6 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         if !next.merge(gone, puts) { fail lib.Pass {} }
         if staged.len() > 0 { bit.trees.repair(mut next, mut store, bit.objects.Writer.at("${repo.common}/objects", .Sha1))? }
     }
-    for e in next.entries { if (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
     if !next.inherit(ix) { fail lib.Pass {} }
     if noted is .Some(before) { next.take_facts(before) }
     // What a sparse checkout leaves out isn't written. Files whose place the patterns have changed come or go.
@@ -1723,7 +1792,6 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         // `saves`: git puts local changes into a commit first, and gives up when it can't read one of them.
         if saves && (bit.write.add.through_link(ix.path(ix.entries[i]), mut behind) || !bit.files.readable(ix.path(ix.entries[i]))) { fail lib.Pass {} }
         if saves && std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 { changed_here.push(ix.path(ix.entries[i]).to_vec()) }
-        if noted.is_none() && std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (ix.entries[i].mode & 0o170000u32) { fail lib.Pass {} }
     }
     let gone: Vec<Vec<u8>> = []
     let leaving: Set<Vec<u8>> = Set.new()
@@ -1746,11 +1814,12 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
             if stays && next.entries[k].mode == ix.entries[i].mode && next.entries[k].id == ix.entries[i].id { continue }
             // A reset doesn't look into files: one that was only touched is in its way.
             if noted is .Some(before) { if std.os.lstat_bytes_code(name, mut st) == 0 && !before.same_facts(before.entries[i], st) { changed.push(name.to_vec()); continue } }
-            if stale is .Some(before) { if std.os.lstat_bytes_code(name, mut st) == 0 && !before.same_facts(before.entries[i], st) { changed.push(name.to_vec()); continue } }
+            if stale is .Some(before) { if !bit.modules.is_one(before.entries[i].mode) && std.os.lstat_bytes_code(name, mut st) == 0 && !before.same_facts(before.entries[i], st) { changed.push(name.to_vec()); continue } }
             // It changes or goes: local work on it must not be lost. A missing file loses nothing.
             if !ix.fresh[i] {
                 let code: i32 = std.os.lstat_bytes_code(name, mut st)
                 if code == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 && !bit.write.add.through_link(name, mut known) { changed.push(name.to_vec()) }
+                else if code == 0 && !bit.write.add.through_link(name, mut known) && !lib.named("${lib.text(name)?}/.git") && holds_work(repo, lib.text(name)?, leaving, 0)? { full.push(name.to_vec()); continue }
                 else if code != std.os.ENOENT { fail lib.Pass {} }
             }
             if !stays { gone.push(name.to_vec()); leaving.insert(name.to_vec()) }
@@ -1763,7 +1832,9 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
             let was: Option<u64> = if m < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[m]), name) { .Some(m) } else { .None }
             if was is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id && !(bit.sparse.skips(ix.entries[i]) && come.contains(name.to_vec())) { continue } }
             clear_way(name, mut known, leaving)?
-            if was.is_none() && std.os.lstat_bytes_code(name, mut st) == 0 && !torn.contains(name.to_vec()) {
+            // Whatever is where a submodule comes is its own business.
+            let own: bool = bit.modules.is_one(e.mode) && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32
+            if was.is_none() && !own && std.os.lstat_bytes_code(name, mut st) == 0 && !torn.contains(name.to_vec()) {
                 // Seen through a link that may be leaving itself, it isn't really there. git sorts that out.
                 let real: std.bytes.Bytes = std.bytes.Bytes.new()
                 if bit.write.add.through_link(name, mut real) { fail lib.Pass {} }
@@ -1818,7 +1889,7 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
     bit.sparse.settle(repo, mut ix)?
-    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} } }
     let torn: Vec<Vec<u8>> = drop_torn(mut ix)?
     let next: bit.index.Index = bit.index.Index.new(.Sha1)
     next.expect(ix.entries.len() + 64)
@@ -1853,25 +1924,32 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     let writes: Vec<bit.files.Write> = []
     let fresh: Vec<u64> = []
     let modules: Vec<u64> = []
+    // What has taken the place of a folder or file, and goes with all that is in it.
+    let clear: Vec<Vec<u8>> = []
     let st: std.sys.CStat = std.sys.zero_stat()
     for i in 0..next.entries.len() {
         let e: bit.index.Entry = next.entries[i]
         if bit.sparse.skips(e) { continue }
-        clear_way(next.path(e), mut known, leaving)?
+        if in_the_way(next.path(e), leaving) is .Some(other) { if !clear.contains(other) { clear.push(other) } }
         if (e.mode & 0o170000u32) == 0o160000u32 {
-            // A new clone has an empty folder for it. Anywhere else there may be a repository inside.
-            if !first || std.os.lstat_bytes_code(next.path(e), mut st) != std.os.ENOENT { fail lib.Pass {} }
+            // It has an empty folder until somebody asks for what is in it. A repository that is there stays as it is.
+            let code: i32 = std.os.lstat_bytes_code(next.path(e), mut st)
+            if code != 0 && code != std.os.ENOENT && code != std.os.ENOTDIR { fail lib.Pass {} }
+            if code == 0 { if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { fail lib.Pass {} } else { continue } }
             modules.push(i)
             continue
         }
         if good[i] || intact(repo, mut store, next, e, mut raw)? { fresh.push(i); continue }
         // git deletes a whole folder that is in the way, whatever is in it.
-        if std.os.lstat_bytes_code(next.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !only_gone(lib.text(next.path(e))?, leaving, 0) { fail lib.Pass {} }
+        if std.os.lstat_bytes_code(next.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !only_gone(lib.text(next.path(e))?, leaving, 0) {
+            if holds_repository(lib.text(next.path(e))?, 0)? { fail lib.Pass {} }
+            clear.push(next.path(e).to_vec())
+        }
         writes.push(bit.files.Write { path: next.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
     }
     mark_ends(repo, next, mut store, mut writes, gone)?
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
-    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: move fresh, modules: move modules, notes: move notes }
+    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: move fresh, modules: move modules, clear: move clear, notes: move notes }
 }

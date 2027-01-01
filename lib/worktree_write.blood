@@ -72,7 +72,9 @@ pub fn remove(paths: Vec<Vec<u8>>, stand: [u8]) -> Vec<str> needs { std.os.Libc 
         if bit.write.add.through_link(p, mut known) { continue }
         let r: Result<(), std.os.Errno> = if p[p.len() - 1] == '/' { .Ok(()) } else { try std.os.unlink_bytes(p) }
         if r is .Err(e) {
-            if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR { errors.push("warning: unable to unlink '${std.text.from_utf8_lossy(p)}': ${std.sys.io_of(e.code, "").kind.message()}") }
+            // The folder of a submodule goes when nothing is in it.
+            if e.code == std.os.EISDIR { if (try std.os.rmdir_bytes(p)).is_err() { errors.push("warning: unable to rmdir '${std.text.from_utf8_lossy(p)}': Directory not empty") } }
+            else if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR { errors.push("warning: unable to unlink '${std.text.from_utf8_lossy(p)}': ${std.sys.io_of(e.code, "").kind.message()}") }
         }
         let end: u64 = p.len()
         while end > 0 {
@@ -113,6 +115,9 @@ pub fn make_way(path: Vec<u8>) -> Result<(), str> needs { std.os.Libc } { make_f
 pub fn make_module(path: Vec<u8>) -> Result<std.sys.CStat, str> needs { std.os.Libc } {
     let st: std.sys.CStat = std.sys.zero_stat()
     if make_folders([Write { path: path.clone(), mode: 0o160000u32, id: lib.Oid { raw: [0u8; 20] } }]) is .Err(text) { return .Err(text.clone()) }
+    // A file that was here before has been looked at by now.
+    let there: u32 = kind_of(path, mut st)
+    if there == 0o100000u32 || there == 0o120000u32 { let _ = try std.os.unlink_bytes(path) }
     let r: Result<(), std.os.Errno> = try std.os.mkdir_bytes(path, 0o777u32)
     if r is .Err(e) { if e.code != std.os.EEXIST { return .Err("error: cannot create submodule directory ${std.text.from_utf8_lossy(path)}") } }
     if kind_of(path, mut st) != 0o040000u32 { return .Err("error: cannot create submodule directory ${std.text.from_utf8_lossy(path)}") }
@@ -120,7 +125,14 @@ pub fn make_module(path: Vec<u8>) -> Result<std.sys.CStat, str> needs { std.os.L
 }
 
 /// Finds the objects of all writes, before anything changes. Raises `Pass` when one is missing.
-pub fn find(mut store: lib.Store, writes: Vec<Write>) -> Vec<lib.Place> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } { lib.place_all(mut store, [w.id for w in writes])? }
+pub fn find(mut store: lib.Store, writes: Vec<Write>) -> Vec<lib.Place> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    // What is in a submodule isn't here.
+    let found: Vec<lib.Place> = lib.place_all(mut store, [w.id for w in writes if !bit.modules.is_one(w.mode)])?
+    let out: Vec<lib.Place> = []
+    let k: u64 = 0
+    for w in writes { if bit.modules.is_one(w.mode) { out.push(lib.Place { pack: lib.LOOSE, offset: 0 }) } else { out.push(found[k]); k += 1 } }
+    out
+}
 
 /// Writes files from their objects, on several threads, one folder to a thread. An old file is
 /// removed first, as git does, so that the new one gets its rights from the umask.
@@ -239,6 +251,7 @@ pub fn with_crlf(d: [u8], mut out: Vec<u8>) {
 }
 
 priv fn write_one(store: lib.Store, w: Write, place: lib.Place, mut desk: Desk, mut st: std.sys.CStat) -> Option<str> needs { std.os.Libc } {
+    if bit.modules.is_one(w.mode) { match make_module(w.path) { .Ok(s) => { st = s; return .None }, .Err(text) => return .Some(text.clone()) } }
     let name: str = std.text.from_utf8_lossy(w.path)
     let got: Result<u64, lib.Pass> = try {
         if place.pack == lib.LOOSE { read_blob(store.dirs, w.id, mut desk)? } else {
@@ -256,7 +269,9 @@ priv fn put_file(w: Write, start: u64, mut desk: Desk, mut st: std.sys.CStat) ->
     let name: str = std.text.from_utf8_lossy(w.path)
     let from: u64 = start
     if !w.ends.idle() && w.made.is_none() && w.mode != 0o120000u32 { if bit.outgoing.dress(desk.data.view_of()[from..], w.ends, w.id) is .Some(turned) { desk.data = turned; from = 0 } }
-    if kind_of(w.path, mut st) != 0 { std.os.unlink_bytes_quiet(w.path) }
+    // The folder of a submodule goes when nothing is in it.
+    let there: u32 = kind_of(w.path, mut st)
+    if there == 0o040000u32 { let _ = try std.os.rmdir_bytes(w.path) } else if there != 0 { std.os.unlink_bytes_quiet(w.path) }
     let code: i32 = try {
         if w.mode == 0o120000u32 {
             std.os.symlink(lib.text(desk.data.view_of()[from..std.bytes.find_byte(desk.data, from, desk.data.len(), 0)]) catch { lib.Pass {} => fail std.os.Errno { code: std.os.EINVAL } }, lib.text(w.path) catch { lib.Pass {} => fail std.os.Errno { code: std.os.EINVAL } })?

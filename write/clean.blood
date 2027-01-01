@@ -76,7 +76,7 @@ fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     let sparse: bool = repo.is_sparse()?
     bit.sparse.settle(repo, mut ix)?
-    for e in ix.entries { if bit.sparse.odd(e, sparse) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    for e in ix.entries { if bit.sparse.odd(e, sparse) { fail lib.Pass {} } }
     let s: Search = Search { q: q.clone(), repo: repo.clone(), index: ix, specs, skip, items: [] }
     // Where nothing around us is tracked, git first says that it won't delete the folder we are in.
     if !repo.prefix.is_empty() && !s.knows(repo.prefix) { fail lib.Pass {} }
@@ -90,6 +90,12 @@ fn answer(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     }
     for name in s.items {
         let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        let mark: u64 = std.bytes.find_byte(name, 0, name.len(), 0)
+        if mark < name.len() {
+            lib.put_name("", lib.relative(name.view_of()[mark + 1..], here), repo.config.flag("core", .None, "quotepath", true)?, mut line)
+            if !q.quiet { let _ = bit.sys.say("${if q.dry { "Would skip" } else { "Skipping" }} repository ${lib.text(line)?}\n") }
+            continue
+        }
         lib.put_name("", lib.relative(name, here), repo.config.flag("core", .None, "quotepath", true)?, mut line)
         if q.dry { let out: std.bytes.Bytes = std.bytes.Bytes.new(); out.push_str("Would remove "); out.push_bytes(line); out.push_byte('\n'); let _ = bit.sys.say(out); continue }
         let trouble: Option<str> = if name[name.len() - 1] == '/' { bit.files.clear_away(lib.text(name)?[0..name.len() - 1].clone(), 0) } else {
@@ -116,7 +122,7 @@ fn Search.knows(s: Search, folder: str) -> bool {
 fn Search.skipped(s: Search, name: str) -> bool { for one in s.skip { if one.covers(std.bytes.of_str(name)) { return true } }; false }
 
 /// A folder with a repository of its own in it.
-fn is_repository(path: str) -> bool needs { lib.StatSys } { lib.named("$path/.git") }
+fn is_repository(path: str) -> bool needs { lib.StatSys } { lib.is_repository("$path/") }
 
 /// What a folder that nothing tracks is made of: whether something in it stays, and whether another repository is in there.
 fn Search.mixed(s: Search, folder: str, depth: u64) -> bool needs { Sys } fails { lib.Pass } {
@@ -127,11 +133,31 @@ fn Search.mixed(s: Search, folder: str, depth: u64) -> bool needs { Sys } fails 
         let path: str = "$folder/${e.name}"
         if e.kind is .Dir {
             // git has more to say about one further down.
-            if is_repository(path) { if s.q.force < 2 { fail lib.Pass {} }; continue }
+            if is_repository(path) { continue }
             if s.skipped(e.name) || (s.q.dull == 0 && lib.ignored(s.repo, std.bytes.of_str(path), true)?) || s.mixed(path, depth + 1)? { return true }
         } else if s.skipped(e.name) || (s.q.dull == 0 && lib.ignored(s.repo, std.bytes.of_str(path), false)?) { return true }
     }
     false
+}
+
+/// Whether another repository is somewhere in a folder.
+fn holds_other(folder: str, depth: u64) -> bool needs { Sys } fails { lib.Pass } {
+    if depth > 200 { fail lib.Pass {} }
+    let l: std.os.DirListing = std.os.list_dir_lossless(folder) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    for e in l.entries { if e.kind is .Dir && (is_repository("$folder/${e.name}") || holds_other("$folder/${e.name}", depth + 1)?) { return true } }
+    false
+}
+
+/// Collects what goes from a folder that stays because of a repository in it, and that one to tell about it first.
+fn Search.part(mut s: Search, top: str, folder: str) needs { Sys } fails { lib.Pass } {
+    let l: std.os.DirListing = std.os.list_dir_lossless(folder) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    if l.invalid.len() > 0 { fail lib.Pass {} }
+    for e in l.entries {
+        let path: str = "$folder/${e.name}"
+        if !(e.kind is .Dir) { s.items.push(std.slice.to_vec(std.bytes.of_str(path))) }
+        else if is_repository(path) { s.items.push(std.slice.to_vec(std.bytes.of_str("$top/\x00$path"))) }
+        else if holds_other(path, 0)? { s.part(top, path)? } else { s.items.push(std.slice.to_vec(std.bytes.of_str("$path/"))) }
+    }
 }
 
 /// Collects what goes from one folder. `named`: paths were typed, and what they cover goes with its folders.
@@ -153,7 +179,7 @@ fn Search.look(mut s: Search, folder: str, named: bool) needs { Sys } fails { li
         if !covered && lib.covers(s.specs, std.bytes.of_str("$path/")) { covered = true }
         if !covered && !lib.enters(s.specs, name) { continue }
         // A folder where the index has a file.
-        if s.has_stages(name) { fail lib.Pass {} }
+        if s.has_stages(name) { if (for e in s.index.entries { if bit.modules.is_one(e.mode) && std.bytes.eq(s.index.path(e), name) { break true } } else { false }) { continue }; fail lib.Pass {} }
         if s.knows("$path/") { s.look(path, named)?; continue }
         if s.skipped(e.name) { continue }
         let dull: bool = if s.q.dull == 'x' { false } else { lib.ignored(s.repo, name, true)? }
@@ -166,7 +192,7 @@ fn Search.look(mut s: Search, folder: str, named: bool) needs { Sys } fails { li
         if dull { continue }
         if !covered { s.look(path, named)?; continue }
         if !whole { continue }
-        if !is_repository(path) && s.mixed(path, 0)? { s.look(path, named)? } else { name.push('/'); s.items.push(name) }
+        if !is_repository(path) && s.mixed(path, 0)? { s.look(path, named)? } else if s.q.force < 2 && holds_other(path, 0)? { s.part(path, path)? } else { name.push('/'); s.items.push(name) }
     }
 }
 

@@ -163,9 +163,20 @@ pub fn outside(repo: lib.Repo, t: str) -> bool needs { std.os.Libc, lib.ReadSys,
 /// what git says when a path names nothing.
 struct Made { index: Option<std.bytes.Bytes>, said: str, refused: Vec<Vec<u8>>, wrong: Option<str>, unmet: Vec<str> = [], beyond: Vec<str> = [] }
 
-priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
-    let specs: Vec<lib.Spec> = q.specs.clone()
+priv fn work(repo: lib.Repo, path: str, asked: Ask, sync: bool) -> Made needs { bit.lock.LockSys, std.sys.ProcSys, std.sys.Stdio, std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let q: Ask = asked.clone()
     let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    // What is inside of a submodule isn't ours to add.
+    for e in ix.entries {
+        if !bit.modules.is_one(e.mode) { continue }
+        let name: [u8] = ix.path(e)
+        for k in 0..q.specs.len() {
+            let t: Vec<u8> = q.specs[k].text.clone()
+            if std.bytes.eq(t, name) { q.specs[k].folder = false }
+            else if t.len() > name.len + 1 && t[name.len] == '/' && lib.starts(t, name) { return Made { index: .None, said: "", refused: [], wrong: .Some("fatal: Pathspec '${q.typed[k]}' is in submodule '${lib.text(name)?}'") } }
+        }
+    }
+    let specs: Vec<lib.Spec> = q.specs.clone()
     bit.settings.facts(repo.config, mut ix)?
     // The untracked cache and the file system monitor keep records of their own.
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
@@ -177,7 +188,7 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { std.
     let within: Option<bit.sparse.Rules> = if q.beyond { .None } else { rules.clone() }
     let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
     let items: Vec<Item> = []
-    if !q.afresh { scan_tracked(mut ix, specs, mut gone, mut items, within, rules.is_some())? } else {
+    if !q.afresh { scan_tracked(mut ix, specs, mut gone, mut items, within, rules.is_some())?; settle_modules(repo, ix, mut items)? } else {
         for e in ix.entries {
             let name: [u8] = ix.path(e)
             if !lib.covers(specs, name) || (rules.is_some() && bit.sparse.skips(e)) || (e.flags & 0x3000) != 0 || (e.mode & 0o170000u32) == 0o160000u32 { continue }
@@ -202,15 +213,26 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { std.
     }
     lib.close_index(move index)
     let fresh: Vec<Vec<u8>> = []
+    let inner: Vec<str> = []
     for name in found? {
         if torn.contains(name) { continue }
         // A slash at the end is another repository.
-        if name[name.len() - 1] == '/' { fail lib.Pass {} }
+        if name[name.len() - 1] == '/' {
+            let path: Vec<u8> = name.view_of()[0..name.len() - 1].to_vec()
+            if q.mode != 0 { fail lib.Pass {} }
+            fresh.push(path.clone())
+            inner.push(lib.text(path)?.clone())
+            if q.intent { continue }
+            let st: std.sys.CStat = std.os.lstat_bytes(path) catch { std.os.Errno { .. } => fail lib.Pass {} }
+            items.push(Item { path, st })
+            continue
+        }
         fresh.push(name.clone())
         if q.intent { continue }
         let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }
         items.push(Item { path: name.clone(), st })
     }
+    if !inner.is_empty() { if embedded(repo, inner)? is .Some(text) { return Made { index: .None, said: "", refused: [], wrong: .Some(text) } } }
     if q.mode != 0 && fresh.len() + ix.entries.len() == 0 { fail lib.Pass {} }
     let unmet: Vec<str> = []
     if unnamed(repo, q, ix, items, fresh, torn, mut refused, within, mut unmet)? is .Some(text) { return Made { index: .None, said: "", refused: [], wrong: .Some("${if lost is .Some(l) { l } else { "" }}$text") } }
@@ -234,7 +256,7 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { std.
             if gone[k] { said.push("remove '${lib.text(name)?}'\n") }
             if n < old && std.bytes.eq(items[n].path, name) { if q.intent || q.afresh || !is_same(repo, ix, ix.entries[k], items[n])? { said.push("add '${lib.text(name)?}'\n") }; n += 1 }
         }
-        for name in fresh { said.push("add '${lib.text(name)?}'\n") }
+        for name in fresh { let n: str = lib.text(name)?.clone(); said.push("add '$n${if for i in inner { if i == n { break true } } else { false } { "/" } else { "" }}'\n") }
     }
     let nothing: bool = items.len() == 0 && !any_gone && torn.len() == 0 && (!q.intent || fresh.len() == 0)
     if q.dry || (nothing && q.mode == 0) { return Made { index: .None, said, refused, wrong: .None, unmet: move unmet, beyond: move beyond } }
@@ -248,7 +270,7 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { std.
         if fresh.len() + old > 0 { keep_empty(repo, sync)? }
     }
     let puts: Vec<bit.index.Put> = if items.len() > 0 { store(repo, ix, items, sync, q.afresh)? } else { [] }
-    if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: ix.mode_for(name, st), id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
+    if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: if is_folder(st) { 0o160000u32 } else { ix.mode_for(name, st) }, id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
     puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     // Before the merge, so only files that weren't just read are looked at again.
     let racy: bit.index.Racy = ix.smudge_racy(repo.root, puts)
@@ -287,8 +309,37 @@ priv fn keep_empty(repo: lib.Repo, sync: bool) needs { std.sys.Fs, std.os.Libc, 
     try { w.put_raw(id, b"blob 0\x00", mut press)? } catch { _ => fail lib.Pass {} }
 }
 
+pub fn is_folder(st: std.sys.CStat) -> bool { (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 }
+
+/// Leaves out the submodules that are where the index has them.
+pub fn settle_modules(repo: lib.Repo, ix: bit.index.Index, mut items: Vec<Item>) needs { bit.modules.Sys } fails { lib.Pass } {
+    let paths: Vec<str> = [lib.text(i.path)?.clone() for i in items if is_folder(i.st)]
+    if paths.is_empty() { return }
+    let heads: Vec<lib.Oid> = bit.modules.heads(repo, paths)?
+    let same: Set<str> = Set.new()
+    for k in 0..paths.len() { if ix.at(std.bytes.of_str(paths[k])) is .Some(i) { if heads[k] == lib.NO_ID || ix.entries[i].id.to_hex() == heads[k].hex() { let _ = same.insert(paths[k].clone()) } } }
+    items.retain { i => !is_folder(i.st) || !same.contains(std.text.from_utf8_lossy(i.path).clone()) }
+}
+
+/// Repositories that are about to go into the index without being submodules. Answers what is wrong when one has no commit.
+priv fn embedded(repo: lib.Repo, paths: Vec<str>) -> Option<str> needs { Sys, std.sys.Process } fails { lib.Pass } {
+    let heads: Vec<lib.Oid> = bit.modules.heads(repo, paths)?
+    for k in 0..paths.len() { if heads[k] == lib.NO_ID { return .Some("error: '${paths[k]}/' does not have a commit checked out\nfatal: adding files failed") } }
+    if !repo.config.flag("advice", .None, "addembeddedrepo", true)? { return .None }
+    let first: bool = true
+    for p in paths {
+        std.sys.Stdio.eprintln("warning: adding embedded git repository: $p")
+        if !first { continue }
+        first = false
+        std.sys.Stdio.eprintln("hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> $p\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached $p\nhint:\nhint: See \"git help submodule\" for more information.${repo.config.way_off("addEmbeddedRepo")}")
+    }
+    .None
+}
+
 /// Whether a file whose facts changed still has the content and mode the index knows.
 priv fn is_same(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, i: Item) -> bool needs { bit.sys.ProcSys, std.sys.Process, lib.ReadSys, std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
+    // Only one that is somewhere else has got this far.
+    if bit.modules.is_one(e.mode) { return false }
     if ix.mode_for(i.path, i.st) != e.mode || (e.ext & bit.index.INTENT_TO_ADD) != 0 { return false }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let link: Option<std.bytes.Bytes> = if e.mode == 0o120000u32 { .Some(bit.sys.read_link(i.path) catch { std.os.Errno { .. } => fail lib.Pass {} }) } else { .None }
@@ -310,6 +361,12 @@ priv fn every_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>) -> Vec
     lib.check_left_out(index)?
     let all: Vec<Vec<u8>> = lib.plan_hunt_by(repo, index, true, b"", false, [], false)?.go(index.rows, index.bytes())?
     [n.clone() for n in all if lib.covers(specs, n)]
+}
+
+/// Whether a path leads into another repository.
+priv fn within_other(path: [u8]) -> bool needs { lib.StatSys } {
+    for k in 1..path.len { if path[k] == '/' { if lib.is_repository(std.text.from_utf8_lossy(path[0..k + 1]).clone()) { return true } } }
+    false
 }
 
 /// Every path has to have named something, or git complains.
@@ -339,6 +396,8 @@ priv fn unnamed(repo: lib.Repo, q: Ask, ix: bit.index.Index, items: Vec<Item>, f
         let place: Vec<u8> = s.text.clone()
         if s.folder { place.push('/') }
         let there: bool = place.is_empty() || std.os.lstat_bytes_code(place, mut st) == 0
+        // In a repository inside this one there is nothing for it, and git keeps that to itself.
+        if !q.tracked && within_other(s.text) { continue }
         if there { if q.tracked && !q.calm && !q.afresh { unknown.push("error: pathspec '${q.typed[k]}' did not match any file(s) known to git\n") }; continue }
         if q.lenient { if is_plain(s) && lib.ignored(repo, s.text, false)? { refused.push(s.text.clone()) }; continue }
         return .Some("fatal: pathspec '${q.typed[k]}' did not match any files")
@@ -347,14 +406,14 @@ priv fn unnamed(repo: lib.Repo, q: Ask, ix: bit.index.Index, items: Vec<Item>, f
 }
 
 /// Lists the files of settled conflicts as they are now. One that is gone is settled by being gone.
-pub fn put_settled(repo: lib.Repo, torn: Vec<Vec<u8>>, mut items: Vec<Item>) needs { std.os.Libc } fails { lib.Pass } {
+pub fn put_settled(repo: lib.Repo, torn: Vec<Vec<u8>>, mut items: Vec<Item>) needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     if torn.len() == 0 { return }
     let behind: std.bytes.Bytes = std.bytes.Bytes.new()
     for name in torn {
         let st: std.sys.CStat = std.sys.zero_stat()
         if std.os.lstat_bytes_code(name, mut st) != 0 { continue }
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
-        if (kind != 0o100000u32 && kind != 0o120000u32) || through_link(name, mut behind) { fail lib.Pass {} }
+        if (kind != 0o100000u32 && kind != 0o120000u32 && !(kind == 0o040000u32 && lib.is_repository("${lib.text(name)?}/"))) || through_link(name, mut behind) { fail lib.Pass {} }
         items.push(Item { path: name.clone(), st })
     }
 }
@@ -367,7 +426,7 @@ priv const DOUBT: u8 = 3
 /// Compares every covered entry's facts with its file's. Git stores a file again when they differ
 /// at all, without looking at the content first. In a sparse checkout, which `sparse` says, what is left out counts as
 /// it is, and with `within` so does everything where no files belong.
-pub fn scan_tracked(mut ix: bit.index.Index, specs: Vec<lib.Spec>, mut gone: Vec<bool>, mut items: Vec<Item>, within: Option<bit.sparse.Rules>, sparse: bool) needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+pub fn scan_tracked(mut ix: bit.index.Index, specs: Vec<lib.Spec>, mut gone: Vec<bool>, mut items: Vec<Item>, within: Option<bit.sparse.Rules>, sparse: bool) needs { lib.StatSys, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let parts: Vec<u64> = [part for part in 0..(ix.entries.len() + 511) / 512]
     // What needs something done, and for every entry whether it was looked at and is as the index has it.
     let found: Vec<(Vec<(u64, u8, std.sys.CStat)>, Vec<bool>)> = std.tasks.par_map_dynamic(parts, 1) { part =>
@@ -380,13 +439,18 @@ pub fn scan_tracked(mut ix: bit.index.Index, specs: Vec<lib.Spec>, mut gone: Vec
             let name: [u8] = ix.path(e)
             if !lib.covers(specs, name) || (sparse && bit.sparse.skips(e)) { continue }
             if within is .Some(r) { if !r.takes(name) { continue } }
-            let odd: bool = (e.flags & 0xB000) != 0 || (e.ext & bit.index.SKIP_WORKTREE) != 0 || (e.mode & 0o170000u32) == 0o160000u32
+            let odd: bool = (e.flags & 0xB000) != 0 || (e.ext & bit.index.SKIP_WORKTREE) != 0
             if odd { out.push((k, DOUBT, std.sys.zero_stat())); continue }
             let st: std.sys.CStat = std.sys.zero_stat()
             let code: i32 = std.os.lstat_bytes_code(name, mut st)
             if code != 0 { out.push((k, if code == std.os.ENOENT || code == std.os.ENOTDIR { GONE } else { DOUBT }, st)); continue }
             let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
             if through_link(name, mut known) { out.push((k, GONE, st)); continue }
+            if bit.modules.is_one(e.mode) {
+                // Where one is checked out it can be somewhere else by now.
+                if kind != 0o040000u32 { out.push((k, DOUBT, st)) } else if lib.named("${std.text.from_utf8_lossy(name)}/.git") { out.push((k, CHANGED, st)) } else { clean[k - part * 512] = true }
+                continue
+            }
             if kind == 0o040000u32 {
                 // A folder in the file's place removes it, but a repository there becomes a submodule.
                 let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len + 5)
@@ -453,6 +517,9 @@ priv fn find_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut ref
         let st: std.sys.CStat = std.sys.zero_stat()
         // The highest ignored folder on the way there is what git names.
         let above: bool = false
+        let apart: bool = false
+        let (at, here): (u64, bool) = index.search(s.text)
+        if here && bit.modules.is_one(index.entry(at).mode) { continue }
         for k in 1..s.text.len() {
             if s.text[k] != '/' { continue }
             if std.os.lstat_bytes_code(s.text.view_of()[0..k], mut st) != 0 { break }
@@ -463,8 +530,9 @@ priv fn find_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut ref
                 above = true
                 break
             }
+            if lib.is_repository(std.text.from_utf8_lossy(s.text.view_of()[0..k + 1]).clone()) { apart = true; break }
         }
-        if above || std.os.lstat_bytes_code(s.text, mut st) != 0 { continue }
+        if above || apart || std.os.lstat_bytes_code(s.text, mut st) != 0 { continue }
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
         if kind == 0o040000u32 {
             let folder: Vec<u8> = s.text.clone()
@@ -472,6 +540,7 @@ priv fn find_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut ref
             // Naming an ignored folder is an error, even when it has tracked files.
             if lib.ignored(repo, s.text, true)? { if lib.has_tracked(index.rows, index.bytes(), folder) { fail lib.Pass {} }; refused.push(s.text.clone()); continue }
             if mixed { continue }
+            if lib.is_repository(lib.text(folder)?) { if seen.insert(folder.clone()) { out.push(folder) }; continue }
             for name in lib.untracked_in(repo, index, true, folder)? { if seen.insert(name.clone()) { out.push(name.clone()) } }
         } else if kind == 0o100000u32 || kind == 0o120000u32 {
             if s.folder { fail lib.Pass {} }
@@ -496,6 +565,19 @@ struct Named { at: u64, id: git.Oid, mode: u32, known: bool, returns: bool, bad:
 /// Names every file, then stores what is new. Contents aren't kept in between: reading a file twice
 /// costs less than holding all of them.
 pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, afresh: bool = false, last: str = "") -> Vec<bit.index.Put> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if for i in items { if is_folder(i.st) { break true } } else { false } {
+        // Of a repository inside this one only the commit it is at counts.
+        let some: Vec<Item> = [Item { path: i.path.clone(), st: i.st } for i in items if !is_folder(i.st)]
+        let paths: Vec<str> = [lib.text(i.path)?.clone() for i in items if is_folder(i.st)]
+        let heads: Vec<lib.Oid> = bit.modules.heads(repo, paths)?
+        let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last)? }
+        for k in 0..paths.len() {
+            if heads[k] == lib.NO_ID { fail lib.Pass {} }
+            out.push(bit.index.Put { path: std.slice.to_vec(std.bytes.of_str(paths[k])), mode: 0o160000u32, id: git.Oid.from_sha1(heads[k].raw), st: std.os.lstat_bytes(paths[k]) catch { std.os.Errno { .. } => fail lib.Pass {} } })
+        }
+        out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        return out
+    }
     let links: Map<u64, std.bytes.Bytes> = Map.new()
     bit.outgoing.entering(repo, [i.path.clone() for i in items])?
     let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items])?

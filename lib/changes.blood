@@ -56,6 +56,8 @@ pub struct Changes {
     pub modules: Map<Vec<u8>, bit.modules.State> = Map.new()
     /// Files that nobody knows don't count in submodules either.
     pub known_only: bool = false
+    /// What is said about one instead of a patch, where that was asked for.
+    pub told: Map<Vec<u8>, std.bytes.Bytes> = Map.new()
 }
 
 pub const NOTHING: Version = Version { mode: 0, id: Oid { raw: [0; 20] }, on_disk: false }
@@ -63,10 +65,19 @@ pub const NOTHING: Version = Version { mode: 0, id: Oid { raw: [0; 20] }, on_dis
 pub fn Changes.new() -> Changes { Changes { names: std.bytes.Bytes.new(), list: [], looked: [] } }
 
 /// The content of a file on disk as an object would have it.
-pub fn Changes.disk(c: Changes, name: [u8]) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
+pub fn Changes.disk(c: Changes, name: [u8]) -> Vec<u8> needs { lib.StatSys, std.os.Libc } fails { Pass } {
     if c.turned.len() > 0 { if c.turned.lookup(std.slice.to_vec(name)) is .Some(d) { return d } }
+    // Of a link it is where it leads.
+    if link_on_disk(name) is .Some(to) { return to }
     let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
     std.bytes.Bytes.into_vec(move data)
+}
+
+/// Where a link leads, or nothing when it is none.
+pub fn link_on_disk(name: [u8]) -> Option<Vec<u8>> needs { StatSys } {
+    let to: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096)
+    let got: i64 = StatSys.target(c_path(std.text.from_utf8_lossy(name)), mut to.slice_mut(0, 4096))
+    if got < 0 || got >= 4096 { .None } else { .Some(std.slice.to_vec(to.view_range(0, got.to_u64()))) }
 }
 
 /// Reads which of some files on disk conversion of line ends changes, and what git has to say about it.
@@ -387,7 +398,7 @@ priv fn version_of(e: Option<Entry>) -> Version fails { Pass } {
 /// Compares the index with the working tree in the current folder, on a few threads.
 pub fn compare_disk(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let states: Vec<u8> = disk_states(repo, index, specs, mut out)?
-    if out.add_disk(index, states) { fail Pass {} }
+    let _ = out.add_disk(index, states)
 }
 
 /// Adds what [[disk_states]] found. A file with a folder in its place counts as deleted, and then the answer is `true`:
@@ -407,7 +418,7 @@ pub fn Changes.add_disk(mut out: Changes, index: Index, states: Vec<u8>) -> bool
             if states[i] == DIRECTORY { replaced = true }
             out.add(index.name(i), old, NOTHING)
         } else {
-            let mode: u32 = if states[i] == RUNS { 0x81ED } else { 0x81A4 }
+            let mode: u32 = if states[i] == RUNS { 0x81ED } else if states[i] == LINK { 0xA000 } else { 0x81A4 }
             out.add(index.name(i), old, Version { mode, id: NOTHING.id, on_disk: true })
         }
     }
@@ -429,6 +440,8 @@ pub const DIRECTORY: u8 = 6
 priv const EQUAL: u8 = 7
 /// A submodule that is checked out.
 pub const MODULE: u8 = 8
+/// A link that is new or leads somewhere else.
+pub const LINK: u8 = 9
 
 /// Looks at every entry's file. An entry whose file has other facts than the index remembers is
 /// compared by content.
@@ -459,7 +472,7 @@ pub fn same_on_disk(index: Index) -> bool needs { std.os.Libc, StatSys, std.task
     let all: bool = true
     for s in look_at_disk(index.rows, index.bytes(), []) {
         if s == DOUBT || s == DIRECTORY { fail Pass {} }
-        if s != SAME && s != TOUCHED && s != EQUAL { all = false }
+        if s != SAME && s != TOUCHED && s != EQUAL && s != MODULE { all = false }
     }
     all
 }
@@ -519,13 +532,22 @@ priv fn settle_doubt(repo: Repo, index: Index, mut states: Vec<u8>) needs { bit.
     for i in 0..states.len() {
         ix.fresh.push(states[i] != DOUBT)
         // What became of a file whose kind changed, and of a submodule, is another question.
-        if states[i] == DOUBT && (std.os.lstat_bytes_code(index.name(i), mut st) != 0 || (std.sys.stat_mode(st) & 0xF000) != (index.entry(i).mode & 0xF000)) { fail Pass {} }
+        if states[i] != DOUBT { continue }
+        if std.os.lstat_bytes_code(index.name(i), mut st) != 0 { fail Pass {} }
+        let (kind, was): (u32, u32) = (std.sys.stat_mode(st).to_u32() & 0xF000, index.entry(i).mode & 0xF000)
+        if kind == was { continue }
+        if kind == 0x4000 && was != 0xE000 && !named("${text(index.name(i))?}/.git") { states[i] = DIRECTORY; ix.fresh[i] = true; continue }
+        if kind != 0x8000 && kind != 0xA000 || was == 0xE000 { fail Pass {} }
+        // It is another one in any case.
+        states[i] = if kind == 0xA000 { LINK } else if index.rows.runs(index.entry(i), st) { RUNS } else { PLAIN }
+        ix.fresh[i] = true
     }
     let _ = ix.refresh(repo)?
     for i in 0..states.len() {
         if states[i] != DOUBT { continue }
         if ix.fresh[i] { states[i] = TOUCHED; continue }
-        // A changed link is told apart by its content, which isn't read here.
+        // A link that changed leads somewhere else.
+        if index.entry(i).mode & 0xF000 == 0xA000 { states[i] = LINK; continue }
         if index.entry(i).mode & 0xF000 != 0x8000 || std.os.lstat_bytes_code(index.name(i), mut st) != 0 { fail Pass {} }
         states[i] = if index.rows.runs(index.entry(i), st) { RUNS } else { PLAIN }
     }
@@ -682,7 +704,7 @@ priv fn tree_entries(mut store: Store, tree: Object, folder: [u8], specs: Vec<Sp
             let below: Object = read_object(mut store, entry.id)?
             if !(below.kind is .Tree) { fail Pass {} }
             tree_entries(mut store, below, path, specs, known, mut equal, mut files)?
-        } else if covers(specs, path) {
+        } else if if entry.mode == 0xE000 { covers_module(specs, path) } else { covers(specs, path) } {
             let start: u64 = files.names.len()
             files.names.push_bytes(path)
             files.list.push(File { at: start, to: files.names.len(), id: entry.id, rev: entry.mode.to_u64() })

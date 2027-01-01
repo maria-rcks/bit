@@ -79,9 +79,9 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `hook run` | with `--ignore-missing` and `--to-stdin` |
 | `rerere` | every subcommand; merges, picks, rebases, reverts and stashes remember how conflicts were settled when `rerere.enabled` says so |
 | `repack`, `prune` | `-a`, `-A`, `-d`, `-l`, `-k`, `--cruft`, `--unpack-unreachable`, `--expire`, `-n`, `-v`: the work of `gc`, with its care for what others are writing. No `--keep-pack` or `--max-pack-size`; `--geometric` makes one pack |
-| `add` | every form but `-p`, `-e`, `--refresh` and submodules, from any folder |
+| `add` | every form but `-p`, `-e` and `--refresh`, from any folder |
 | `commit` | what is staged, `-a`, or some paths (`-i`, `-o`); a message from `-m`, `-F`, `-C`, `-c`, `--fixup`, `--squash` or an editor, with `-s`, `--trailer`, `--cleanup` and `-v`; `--amend`, `--author`, `--date`, `--reset-author`, `--dry-run`; hooks; commits that end a merge, a pick or a revert. No signing, `-p` or templates |
-| `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
+| `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, `--recurse-submodules`, and the `post-checkout` hook. No `-m` or `-p` |
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |
 | `reset` | `--hard`, `--soft`, `--mixed`, `--merge`, `--keep`, `-q`, and paths from `HEAD` or another tree |
 | `rm`, `mv` | all their options but `--pathspec-from-file` and `mv --sparse` |
@@ -95,7 +95,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `init` | an ordinary or a bare repository |
 | `branch` | making, moving, copying and deleting them, any number at once, and `-u`, `--unset-upstream`, `--track` |
 | `tag` | making, moving and deleting tags, with `-a`, `-m`, `-F`, `-e`, `--trailer`, `--cleanup` or an editor. No signing, `-v` or `--create-reflog` |
-| `apply` | patches of `git diff` and `diff -u`, binary ones too, several at once and from any folder: to the files, `--index`, `--cached`, `-3`, `-R`, `--reject`, `-N`, `--check`, `--stat`, `--numstat`, `--summary`, `-p`, `--directory`, `--include`, `--exclude`, `--whitespace`, `--ignore-whitespace`, `--recount`, `--unidiff-zero`. Copies, links, submodules, files that attributes convert and `-C` go to git. When one of several patches doesn't fit and the index takes part, nothing changes; git leaves the files of the earlier ones changed. `-N` only enters new files, where git also drops all others from the index |
+| `apply` | patches of `git diff` and `diff -u`, binary ones too, several at once and from any folder: to the files, `--index`, `--cached`, `-3`, `-R`, `--reject`, `-N`, `--check`, `--stat`, `--numstat`, `--summary`, `-p`, `--directory`, `--include`, `--exclude`, `--whitespace`, `--ignore-whitespace`, `--recount`, `--unidiff-zero`. Copies, files that attributes convert and `-C` go to git. When one of several patches doesn't fit and the index takes part, nothing changes; git leaves the files of the earlier ones changed. `-N` only enters new files, where git also drops all others from the index |
 | `merge` | one side, with `--ff-only`, `--no-ff`, `--no-commit`, `--squash`, `-m`, `-F`, `-e`, `--log`, `--signoff`, `--cleanup`, `--autostash`, `-X ours` or `theirs`, `-s ours`, unrelated histories, hooks, the settings for all of these; conflicts, `--continue`, `--abort` and `--quit`. No merges of three and more, `-s resolve` or `subtree`, or `rerere` |
 | `cherry-pick`, `revert` | commits and ranges, `-n`, `-x`, `-s`, `-e`, `-m`, `-X`, `--ff`, `--allow-empty`, `--empty`, and `--continue`, `--skip`, `--abort`, `--quit`. No signing or `--cleanup` |
 | `rebase` | onto a branch or commit, `--onto`, `--keep-base`, `-i` with every step but `label`, `reset`, `merge`, `update-ref` and `fixup -C`, `-x`, `--autosquash`, `--autostash`, `--fork-point`, `-X`, `--empty`, `-f`, and going on, back or on without. No `-r`, `--root`, `--stat`, `--signoff` or `--apply` |
@@ -103,6 +103,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `bisect` | `start` with commits, paths, `--no-checkout`, `--first-parent` and terms of your own, `good`, `bad`, `new`, `old`, `skip`, `next`, `reset`, `terms`, `log`, `replay`, `run`, `view`. The notes in `.git` are git's own, so either can go on where the other stopped. `next` with only a bad commit, at a terminal, goes to git, and so does `view` where `gitk` could open |
 | `column` | every option but `--raw-mode`. `branch`, `tag` and `status` take `--column` and the `column` settings too |
 | `stash` | `push` with paths, `-u`, `-a`, `-k`, `-S`, `-m` and `-q`, `save`, `create`, `store`, `pop`, `apply`, `branch`, `drop`, `list`, `show`, `clear`. `-p`, `show -u`, `-S` for a file that changed again since, and `--index` on another commit go to git |
+| `submodule` | `add`, `status`, `init`, `update`, `sync`, `foreach`, `summary`, `deinit`, `set-url`, `set-branch`, `absorbgitdirs`, with `--recursive`. What happens inside of one is done by bit, started in its folder. A command in `submodule.NAME.update` only counts in the user's own settings |
 | `worktree` | `add` with `-b`, `-B`, `--detach`, `-f`, `--no-checkout`, `--lock`, `--orphan` and tracking; `list`, `remove`, `prune`, `lock`, `unlock`, `move`. No `repair`. All commands work in a worktree of a bare repository |
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object` | common forms, `read-tree --empty` |
 | `update-ref` | one ref, or with `--stdin`, `-z` too, any number at once: all are locked and checked before the first one changes. `prepare` keeps the locks until `commit` or `abort`. `symref-*` commands go to git |
@@ -129,7 +130,7 @@ A pack is checked in full before a ref moves, and a server that sends too little
 
 bit is also the other side, for a git elsewhere that comes through `ssh`: `upload-pack` and `receive-pack`, also when it is started by the names `git-upload-pack` and `git-receive-pack`. `receive-pack` looks at the hooks `update`, `post-receive` and `post-update`; a repository with a `pre-receive` hook is for the original.
 
-Proxies, client certificates, `git://`, signed pushes and submodules that go along with a push or a clone are for the original.
+Submodules go along with `clone`, `fetch`, `pull` and `push` as `--recurse-submodules` and the settings say. Proxies, client certificates, `git://` and signed pushes are for the original.
 
 ### Partial clones
 

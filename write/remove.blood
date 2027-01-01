@@ -76,7 +76,7 @@ fn open(repo: lib.Repo, path: str) -> bit.index.Index needs { Sys } fails { lib.
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     let sparse: bool = repo.is_sparse()?
     bit.sparse.settle(repo, mut ix)?
-    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, sparse) || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, sparse) { fail lib.Pass {} } }
     ix
 }
 
@@ -105,10 +105,12 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
     let said: str = ""
     let gone: Vec<Vec<u8>> = []
+    let links: Vec<str> = []
     // Paths that name only what a sparse checkout leaves out.
     let unmet: Vec<str> = []
     let plan: Result<bit.index.Index, lib.Pass> = try {
         let ix: bit.index.Index = open(repo, path)?
+        for e in ix.entries { if bit.modules.is_one(e.mode) { for s in mut specs { if s.folder && std.bytes.eq(s.text, ix.path(e)) { s.folder = false } } } }
         let hit: Vec<bool> = [lib.covers(specs, ix.path(e)) for e in ix.entries]
         if !q.beyond { if bit.sparse.of(repo)? is .Some(r) { for i in 0..hit.len() { if hit[i] && (bit.sparse.skips(ix.entries[i]) || !r.takes(ix.path(ix.entries[i]))) { hit[i] = false } } } }
         for k in 0..specs.len() {
@@ -122,6 +124,11 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
             if !whole && !q.deep { said = "fatal: not removing '${if shown.is_empty() { "." } else { shown }}' recursively without -r"; break }
         }
         for i in 0..ix.entries.len() { if hit[i] { let n: Vec<u8> = ix.path(ix.entries[i]).to_vec(); if gone.is_empty() || gone[gone.len() - 1] != n { gone.push(n) } } }
+        if said.is_empty() && !q.cached {
+            for i in 0..ix.entries.len() { if hit[i] && bit.modules.is_one(ix.entries[i].mode) { let n: str = lib.text(ix.path(ix.entries[i]))?.clone(); if links.is_empty() || links[links.len() - 1] != n { links.push(n) } } }
+            if !links.is_empty() { if bit.write.submodule.steady(repo, ix)? is .Some(why) { said = "fatal: ${if why.starts_with("lease") { "p" } else { "" }}$why" } }
+            if said.is_empty() && !q.dry { for n in links { if said.is_empty() { if bit.write.submodule.absorb(repo, n)? is .Some(why) { said = "fatal: $why" } } } }
+        }
         if said.is_empty() && !q.force && !gone.is_empty() { said = dirty(q, repo, ix, hit)? }
         if said.is_empty() { if !ix.merge(hit, []) { fail lib.Pass {} } }
         ix
@@ -136,11 +143,13 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             if !q.quiet { for g in gone { out.push_str("rm '"); out.push_bytes(g); out.push_str("'\n") } }
             if q.dry { keeper.abandon(move l); let _ = bit.sys.say(out); return status }
+            for n in links { if lib.look(n).kind is .Dir { if bit.files.clear_away(n, 0) is .Some(why) { std.sys.Stdio.eprintln("error: could not remove '$n': $why") } } }
             let bad: Vec<str> = if q.cached { [] } else { bit.files.remove(gone, std.bytes.of_str(repo.prefix)) }
             let _ = bit.sys.say(out)
             // As long as nothing is gone, nothing has happened.
             if bad.len() == gone.len() { keeper.abandon(move l); fail Stop { text: bad[0].replace("warning: unable to unlink ", "fatal: git rm: ").clone(), status: 128 } }
             for b in bad { std.sys.Stdio.eprintln(b) }
+            if !links.is_empty() { if (try bit.write.submodule.follow(repo, mut ix, [(n.clone(), "") for n in links], false)).is_err() { std.sys.Stdio.eprintln("error: could not update .gitmodules") } }
             save(repo, keeper, move l, mut ix)?
             status
         },
@@ -169,6 +178,15 @@ fn dirty(q: Ask, repo: lib.Repo, ix: bit.index.Index, hit: Vec<bool>) -> str nee
         if !hit[i] { continue }
         let e: bit.index.Entry = now.entries[i]
         let name: [u8] = now.path(e)
+        if bit.modules.is_one(e.mode) {
+            // What is in one is nowhere else either.
+            let path: str = lib.text(name)?.clone()
+            if !lib.named("$path/.git") { continue }
+            let here: bool = (bit.modules.answer(path, ["rev-parse", "-q", "--verify", "HEAD"])? ?? "") == e.id.to_hex() && (bit.modules.answer(path, ["status", "--porcelain", "-uall"])? ?? "x").is_empty()
+            let new: bool = match was.at(name) { .Some(k) => was.entries[k].mode != e.mode || was.entries[k].id != e.id, .None => true }
+            if !here && new { both.push(path) } else if !q.cached { if new { staged.push(path) } else if !here { local.push(path) } }
+            continue
+        }
         // A file that isn't there loses nothing, and neither does one with a folder in its place.
         if std.os.lstat_bytes_code(name, mut st) != 0 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { continue }
         let mine: bool = !now.fresh[i]
@@ -214,6 +232,7 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
     let refused: str = ""
     let steps: Vec<Step> = []
     let fresh: Vec<bool> = []
+    let links: Vec<(str, str, str)> = []
     let plan: Result<bit.index.Index, lib.Pass> = try {
         let ix: bit.index.Index = open(repo, path)?
         let taken: Set<str> = Set.new<str>()
@@ -232,6 +251,7 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
                 for e in ix.entries { let p: [u8] = ix.path(e); if (std.bytes.eq(p, std.bytes.of_str(from)) || lib.starts(p, std.bytes.of_str("$from/"))) && (bit.sparse.skips(e) || !r.takes(p)) { fail lib.Pass {} } }
             }
             let step: Step = Step { from: from.clone(), to: goal.clone(), entries: [] }
+            let one: Option<u64> = if ix.at(std.bytes.of_str(from)) is .Some(i) { if bit.modules.is_one(ix.entries[i].mode) && is_folder(from) { .Some(i) } else { .None } } else { .None }
             let folder: bool = is_folder(from)
             // A tracked file that isn't there keeps its whole folder from moving.
             let absent: str = ""
@@ -240,6 +260,7 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
                 else if folder {
                     if std.os.lstat_code(goal, mut st) == 0 { "destination already exists" } else {
                         for i in 0..ix.entries.len() { let p: [u8] = ix.path(ix.entries[i]); if lib.starts(p, std.bytes.of_str("$from/")) { let new: Vec<u8> = std.bytes.of_str(goal); for b in p[from.len()..] { new.push(b) }; if ix.entries[i].stage() != 0 { fail lib.Pass {} }; if absent.is_empty() && std.os.lstat_bytes_code(p, mut st) != 0 { absent = "bad source, source=${lib.text(p)?}, destination=${lib.text(new)?}" }; step.entries.push((i, new)) } }
+                        if one is .Some(i) { step.entries.push((i, std.bytes.of_str(goal))) }
                         if step.entries.is_empty() { "source directory is empty" } else { "" }
                     }
                 }
@@ -252,6 +273,15 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
                         else if slash && !into { "destination directory does not exist" } else { "" }
                     }
                 } else { "not under version control" }
+            if why.is_empty() {
+                // Submodules keep track of where they are.
+                for (i, new) in step.entries { if bit.modules.is_one(ix.entries[i].mode) {
+                    let old: str = lib.text(ix.path(ix.entries[i]))?.clone()
+                    if links.is_empty() { if bit.write.submodule.steady(repo, ix)? is .Some(why) { refused = "${if why.starts_with("lease") { "P" } else { "" }}$why" } }
+                    links.push((old.clone(), lib.text(new)?.clone(), bit.write.submodule.home_of(repo, old)? ?? ""))
+                } }
+                if !refused.is_empty() { break }
+            }
             if why.is_empty() && !absent.is_empty() { if q.skips { fail lib.Pass {} }; refused = absent; break }
             if !why.is_empty() {
                 if q.skips { continue }
@@ -322,6 +352,10 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
                 }
             } }
             if !out.is_empty() { let _ = bit.sys.say(out) }
+            if !links.is_empty() {
+                for (_, new, home) in links { if !home.is_empty() { let _ = try bit.write.submodule.tie(repo.root, new, home) } }
+                if (try bit.write.submodule.follow(repo, mut ix, [(old.clone(), new.clone()) for (old, new, _) in links], false)).is_err() { std.sys.Stdio.eprintln("error: could not update .gitmodules") }
+            }
             save(repo, keeper, move l, mut ix)?
             0
         },

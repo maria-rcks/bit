@@ -36,6 +36,9 @@ pub struct Shape {
     signs: bool = false
     /// `--ignore-submodules`.
     modules: str = ""
+    /// `--submodule`: how their changes are told.
+    inner: str = ""
+    short_ids: u64 = 7
     /// Options that exclude each other.
     torn: bool = false
     /// For a letter, which has fewer habits.
@@ -53,7 +56,7 @@ pub fn Shape.new(renames: bool) -> Shape {
 pub fn Shape.any(s: Shape) -> bool { s.names || s.status || s.raw || s.numbers || s.stat || s.short || s.summary || s.patch || s.check || s.quiet }
 
 /// Takes one option, or returns false when it is none of these.
-pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
+pub fn Shape.take(mut s: Shape, a: str) -> bool needs { std.os.Libc } fails { lib.Pass } {
     if a.starts_with("-") { s.given.push(" ${a[0..std.bytes.find_byte(a, 0, a.len(), '=')]}") }
     // What prints something takes back an earlier `-s`, but for the lists that exclude it.
     if s.none { for w in ["-p", "-u", "-U", "--patch", "--unified=", "--binary", "--stat", "--shortstat", "--numstat", "--summary", "--raw", "--compact-summary"] { if if w.ends_with("=") || w == "-U" || w.starts_with("--patch") || w.starts_with("--stat") { a.starts_with(w) } else { a == w } { s.none = false } } }
@@ -127,7 +130,8 @@ pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
     else if a.eq("-b") || a.eq("--ignore-space-change") { if s.style.blank != .Ignored { s.style.blank = .AmountIgnored } }
     else if a.eq("--ignore-blank-lines") { s.style.no_empty = true }
     else if a.eq("--ignore-space-at-eol") { if s.style.blank == .Counts { s.style.blank = .EndIgnored } }
-    else if a.eq("--submodule=short") { }
+    else if a == "--submodule" { s.inner = "log" }
+    else if a.starts_with("--submodule=") { s.inner = a[12..].clone(); if s.inner != "short" && s.inner != "log" && s.inner != "diff" { lib.complain("error: failed to parse --submodule option parameter: '${s.inner}'\n"); std.os.exit(129) } }
     else if a == "--ignore-submodules" { s.modules = "all" }
     else if a.starts_with("--ignore-submodules=") { s.modules = a[20..].clone(); if s.modules != "none" && s.modules != "untracked" && s.modules != "dirty" && s.modules != "all" { fail lib.Pass {} } }
     else if s.style.paint.take(a) || a.eq("--ext-diff") || a.eq("--no-ext-diff") || a.eq("--textconv") || a.eq("--no-textconv") || a.eq("--diff-algorithm=default") || a.eq("--diff-algorithm=myers") || a.eq("--ita-invisible-in-index") { }
@@ -248,6 +252,8 @@ pub fn Shape.pairs(mut s: Shape, c: lib.Config) fails { lib.Pass } {
 /// a way of their own. The colours have to be settled.
 pub fn Shape.habits(mut s: Shape, c: lib.Config) needs { lib.ReadSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     if !s.any() { return }
+    if c.text("core", .None, "abbrev")? is .Some(v) { let n: u64 = std.num.parse_u64(lib.text(v)?) catch { _ => 7 }; if n >= 4 && n <= 40 { s.short_ids = n } }
+    if s.inner.is_empty() { if c.text("diff", .None, "submodule")? is .Some(raw) { s.inner = lib.text(raw)?.clone(); if s.inner != "short" && s.inner != "log" && s.inner != "diff" { let _ = lib.complain("warning: Unknown value for 'diff.submodule' config variable: '${s.inner}'\n"); s.inner = "short" } } }
     let (lines, on): (bool, bool) = (s.patch || s.stat || s.numbers || s.short, s.style.paint.on)
     for key in ["context", "interhunkcontext", "statnamewidth"] {
         let .Some(raw) = c.text("diff", .None, key)? else { continue }
@@ -325,6 +331,12 @@ pub fn Shape.settle(s: Shape, mut store: lib.Store, mut c: lib.Changes) needs { 
     if s.modules == "all" { c.list.retain { e => !bit.modules.is_one(e.old.mode) && !bit.modules.is_one(e.new.mode) } }
     if s.renames { lib.find_renames(mut store, mut c, false, Map.new(), s.alike)? }
     c.only(s.filter)
+}
+
+/// Asks the submodules for what `--submodule` wants to know of them.
+pub fn Shape.tell(s: Shape, mut c: lib.Changes) needs { bit.modules.Sys } fails { lib.Pass } {
+    if !s.patch || s.quiet || s.inner != "log" && s.inner != "diff" { return }
+    bit.modules.tell(mut c, s.inner, s.style.paint, s.style.before, s.style.after, if s.style.digits > 0 && s.style.digits <= 40 { s.style.digits } else { s.short_ids })?
 }
 
 /// Whether git asks for attributes here: for the contents of files, and when it looks for renames.

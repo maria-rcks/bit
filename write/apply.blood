@@ -520,6 +520,8 @@ priv fn side(rest: [u8], q: Ask) -> Vec<u8> fails { lib.Pass } {
 priv fn mode_in(rest: [u8]) -> u32 fails { lib.Pass } {
     if std.bytes.eq(rest, b"100644") { return 0o100644u32 }
     if std.bytes.eq(rest, b"100755") { return 0o100755u32 }
+    if std.bytes.eq(rest, b"120000") { return 0o120000u32 }
+    if std.bytes.eq(rest, b"160000") { return 0o160000u32 }
     fail lib.Pass {}
 }
 
@@ -809,6 +811,7 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
             } else {
                 match loaded(q, repo, ix, p.old)? { .Ok(n) => { now = n; if ix.is_none() && !trusts { now.mode = if p.old_mode != 0 { p.old_mode } else { 0o100644u32 } } }, .Err(text) => { said.push_str("error: $old: $text\n"); bad = true; torn = !q.reject; continue } }
             }
+            if p.old_mode != 0 && (p.old_mode ^ now.mode) & 0o170000u32 != 0 { said.push_str("error: $old: wrong type\n"); bad = true; torn = !q.reject; continue }
             if p.old_mode != 0 && p.old_mode != now.mode && !q.quiet { said.push_str("warning: $old has type ${mode_text(now.mode)}, expected ${mode_text(p.old_mode)}\n") }
         }
         let fresh: bool = p.makes || (!p.moves && now.fresh)
@@ -824,7 +827,7 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
                     // A link, or any file, where the patch wants a folder.
                     for k in 0..p.new.len() { if p.new[k] == '/' && x.at(p.new.view_of()[0..k]).is_some() { fail lib.Pass {} } }
                 }
-                if taken.is_empty() && !q.cached { let code: i32 = std.os.lstat_bytes_code(p.new, mut st); if code == 0 { if std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o040000u32 { fail lib.Pass {} }; taken = "working directory" } else if code != std.os.ENOENT { fail lib.Pass {} } }
+                if taken.is_empty() && !q.cached { let code: i32 = std.os.lstat_bytes_code(p.new, mut st); if code == 0 { if std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o040000u32 { if !bit.modules.is_one(p.new_mode) { fail lib.Pass {} } } else { taken = "working directory" } } else if code != std.os.ENOENT { fail lib.Pass {} } }
             }
             if !taken.is_empty() { if q.three { fail lib.Pass {} }; said.push_str("error: $name: already exists in $taken\n"); bad = true; torn = !q.reject; continue }
         }
@@ -864,6 +867,8 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
                 } else { said.push_str("error: repository lacks the necessary blob to perform 3-way merge.\nFalling back to direct application...\n") }
             }
         }
+        // Without the index nobody knows which commit a submodule should be at.
+        if ix.is_none() && !p.makes && bit.modules.is_one(now.mode) { merged = true }
         if !merged {
             match patched(now.data, texts[p.at], p.hunks, q, q.reject, old, names[p.at], mut marks)? {
                 .Ok(way) => {
@@ -933,7 +938,7 @@ priv fn swapped(repo: Option<lib.Repo>, p: Part, now: Vec<u8>, name: str) -> Res
     .Ok(data)
 }
 
-priv fn mode_text(mode: u32) -> str { if mode == 0o100755u32 { "100755" } else { "100644" } }
+priv fn mode_text(mode: u32) -> str { match mode { 0o100755 => "100755", 0o120000 => "120000", 0o160000 => "160000", _ => "100644" } }
 
 /// A file as it is before all patches, or git's words for why it can't be used.
 priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name: Vec<u8>) -> Result<Now, str> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
@@ -944,11 +949,15 @@ priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name
         if !q.cached { let code: i32 = std.os.lstat_bytes_code(name, mut st); if code == std.os.ENOTDIR { return .Err("Not a directory") } }
         let .Some(i) = x.at(name) else { return .Err("does not exist in index") }
         let e: bit.index.Entry = x.entries[i]
-        if e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) != 0o100000u32 { fail lib.Pass {} }
+        if e.flags != 0 || e.ext != 0 || (e.mode & 0o170000u32) == 0o040000u32 { fail lib.Pass {} }
+        // Of a submodule the index knows the commit, and its folder is all that is looked at.
+        if bit.modules.is_one(e.mode) {
+            if !q.cached && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { return .Err("does not match index") }
+            return .Ok(Now { data: bit.modules.line(bit.trees.short(e.id)?, false), mode: e.mode, there: true })
+        }
         if !q.cached {
-            // Git takes one that is gone out of the index first.
-            if std.os.lstat_bytes_code(name, mut st) != 0 { fail lib.Pass {} }
-            if !x.settled(e, st) {
+            // One that is gone is taken out of the index, as git does it.
+            if std.os.lstat_bytes_code(name, mut st) != 0 {} else if !x.settled(e, st) {
                 // Written in the same instant as the index, only its content can tell. One that looks changed is.
                 if !x.same_facts(e, st) { if e.size == 0 && same_file(repo, name, st, e)? { fail lib.Pass {} }; return .Err("does not match index") }
                 if !same_file(repo, name, st, e)? { return .Err("does not match index") }
@@ -961,6 +970,9 @@ priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name
     if code == std.os.ENOENT || code == std.os.ENOTDIR { return .Err(if code == std.os.ENOENT { "No such file or directory" } else { "Not a directory" }) }
     if code != 0 { fail lib.Pass {} }
     let mode: u32 = std.sys.stat_mode(st).to_u32()
+    if (mode & 0o170000u32) == 0o120000u32 { return .Ok(Now { data: std.slice.to_vec(bit.sys.read_link(name) catch { std.os.Errno { .. } => fail lib.Pass {} }), mode: 0o120000u32, there: true }) }
+    // Which commit a submodule should be at only the index knows. Without it nothing about one is checked or changed.
+    if (mode & 0o170000u32) == 0o040000u32 { return .Ok(Now { data: [], mode: 0o160000u32, there: true }) }
     if (mode & 0o170000u32) != 0o100000u32 { fail lib.Pass {} }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     std.os.read_file_bytes(name, mut raw) catch { std.os.Errno { .. } => fail lib.Pass {} }
@@ -979,6 +991,8 @@ priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name
 /// Whether a file has the content the index knows.
 priv fn same_file(repo: Option<lib.Repo>, name: [u8], st: std.sys.CStat, e: bit.index.Entry) -> bool needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (e.mode & 0o170000u32) { return false }
+    if e.mode == 0o120000u32 { return git.Oid.hash_object(.Sha1, .Blob, bit.sys.read_link(name) catch { std.os.Errno { .. } => return false }) == e.id }
     if !bit.write.add.load(name, st, .None, mut raw) { return false }
     if repo is .Some(r) && std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() {
         let id: lib.Oid = bit.trees.short(e.id)?
@@ -1227,13 +1241,20 @@ priv fn place(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, h: Hunk
 
 // The changes
 
-priv fn store_all(repo: lib.Repo, jobs: Vec<Job>, sync: bool) -> Vec<git.Oid> needs { std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+/// The commit in the one line that stands for a submodule.
+priv fn commit_in(d: Vec<u8>) -> git.Oid needs { std.sys.Stdio } fails { lib.Pass } {
+    let t: str = lib.text(d)?.trim_end().clone()
+    if !t.starts_with("Subproject commit ") || t.len() != 58 { std.sys.Stdio.eprintln("fatal: corrupt patch for submodule"); fail lib.Pass {} }
+    git.Oid.from_sha1((lib.Oid.from_hex(t[18..].clone()) ?? { fail lib.Pass {} }).raw)
+}
+
+priv fn store_all(repo: lib.Repo, jobs: Vec<Job>, sync: bool) -> Vec<git.Oid> needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = sync
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let r: Result<Vec<git.Oid>, lib.Pass> = try {
         let out: Vec<git.Oid> = []
-        for j in jobs { out.push(if j.drops { git.Oid.zero(.Sha1) } else { w.put_shared(mut store, .Blob, j.data) catch { _ => fail lib.Pass {} } }) }
+        for j in jobs { out.push(if j.drops { git.Oid.zero(.Sha1) } else if bit.modules.is_one(j.mode) { commit_in(j.data)? } else { w.put_shared(mut store, .Blob, j.data) catch { _ => fail lib.Pass {} } }) }
         out
     }
     lib.close_store(move store)
@@ -1247,11 +1268,17 @@ priv fn write_files(jobs: Vec<Job>, ends: Vec<bit.outgoing.Rule>, prefix: str) -
         let j: Job = jobs[k]
         if j.drops { gone.push(j.new.clone()); continue }
         if bit.files.make_way(j.new) is .Err(text) { std.sys.Stdio.eprintln(text); return 1 }
+        if bit.modules.is_one(j.mode) { if bit.files.make_module(j.new) is .Err(text) { std.sys.Stdio.eprintln(text); return 1 }; continue }
         let body: Vec<u8> = j.data.clone()
         if k < ends.len() { if j.dressed is .Some(d) { body = d.clone() } else if bit.outgoing.dress(body, ends[k], bit.trees.short(git.Oid.hash_object(.Sha1, .Blob, body)) catch { _ => lib.NO_ID }) is .Some(turned) { body = turned } }
         let side: Vec<u8> = j.new.clone()
         side.push_str(".apply-${bit.sys.pid()}")
         let r: Result<(), std.os.Errno> = try {
+            if j.mode == 0o120000u32 {
+                std.os.symlink(std.text.from_utf8_lossy(body), std.text.from_utf8_lossy(side))?
+                std.os.rename_bytes(side, j.new)?
+                continue
+            }
             let fd: std.os.Fd = std.os.open_bytes(side, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, if j.mode == 0o100755u32 { 0o777u32 } else { 0o666u32 })?
             let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, body)
             std.os.close(move fd)?

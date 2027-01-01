@@ -25,7 +25,7 @@ pub struct DiffQuery {
     late: Vec<(u64, str)>
 }
 
-pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { std.sys.Env } fails { lib.Pass } {
+pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { std.os.Libc, std.sys.Env } fails { lib.Pass } {
     let q: DiffQuery = DiffQuery { shape: Shape.new(true), seek: Seek.new(), cached: false, parted: false, outside: false, words: [], split: false, paths: [], late: [] }
     let both: bool = false
     for k in from..args.len() {
@@ -298,7 +298,7 @@ priv fn compare(mut q: DiffQuery, repo: lib.Repo, sides: Sides, index: lib.Index
 }
 
 /// Files in conflict, for a patch: beside both sides at once those that both have.
-priv fn conflicts(clashes: Vec<lib.Clash>, specs: Vec<lib.Spec>, trusts: bool) -> Vec<lib.Many> needs { std.os.Libc, lib.StatSys } fails { lib.Pass } {
+priv fn conflicts(repo: lib.Repo, clashes: Vec<lib.Clash>, specs: Vec<lib.Spec>, trusts: bool) -> Vec<lib.Many> needs { bit.sys.ProcSys, lib.ReadSys, std.sys.Env, std.sys.Process, std.os.Libc, lib.StatSys } fails { lib.Pass } {
     let out: Vec<lib.Many> = []
     for c in clashes {
         if !lib.covers(specs, c.name) { continue }
@@ -307,6 +307,17 @@ priv fn conflicts(clashes: Vec<lib.Clash>, specs: Vec<lib.Spec>, trusts: bool) -
         let st: std.sys.CStat = std.sys.zero_stat()
         let there: bool = lib.StatSys.lstat(lib.c_path(lib.text(c.name)?), mut st) == 0
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0xF000
+        if bit.modules.is_one(a.mode) && bit.modules.is_one(b.mode) {
+            // Git only looks at one that is checked out, and then sees no more than that it is there.
+            let path: str = lib.text(c.name)?.clone()
+            let at: lib.Oid = if lib.named("$path/.git") { bit.modules.heads(repo, [path])?[0] } else { a.id }
+            out.push(lib.Many { name: c.name.clone(), now: lib.Version { mode: if there { 0xE000 } else { 0 }, id: at, on_disk: there }, was: [lib.Version { mode: a.mode, id: a.id, on_disk: false }, lib.Version { mode: b.mode, id: b.id, on_disk: false }], renamed: [false, false] })
+            continue
+        }
+        if a.mode & 0xF000 == 0xA000 && b.mode & 0xF000 == 0xA000 && (!there || kind == 0xA000) {
+            out.push(lib.Many { name: c.name.clone(), now: lib.Version { mode: if there { 0xA000 } else { 0 }, id: lib.NO_ID, on_disk: true }, was: [lib.Version { mode: a.mode, id: a.id, on_disk: false }, lib.Version { mode: b.mode, id: b.id, on_disk: false }], renamed: [false, false] })
+            continue
+        }
         if there && kind != 0x8000 || a.mode & 0xF000 != 0x8000 || b.mode & 0xF000 != 0x8000 { fail lib.Pass {} }
         let now: u32 = if !there { 0 } else if if trusts { std.sys.stat_mode(st) & 0o100 != 0 } else { (if c.sides[0] is .Some(o) { o.mode } else { a.mode }) & 0o100 != 0 } { 0x81ED } else { 0x81A4 }
         out.push(lib.Many { name: c.name.clone(), now: lib.Version { mode: now, id: lib.NO_ID, on_disk: true }, was: [lib.Version { mode: a.mode, id: a.id, on_disk: false }, lib.Version { mode: b.mode, id: b.id, on_disk: false }], renamed: [false, false] })
@@ -383,7 +394,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
         // The index lacks them now, and that says nothing.
         if q.cached { let names: Set<Vec<u8>> = Set.new(); for k in known { let _ = names.insert(k.clone()) }; c.leave_out(names) }
         if q.shape.patch && !q.cached && q.side == 0 {
-            let both: Vec<lib.Many> = conflicts(clashes, specs, index.rows.modes)?
+            let both: Vec<lib.Many> = conflicts(repo, clashes, specs, index.rows.modes)?
             c.turn_disk(repo, mut store, index, [m.name.clone() for m in both if m.now.mode != 0])?
             for k in 0..both.len() { both[k].body = c.turned.lookup(both[k].name) }
             let names: Vec<str> = []
@@ -433,6 +444,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     q.shape.settle(mut store, mut c)?
     if q.seek.looks() { if !known.is_empty() { fail lib.Pass {} }; let counts: Map<lib.Oid, u64> = Map.new(); q.seek.keep(mut store, mut c, mut counts)? }
     if !known.is_empty() { c.clash(known); c.only(q.shape.filter) }
+    q.shape.tell(mut c)?
     if q.shape.within.is_none() { c.ask(mut attributes)? }
     attributes.look(c.looked)?
     // Names are seen from there, so files on disk have to be too.

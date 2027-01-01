@@ -16,7 +16,8 @@ pub struct Ask {
     /// Whether `FETCH_HEAD` is written.
     note: bool = true
     clean: bool = true
-    modules: bool = true
+    /// Whether to go into submodules: `no`, `yes`, `on-demand`, or as the settings have it.
+    modules: str = ""
     progress: bool = true
     every: bool = false
     /// `--multiple`: every word is a remote or a group of them.
@@ -116,7 +117,7 @@ pub fn each(q: Ask, repo: lib.Repo, names: Vec<str>) -> u8 needs { Sys } fails {
     let words: Vec<str> = ["fetch", "--append", "--no-auto-gc", "--no-write-commit-graph"]
     if q.prune is .Some(p) { words.push(if p { "--prune" } else { "--no-prune" }) }
     if q.force { words.push("--force") }
-    if !q.modules { words.push("--no-recurse-submodules") }
+    if !q.modules.is_empty() { words.push("--recurse-submodules=${q.modules}") }
     if q.tags is .Some(t) { words.push(if t { "--tags" } else { "--no-tags" }) }
     if q.quiet { words.push("-q") }
     if !q.note { words.push("--no-write-fetch-head") }
@@ -132,7 +133,7 @@ pub fn each(q: Ask, repo: lib.Repo, names: Vec<str>) -> u8 needs { Sys } fails {
     if bad { 1 } else { 0 }
 }
 
-pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
+pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
     let q: Ask = Ask { words: [] }
     let words: Vec<str> = []
     for a in args.view_of()[1..] { words.push(lib.text(a)?); q.action.push(" ${lib.text(a)?}") }
@@ -164,7 +165,9 @@ pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "--write-fetch-head" => { q.note = true },
             "--no-auto-gc" | "--no-auto-maintenance" => { q.clean = false },
             "--auto-gc" | "--auto-maintenance" => { q.clean = true },
-            "--no-recurse-submodules" | "--recurse-submodules=no" => { q.modules = false },
+            "--no-recurse-submodules" | "--recurse-submodules=no" => { q.modules = "no" },
+            "--recurse-submodules" | "--recurse-submodules=yes" | "--recurse-submodules=true" => { q.modules = "yes" },
+            "--recurse-submodules=on-demand" => { q.modules = "on-demand" },
             "--no-progress" => { q.progress = false },
             "--all" => { q.every = true },
             "--no-all" => { q.every = false; q.one = true },
@@ -172,7 +175,11 @@ pub fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "-a" | "--append" => { q.append = true },
             "--no-write-commit-graph" => {},
             "--show-forced-updates" => {},
-            _ => { if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }; q.words.push(a) },
+            _ => {
+                if a.starts_with("--recurse-submodules=") { lib.die("fatal: bad recurse-submodules argument: ${a[21..]}\n") }
+                if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }
+                q.words.push(a)
+            },
         }
     }
     q
@@ -286,15 +293,36 @@ fn source(q: Ask, repo: lib.Repo) -> Source needs { lib.ReadSys, lib.StatSys, st
     out
 }
 
-/// Raises `Pass` when git would look into submodules too.
-fn modules(q: Ask, repo: lib.Repo) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
-    if !q.modules { return }
-    if repo.config.text("fetch", .None, "recursesubmodules")? is .Some(_) { if !(repo.config.flag("fetch", .None, "recursesubmodules", true) ?? true) { return }; fail lib.Pass {} }
-    if repo.config.find("submodule", .None, "recurse").is_some() && lib.named(repo.on_disk(".gitmodules")) || lib.named("${repo.common}/modules") || lib.named("${repo.git_dir}/modules") { fail lib.Pass {} }
+/// What our refs are at, for what is new afterwards. Nothing when there are no submodules to look into.
+fn tips_for_modules(q: Ask, repo: lib.Repo) -> Option<Vec<str>> needs { Sys } fails { lib.Pass } {
+    if q.modules == "no" || repo.root.is_empty() || !lib.named("${repo.root}/.gitmodules") || !lib.named("${repo.git_dir}/index") || bit.write.submodule.habit(repo, q.modules)? == "no" { return .None }
     let ix: lib.Index = lib.open_index("${repo.git_dir}/index")?
-    let one: bool = for i in 0..ix.count() { if ix.entry(i).mode == 0o160000u32 && lib.named("${repo.root}/${std.text.from_utf8_lossy(ix.name(i))}/.git") { break true } } else { false }
+    let one: bool = for i in 0..ix.count() { if ix.entry(i).mode & 0xF000 == 0xE000 && lib.named("${repo.root}/${std.text.from_utf8_lossy(ix.name(i))}/.git") { break true } } else { false }
     lib.close_index(move ix)
-    if one { fail lib.Pass {} }
+    if !one { return .None }
+    .Some(tips(repo)?)
+}
+
+fn tips(repo: lib.Repo) -> Vec<str> needs { Sys } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<lib.Refs, lib.Pass> = try lib.list_refs(repo, packed, "refs/")
+    lib.unmap(move packed)
+    let once: Set<str> = Set.new()
+    for f in r?.list { let _ = once.insert(f.id.hex().clone()) }
+    [t.clone() for t in once.items_view()]
+}
+
+/// Goes into submodules once everything is here.
+fn into_modules(q: Ask, repo: lib.Repo, old: Vec<str>) -> bool needs { Sys } fails { lib.Pass } {
+    let new: Vec<str> = [t.clone() for t in tips(repo)? if !old.contains(t)]
+    if lib.read_small("${repo.git_dir}/FETCH_HEAD", 1 << 28)? is .Some(d) { for l in lib.text(d)?.lines() { if l.len() > 40 { let id: str = l[0..40].clone(); if !old.contains(id) && !new.contains(id) { new.push(id) } } } }
+    let more: Vec<str> = []
+    if q.quiet { more.push("-q") }
+    if q.force { more.push("--force") }
+    if q.prune is .Some(p) { more.push(if p { "--prune" } else { "--no-prune" }) }
+    if q.tags is .Some(t) { more.push(if t { "--tags" } else { "--no-tags" }) }
+    if !q.note { more.push("--no-write-fetch-head") }
+    bit.write.submodule.fetch_along(repo, q.modules, old, new, more, q.quiet)?
 }
 
 /// Our refs, sorted by name.
@@ -361,7 +389,7 @@ pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     let file: Option<str> = transport.bundle.file_at(from.url)?
     let at: transport.reach.Place = if file is .Some(_) { transport.reach.Place { origin: "", path: repo.common.clone(), url: from.url.clone(), start: [""] } } else { transport.reach.place_for(from.url, "git-upload-pack", .Some(repo.config.clone()))? }
     if file.is_some() && (q.depth > 0 || q.all) { fail lib.Pass {} }
-    modules(q, repo)?
+    let old: Option<Vec<str>> = tips_for_modules(q, repo)?
     let ends: Vec<str> = []
     if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { if l.len() != 40 { fail lib.Pass {} }; ends.push(l.clone()) } }
     if q.all && ends.is_empty() { fail lib.Pass {} }
@@ -381,8 +409,10 @@ pub fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     transport.sys.release_signals()
     match done {
         .Ok(n) => {
+            let bad: bool = false
+            if old is .Some(t) { if !(into_modules(q, j.repo, t) ?? false) { bad = true } }
             if q.clean { bit.write.commit.maintain(j.repo, q.quiet) }
-            n
+            if bad { std.num.max(n, 1) } else { n }
         },
         .Err(.Pass) => fail lib.Pass {},
         .Err(.Failed { text, status }) => { std.sys.Stdio.eprintln(text); status },

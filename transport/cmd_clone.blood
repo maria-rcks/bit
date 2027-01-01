@@ -26,7 +26,12 @@ struct Ask {
     /// `--no-local`: a folder is asked like a server.
     link: bool = true
     forced: bool = false
-    modules: bool = false
+    /// `--recurse-submodules`, with the paths it names, or `.`. `slim`: of those only the last commit each.
+    modules: Vec<str> = []
+    slim: bool = false
+    jobs: str = ""
+    /// Where the repository goes when it isn't to be in the folder.
+    apart: str = ""
     /// `--shared`: the objects of a folder stay there. `lenders`: other repositories that have some already, each with whether it must be one.
     /// `whole`: in the end nothing may be lent.
     shared: bool = false
@@ -58,13 +63,14 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
         k += 1
         // A value may stand behind `=` or in the next word.
         let value: Option<str> = .None
-        for name in ["--branch", "--depth", "--origin", "--config", "--reference", "--reference-if-able"] { if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break } }
-        if value.is_none() && (a == "-b" || a == "--branch" || a == "--depth" || a == "-o" || a == "--origin" || a == "-c" || a == "--config" || a == "--reference" || a == "--reference-if-able") {
+        for name in ["--branch", "--depth", "--origin", "--config", "--reference", "--reference-if-able", "--separate-git-dir", "--jobs"] { if a.starts_with("$name=") { value = .Some(a[name.len() + 1..].clone()); a = name.clone(); break } }
+        if value.is_none() && (a == "-b" || a == "--branch" || a == "--depth" || a == "-o" || a == "--origin" || a == "-c" || a == "--config" || a == "--reference" || a == "--reference-if-able" || a == "--separate-git-dir" || a == "-j" || a == "--jobs") {
             if k >= words.len() { fail lib.Pass {} }
             value = .Some(words[k].clone())
             k += 1
         }
         match a {
+            "--" => { while k < words.len() { if free.len() == 2 { fail lib.Pass {} }; free.push(words[k].clone()); k += 1 } },
             "-q" | "--quiet" => { q.quiet = true },
             "-b" | "--branch" => { q.branch = value ?? "" ; if q.branch.is_empty() { fail lib.Pass {} } },
             "--depth" => { q.depth = std.num.parse_u64(value ?? "") catch { _ => fail lib.Pass {} }; if q.depth == 0 || q.depth > 2_000_000_000 { fail lib.Pass {} } },
@@ -84,14 +90,20 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
             "--reference-if-able" => { q.lenders.push((value ?? "", false)) },
             "--dissociate" => { q.whole = true },
             "--no-local" => { q.link = false; q.forced = false },
-            "--recurse-submodules" | "--recursive" => { q.modules = true },
-            "-v" | "--verbose" | "--progress" | "--no-progress" | "--tags" | "--no-hardlinks" | "--no-recurse-submodules" | "--no-shallow-submodules" => {},
-            _ => { if a.starts_with("-") || a.is_empty() || free.len() == 2 { fail lib.Pass {} }; free.push(a) },
+            "--recurse-submodules" | "--recursive" => { q.modules.push(".") },
+            "--no-recurse-submodules" => { q.modules.clear() },
+            "--shallow-submodules" => { q.slim = true }, "--no-shallow-submodules" => { q.slim = false },
+            "--separate-git-dir" => { q.apart = value ?? ""; if q.apart.is_empty() { fail lib.Pass {} } },
+            "-j" | "--jobs" => { q.jobs = value ?? "" },
+            "-v" | "--verbose" | "--progress" | "--no-progress" | "--tags" | "--no-hardlinks" => {},
+            _ => { if a.starts_with("--recurse-submodules=") { q.modules.push(a[21..].clone()); continue }; if a.starts_with("-") || a.is_empty() || free.len() == 2 { fail lib.Pass {} }; free.push(a) },
         }
     }
     // The new repository is made with commands that would follow it.
     bit.env.only_here()?
-    if q.sparse && q.bare { fail lib.Pass {} }
+    if q.sparse && q.bare || q.bare && !q.apart.is_empty() { fail lib.Pass {} }
+    // What is brought along stays wanted.
+    for m in q.modules { q.sets.push("submodule.active=$m") }
     if free.is_empty() { fail lib.Pass {} }
     while free.len() == 2 && free[1].len() > 1 && free[1].ends_with("/") { free[1] = free[1][0..free[1].len() - 1].clone() }
     q.url = free[0].clone()
@@ -128,7 +140,7 @@ fn harmless(c: lib.Config, remote: str) fails { lib.Pass } {
             "pack" => key != "writereverseindex" && key != "indexversion",
             "trace2" => !bit.fetch.traces(c, s, key),
             "checkout" | "bundle" => true,
-            "submodule" => key != "recurse",
+            "submodule" => true,
             "init" => key == "defaultbranch",
             "branch" => true,
             "fetch" => s.has_sub || key == "unpacklimit" || key == "recursesubmodules" || key == "bundleuri" || key == "bundlecreationtoken" || key == "prune" || key == "prunetags" || key == "parallel" || key == "all",
@@ -152,7 +164,8 @@ fn lower(d: [u8]) -> str {
 }
 
 /// Raises `Pass` before anything was made or said.
-fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
+fn answer(asked: Ask) -> u8 needs { Sys } fails { lib.Pass } {
+    let q: Ask = asked.clone()
     if std.os.target() is .MacOs { fail lib.Pass {} }
     transport.front.check_environment()?
     if std.os.env_bytes("GIT_CEILING_DIRECTORIES").is_some() { fail lib.Pass {} }
@@ -162,6 +175,10 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
     while top.len() > 1 && top.ends_with("/") { top = top[0..top.len() - 1].clone() }
     if top.ends_with("/.") { top = top[0..top.len() - 2].clone() }
     if top.contains("//") || top.contains("/../") || top.contains("/./") || top.ends_with("/..") { top = std.path.normalize(top) }
+    if !q.apart.is_empty() {
+        if !q.apart.starts_with("/") { q.apart = std.path.normalize(if here == "/" { "/${q.apart}" } else { "$here/${q.apart}" }) }
+        if lib.named(q.apart) { std.sys.Stdio.eprintln("fatal: repository path '${q.apart}' already exists and is not an empty directory."); return 128 }
+    }
     let c: lib.Config = lib.user_config("$top/.git")?
     for one in q.sets { let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '='); c.add_command(one[0..cut].clone(), if cut < one.len() { .Some(one[cut + 1..].clone()) } else { .None })? }
     harmless(c, q.remote)?
@@ -220,9 +237,19 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass } {
             let advice: bool = c.flag("advice", .None, "detachedhead", true) catch { lib.Pass {} => true }
             if !m.away.is_empty() && !q.bare && q.checkout && advice { std.sys.Stdio.eprintln(bit.write.checkout.detached_words(m.away)) }
             if q.sparse { let first: u8 = thin(top); if first != 0 { return first } }
-            if !m.full || !q.checkout || q.bare { 0 } else { fill(top, q.lazy, q.quiet) }
+            if !m.full || !q.checkout || q.bare { 0 } else { let first: u8 = fill(top, q.lazy, q.quiet); if first != 0 || q.modules.is_empty() { first } else { with_modules(q, top)? } }
         },
     }
+}
+
+/// Those inside, and what is in them.
+fn with_modules(q: Ask, top: str) -> u8 needs { Sys } fails { lib.Pass } {
+    let words: Vec<str> = ["submodule", "update", "--require-init", "--recursive"]
+    if q.slim { words.push("--depth=1") }
+    if q.quiet { words.push("--quiet") }
+    if q.single is .Some(one) { words.push(if one { "--single-branch" } else { "--no-single-branch" }) }
+    if !q.jobs.is_empty() { words.push("--jobs=${q.jobs}") }
+    bit.modules.inside(top, words)?
 }
 
 fn lent_by(spare: str, file: str, url: str) -> transport.reach.Place needs { Sys } fails { lib.Pass, transport.bundle.Odd } {
@@ -320,7 +347,7 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
     }
     if !away.is_empty() && seen.insert(away.clone()) { wanted.push(away.clone()) }
     transport.sys.hold_signals()
-    let home: str = if q.bare { top.clone() } else { "$top/.git" }
+    let home: str = if q.bare { top.clone() } else if !q.apart.is_empty() { q.apart.clone() } else { "$top/.git" }
     let made: bool = false
     let plan: Plan = Plan { linked: source.is_some(), pin: pin.clone(), home: home.clone(), branch: branch.clone(), head, away: away.clone(), empty, single, who: std.text.from_utf8_lossy(who.view_of()).clone(), sync }
     let r: Result<(), Stop> = try {
@@ -331,6 +358,7 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
             std.os.mkdir_bytes(top, 0o777u32) catch { std.os.Errno { code } => fail Stop.Failed { text: "could not create work tree dir '${q.folder}': ${std.sys.io_of(code, "").kind.message()}" } }
             made = true
         }
+        if !q.apart.is_empty() { std.sys.Fs.make_dir_all(std.path.parent(home) catch { _ => "/" })?; std.sys.Fs.write("$top/.git", std.bytes.of_str("gitdir: $home\n"))? }
         bit.write.init.create(home, q.bare, if branch.is_empty() { "main" } else { branch[11..].clone() }) catch { std.os.Errno { code } => { if code != std.os.EEXIST { made = true }; fail std.os.Errno { code } }, lib.Pass {} => fail lib.Pass {} }
         made = true
         // It came from a template, and only the original can start it.
@@ -378,7 +406,7 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
     }
     if r is .Err(e) {
         // As git does: what a clone that failed made goes away again.
-        if made { try { if there && q.bare { for one in std.sys.Fs.list(top)? { let p: str = "$top/${one.name}"; std.sys.Fs.remove_tree(p)? } } else { std.sys.Fs.remove_tree(if there { home } else { top })? } } catch { std.sys.IoError { .. } => {} } }
+        if made { try { if !q.apart.is_empty() { std.sys.Fs.remove_tree(home)?; if there { std.sys.Fs.remove("$top/.git")? } }; if there && q.bare { for one in std.sys.Fs.list(top)? { let p: str = "$top/${one.name}"; std.sys.Fs.remove_tree(p)? } } else { std.sys.Fs.remove_tree(if there { home } else { top })? } } catch { std.sys.IoError { .. } => {} } }
         fail e
     }
     Made { full: !empty, away, lost: empty && !refs.is_empty() && !(unborn && refs.len() == 1) && !single }

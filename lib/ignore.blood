@@ -214,7 +214,7 @@ pub fn Rules.judge(r: Rules, path: [u8], folder: bool, fold: bool) -> Option<boo
 priv struct RuleLevel { rules: Option<Rules>, above: Option<u64> }
 
 priv struct Scan {
-    levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool, empty: bool = false, bare: bool = false, first: Option<Rules> = .None
+    levels: Vec<RuleLevel>, shared: Vec<Rules>, fold: bool, every: bool, empty: bool = false, bare: bool = false, first: Option<Rules> = .None, apart: bool = false
     /// Ignore files that a sparse checkout left out, by their paths.
     left: Map<str, Vec<u8>>
 }
@@ -284,7 +284,7 @@ priv fn new_scan(repo: Repo, every: bool) -> Scan needs { std.sys.Env, std.os.Li
 }
 
 /// Loads the rules of the folders above `path` and answers the innermost level, or `None` in the
-/// first place when one of those folders is ignored. Raises [[Pass]] inside another repository.
+/// first place when one of those folders is ignored, or another repository.
 priv fn enter(mut scan: Scan, path: [u8]) -> (bool, Option<u64>) needs { std.os.Libc, StatSys } fails { Pass } {
     let above: Option<u64> = .None
     let at: u64 = 0
@@ -297,7 +297,7 @@ priv fn enter(mut scan: Scan, path: [u8]) -> (bool, Option<u64>) needs { std.os.
             scan.levels.push(RuleLevel { rules: .Some(found.clone()), above })
             above = .Some(scan.levels.len() - 1)
         }
-        if named("${text(path[0..end])?}/.git") { fail Pass {} }
+        if is_repository(text(path[0..end + 1])?) { scan.apart = true; return (false, .None) }
         at = end + 1
     }
     fail Pass {}
@@ -316,6 +316,7 @@ pub fn lost_folder(repo: Repo, index: Index, top: str, rules: bool, modules: boo
             return .Some("warning: could not open directory '$top/': ${if kind is .Missing { "No such file or directory" } else { "Not a directory" }}\n")
         }
         let (k, known): (u64, bool) = index.search(std.bytes.of_str(top[0..at]))
+        if at > 0 && is_repository("${top[0..at]}/") { return .None }
         if modules && known && index.entry(k).mode & 0xF000 == 0xE000 { return .None }
         if rules && ignored(repo, std.bytes.of_str(top[0..at]), true)? { return .None }
         at += 1
@@ -327,6 +328,7 @@ pub fn lost_folder(repo: Repo, index: Index, top: str, rules: bool, modules: boo
 pub fn ignored(repo: Repo, path: [u8], folder: bool) -> bool needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
     let scan: Scan = new_scan(repo, true)?
     let (open, above): (bool, Option<u64>) = enter(mut scan, path)?
+    if scan.apart { fail Pass {} }
     if !open { return true }
     let cut: u64 = path.len
     while cut > 0 && path[cut - 1] != '/' { cut -= 1 }
@@ -574,14 +576,13 @@ priv fn look_into(scan: Scan, rows: Rows, d: [u8], folder: [u8], above: Option<u
                         continue
                     }
                     if known {
-                        if specs.len() == 0 { fail Pass {} }
                         // Git won't report a collapsed folder under a tracked file's name.
                         // It still lists children requested explicitly or with -uall.
                         if !scan.every && !deeper { continue }
                     }
                     if scan.every || deeper {
-                        // Another repository, or something that looks like one.
-                        if named("${text(slashed)?}.git") { fail Pass {} }
+                        // Another repository counts as one, and nothing in it does.
+                        if is_repository(text(slashed)?) { if !deeper { seen.unknown.push(slashed) }; continue }
                         seen.folders.push(slashed)
                     }
                     else if holds_unknown(scan, slashed, seen.rules, above, [], specs)? || scan.empty { seen.unknown.push(slashed) }
@@ -598,17 +599,22 @@ priv fn look_into(scan: Scan, rows: Rows, d: [u8], folder: [u8], above: Option<u
     seen
 }
 
+/// Whether a folder, with a slash at the end, has a repository of its own, and not only something by the name of `.git`.
+pub fn is_repository(folder: str) -> bool needs { StatSys } {
+    match look("${folder}.git").kind { .Missing => false, .Dir => named("${folder}.git/HEAD") && named("${folder}.git/objects") && named("${folder}.git/refs"), _ => true }
+}
+
 /// Whether an untracked folder has anything in it that isn't ignored.
 priv fn holds_unknown(scan: Scan, folder: [u8], first: Option<Rules>, above: Option<u64>, chain: Vec<Rules>, specs: Vec<Spec>) -> bool needs { std.os.Libc, StatSys } fails { Pass } {
     let entries: Vec<std.sys.DirEntry> = list_folder(folder)?
-    // Another repository, or something that looks like one.
-    if has_entry(entries, ".git") { fail Pass {} }
+    if has_entry(entries, ".git") && is_repository(text(folder)?) { return true }
     let own: Option<Rules> = if has_entry(entries, ".gitignore") || scan.left.len() > 0 { read_rules(folder, scan.left)? } else { .None }
     let deeper: Vec<Rules> = chain.clone()
     if own is .Some(rules) { deeper.push(rules.clone()) }
     let inside: Vec<Vec<u8>> = []
     for entry in entries {
         let is_folder: bool = entry.kind is .Dir
+        if entry.name.eq(".git") { continue }
         if !is_folder && !(entry.kind is .File) && !(entry.kind is .Symlink) { continue }
         let path: Vec<u8> = std.slice.to_vec(folder)
         path.push_bytes(entry.name)

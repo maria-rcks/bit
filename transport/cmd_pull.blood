@@ -16,6 +16,8 @@ struct Ask {
     /// `--ff`, `--no-ff` or `--ff-only`.
     ff: str = ""
     stash: Option<bool> = .None
+    /// Whether submodules follow: 'y', 'n', or as the settings have it.
+    modules: u8 = 0
 }
 
 /// What is known before the fetch.
@@ -57,7 +59,8 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "--no-autostash" => { q.stash = .Some(false) },
             "-n" | "--no-stat" => { q.merge.push("--no-stat") },
             "--no-edit" => { q.merge.push(a) },
-            "-t" | "--tags" | "--no-tags" | "-p" | "--prune" | "--no-prune" | "-f" | "--force" | "--no-recurse-submodules" | "--no-progress" => { q.fetch.push(a) },
+            "-t" | "--tags" | "--no-tags" | "-p" | "--prune" | "--no-prune" | "-f" | "--force" | "--no-progress" => { q.fetch.push(a) },
+            "--no-recurse-submodules" | "--recurse-submodules" | "--recurse-submodules=no" | "--recurse-submodules=yes" | "--recurse-submodules=on-demand" => { q.fetch.push(a.clone()); q.modules = if a.contains("=no") || a.starts_with("--no") { 'n' } else { 'y' } },
             _ => {
                 // `--depth` too: git joins the histories as they were before the fetch, which ends in odd ways.
                 if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }
@@ -96,7 +99,8 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass } {
     let _ = lib.ReadSys.setenv(lib.c_path("GIT_REFLOG_ACTION"), lib.c_path(action), 1)
     // git joins from the top folder, wherever the user is.
     lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => return say("fatal: cannot change to '${repo.root}'") }
-    try { join(q, p, repo)? } catch { lib.Pass {} => {
+    let along: bool = q.modules == 'y' || q.modules == 0 && (repo.config.flag("submodule", .None, "recurse", false) ?? false)
+    try { let done: u8 = join(q, p, repo)?; if done == 0 && along { bit.modules.inside(repo.root, ["submodule", "update", "--recursive", if p.way == .Rebase { "--rebase" } else { "--checkout" }])? } else { done } } catch { lib.Pass {} => {
         // Nothing is joined yet. The original finds everything fetched and does the rest.
         if bit.sys.original_git().is_none() { return say("fatal: everything is fetched, but it can't be joined here without the original git") }
         let again: Vec<str> = ["pull"]
@@ -111,7 +115,6 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
         let section: str = lower(c.section(s))
         let key: str = lower(c.key(s))
         if section == "pull" && key != "ff" && key != "rebase" { fail lib.Pass {} }
-        if section == "submodule" && key == "recurse" && !s.idle && lib.named(repo.on_disk(".gitmodules")) { fail lib.Pass {} }
     }
     if stopped(repo)? is .Some(text) { return Plan { way: .Merge, open: false, ff: "", branch: "", follows: "", fork: .None, refused: text } }
     let current: Option<str> = lib.current_branch(repo)?

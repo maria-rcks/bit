@@ -436,6 +436,7 @@ priv fn stage(q: Ask, repo: lib.Repo, base: Base, path: str, specs: Vec<lib.Spec
         let items: Vec<bit.write.add.Item> = []
         // Files that `-a` and `-i` find don't count where a sparse checkout has none. Those of a commit of its own do.
         bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items, if old.is_some() { .None } else { rules.clone() }, rules.is_some())?
+        bit.write.add.settle_modules(repo, ix, mut items)?
         bit.write.add.put_settled(repo, torn, mut items)?
         // A path named by hand is entered as whatever is there now: a folder, or a file seen through a link.
         if specs.len() > 0 {
@@ -611,7 +612,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     let elsewhere: Option<str> = if at.usual { if std.os.env_bytes("GIT_INDEX_FILE").is_some() { .Some(bit.env.index_of(repo)?) } else { .None } } else { .Some(at.at.clone()) }
     let against: str = if !q.amend { "" } else if base.parent is .Some(p) { p.hex() } else { "none" }
     if q.dry {
-        let said: std.bytes.Bytes = bit.write.edit.status(repo, elsewhere, against, q.look, colored(repo)?)?
+        let said: std.bytes.Bytes = bit.write.edit.status(repo, elsewhere, against, q.look, colored(repo)?, q.all)?
         if base.parent.is_some() && q.amend {
             // What is staged goes back to another commit then.
             let t: str = lib.text(said)?.replace("(use \"git restore --staged <file>...\" to unstage)", "(use \"git restore --source=HEAD^1 --staged <file>...\" to unstage)").clone()
@@ -642,8 +643,8 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     let old_index: str = "${repo.git_dir}/index.${bit.sys.pid()}.before"
     if hooked {
         if q.typed || !changes && !q.empty { if lib.read_small(at.at, 1 << 30)? is .Some(d) { bit.sys.write_file(old_index, d.view_of().to_vec()) catch { std.os.Errno { .. } => {} } } }
-        if q.typed { told_now = .Some(bit.write.edit.status(repo, elsewhere, against, [], false)?); if q.verbose { told_changes = .Some(bit.write.edit.changes(repo, elsewhere, against)?) } }
-        if !changes && !q.empty { told_loud = .Some(bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?)?) }
+        if q.typed { told_now = .Some(bit.write.edit.status(repo, elsewhere, against, [], false, q.all)?); if q.verbose { told_changes = .Some(bit.write.edit.changes(repo, elsewhere, against)?) } }
+        if !changes && !q.empty { told_loud = .Some(bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?, q.all)?) }
         if q.file is .Some(name) { if name == "-" { ran = true } }
         ran = true
         if bit.hooks.run_with(repo, "pre-commit", [], [], false, env)? != 0 { std.os.unlink_bytes_quiet(old_index); return .Err(1) }
@@ -670,14 +671,14 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
         }
         let date: str = ""
         if q.dated { let p: lib.Person = lib.person(author)?; let d: std.bytes.Bytes = std.bytes.Bytes.new(); lib.put_date(p.time, p.zone, mut d)?; date = lib.text(d)?.clone() }
-        let now: std.bytes.Bytes = told_now ?? bit.write.edit.status(repo, elsewhere, against, [], false)?
+        let now: std.bytes.Bytes = told_now ?? bit.write.edit.status(repo, elsewhere, against, [], false, q.all)?
         message.push_bytes(bit.write.edit.template(if q.amend && !changes { unchanged(now) } else { now }, who(author), who(committer), date, q.empty_message, q.cleanup != "strip"))
         if q.verbose { message.push_bytes(bit.write.edit.below(told_changes ?? bit.write.edit.changes(repo, elsewhere, against)?)) }
     }
     bit.sys.write_file(file, message.view_of().to_vec()) catch { std.os.Errno { .. } => fail fatal("could not open '$short'") }
     if !changes && !q.empty {
         // git has written the message down by now. Then it says what `status` says, and ends with 1.
-        let said: std.bytes.Bytes = told_loud ?? bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?)?
+        let said: std.bytes.Bytes = told_loud ?? bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?, q.all)?
         if q.amend { std.sys.Stdio.eprintln("You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".") }
         if q.picked.is_some() { std.sys.Stdio.eprintln("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'") }
         if !bit.sys.say(if q.amend { unchanged(said) } else { said }) { return .Err(128) }

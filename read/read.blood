@@ -5,11 +5,13 @@ namespace read
 /// to do it.
 pub fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Signals, transport.sys.DirSys, std.sys.Process, transport.sys.DetachSys, transport.sys.SignalSys, std.sys.Stdio, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let start: lib.Start = lib.read_start(args)?
+    let short: bool = has_shorthand(args, start.at)
     let job: Job = plan(args, start.at)?
     lib.check_surroundings()?
     let back: i32 = try { std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => fail lib.Pass {} }
     try {
         start.enter()?
+        if short { job = plan(written_out(args, start)?, start.at)? }
         run(move job, start)?
     } catch {
         // The original gets the same arguments, `-C` included, so it has to start where we did.
@@ -18,6 +20,65 @@ pub fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Signals, transpo
             fail lib.Pass {}
         }
     }
+}
+
+/// Where the ending of a word starts that stands for a commit's parents: `^@`, `^!`, or `^-` with or without a number.
+priv fn shorthand(w: str) -> Option<u64> {
+    if w.starts_with("-") || w.len() < 3 { return .None }
+    if w.ends_with("^@") || w.ends_with("^!") { return .Some(w.len() - 2) }
+    let k: u64 = w.len()
+    while k > 0 && w.byte(k - 1) >= '0' && w.byte(k - 1) <= '9' { k -= 1 }
+    if k > 2 && w.byte(k - 1) == '-' && w.byte(k - 2) == '^' { .Some(k - 2) } else { .None }
+}
+
+priv fn has_shorthand(args: Vec<std.bytes.Bytes>, at: u64) -> bool {
+    if !(for one in ["log", "show", "rev-list", "diff", "rev-parse", "format-patch", "shortlog", "whatchanged"] { if std.bytes.eq(args[at], std.bytes.of_str(one)) { break true } } else { false }) { return false }
+    for k in at + 1..args.len() { if std.bytes.eq(args[k], b"--") { return false }; if shorthand(std.text.from_utf8_lossy(args[k]).clone()).is_some() { return true } }
+    false
+}
+
+/// The same call with the commits those words stand for.
+priv fn written_out(args: Vec<std.bytes.Bytes>, start: lib.Start) -> Vec<std.bytes.Bytes> needs { bit.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let repo: lib.Repo = lib.open_anywhere(start)?
+    let compares: bool = std.bytes.eq(args[start.at], b"diff")
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
+    let done: Result<Vec<std.bytes.Bytes>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let out: Vec<std.bytes.Bytes> = []
+        let ended: bool = false
+        for k in 0..args.len() {
+            if std.bytes.eq(args[k], b"--") { ended = true }
+            let w: str = std.text.from_utf8_lossy(args[k]).clone()
+            let cut: Option<u64> = if k > start.at && !ended { shorthand(w) } else { .None }
+            let .Some(at) = cut else { out.push(args[k].clone()); continue }
+            let name: str = w[0..at].clone()
+            let id: Option<lib.Oid> = try { .Some(lib.peel_to_commit(mut store, lib.name_rev(repo, packed, mut store, mut h, name)?.id)?) } catch { _ => .None }
+            let parents: u64 = if id is .Some(i) { lib.read_commit(mut store, i)?.parents.len() } else { 0 }
+            let end: str = w[at + 1..].clone()
+            let nth: u64 = if end.len() > 1 { std.num.parse_u64(end[1..]) catch { _ => 0 } } else { 1 }
+            if id.is_none() || end.starts_with("-") && (nth == 0 || nth > parents) { out.push(args[k].clone()); continue }
+            let words: Vec<str> = []
+            // A merge beside all of its parents is what `show` has of it.
+            if compares && end == "@" && parents == 0 { words.push("$name..$name") }
+            else if compares && end == "!" && parents > 1 { out[start.at] = std.bytes.Bytes.new(); out[start.at].push_str("show"); words.push("--format="); words.push(name.clone()) }
+            else if end == "@" {
+                for p in 1..parents + 1 { words.push("$name^$p") }
+                // Nothing at all, and not what a command takes when nothing is named.
+                if parents == 0 && !std.bytes.eq(args[start.at], b"rev-parse") { words.push(name.clone()); words.push("^$name") }
+            }
+            else if compares && parents > 0 && (parents == 1 || end != "!") { words.push("$name^$nth..$name") }
+            else {
+                words.push(name.clone())
+                if end == "!" { for p in 1..parents + 1 { words.push("^$name^$p") } } else { words.push("^$name^$nth") }
+            }
+            for one in words { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(one); out.push(b) }
+        }
+        out
+    }
+    lib.unmap(move packed)
+    lib.close_store(move store)
+    done?
 }
 
 /// A command line this part may be able to answer.

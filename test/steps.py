@@ -9,7 +9,7 @@ def shell(line, d, git, env): return subprocess.run(['bash', '-c', f'git() {{ {g
 def state(d):
     if not os.path.isdir(d + '/.git'): return []
     g = lambda *a: subprocess.run([GIT, *a], cwd=d, env={**E, 'GIT_NO_REPLACE_OBJECTS': '1'}, capture_output=True).stdout
-    return [g('for-each-ref'), open(d + '/.git/HEAD').read(), g('status', '-s'), g('reflog', '--all', '--format=%gd %gs'), flat(g('config', '-l', '--local')), g('submodule', 'status') if os.path.exists(d + '/.gitmodules') else b'', g('ls-files', '-s'), sorted(x for x in os.listdir(d + '/.git') if x != 'index'), sorted(os.listdir(d))]
+    return [flat(x) if isinstance(x, bytes) else x for x in [g('for-each-ref'), open(d + '/.git/HEAD').read(), g('status', '-s'), g('reflog', '--all', '--format=%gd %gs'), flat(g('config', '-l', '--local')), g('submodule', 'status') if os.path.exists(d + '/.gitmodules') else b'', g('ls-files', '-s'), sorted(x for x in os.listdir(d + '/.git') if x not in ('index', 'gc.last')), sorted(os.listdir(d))]]
 # Where either repository is makes no difference.
 flat = lambda t: re.sub(re.escape(D).encode() + rb'/\w+/[go]\b', b'@', t)
 bad = n = 0

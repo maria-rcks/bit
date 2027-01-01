@@ -88,7 +88,7 @@ pub fn environment() -> std.sys.EnvMap needs { std.sys.Env } fails { lib.Pass } 
 }
 
 /// Variables that are about one repository.
-priv const OURS: [str; 13] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_INTERNAL_SUPER_PREFIX", "BLOOD_GIT_INDEX", "BLOOD_GIT_AGAINST", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"]
+priv const OURS: [str; 14] = ["BLOOD_GIT_SUPER", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_INTERNAL_SUPER_PREFIX", "BLOOD_GIT_INDEX", "BLOOD_GIT_AGAINST", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"]
 
 /// Asks each of some submodules what became of it, several at once. `ways` has the level of each. Ends the program when one can't be asked, as git does.
 pub fn look(repo: lib.Repo, paths: Vec<str>, ways: Vec<str>) -> Vec<State> needs { Sys } fails { lib.Pass } {
@@ -146,3 +146,130 @@ pub fn super_of(repo: lib.Repo) -> Option<str> needs { std.sys.Env, std.os.Libc,
     std.os.close_quiet(std.os.from_raw(back))
     found
 }
+
+/// Those in the index that are somewhere else now, or have changes inside, by what the settings count.
+pub fn moved(repo: lib.Repo, ix: bit.index.Index, usual: str = "untracked", asked: str = "") -> Set<Vec<u8>> needs { Sys } {
+    let out: Set<Vec<u8>> = Set.new()
+    let _ = try {
+        let (paths, ways, ids): (Vec<str>, Vec<str>, Vec<lib.Oid>) = ([], [], [])
+        let known: Map<str, str> = Map.new()
+        for e in ix.entries {
+            if !is_one(e.mode) || e.stage() != 0 || e.flags != 0 { continue }
+            let path: str = lib.text(ix.path(e))?.clone()
+            if !lib.named("${repo.root}/$path/.git") { continue }
+            if paths.is_empty() { known = levels(repo, asked, usual)? }
+            let how: str = level(repo, known, path, asked, usual)?
+            if how == "all" { continue }
+            paths.push(path)
+            ways.push(how)
+            ids.push(lib.Oid.from_hex(e.id.to_hex()) ?? lib.NO_ID)
+        }
+        if paths.is_empty() { return out }
+        let found: Vec<State> = look(repo, paths, ways)?
+        for k in 0..paths.len() { if found[k].head != ids[k] && found[k].head != lib.NO_ID || found[k].dirt != 0 { let _ = out.insert(std.slice.to_vec(std.bytes.of_str(paths[k]))) } }
+    }
+    out
+}
+
+/// The commit each of some folders is at, or `NO_ID` without one.
+pub fn heads(repo: lib.Repo, paths: Vec<str>) -> Vec<lib.Oid> needs { Sys } fails { lib.Pass } { [s.head for s in look(repo, paths, ["dirty" for _ in paths])?] }
+
+/// Starts this program in a folder, with its output where ours goes. Answers its exit status.
+pub fn inside(dir: str, words: Vec<str>, silent: bool = false, prefix: str = "") -> u8 needs { std.sys.Process, std.sys.Env } fails { lib.Pass } {
+    let all: Vec<str> = [std.sys.Process.self_path() catch { _ => fail lib.Pass {} }]
+    for w in words { all.push(w.clone()) }
+    run(dir, all, if prefix.is_empty() { [] } else { [("BLOOD_GIT_SUPER", prefix.clone())] }, silent)?
+}
+
+/// Starts any program in a folder, with some more variables.
+pub fn run(dir: str, all: Vec<str>, more: Vec<(str, str)>, silent: bool = false) -> u8 needs { std.sys.Process, std.sys.Env } fails { lib.Pass } {
+    let c: std.sys.RawCommand = std.sys.RawCommand.new(bit.sys.words(all))
+    c.cwd = dir.clone()
+    let e: std.sys.EnvMap = environment()?
+    for (key, value) in more { e = e.set(key, value) catch { std.Malformed { .. } => fail lib.Pass {} } }
+    c.env = .Some(move e)
+    let o: std.sys.Exit = std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Inherit, stdout: if silent { .Null } else { .Inherit }, stderr: if silent { .Null } else { .Inherit }, own_group: false, reset_sigpipe: false }) catch { _ => fail lib.Pass {} }
+    match o { .Code { code } => code, _ => 128 }
+}
+
+/// The environment for a call in a folder. Where a repository is kept its files may be gone, and nobody needs them.
+fn in_folder(dir: str) -> std.sys.EnvMap needs { std.sys.Env, lib.StatSys } fails { lib.Pass } {
+    let e: std.sys.EnvMap = environment()?
+    if lib.named("$dir/.git") || !lib.named("$dir/HEAD") { return e }
+    try { e = e.set("GIT_DIR", ".")?; e = e.set("GIT_WORK_TREE", "..")? } catch { std.Malformed { .. } => fail lib.Pass {} }
+    e
+}
+
+/// What this program says in a folder, without the line's end, or nothing when it fails.
+pub fn answer(dir: str, words: Vec<str>) -> Option<str> needs { Sys } fails { lib.Pass } {
+    let all: Vec<str> = [std.sys.Process.self_path() catch { _ => fail lib.Pass {} }]
+    for w in words { all.push(w.clone()) }
+    let c: std.sys.RawCommand = std.sys.RawCommand.new(bit.sys.words(all))
+    c.cwd = dir.clone()
+    c.env = .Some(in_folder(dir)?)
+    let out: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([c], 1) catch { _ => fail lib.Pass {} }
+    if out[0].status is .Code { code: 0 } { .Some(lib.text(out[0].stdout)?.trim_end().clone()) } else { .None }
+}
+
+/// What `--submodule` says about the submodules in some changes, in place of their patches: `log` lists the commits between, and
+/// `diff` has the patch of what is in them.
+pub fn tell(mut c: lib.Changes, how: str, paint: lib.Paint, before: str, after: str, wanted: u64) needs { Sys } fails { lib.Pass } {
+    if !(for e in c.list { if is_one(e.old.mode) || is_one(e.new.mode) { break true } } else { false }) { return }
+    let repo: lib.Repo = bit.env.open_shared()?
+    let digits: u64 = wanted
+    if digits == 0 { digits = 7 }
+    for i in 0..c.list.len() {
+        let e: lib.Changed = c.list[i]
+        // One that became a file, or was one, has an ordinary patch for that side.
+        if !(is_one(e.old.mode) || e.old.mode == 0) || !(is_one(e.new.mode) || e.new.mode == 0) { continue }
+        let path: str = lib.text(c.name(i))?.clone()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dirt: u8 = e.new.dirt
+        if dirt & 2 != 0 { out.push_str("Submodule $path contains untracked content\n") }
+        if dirt & 1 != 0 { out.push_str("Submodule $path contains modified content\n") }
+        let (old, new): (str, str) = (if e.old.mode == 0 { lib.NO_ID.hex() } else { e.old.id.hex() }, if e.new.mode == 0 { lib.NO_ID.hex() } else { e.new.id.hex() })
+        let (comes, goes): (bool, bool) = (e.old.mode == 0, e.new.mode == 0)
+        let dir: str = place(repo, path)?
+        let here: bool = !dir.is_empty() && (comes || answer(dir, ["cat-file", "-e", "$old^{commit}"])?.is_some()) && (goes || answer(dir, ["cat-file", "-e", "$new^{commit}"])?.is_some())
+        if old != new {
+            let (ahead, back): (bool, bool) = (false, false)
+            if here && !comes && !goes { let base: str = answer(dir, ["merge-base", old.clone(), new.clone()])? ?? ""; ahead = base == old; back = base == new }
+            let why: str = if comes { " (new submodule)" } else if goes { " (submodule deleted)" } else if !here { " (commits not present)" } else { "" }
+            out.push_str("Submodule $path ${old[0..digits]}${if ahead || back { ".." } else { "..." }}${new[0..digits]}${if !why.is_empty() { why } else if back { " (rewind):" } else { ":" }}\n")
+        }
+        if how == "log" {
+            if old != new && here && !comes && !goes {
+                for l in (answer(dir, ["log", "--left-right", "--first-parent", "--pretty=  %m %s", "$old...$new"])? ?? "").split("\n") {
+                    if !l.is_empty() { paint.put(if l.starts_with("  <") { "diff.old" } else { "diff.new" }, l, mut out); out.push_byte('\n') }
+                }
+            }
+        } else if here && (old != new || dirt & 1 != 0) {
+            let words: Vec<str> = ["-c", "core.abbrev=$digits", "diff", "--submodule=diff", if paint.on { "--color=always" } else { "--color=never" }, "--src-prefix=$before$path/", "--dst-prefix=$after$path/", if comes { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { old.clone() }]
+            if goes { words.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904") } else if dirt & 1 == 0 { words.push(new.clone()) }
+            out.push_bytes(answer_whole(dir, words)?)
+        }
+        c.told.insert(std.slice.to_vec(c.name(i)), out)
+    }
+}
+
+/// [[answer]] to the last byte.
+fn answer_whole(dir: str, words: Vec<str>) -> Vec<u8> needs { Sys } fails { lib.Pass } {
+    let all: Vec<str> = [std.sys.Process.self_path() catch { _ => fail lib.Pass {} }]
+    for w in words { all.push(w.clone()) }
+    let c: std.sys.RawCommand = std.sys.RawCommand.new(bit.sys.words(all))
+    c.cwd = dir.clone()
+    c.env = .Some(in_folder(dir)?)
+    let out: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([c], 1) catch { _ => fail lib.Pass {} }
+    out[0].stdout.clone()
+}
+
+/// The folder in which to ask the repository of a submodule: its own, or where its repository is kept. Empty without one.
+pub fn place(repo: lib.Repo, path: str) -> str needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if lib.named("${repo.root}/$path/.git") { return "${repo.root}/$path" }
+    for m in all(repo) catch { lib.Pass {} => [] } { if m.path == path && lib.named("${repo.common}/modules/${m.name}/HEAD") { return "${repo.common}/modules/${m.name}" } }
+    // Most are called like their place, and the files of now needn't know of one that other commits have.
+    if !path.contains("..") && lib.named("${repo.common}/modules/$path/HEAD") { "${repo.common}/modules/$path" } else { "" }
+}
+
+/// Whether one commit is in the history of another.
+pub fn leads(dir: str, from: str, to: str) -> bool needs { Sys } fails { lib.Pass } { answer(dir, ["merge-base", "--is-ancestor", from.clone(), to.clone()])?.is_some() }

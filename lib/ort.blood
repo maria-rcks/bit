@@ -49,6 +49,8 @@ priv struct Work {
     alive: Set<Vec<u8>>, extra: Set<Vec<u8>>
     /// How many merges this one is a part of, and the index to ask for attributes when it isn't the merged one.
     depth: u64, rules: Option<bit.index.Index>, moving: Moving = .Ask
+    /// Submodules in conflict, with the commit of the other side.
+    stuck: Vec<(str, str)> = []
 }
 
 /// Whether new files follow a folder the other side moved: never, with a conflict to look at, or just so.
@@ -62,7 +64,7 @@ priv fn Work.side(k: Work, side: u64) -> str { if side == 1 { k.names.ours.clone
 
 /// `ix` is the index, and it holds exactly our tree; afterwards it holds the merged one.
 pub fn merge(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, old: lib.Oid, ours: lib.Oid, theirs: lib.Oid, move names: Names) -> Merged
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let none: Option<bit.index.Index> = .None
     merge_in(repo, mut store, mut w, mut ix, old, ours, theirs, move names, 0, move none)?
@@ -70,7 +72,7 @@ pub fn merge(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mu
 
 /// [[merge]] where `asked` is the index to ask for attributes, and `ix` only holds our tree.
 pub fn merge_asking(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, old: lib.Oid, ours: lib.Oid, theirs: lib.Oid, move names: Names, asked: bit.index.Index) -> Merged
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let rules: Option<bit.index.Index> = .Some(asked.clone())
     merge_in(repo, mut store, mut w, mut ix, old, ours, theirs, move names, 0, move rules)?
@@ -79,7 +81,7 @@ pub fn merge_asking(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Wri
 /// One old tree for commits with several common ancestors, and what conflict markers call it: git merges the
 /// ancestors with each other, conflicts and all. `bases` is newest first, and `ix` the index at hand.
 pub fn ancestor(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut h: lib.History, bases: Vec<lib.Oid>, depth: u64) -> (lib.Oid, str)
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     if bases.len() == 0 {
         let none: lib.Oid = bit.trees.short(w.put_shared(mut store, .Tree, b"") catch { _ => fail lib.Pass {} })?
@@ -102,7 +104,7 @@ pub fn ancestor(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer,
 priv fn style_of(repo: lib.Repo) -> lib.MergeStyle fails { lib.Pass } { bit.write.merge_file.style_of(repo.config)? ?? .Plain }
 
 priv fn merge_in(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, old: lib.Oid, ours: lib.Oid, theirs: lib.Oid, move names: Names, depth: u64, move rules: Option<bit.index.Index>) -> Merged
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     for key in ["renamelimit", "verbosity"] { if repo.config.find("merge", .None, key).is_some() { fail lib.Pass {} } }
     // Another sign for comments, and a log even for AUTO_MERGE.
@@ -152,6 +154,7 @@ priv fn merge_in(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer
     k.words.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
     let words: str = ""
     for (_, text) in k.words { words = "$words$text\n" }
+    if depth == 0 { k.stuck.reverse(); advise(repo, k.stuck) }
     Merged { tree, clashes, words, notes: k.words.clone() }
 }
 
@@ -221,7 +224,6 @@ priv fn walk(mut store: lib.Store, trees: [Version; 3], mut path: std.bytes.Byte
     let base: u64 = path.len()
     for (name, v) in list {
         if same(v[0], v[1]) && same(v[1], v[2]) { continue }
-        for one in v { if kind(one) == 0o160000u32 { fail lib.Pass {} } }
         let before: u8 = k.mask
         path.push_bytes(name)
         if path.len() >= 4096 { fail lib.Pass {} }
@@ -294,7 +296,6 @@ priv fn take(mut store: lib.Store, trees: [Version; 3], side: u8, mut path: std.
     let base: u64 = path.len()
     for (name, v) in names_in(mut store, trees)? {
         if same(v[0], v[1]) && same(v[1], v[2]) { continue }
-        for one in v { if kind(one) == 0o160000u32 { fail lib.Pass {} } }
         path.push_bytes(name)
         if path.len() >= 4096 { fail lib.Pass {} }
         let full: Vec<u8> = path.view_of().to_vec()
@@ -482,7 +483,7 @@ priv fn relocate(ix: bit.index.Index, mut k: Work, i: u64, from: Option<u64>, ne
 }
 
 /// Lets the content follow the renames.
-priv fn follow(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, pairs: Vec<Pair>) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { lib.Pass } {
+priv fn follow(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, pairs: Vec<Pair>) needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } fails { lib.Pass } {
     let i: u64 = 0
     while i < pairs.len() {
         let p: Pair = pairs[i]
@@ -563,7 +564,7 @@ priv fn entry(r: Outcome, stage: u64) -> Option<(u32, git.Oid)> {
 }
 
 /// The outcome for one path: one file, none, or two when both sides have something else there.
-priv fn decide(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, i: u64) -> Vec<Outcome> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { lib.Pass } {
+priv fn decide(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, i: u64) -> Vec<Outcome> needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } fails { lib.Pass } {
     let (stages, files, equal, torn): ([Version; 3], u8, u8, bool) = (k.infos[i].stages, k.infos[i].files, k.infos[i].match_mask, k.infos[i].torn)
     let path: Vec<u8> = k.infos[i].path.clone()
     for s in 0..3 { if (files & (1u8 << s.to_u8())) == 0 { stages[s] = NOTHING } }
@@ -591,7 +592,7 @@ priv fn decide(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, 
         if kind(stages[1]) != kind(stages[2]) && k.depth > 0 { return [Outcome { path, result: stages[0], clash: true, stages, files }] }
         if kind(stages[1]) != kind(stages[2]) { return apart(ix, mut k, path, stages)? }
         let (merged, clean): (Version, bool) = content(repo, mut store, mut w, ix, mut k, path, stages[0], stages[1], stages[2], k.infos[i].names.clone(), 0)?
-        if !clean { k.say(path, "CONFLICT (${if files == 6 { "add/add" } else { "content" }}): Merge conflict in $name") }
+        if !clean { k.say(path, "CONFLICT (${if bit.modules.is_one(merged.mode) { "submodule" } else if files == 6 { "add/add" } else { "content" }}): Merge conflict in $name") }
         if clean && blocked { files = 1u8 << from.to_u8(); stages[from] = merged }
         return [Outcome { path, result: merged, clash: !clean || !settled, stages, files }]
     }
@@ -631,7 +632,7 @@ priv fn apart(ix: bit.index.Index, mut k: Work, path: Vec<u8>, stages: [Version;
 /// Merges modes and contents of one file. `path` is asked for its attributes, and `names` say where each version
 /// comes from. `more` makes the markers longer, for conflicts that may end up inside others.
 priv fn content(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, ix: bit.index.Index, mut k: Work, path: Vec<u8>, old: Version, ours: Version, theirs: Version, names: Vec<Vec<u8>>, more: u64) -> (Version, bool)
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { lib.Pass }
+    needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } fails { lib.Pass }
 {
     if (ours.mode & 0o170000u32) != (theirs.mode & 0o170000u32) { fail lib.Pass {} }
     let out: Version = theirs
@@ -644,6 +645,7 @@ priv fn content(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer,
         if k.depth > 0 { return (old, false) }
         return match k.names.favor { .Ours => (Version { mode: out.mode, id: ours.id }, true), .Theirs => (out, true), _ => (Version { mode: out.mode, id: ours.id }, false) }
     }
+    if bit.modules.is_one(ours.mode) { return joined(repo, mut k, path, old, ours, theirs)? }
     let rule: Rule = if k.rules is .Some(at_hand) { rule_for(repo, at_hand, path)? } else { rule_for(repo, ix, path)? }
     let name: str = lib.text(path)?
     let alike: bool = names[0] == names[1] && names[1] == names[2]
@@ -667,6 +669,42 @@ priv fn content(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer,
     }
     k.say(path, "Auto-merging $name")
     (out, clean)
+}
+
+/// Merges two commits of a submodule: the one that has the other in it. Otherwise git names merges of both that are there already.
+priv fn joined(repo: lib.Repo, mut k: Work, path: Vec<u8>, old: Version, ours: Version, theirs: Version) -> (Version, bool) needs { bit.modules.Sys } fails { lib.Pass } {
+    if k.depth > 0 { return (old, false) }
+    let name: str = lib.text(path)?.clone()
+    let dir: str = bit.modules.place(repo, name)?
+    let short: str = theirs.id.hex()[0..7].clone()
+    if dir.is_empty() { k.stuck.push((name.clone(), "")); k.say(path, "Failed to merge submodule $name (not checked out)"); return (ours, false) }
+    k.stuck.push((name.clone(), short))
+    if !bit.modules.is_one(old.mode) { k.say(path, "Failed to merge submodule $name (no merge base)"); return (ours, false) }
+    let (o, a, b): (str, str, str) = (old.id.hex().clone(), ours.id.hex().clone(), theirs.id.hex().clone())
+    for id in [o.clone(), a.clone(), b.clone()] { if bit.modules.answer(dir, ["cat-file", "-e", "$id^{commit}"])?.is_none() { k.say(path, "Failed to merge submodule $name (commits not present)"); return (ours, false) } }
+    let leads = bit.modules.leads(dir, o, a)? && bit.modules.leads(dir, o, b)?
+    if !leads { k.say(path, "Failed to merge submodule $name (commits don't follow merge-base)"); return (ours, false) }
+    for (from, to, v) in [(a.clone(), b.clone(), theirs), (b.clone(), a.clone(), ours)] {
+        if bit.modules.leads(dir, from, to)? { k.stuck.truncate(k.stuck.len() - 1); k.say(path, "Note: Fast-forwarding submodule $name to $to"); return (Version { mode: ours.mode, id: v.id }, true) }
+    }
+    // Merges that have both, and no other such merge in them.
+    let all: Vec<str> = []
+    let listed: str = bit.modules.answer(dir, ["rev-list", "--merges", "--all", "^$a"])? ?? ""
+    for m in listed.split("\n") { if !m.is_empty() && bit.modules.leads(dir, a, m)? && bit.modules.leads(dir, b, m)? { all.push(m.clone()) } }
+    let found: Vec<str> = []
+    for i in 0..all.len() { let m: str = all[i].clone(); if !(for n in all { if n != m && bit.modules.leads(dir, n, m)? { break true } } else { false }) { found.push("    ${bit.modules.answer(dir, ["log", "-1", "--pretty=%h %s", m.clone()])? ?? m.clone()}\n") } }
+    let list: str = ""
+    for f in found { list.push(f) }
+    k.say(path, if found.is_empty() { "Failed to merge submodule $name" } else if found.len() == 1 { "Failed to merge submodule $name, but a possible merge resolution exists: $list" } else { "Failed to merge submodule $name, but multiple possible merges exist:\n$list" })
+    (ours, false)
+}
+
+/// What git advises for submodules that are in conflict.
+pub fn advise(repo: lib.Repo, stuck: Vec<(str, str)>) needs { std.sys.Stdio } {
+    if stuck.is_empty() || !(repo.config.flag("advice", .None, "submodulemergeconflict", true) catch { lib.Pass {} => true }) { return }
+    let (steps, names): (str, str) = ("", "")
+    for (name, id) in stuck { names.push(" $name"); if !id.is_empty() { steps.push("hint:  - go to submodule ($name), and either merge commit $id\nhint:    or update to an existing commit which has merged those changes\n") } }
+    std.sys.Stdio.eprintln("hint: Recursive merging with submodules currently only supports trivial cases.\nhint: Please manually handle the merging of each conflicted submodule.\nhint: This can be accomplished with the following steps:\n${steps}hint:  - come back to superproject and run:\nhint:\nhint:       git add$names\nhint:\nhint:    to record the above merge or update\nhint:  - resolve any other conflicts in the superproject\nhint:  - commit the resulting index in the superproject\nhint:${repo.config.way_off("submoduleMergeConflict")}")
 }
 
 priv fn blob(mut store: lib.Store, id: lib.Oid) -> Vec<u8> needs { std.os.Libc } fails { lib.Pass } {

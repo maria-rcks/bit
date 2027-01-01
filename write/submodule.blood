@@ -1,0 +1,768 @@
+/// `git submodule`, by git-submodule(1). What happens inside of one is done by this program, started in its folder.
+namespace bit.write.submodule
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+struct Ask {
+    what: str = "", quiet: bool = false, deep: bool = false, init: bool = false, force: bool = false, cached: bool = false, files: bool = false, remote: bool = false, fetch: bool = true, all: bool = false
+    way: str = "", branch: str = "", name: str = "", depth: str = "", filter: str = "", reference: Vec<str> = [], single: Option<bool> = .None, usual: bool = false, shallow: bool = true
+    words: Vec<str> = []
+}
+
+const USAGE: str = "usage: git submodule [--quiet] [--cached]\n   or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]\n   or: git submodule [--quiet] status [--cached] [--recursive] [--] [<path>...]\n   or: git submodule [--quiet] init [--] [<path>...]\n   or: git submodule [--quiet] deinit [-f|--force] (--all| [--] <path>...)\n   or: git submodule [--quiet] update [--init] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--recursive] [--] [<path>...]\n   or: git submodule [--quiet] set-branch (--default|--branch <branch>) [--] <path>\n   or: git submodule [--quiet] set-url [--] <path> <newurl>\n   or: git submodule [--quiet] summary [--cached|--files] [commit] [--] [<path>...]\n   or: git submodule [--quiet] foreach [--recursive] <command>\n   or: git submodule [--quiet] sync [--recursive] [--] [<path>...]"
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.lock.LockSys, std.sys.ProcSys, Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_shared()?
+        .Done { status: match q.what { "add" => add(q, repo)?, "status" => status(q, repo)?, "init" => init(q, repo)?, "update" => update(q, repo)?, "sync" => sync(q, repo)?, "foreach" => foreach(q, repo)?, "deinit" => deinit(q, repo)?, "summary" => summary(q, repo)?, "set-url" => set_url(q, repo)?, "absorbgitdirs" => absorb_all(q, repo)?, _ => set_branch(q, repo)? } }
+    } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let split: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let w: str = lib.text(args[k].view_of())?.clone()
+        k += 1
+        // What `foreach` runs has options of its own.
+        if split || !w.starts_with("-") || w == "-" {
+            if q.what.is_empty() && !split { q.what = w; continue }
+            q.words.push(w)
+            if q.what == "foreach" { while k < args.len() { q.words.push(lib.text(args[k].view_of())?.clone()); k += 1 } }
+            continue
+        }
+        let eq: u64 = std.bytes.find_byte(w, 0, w.len(), '=')
+        let name: str = w[0..eq].clone()
+        let value: str = if eq < w.len() { w[eq + 1..].clone() } else { "" }
+        // These take a word.
+        if name == "-b" || name == "--branch" && q.what != "set-branch" || name == "--branch" || name == "--name" || name == "--reference" || name == "--depth" || name == "-j" || name == "--jobs" || name == "--filter" || name == "--summary-limit" || name == "-n" {
+            if eq == w.len() { if k >= args.len() { fail Stop { text: USAGE, status: 1 } }; value = lib.text(args[k].view_of())?.clone(); k += 1 }
+            match name { "-b" | "--branch" => { q.branch = value }, "--name" => { q.name = value }, "--reference" => { q.reference.push(value) }, "--depth" => { q.depth = value }, "--filter" => { q.filter = value }, _ => {} }
+            continue
+        }
+        match w {
+            "--" => { split = true }, "--require-init" => { q.init = true }, "-q" | "--quiet" => { q.quiet = true }, "--recursive" => { q.deep = true }, "--init" => { q.init = true }, "-f" | "--force" => { q.force = true }, "--cached" => { q.cached = true },
+            "--files" => { q.files = true }, "--remote" => { q.remote = true }, "-N" | "--no-fetch" => { q.fetch = false }, "--all" => { q.all = true }, "--checkout" => { q.way = "checkout" }, "--merge" => { q.way = "merge" }, "--rebase" => { q.way = "rebase" },
+            "-d" | "--default" => { q.usual = true }, "--single-branch" => { q.single = .Some(true) }, "--no-single-branch" => { q.single = .Some(false) }, "--recommend-shallow" => { q.shallow = true }, "--no-recommend-shallow" => { q.shallow = false },
+            "--progress" | "--no-progress" | "--dissociate" => {},
+            _ => { if name.starts_with("-j") { continue }; fail Stop { text: USAGE, status: 1 } },
+        }
+    }
+    if q.what.is_empty() { q.what = "status" }
+    if !(for one in ["add", "status", "init", "update", "sync", "foreach", "deinit", "summary", "set-url", "set-branch", "absorbgitdirs"] { if one == q.what { break true } } else { false }) { fail Stop { text: USAGE, status: 1 } }
+    q
+}
+
+/// A submodule in the index: where it should be, with what is known about it. `torn`: in conflict.
+struct Entry { path: str, id: str, torn: bool, about: Option<bit.modules.Module> }
+
+/// Those that the paths of the user cover, or all.
+fn chosen(q: Ask, repo: lib.Repo) -> Vec<Entry> needs { Sys } fails { lib.Pass, Stop } {
+    let known: Vec<bit.modules.Module> = bit.modules.all(repo)?
+    let specs: Vec<lib.Spec> = []
+    for w in q.words { specs.push(repo.spec(w)?) }
+    let hits: Vec<bool> = Vec.filled(specs.len(), false)
+    let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    let out: Vec<Entry> = []
+    for e in ix.entries {
+        let name: [u8] = ix.path(e)
+        for k in 0..specs.len() { if lib.covers_module([specs[k].clone()], name) { hits[k] = true } }
+        if !bit.modules.is_one(e.mode) || !(specs.is_empty() || lib.covers_module(specs, name)) { continue }
+        let path: str = lib.text(name)?.clone()
+        if !out.is_empty() && out[out.len() - 1].path == path { continue }
+        let about: Option<bit.modules.Module> = .None
+        for m in known { if m.path == path { about = .Some(m.clone()) } }
+        out.push(Entry { path, id: if e.stage() == 0 { e.id.to_hex() } else { "0000000000000000000000000000000000000000" }, torn: e.stage() != 0, about })
+    }
+    let bad: bool = false
+    for k in 0..specs.len() { if !hits[k] && !specs[k].exclude { std.sys.Stdio.eprintln("error: pathspec '${q.words[k]}' did not match any file(s) known to git"); bad = true } }
+    if bad { fail Stop { text: "", status: 1 } }
+    // A name leads into a folder of the repository's own, so it must not lead out of it. Nor must a path.
+    for e in out { if e.about is .Some(m) { if !sound(m.name) { fail fatal("submodule name '${m.name}' is not allowed") } }; let none: std.bytes.Bytes = std.bytes.Bytes.new(); if bit.write.add.through_link(std.bytes.of_str(e.path), mut none) { fail fatal("expected submodule path '${e.path}' not to be a symbolic link") } }
+    out
+}
+
+/// Whether a name has no part `..`.
+fn sound(name: str) -> bool { if name.is_empty() { return false }; for p in name.replace("\\", "/").split("/") { if p == ".." { return false } }; true }
+
+/// How the user sees a path from where they are, with the repositories around this one in front.
+fn shown(repo: lib.Repo, path: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("BLOOD_GIT_SUPER") ?? ""}${std.text.from_utf8_lossy(lib.relative(std.bytes.of_str(path), repo.prefix))}" }
+
+fn set(repo: lib.Repo, key: str, value: str, file: str = "") needs { Sys } fails { lib.Pass, Stop } {
+    let words: Vec<str> = ["config"]
+    if !file.is_empty() { words.push("-f"); words.push(file.clone()) }
+    words.push(key.clone())
+    words.push(value.clone())
+    if bit.modules.inside(repo.root, words)? != 0 { fail fatal("could not set '$key'") }
+}
+
+fn told(repo: lib.Repo, name: str, key: str) -> Option<str> fails { lib.Pass } { if repo.config.text("submodule", .Some(name.clone()), key)? is .Some(v) { .Some(lib.text(v)?.clone()) } else { .None } }
+
+/// Whether one is wanted: by its own setting, by `submodule.active`, or because it has an address.
+fn active(repo: lib.Repo, m: bit.modules.Module) -> bool fails { lib.Pass } {
+    if repo.config.find("submodule", .Some(m.name.clone()), "active").is_some() { return repo.config.flag("submodule", .Some(m.name.clone()), "active", false)? }
+    let specs: Vec<lib.Spec> = []
+    for s in repo.config.settings { if repo.config.names(s, "submodule", .None, "active") { if repo.config.value(s) is .Some(v) { let top: lib.Repo = repo.clone(); top.prefix = ""; specs.push(top.spec(lib.text(v)?)?) } } }
+    if !specs.is_empty() { return lib.covers_module(specs, std.bytes.of_str(m.path)) }
+    told(repo, m.name, "url")?.is_some()
+}
+
+/// An address as it is used here: one that starts with `./` or `../` counts from where this repository came from.
+fn resolved(repo: lib.Repo, url: str) -> str needs { std.sys.Stdio, lib.ReadSys, std.os.Libc } fails { lib.Pass, Stop } {
+    if !url.starts_with("./") && !url.starts_with("../") { return url.clone() }
+    let base: str = if repo.config.text("remote", .Some(remote_of(repo)?), "url")? is .Some(v) { lib.text(v)?.clone() } else { repo.root.clone() }
+    while base.len() > 1 && base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let local: bool = !base.contains(":") && !base.starts_with("/")
+    if local && !base.starts_with("./") && !base.starts_with("../") { base = "./$base" }
+    let rest: str = url.clone()
+    let colon: bool = false
+    loop {
+        if rest.starts_with("./") { rest = rest[2..].clone(); continue }
+        if !rest.starts_with("../") { break }
+        rest = rest[3..].clone()
+        let cut: u64 = base.len()
+        while cut > 0 && base.byte(cut - 1) != '/' && base.byte(cut - 1) != ':' { cut -= 1 }
+        if cut == 0 { fail fatal("cannot strip one component off url '$base'") }
+        colon = base.byte(cut - 1) == ':'
+        base = base[0..cut - 1].clone()
+    }
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let out: str = "$base${if colon { ":" } else { "/" }}$rest"
+    if local && out.starts_with("./") { out[2..].clone() } else { out }
+}
+
+/// The remote of the current branch, or `origin`.
+fn remote_of(repo: lib.Repo) -> str needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
+    let .Some(d) = lib.current_branch(repo)? else { return "origin" }
+    if repo.config.text("branch", .Some(d), "remote")? is .Some(v) { let r: str = lib.text(v)?.clone(); if r == "." { "origin" } else { r } } else { "origin" }
+}
+
+/// Whether files of this machine may be an address. git asks for a word about that where it comes from a repository and not from the user.
+fn allowed(repo: lib.Repo, url: str) -> bool fails { lib.Pass } {
+    let local: bool = url.starts_with("file://") || url.starts_with("/") || url.starts_with("./") || url.starts_with("../") || !url.contains(":")
+    let (kind, usual): (str, str) = if local { ("file", "user") } else { (if url.contains("://") { url[0..std.bytes.find(url, 0, url.len(), "://")].clone() } else { "ssh" }, "always") }
+    if kind == "ext" { usual = "never" } else if kind != "file" && kind != "http" && kind != "https" && kind != "git" && kind != "ssh" && kind != "git+ssh" && kind != "ssh+git" { usual = "user" }
+    let how: str = if repo.config.text("protocol", .Some(kind.clone()), "allow")? is .Some(v) { lib.text(v)?.clone() } else if repo.config.text("protocol", .None, "allow")? is .Some(v) { lib.text(v)?.clone() } else { usual }
+    how == "always"
+}
+
+/// The way from one folder to another.
+fn way_to(from: str, to: str) -> str {
+    let (one, two): (str, str) = (std.path.normalize(from), std.path.normalize(to))
+    let (a, b): (Vec<str>, Vec<str>) = (one.split("/"), two.split("/"))
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out: str = ""
+    for _ in same..a.len() { out.push("../") }
+    for k in same..b.len() { out.push(b[k]); if k + 1 < b.len() { out.push("/") } }
+    out
+}
+
+fn clone(q: Ask, repo: lib.Repo, m: bit.modules.Module, path: str, url: str) needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass, Stop } {
+    let home: str = "${repo.common}/modules/${m.name}"
+    let folder: str = "${repo.root}/$path"
+    if url.starts_with("-") || m.url.starts_with("-") { fail fatal("submodule url '$url' is not allowed") }
+    if !lib.named("$home/HEAD") {
+        let bad: str = "fatal: clone of '$url' into submodule path '$folder' failed"
+        if !allowed(repo, url)? { if !q.quiet { std.sys.Stdio.eprintln("Cloning into '$folder'...") }; fail Stop { text: "fatal: transport '${if url.contains("://") { url[0..std.bytes.find(url, 0, url.len(), "://")].clone() } else { "file" }}' not allowed\n$bad", status: 128 } }
+        try { std.sys.Fs.make_dir_all(home[0..home.len() - m.name.len() - 1])?; if m.name.contains("/") { let cut: u64 = home.len(); while home.byte(cut - 1) != '/' { cut -= 1 }; std.sys.Fs.make_dir_all(home[0..cut - 1])? } } catch { std.sys.IoError { kind, .. } => fail fatal("could not create directory '$home': ${kind.message()}") }
+        let words: Vec<str> = ["clone", "--no-checkout", "--separate-git-dir", home.clone()]
+        if q.quiet { words.push("-q") }
+        if !q.depth.is_empty() { words.push("--depth"); words.push(q.depth.clone()) } else if q.shallow && m.shallow { words.push("--depth"); words.push("1") }
+        if !q.filter.is_empty() { words.push("--filter=${q.filter}") }
+        for r in q.reference { words.push("--reference"); words.push(r.clone()) }
+        if q.single is .Some(one) { words.push(if one { "--single-branch" } else { "--no-single-branch" }) }
+        words.push("--")
+        words.push(url.clone())
+        words.push(folder.clone())
+        if bit.modules.inside(repo.root, words)? != 0 { fail Stop { text: bad, status: 128 } }
+    }
+    tie(repo.root, path, home)?
+}
+
+fn init_one(q: Ask, repo: lib.Repo, e: Entry) -> bool needs { Sys } fails { lib.Pass, Stop } {
+    let .Some(m) = e.about else { fail fatal("No url found for submodule path '${shown(repo, e.path)}' in .gitmodules") }
+    if !active(repo, m)? { set(repo, "submodule.${m.name}.active", "true")? }
+    if told(repo, m.name, "url")?.is_some() { return false }
+    if m.url.is_empty() { fail fatal("No url found for submodule path '${shown(repo, e.path)}' in .gitmodules") }
+    if m.url.starts_with(".") && repo.config.text("remote", .Some(remote_of(repo)?), "url")?.is_none() { std.sys.Stdio.eprintln("warning: could not look up configuration 'remote.${remote_of(repo)?}.url'. Assuming this repository is its own authoritative upstream.") }
+    let url: str = resolved(repo, m.url)?
+    set(repo, "submodule.${m.name}.url", url)?
+    if !q.quiet { std.sys.Stdio.eprintln("Submodule '${m.name}' ($url) registered for path '${shown(repo, e.path)}'") }
+    if !m.update.is_empty() && told(repo, m.name, "update")?.is_none() {
+        // A command never comes from a file that others can change.
+        if m.update.starts_with("!") || !(m.update == "checkout" || m.update == "merge" || m.update == "rebase" || m.update == "none") { std.sys.Stdio.eprintln("warning: command update mode suggested for submodule '${m.name}'"); set(repo, "submodule.${m.name}.update", "none")? } else { set(repo, "submodule.${m.name}.update", m.update)? }
+    }
+    true
+}
+
+fn init(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let only: bool = q.words.is_empty() && (for s in repo.config.settings { if repo.config.names(s, "submodule", .None, "active") { break true } } else { false })
+    for e in chosen(q, repo)? { if only { if e.about is .Some(m) { if !active(repo, m)? { continue } } }; let _ = init_one(q, repo, e)? }
+    0
+}
+
+/// Clones one. `false` when that failed, which is said by then.
+fn fetched(q: Ask, repo: lib.Repo, m: bit.modules.Module, path: str) -> bool needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass, Stop } {
+    let url: str = told(repo, m.name, "url")? ?? resolved(repo, m.url)?
+    let r: Result<(), Stop> = try { .Ok(clone(q, repo, m, path, url)?) } catch { Stop { text, status } => .Err(Stop { text, status }), lib.Pass {} => fail lib.Pass {} }
+    if r is .Err(s) { std.sys.Stdio.eprintln(s.text); return false }
+    true
+}
+
+fn update(q: Ask, repo: lib.Repo) -> u8 needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass, Stop } {
+    let all: Vec<Entry> = chosen(q, repo)?
+    let now: lib.Repo = repo.clone()
+    if q.init {
+        let any: bool = false
+        let only: bool = q.words.is_empty() && (for s in repo.config.settings { if repo.config.names(s, "submodule", .None, "active") { break true } } else { false })
+        for e in all { if only { if e.about is .Some(m) { if !active(repo, m)? { continue } } }; if init_one(q, repo, e)? { any = true } }
+        if any { now = bit.env.open_shared()? }
+    }
+    // All come first, and only then is anything checked out.
+    let ready: Vec<(Entry, bit.modules.Module, str, bool)> = []
+    let late: Vec<(bit.modules.Module, str)> = []
+    for e in all {
+        if e.torn { std.sys.Stdio.eprintln("Skipping unmerged submodule ${shown(now, e.path)}"); continue }
+        let .Some(m) = e.about else { if !q.words.is_empty() { std.sys.Stdio.eprintln("Submodule path '${shown(now, e.path)}' not initialized\nMaybe you want to use 'update --init'?") }; continue }
+        let how: str = if !q.way.is_empty() { q.way.clone() } else { told(now, m.name, "update")? ?? (if m.update.starts_with("!") { "checkout" } else { m.update.clone() }) }
+        if how == "none" { if !q.quiet { std.sys.Stdio.eprintln("Skipping submodule '${shown(now, e.path)}'") }; continue }
+        if !active(now, m)? || told(now, m.name, "url")?.is_none() && m.url.is_empty() { if !q.words.is_empty() { std.sys.Stdio.eprintln("Submodule path '${shown(now, e.path)}' not initialized\nMaybe you want to use 'update --init'?") }; continue }
+        let fresh: bool = !lib.named("${now.root}/${e.path}/.git")
+        if fresh && !fetched(q, now, m, e.path)? { std.sys.Stdio.eprintln("Failed to clone '${shown(now, e.path)}'. Retry scheduled"); late.push((m.clone(), e.path.clone())) }
+        ready.push((e.clone(), m.clone(), if how.is_empty() { "checkout" } else { how }, fresh))
+    }
+    for (m, path) in late { if !fetched(q, now, m, path)? { fail Stop { text: "Failed to clone '${shown(now, path)}' a second time, aborting", status: 1 } } }
+    let worst: u8 = 0
+    for (e, m, how, fresh) in ready {
+        let dir: str = "${now.root}/${e.path}"
+        let id: str = e.id.clone()
+        let see: str = shown(now, e.path)
+        if q.remote {
+            let branch: str = told(now, m.name, "branch")? ?? m.branch.clone()
+            if branch == "." { branch = lib.current_branch(now)? ?? { fail fatal("Submodule (${see}) branch configured to inherit branch from superproject, but the superproject is not on any branch") } }
+            if q.fetch && !fresh { let words: Vec<str> = ["fetch"]; if q.quiet { words.push("-q") }; words.push("origin"); if bit.modules.inside(dir, words)? != 0 { fail fatal("Unable to fetch in submodule path '$see'") } }
+            id = bit.modules.answer(dir, ["rev-parse", "--verify", "-q", if branch.is_empty() { "refs/remotes/origin/HEAD" } else { "refs/remotes/origin/$branch" }])? ?? { fail fatal("Unable to find refs/remotes/origin/${if branch.is_empty() { "HEAD" } else { branch }} revision in submodule path '$see'") }
+        }
+        let head: str = bit.modules.answer(dir, ["rev-parse", "--verify", "-q", "HEAD"])? ?? ""
+        if head != id || fresh || q.force {
+            if q.fetch && !q.remote && bit.modules.answer(dir, ["rev-list", "-n", "1", id.clone(), "--not", "--all"])? is .Some(missing) && missing.is_empty() {} else if q.fetch && !q.remote && bit.modules.answer(dir, ["cat-file", "-e", "$id^{commit}"])?.is_none() {
+                let words: Vec<str> = ["fetch"]
+                if q.quiet { words.push("-q") }
+                if !q.depth.is_empty() { words.push("--depth=${q.depth}") }
+                if bit.modules.inside(dir, words.clone())? != 0 { std.sys.Stdio.eprintln("Unable to fetch in submodule path '$see'; trying to directly fetch $id:") }
+                if bit.modules.answer(dir, ["cat-file", "-e", "$id^{commit}"])?.is_none() {
+                    words.push("origin")
+                    words.push(id.clone())
+                    if bit.modules.inside(dir, words)? != 0 { fail fatal("Fetched in submodule path '$see', but it did not contain $id. Direct fetching of that commit failed.") }
+                }
+            }
+            // A new one has nothing that could be merged with.
+            let way: str = if fresh { "checkout" } else { how.clone() }
+            // A command, which only the user's own settings can name.
+            if way.starts_with("!") {
+                if bit.modules.run(dir, ["/bin/sh", "-c", "${way[1..]} $id"], [])? != 0 { fail fatal("Execution of '${way[1..]} $id' failed in submodule path '$see'") }
+                if !q.quiet { let _ = bit.sys.say("Submodule path '$see': '${way[1..]} $id'\n") }
+                continue
+            }
+            let (words, said, bad): (Vec<str>, str, str) = if way == "checkout" { (["checkout", "-q"], "checked out '$id'", "Unable to checkout '$id' in submodule path '$see'") } else if way == "rebase" { (["rebase"], "rebased into '$id'", "Unable to rebase '$id' in submodule path '$see'") } else if way == "merge" { (["merge"], "merged in '$id'", "Unable to merge '$id' in submodule path '$see'") } else { fail lib.Pass {} }
+            if way == "checkout" { if q.force || fresh { words.push("-f") } } else if q.quiet { words.push("-q") }
+            words.push(id.clone())
+            let code: u8 = bit.modules.inside(dir, words)?
+            if code != 0 { std.sys.Stdio.eprintln("fatal: $bad"); if way != "checkout" { return 128 }; worst = std.num.max(worst, 1); continue }
+            if !q.quiet { let _ = bit.sys.say("Submodule path '$see': $said\n") }
+        }
+        if q.deep {
+            let words: Vec<str> = ["submodule"]
+            if q.quiet { words.push("--quiet") }
+            words.push("update")
+            if q.init { words.push("--init") }
+            words.push("--recursive")
+            if q.force { words.push("--force") }
+            if q.remote { words.push("--remote") }
+            if !q.fetch { words.push("--no-fetch") }
+            if !q.depth.is_empty() { words.push("--depth"); words.push(q.depth.clone()) }
+            if !q.way.is_empty() { words.push("--${q.way}") }
+            let code: u8 = bit.modules.inside(dir, words, false, "$see/")?
+            if code != 0 { std.sys.Stdio.eprintln("fatal: Failed to recurse into submodule path '$see'"); return code }
+        }
+    }
+    worst
+}
+
+/// What its commit is called in the submodule.
+fn called(dir: str, id: str) -> str needs { Sys } fails { lib.Pass } {
+    for way in ["", "--tags", "--contains", "--all"] {
+        let words: Vec<str> = ["describe"]
+        if !way.is_empty() { words.push(way.clone()) }
+        if way == "--all" { words.push("--always") }
+        words.push(id.clone())
+        if bit.modules.answer(dir, words)? is .Some(name) { return " ($name)" }
+    }
+    ""
+}
+
+fn status(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    for e in chosen(q, repo)? {
+        if e.about.is_none() { fail fatal("no submodule mapping found in .gitmodules for path '${e.path}'") }
+        let (dir, see): (str, str) = ("${repo.root}/${e.path}", shown(repo, e.path))
+        let (mark, id): (str, str) = (" ", e.id.clone())
+        if e.torn { mark = "U" } else if !lib.named("$dir/.git") { mark = "-" } else {
+            let head: str = bit.modules.answer(dir, ["rev-parse", "--verify", "-q", "HEAD"])? ?? { fail fatal("could not resolve HEAD ref inside the submodule '${e.path}'") }
+            if head != id { mark = "+"; if !q.cached { id = head } }
+        }
+        if !q.quiet { let _ = bit.sys.say("$mark$id $see${if mark == " " || mark == "+" { called(dir, id)? } else { "" }}\n") }
+        if q.deep && lib.named("$dir/.git") {
+            let words: Vec<str> = ["submodule", "status", "--recursive"]
+            if q.cached { words.push("--cached") }
+            if q.quiet { words.push("--quiet") }
+            if bit.modules.inside(dir, words, false, "$see/")? != 0 { fail fatal("failed to recurse into submodule '${e.path}'") }
+        }
+    }
+    0
+}
+
+fn foreach(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let all: Ask = Ask { words: [] }
+    for e in chosen(all, repo)? {
+        let .Some(m) = e.about else { fail fatal("No url found for submodule path '${shown(repo, e.path)}' in .gitmodules") }
+        let (dir, see): (str, str) = ("${repo.root}/${e.path}", shown(repo, e.path))
+        if !lib.named("$dir/.git") { continue }
+        if !q.quiet { let _ = bit.sys.say("Entering '$see'\n") }
+        if !q.words.is_empty() {
+            let all: Vec<str> = ["/bin/sh", "-c"]
+            if q.words.len() == 1 { all.push(q.words[0].clone()) } else { all.push("\"$$@\""); all.push("sh"); for w in q.words { all.push(w.clone()) } }
+            let code: u8 = bit.modules.run(dir, all, [("name", m.name.clone()), ("sm_path", e.path.clone()), ("path", e.path.clone()), ("displaypath", see.clone()), ("sha1", e.id.clone()), ("toplevel", repo.root.clone())])?
+            if code != 0 { fail fatal("run_command returned non-zero status for $see\n.") }
+        }
+        if q.deep {
+            let words: Vec<str> = ["submodule"]
+            if q.quiet { words.push("--quiet") }
+            words.push("foreach")
+            words.push("--recursive")
+            for w in q.words { words.push(w.clone()) }
+            if bit.modules.inside(dir, words, false, "$see/")? != 0 { fail fatal("run_command returned non-zero status while recursing in the nested submodules of $see\n.") }
+        }
+    }
+    0
+}
+
+fn sync(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    for e in chosen(q, repo)? {
+        let .Some(m) = e.about else { continue }
+        if !active(repo, m)? { continue }
+        let (dir, see): (str, str) = ("${repo.root}/${e.path}", shown(repo, e.path))
+        let url: str = if m.url.is_empty() { "" } else { resolved(repo, m.url)? }
+        if !q.quiet { let _ = bit.sys.say("Synchronizing submodule url for '$see'\n") }
+        set(repo, "submodule.${m.name}.url", url)?
+        if !lib.named("$dir/.git") { continue }
+        // From inside, a relative address starts somewhere else.
+        let theirs: str = if (m.url.starts_with("./") || m.url.starts_with("../")) && !url.contains(":") && !url.starts_with("/") { let up: str = ""; for _ in e.path.split("/") { up.push("../") }; "$up$url" } else { url.clone() }
+        if bit.modules.inside(dir, ["config", "remote.origin.url", theirs])? != 0 { fail fatal("failed to update remote for submodule '${e.path}'") }
+        if q.deep { let words: Vec<str> = ["submodule"]; if q.quiet { words.push("--quiet") }; words.push("sync"); words.push("--recursive"); if bit.modules.inside(dir, words, false, "$see/")? != 0 { fail fatal("failed to recurse into submodule '${e.path}'") } }
+    }
+    0
+}
+
+fn add(q: Ask, repo: lib.Repo) -> u8 needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass, Stop } {
+    if q.words.is_empty() || q.words.len() > 2 { fail Stop { text: USAGE, status: 1 } }
+    let typed: str = q.words[0].clone()
+    while typed.len() > 1 && typed.ends_with("/") && q.words.len() == 1 { typed = typed[0..typed.len() - 1].clone() }
+    let path: str = if q.words.len() == 2 { q.words[1].clone() } else {
+        let t: str = if typed.ends_with("/.git") { typed[0..typed.len() - 5].clone() } else if typed.ends_with(".git") { typed[0..typed.len() - 4].clone() } else { typed.clone() }
+        let cut: u64 = t.len()
+        while cut > 0 && t.byte(cut - 1) != '/' && t.byte(cut - 1) != ':' { cut -= 1 }
+        t[cut..].clone()
+    }
+    if (typed.starts_with("./") || typed.starts_with("../")) && !repo.prefix.is_empty() { fail fatal("Relative path can only be used from the toplevel of the working tree") }
+    if path.starts_with("/") { fail lib.Pass {} }
+    path = std.path.normalize("/${repo.prefix}$path")[1..].clone()
+    let url: str = if typed.starts_with("./") || typed.starts_with("../") { resolved(repo, typed)? } else if typed.starts_with("/") || typed.contains(":") { typed.clone() } else { fail fatal("repo URL: '$typed' must be absolute or begin with ./|../") }
+    let name: str = if q.name.is_empty() { path.clone() } else { q.name.clone() }
+    if !sound(name) { fail fatal("'$name' is not a valid submodule name") }
+    let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    if ix.at(std.bytes.of_str(path)) is .Some(i) { fail fatal(if q.force && bit.modules.is_one(ix.entries[i].mode) { "'$path' already exists in the index" } else if bit.modules.is_one(ix.entries[i].mode) || !q.force { "'$path' already exists in the index" } else { "'$path' already exists in the index and is not a submodule" }) }
+    for e in ix.entries { if lib.starts(ix.path(e), std.bytes.of_str("$path/")) { fail fatal("'$path' already exists in the index") } }
+    if !q.force && lib.ignored(repo, std.bytes.of_str(path), true)? { fail Stop { text: "The following paths are ignored by one of your .gitignore files:\n$path\nhint: Use -f if you really want to add them.${repo.config.way_off("addIgnoredFile")}", status: 1 } }
+    let m: bit.modules.Module = bit.modules.Module { name: name.clone(), path: path.clone(), url: typed.clone(), branch: q.branch.clone() }
+    let dir: str = "${repo.root}/$path"
+    if lib.named("$dir/.git") {
+        if bit.modules.answer(dir, ["rev-parse", "--verify", "-q", "HEAD"])?.is_none() { fail fatal("'$path' does not have a commit checked out") }
+        if !q.quiet { std.sys.Stdio.eprintln("Adding existing repo at '$path' to the index") }
+    } else {
+        if lib.named(dir) { let empty: bool = lib.look(dir).kind is .Dir && lib.inside(dir)?.is_empty(); if !empty { fail fatal("'$path' already exists and is not a valid git repo") } }
+        if lib.named("${repo.common}/modules/$name/HEAD") && !q.force {
+            let old: str = bit.modules.answer("${repo.common}/modules/$name", ["config", "remote.origin.url"])? ?? ""
+            fail fatal("A git directory for '$name' is found locally with remote(s):\n  origin\t$old\nIf you want to reuse this local git directory instead of cloning again from\n  $url\nuse the '--force' option. If the local git directory is not the correct repo\nor you are unsure what this means choose another name with the '--name' option.")
+        }
+        for o in bit.modules.all(repo)? { if o.name == name && o.path != path { if !q.force { fail fatal("submodule name '$name' already used for path '${o.path}'") } } }
+        clone(q, repo, m, path, url)?
+        let code: u8 = if q.branch.is_empty() { bit.modules.inside(dir, ["checkout", "-f", "-q"])? } else { bit.modules.inside(dir, ["checkout", "-f", "-q", "-B", q.branch.clone(), "origin/${q.branch}"])? }
+        if code != 0 { fail fatal("unable to checkout submodule '$path'") }
+    }
+    let words: Vec<str> = ["-c", "advice.addEmbeddedRepo=false", "-c", "core.safecrlf=false", "add"]
+    if q.force { words.push("-f") }
+    words.push("--")
+    words.push(path.clone())
+    if bit.modules.inside(repo.root, words)? != 0 { fail fatal("Failed to add submodule '$path'") }
+    let file: str = "${repo.root}/.gitmodules"
+    set(repo, "submodule.$name.path", path, file)?
+    set(repo, "submodule.$name.url", typed, file)?
+    if !q.branch.is_empty() { set(repo, "submodule.$name.branch", q.branch, file)? }
+    if bit.modules.inside(repo.root, ["add", "-f", "--", ".gitmodules"])? != 0 { fail fatal("Failed to register submodule '$path'") }
+    set(repo, "submodule.$name.url", url)?
+    if !active(repo, m)? { set(repo, "submodule.$name.active", "true")? }
+    0
+}
+
+fn deinit(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.all && !q.words.is_empty() { fail Stop { text: "error: pathspec and --all are incompatible\n$USAGE", status: 129 } }
+    if !q.all && q.words.is_empty() { fail fatal("Use '--all' if you really want to deinitialize all submodules") }
+    for e in chosen(q, repo)? {
+        let .Some(m) = e.about else { continue }
+        let (dir, see): (str, str) = ("${repo.root}/${e.path}", shown(repo, e.path))
+        if lib.look(dir).kind is .Dir {
+            // The repository itself would be lost with the folder.
+            if lib.look("$dir/.git").kind is .Dir { fail fatal("Submodule work tree '$see' contains a .git directory (use 'rm -rf' if you really want to remove it including all of its history)") }
+            if !q.force {
+                let index: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+                if steady(repo, index)?.is_some() { fail Stop { text: "fatal: please stage your changes to .gitmodules or stash them to proceed\nfatal: Submodule work tree '$see' contains local modifications; use '-f' to discard them", status: 128 } }
+                let files: str = bit.modules.answer(dir, ["status", "--porcelain", "-uall"])? ?? ""
+                let moved: bool = lib.named("$dir/.git") && (bit.modules.answer(dir, ["rev-parse", "-q", "--verify", "HEAD"])? ?? "") != e.id
+                if lib.named("$dir/.git") && (moved || !files.is_empty()) { fail Stop { text: "error: the following file has local modifications:\n    $see\n(use --cached to keep the file, or -f to force removal)\nfatal: Submodule work tree '$see' contains local modifications; use '-f' to discard them", status: 128 } }
+            }
+            try { std.sys.Fs.remove_tree(dir)?; if !q.quiet { let _ = bit.sys.say("Cleared directory '$see'\n") }; std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fatal: Could not remove submodule work tree '$see'") } }
+            let own: str = "${repo.common}/modules/${m.name}/config"
+            if lib.named(own) { let _ = bit.modules.inside(repo.root, ["config", "-f", own, "--unset", "core.worktree"], true)? }
+        }
+        if told(repo, m.name, "url")? is .Some(url) {
+            let _ = bit.modules.inside(repo.root, ["config", "--remove-section", "submodule.${m.name}"], true)?
+            if !q.quiet { let _ = bit.sys.say("Submodule '${m.name}' (${if m.url.is_empty() { url } else { m.url }}) unregistered for path '$see'\n") }
+        }
+    }
+    0
+}
+
+fn absorb_all(q: Ask, repo: lib.Repo) -> u8 needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass, Stop } {
+    for e in chosen(q, repo)? {
+        if absorb(repo, e.path, !q.quiet)? is .Some(why) { fail fatal(why) }
+        if lib.named("${repo.root}/${e.path}/.gitmodules") && lib.named("${repo.root}/${e.path}/.git") { if bit.modules.inside("${repo.root}/${e.path}", ["submodule", "absorbgitdirs"])? != 0 { return 128 } }
+    }
+    0
+}
+
+/// The one a path names.
+fn one(repo: lib.Repo, path: str) -> bit.modules.Module needs { Sys } fails { lib.Pass, Stop } {
+    let bare: str = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    for m in bit.modules.all(repo)? { if m.path == "${repo.prefix}$bare" { return m.clone() } }
+    fail fatal("no submodule mapping found in .gitmodules for path '$path'")
+}
+
+fn set_url(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.len() != 2 { fail Stop { text: USAGE, status: 1 } }
+    let m: bit.modules.Module = one(repo, q.words[0])?
+    set(repo, "submodule.${m.name}.url", q.words[1], "${repo.root}/.gitmodules")?
+    sync(Ask { quiet: q.quiet, words: [q.words[0].clone()] }, repo)?
+}
+
+fn set_branch(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.len() != 1 { fail Stop { text: USAGE, status: 1 } }
+    if !q.usual && q.branch.is_empty() { fail fatal("--branch or --default required") }
+    if q.usual && !q.branch.is_empty() { fail fatal("options '--branch' and '--default' cannot be used together") }
+    let m: bit.modules.Module = one(repo, q.words[0])?
+    if q.usual { let _ = bit.modules.inside(repo.root, ["config", "-f", ".gitmodules", "--unset", "submodule.${m.name}.branch"], true)? } else { set(repo, "submodule.${m.name}.branch", q.branch, "${repo.root}/.gitmodules")? }
+    0
+}
+
+/// The commits between where each is and where the last commit has it.
+fn summary(q: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let against: str = if q.files { "" } else if !q.words.is_empty() && bit.modules.answer(repo.root, ["rev-parse", "-q", "--verify", "${q.words[0]}^{commit}"])?.is_some() { q.words[0].clone() } else { "HEAD" }
+    let paths: Vec<str> = if q.words.is_empty() || q.words[0] != against { q.words.clone() } else { [q.words[k].clone() for k in 1..q.words.len()] }
+    let words: Vec<str> = if q.files { ["diff-files"] } else { ["diff-index"] }
+    words.push("--raw")
+    words.push("--ignore-submodules=dirty")
+    if q.cached { words.push("--cached") }
+    if !against.is_empty() { words.push(against.clone()) }
+    words.push("--")
+    for p in paths { words.push(p.clone()) }
+    let .Some(raw) = bit.modules.answer(repo.root, words)? else { return 0 }
+    for row in raw.split("\n") {
+        let l: str = row.clone()
+        let tab: u64 = std.bytes.find_byte(l, 0, l.len(), '\t')
+        let front: str = l[0..tab].clone()
+        let f: Vec<str> = front.split(" ")
+        if f.len() < 5 || f[0] != ":160000" && f[1] != "160000" { continue }
+        let path: str = l[tab + 1..].clone()
+        let dir: str = "${repo.root}/$path"
+        if !lib.named("$dir/.git") { continue }
+        let none: str = "0000000000000000000000000000000000000000"
+        let (old, new): (str, str) = (f[2].clone(), if f[3] == none && f[1] == "160000" { bit.modules.answer(dir, ["rev-parse", "HEAD"])? ?? none.clone() } else { f[3].clone() })
+        let range: str = if old == none { new.clone() } else if new == none { old.clone() } else { "$old...$new" }
+        let count: str = bit.modules.answer(dir, ["rev-list", "--first-parent", "--count", range.clone(), "--"])? ?? "0"
+        let _ = bit.sys.say("* $path ${old[0..7]}...${new[0..7]} ($count):\n")
+        if old == none || new == none { let _ = bit.sys.say("${bit.modules.answer(dir, ["log", "--pretty=  ${if old == none { ">" } else { "<" }} %s", "-1", range.clone()])? ?? ""}\n\n") }
+        else { let _ = bit.sys.say("${bit.modules.answer(dir, ["log", "--pretty=  %m %s", "--first-parent", range.clone()])? ?? ""}\n\n") }
+    }
+    0
+}
+
+/// Whether `.gitmodules` can be changed along with the index: it has to be as it was staged, or the change would take more along.
+pub fn steady(repo: lib.Repo, ix: bit.index.Index) -> Option<str> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    for e in ix.entries { if e.stage() != 0 && std.bytes.eq(ix.path(e), b".gitmodules") { return .Some("Cannot change unmerged .gitmodules, resolve merge conflicts first") } }
+    let .Some(i) = ix.at(b".gitmodules") else { return .None }
+    let now: std.bytes.Bytes = lib.read_small("${repo.root}/.gitmodules", 67_108_864)? ?? { return .None }
+    if git.Oid.hash_object(.Sha1, .Blob, now) == ix.entries[i].id { .None } else { .Some("lease stage your changes to .gitmodules or stash them to proceed") }
+}
+
+/// Changes `.gitmodules` for submodules that went, or moved: from where, and to where or nowhere. The index gets it as it is then.
+pub fn follow(repo: lib.Repo, mut ix: bit.index.Index, paths: Vec<(str, str)>, sync: bool) needs { bit.lock.LockSys, std.sys.ProcSys, std.tasks.Tasks, Sys } fails { lib.Pass } {
+    let file: str = "${repo.root}/.gitmodules"
+    if !lib.named(file) { return }
+    let known: lib.Config = lib.Config.empty()
+    let _ = known.add_file(.Local, file)?
+    let all: Vec<bit.modules.Module> = bit.modules.from(known)?
+    let work: Vec<bit.config.Work> = []
+    for (from, to) in paths {
+        let found: bool = false
+        for m in all {
+            if m.path != from { continue }
+            found = true
+            work.push(if to.is_empty() { .Section { old: bit.config.Name { section: "submodule", sub: .Some(m.name.clone()), key: "" }, new: .None } } else { .One { name: bit.config.Name { section: "submodule", sub: .Some(m.name.clone()), key: "path" }, how: .Set { value: to.clone() } } })
+            break
+        }
+        if !found { std.sys.Stdio.eprintln("warning: Could not find section in .gitmodules where path=$from") }
+    }
+    if work.is_empty() { return }
+    bit.config.edit(file, work, sync) catch { _ => fail lib.Pass {} }
+    let st: std.sys.CStat = std.os.lstat_bytes(file) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, [bit.write.add.Item { path: std.slice.to_vec(b".gitmodules"), st }], sync)?
+    let gone: Vec<bool> = [std.bytes.eq(ix.path(e), b".gitmodules") for e in ix.entries]
+    if !ix.merge(gone, puts) { fail lib.Pass {} }
+}
+
+/// Where the repository of a submodule is, or nothing when there is none or it is in the folder itself.
+pub fn home_of(repo: lib.Repo, path: str) -> Option<str> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if !(lib.look("${repo.root}/$path/.git").kind is .File) { return .None }
+    let d: std.bytes.Bytes = lib.read_small("${repo.root}/$path/.git", 65_536)? ?? { return .None }
+    let t: str = lib.text(d)?.trim_end().clone()
+    if !t.starts_with("gitdir: ") { return .None }
+    let to: str = t[8..].clone()
+    .Some(if to.starts_with("/") { to } else { std.path.normalize("${repo.root}/$path/$to") })
+}
+
+/// Ties a folder and the repository for it together.
+pub fn tie(root: str, path: str, home: str) needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass } {
+    let folder: str = "$root/$path"
+    try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write("$folder/.git", std.bytes.of_str("gitdir: ${way_to(folder, home)}\n"))? } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error: could not write '$folder/.git': ${kind.message()}"); return } }
+    bit.config.edit("$home/config", [.One { name: bit.config.Name { section: "core", sub: .None, key: "worktree" }, how: .Set { value: way_to(home, folder) } }], false) catch { _ => fail lib.Pass {} }
+}
+
+/// Moves a repository that is in a submodule's folder to where those of submodules belong. Answers what is wrong.
+pub fn absorb(repo: lib.Repo, path: str, loud: bool = false) -> Option<str> needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass } {
+    let old: str = "${repo.root}/$path/.git"
+    if !(lib.look(old).kind is .Dir) { return .None }
+    let name: str = (for m in bit.modules.all(repo)? { if m.path == path { break m.name.clone() } } else { "" })
+    if name.is_empty() { return .Some("could not lookup name for submodule '$path'") }
+    if !sound(name) { return .Some("submodule name '$name' is not allowed") }
+    if lib.named("$old/worktrees") { return .Some("relocate_gitdir for submodule '$path' with more than one worktree not supported") }
+    let home: str = "${repo.common}/modules/$name"
+    if lib.named(home) { return .Some("could not create directory '$home': File exists") }
+    if loud { std.sys.Stdio.eprintln("Migrating git directory of '$path' from\n'$old' to\n'$home'") }
+    try { std.sys.Fs.make_dir_all(std.path.parent(home) catch { _ => fail lib.Pass {} })? } catch { std.sys.IoError { kind, .. } => return .Some("could not create directory '$home': ${kind.message()}"), lib.Pass {} => fail lib.Pass {} }
+    std.os.rename_bytes(old, home) catch { std.os.Errno { code } => return .Some("could not migrate git directory from '$old' to '$home': ${std.sys.io_of(code, "").kind.message()}") }
+    tie(repo.root, path, home)?
+    .None
+}
+
+// Submodules that go along with a checkout or a reset
+
+/// One that has to be at another commit, or come or go.
+pub struct Move { pub path: str, pub old: str, pub new: str }
+
+/// What a change of the index means for submodules. With `all` those that stay where they are belong too.
+pub fn moves(was: bit.index.Index, now: bit.index.Index, all: bool) -> Vec<Move> fails { lib.Pass } {
+    let out: Vec<Move> = []
+    for e in was.entries {
+        if !bit.modules.is_one(e.mode) || e.stage() > 2 { continue }
+        let new: str = if now.at(was.path(e)) is .Some(k) { if bit.modules.is_one(now.entries[k].mode) { now.entries[k].id.to_hex().clone() } else { "" } } else { "" }
+        if all || new != e.id.to_hex() { out.push(Move { path: lib.text(was.path(e))?.clone(), old: e.id.to_hex().clone(), new }) }
+    }
+    for e in now.entries {
+        if !bit.modules.is_one(e.mode) || (if was.at(now.path(e)) is .Some(k) { bit.modules.is_one(was.entries[k].mode) } else { false }) { continue }
+        out.push(Move { path: lib.text(now.path(e))?.clone(), old: "", new: e.id.to_hex().clone() })
+    }
+    out
+}
+
+/// Why submodules can't go along, in git's words, or nothing.
+pub fn stuck(repo: lib.Repo, list: Vec<Move>) -> str needs { Sys } fails { lib.Pass } {
+    let out: str = ""
+    for m in list {
+        let dir: str = "${repo.root}/${m.path}"
+        if m.old.is_empty() || !lib.named("$dir/.git") { continue }
+        let why: str = ""
+        if bit.modules.answer(dir, ["diff-index", "--cached", "--quiet", "HEAD", "--"])?.is_none() { why = "error: submodule '${m.path}' has dirty index\n" } else {
+            let dirty: str = bit.modules.answer(dir, ["diff", "--name-only", "--ignore-submodules=dirty", "HEAD", "--"])? ?? ""
+            if !dirty.is_empty() {
+                let other: str = bit.modules.answer(dir, ["diff-tree", "-r", "--name-only", "HEAD", if m.new.is_empty() { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { m.new.clone() }, "--"])? ?? ""
+                let names: Vec<str> = other.split("\n")
+                for d in dirty.split("\n") { if why.is_empty() && names.contains(d) { why = "error: Entry '${m.path}/$d' not uptodate. Cannot merge.\n" } }
+            }
+        }
+        if !why.is_empty() { out.push("${why}error: Submodule '${m.path}' could not be updated.\nerror: Cannot update submodule:\n\t${m.path}\n\nAborting"); break }
+    }
+    out
+}
+
+/// Takes them along. `before` are those that `.gitmodules` had until now.
+pub fn carry(repo: lib.Repo, list: Vec<Move>, before: Vec<bit.modules.Module>, force: bool) -> bool needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass } {
+    let known: Vec<bit.modules.Module> = bit.modules.all(repo) catch { lib.Pass {} => [] }
+    for b in before { known.push(b.clone()) }
+    let fine: bool = true
+    // git leaves no words about it in the log of the submodule.
+    let quiet: Vec<(str, str)> = [("GIT_REFLOG_ACTION", "")]
+    let me: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    for m in list {
+        let dir: str = "${repo.root}/${m.path}"
+        let here: bool = lib.named("$dir/.git")
+        let about: Option<bit.modules.Module> = (for k in known { if k.path == m.path { break .Some(k.clone()) } } else { .None })
+        let .Some(a) = about else { continue }
+        if !sound(a.name) || !active(repo, a)? { continue }
+        let home: str = "${repo.common}/modules/${a.name}"
+        if m.new.is_empty() {
+            if !here { continue }
+            if absorb(repo, m.path)? is .Some(why) { std.sys.Stdio.eprintln("error: $why"); fine = false; continue }
+            // Files nobody knows stay, and the folder with them.
+            let _ = bit.modules.run(dir, [me.clone(), "rm", "-r", "-f", "-q", "--ignore-unmatch", "--", "."], [], true)?
+            std.os.unlink_bytes_quiet("$dir/.git")
+            let _ = try std.os.rmdir_bytes(dir)
+            let _ = bit.modules.inside(repo.root, ["config", "-f", "$home/config", "--unset", "core.worktree"], true)?
+            continue
+        }
+        if !here { if !lib.named("$home/HEAD") { continue }; tie(repo.root, m.path, home)? }
+        let words: Vec<str> = [me.clone(), "checkout", "-q", "--recurse-submodules", "--detach"]
+        if force || !here { words.push("-f") }
+        words.push(m.new.clone())
+        if bit.modules.run(dir, words, quiet)? != 0 { std.sys.Stdio.eprintln("error: Submodule '${m.path}' could not be updated."); fine = false }
+    }
+    fine
+}
+
+/// Brings those that some paths cover to where the index has them, whatever is changed in them.
+pub fn bring_back(repo: lib.Repo, ix: bit.index.Index, specs: Vec<lib.Spec>) -> bool needs { bit.lock.LockSys, std.sys.ProcSys, Sys } fails { lib.Pass } {
+    let list: Vec<Move> = []
+    for e in ix.entries { if bit.modules.is_one(e.mode) && e.stage() == 0 && lib.covers_module(specs, ix.path(e)) { let id: str = e.id.to_hex().clone(); list.push(Move { path: lib.text(ix.path(e))?.clone(), old: id.clone(), new: id }) } }
+    carry(repo, list, [], true)?
+}
+
+// What commits say about submodules, for fetch and push
+
+/// The commits that some new ones have submodules at, by path. `old`: commits that don't count, as words for `log`.
+pub fn told_by(repo: lib.Repo, new: Vec<str>, old: Vec<str>) -> Map<str, Vec<str>> needs { Sys } fails { lib.Pass } {
+    let out: Map<str, Vec<str>> = Map.new()
+    if new.is_empty() { return out }
+    let words: Vec<str> = ["log", "-m", "--raw", "--no-abbrev", "--no-renames", "--format="]
+    for n in new { words.push(n.clone()) }
+    words.push("--not")
+    for o in old { words.push(o.clone()) }
+    words.push("--")
+    let text: str = bit.modules.answer(repo.root, words)? ?? { return out }
+    for row in text.split("\n") {
+        let l: str = row.clone()
+        let tab: u64 = std.bytes.find_byte(l, 0, l.len(), '\t')
+        if tab < 97 || l[8..14] != "160000" { continue }
+        let (path, id): (str, str) = (l[tab + 1..].clone(), l[56..96].clone())
+        let ids: Vec<str> = out.get(path) ?? []
+        if !ids.contains(id) { ids.push(id); out.insert(path, ids) }
+    }
+    out
+}
+
+/// Fetches in submodules after this repository: in all, or where new commits need it. `way` is from the command line.
+pub fn fetch_along(repo: lib.Repo, way: str, old: Vec<str>, new: Vec<str>, more: Vec<str>, quiet: bool) -> bool needs { Sys } fails { lib.Pass } {
+    let fine: bool = true
+    let told: Option<Map<str, Vec<str>>> = .None
+    let usual: str = habit(repo, way)?
+    for e in chosen(Ask {}, repo) catch { Stop { .. } => return true, lib.Pass {} => fail lib.Pass {} } {
+        let .Some(m) = e.about else { continue }
+        let dir: str = "${repo.root}/${e.path}"
+        if !lib.named("$dir/.git") || !active(repo, m)? { continue }
+        let how: str = if !way.is_empty() { way.clone() } else if told_way(repo, .Some(m.name.clone()), "submodule", "fetchrecursesubmodules")? is .Some(w) { w } else { usual.clone() }
+        if how == "no" { continue }
+        let lacks: Vec<str> = []
+        if how != "yes" {
+            if told.is_none() { told = .Some(told_by(repo, new, old)?) }
+            for id in (told ?? Map.new()).get(e.path) ?? [] { if bit.modules.answer(dir, ["cat-file", "-e", "$id^{commit}"])?.is_none() { lacks.push(id.clone()) } }
+            if lacks.is_empty() { continue }
+        }
+        let see: str = shown(repo, e.path)
+        if !quiet { std.sys.Stdio.eprintln("Fetching submodule $see") }
+        let words: Vec<str> = ["fetch"]
+        for w in more { words.push(w.clone()) }
+        words.push("--recurse-submodules=${if how == "yes" { "yes" } else { "on-demand" }}")
+        if bit.modules.inside(dir, words, false, "$see/")? != 0 { fine = false; continue }
+        // A commit that no branch leads to has to be asked for by its name.
+        let left: Vec<str> = [id.clone() for id in lacks if bit.modules.answer(dir, ["cat-file", "-e", "$id^{commit}"])?.is_none()]
+        if !left.is_empty() {
+            let again: Vec<str> = ["fetch", "-q", "--no-recurse-submodules", "origin"]
+            for id in left { again.push(id.clone()) }
+            if bit.modules.inside(dir, again)? != 0 { fine = false }
+        }
+    }
+    fine
+}
+
+/// What one setting says about fetching in submodules.
+fn told_way(repo: lib.Repo, sub: Option<str>, section: str, key: str) -> Option<str> fails { lib.Pass } {
+    let .Some(v) = repo.config.text(section, sub, key)? else { return .None }
+    let t: str = lib.text(v)?.clone()
+    .Some(if t == "on-demand" { t } else if repo.config.flag(section, sub, key, true)? { "yes" } else { "no" })
+}
+
+/// Whether to go into submodules where nothing is said about one.
+pub fn habit(repo: lib.Repo, way: str) -> str fails { lib.Pass } {
+    if !way.is_empty() { return way.clone() }
+    if told_way(repo, .None, "fetch", "recursesubmodules")? is .Some(w) { return w }
+    if repo.config.flag("submodule", .None, "recurse", false)? { "yes" } else { "on-demand" }
+}
+
+/// Before a push: submodules whose commits no remote has are pushed, or named. Answers what stops the push.
+pub fn push_first(repo: lib.Repo, way: str, remote: str, new: Vec<str>, more: Vec<str>) -> Option<str> needs { Sys } fails { lib.Pass } {
+    let told: Map<str, Vec<str>> = told_by(repo, new, ["--remotes=$remote"])?
+    for round in 0..2u64 {
+        let list: Vec<str> = []
+        for path in told.keys() {
+            let dir: str = "${repo.root}/$path"
+            if !lib.named("$dir/.git") { continue }
+            let words: Vec<str> = ["rev-list", "-n", "1"]
+            for id in told.get(path) ?? [] { words.push(id.clone()) }
+            words.push("--not")
+            words.push("--remotes")
+            if !(bit.modules.answer(dir, words)? ?? "").is_empty() { list.push(path.clone()) }
+        }
+        if list.is_empty() { return .None }
+        list.sort()
+        if way == "check" || round == 1 {
+            let names: str = ""
+            for p in list { names.push("  $p\n") }
+            return .Some("The following submodule paths contain changes that can\nnot be found on any remote:\n$names\nPlease try\n\n\tgit push --recurse-submodules=on-demand\n\nor cd to the path and use\n\n\tgit push\n\nto push them to a remote.\n\nfatal: Aborting.\nfatal: the remote end hung up unexpectedly")
+        }
+        for p in list {
+            std.sys.Stdio.eprintln("Pushing submodule '$p'")
+            let words: Vec<str> = ["push"]
+            for w in more { words.push(w.clone()) }
+            if bit.modules.inside("${repo.root}/$p", words)? != 0 { return .Some("Unable to push submodule '$p'\nfatal: failed to push all needed submodules\nfatal: the remote end hung up unexpectedly") }
+        }
+    }
+    .None
+}

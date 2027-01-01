@@ -182,7 +182,8 @@ fn through(from: str, name: str, to: str) -> Option<str> {
 /// Everything a push needs to know about our side.
 struct Ours { repo: lib.Repo, names: Vec<str>, ids: Map<str, lib.Oid>, set: Set<str>, branch: Option<str> }
 
-fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+fn answer(asked: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = asked.clone()
     transport.front.check_environment()?
     bit.env.only_here()?
     let repo: lib.Repo = bit.env.open_bare()?
@@ -196,7 +197,8 @@ fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     if value(c, "push", .None, "gpgsign")? != "" && value(c, "push", .None, "gpgsign")? != "false" { fail lib.Pass {} }
     let modules: str = if q.modules.is_empty() { value(c, "push", .None, "recursesubmodules")? } else { q.modules.clone() }
     if modules.is_empty() && c.flag("submodule", .None, "recurse", false)? { modules = "on-demand" }
-    if !modules.is_empty() && modules != "no" && lib.named("${repo.root}/.gitmodules") { fail lib.Pass {} }
+    if modules == "only" || !modules.is_empty() && modules != "no" && modules != "check" && modules != "on-demand" { fail lib.Pass {} }
+    q.modules = if lib.named("${repo.root}/.gitmodules") { modules } else { "no" }
     let branch: Option<str> = lib.current_branch(repo)?
     transport.front.climb(repo)?
     let all: Vec<transport.remotes.Remote> = transport.remotes.usable(c)?
@@ -298,6 +300,15 @@ fn one_side(q: Ask, o: Ours, specs: Vec<Spec>, name: str, r: Option<transport.re
     let from: Vec<(str, Option<lib.Oid>)> = sources(o, specs, shown, mut store, mut h) catch {
         Stop { text, status } => { lib.close_store(move store); fail Stop { text, status } },
         lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} },
+    }
+    if q.modules == "check" || q.modules == "on-demand" {
+        let more: Vec<str> = []
+        if q.dry { more.push("-n") }
+        if !name.is_empty() { more.push(name.clone()); for s in specs { if !s.glob && !s.both && !s.delete { more.push(if s.from == s.to || s.to.is_empty() { s.from.clone() } else { "${s.from}:${s.to}" }) } } }
+        let new: Vec<str> = []
+        for (_, id) in from { if id is .Some(i) { new.push(i.hex().clone()) } }
+        let why: Result<Option<str>, lib.Pass> = try bit.write.submodule.push_first(o.repo, q.modules, name, new, more)
+        if why is .Ok(.Some(text)) { lib.close_store(move store); fail Stop { text, status: 128 } }
     }
     let s: transport.server.Server = transport.reach.open(program, at, c) catch {
         transport.server.Gone { why } => { lib.close_store(move store); fail die(why) },
