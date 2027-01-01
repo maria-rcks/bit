@@ -33,10 +33,14 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 ## What still goes to git
 
 - proxies, `git://` and signed pushes
-- `bisect`, `rebase -r`
-- `log -L`
-- signing, filters, submodules, shallow clones in `gc`, SHA-256 and reftable
+- `rebase -r`
+- SHA-256 and reftable
+- merge drivers of your own, and `textconv` in diffs
 - rare options of the commands above
+
+On a machine without another git such a call fails and says that the original git was not found.
+
+One answer can differ from git's without a word: `blame` where commits are ignored, by option or by the `blame.ignoreRevsFile` setting, and only where there is no other git. Both guess where such lines came from, and bit guesses in its own way.
 
 [docs/design.md](design.md) has the full list. It also says where bit is more careful than git: its `gc` stops when a ref, a reflog or an index is damaged, where git often goes on and deletes the work that hung on it.
 
