@@ -23,7 +23,9 @@ pub struct Changed {
     pub new: Version
     /// How alike the two are, up to [[FULL_SCORE]], for a rename. Otherwise 0.
     pub score: u64
-    pub language: Language
+    /// What attributes say about each side.
+    pub was: Treatment = Treatment {}
+    pub kind: Treatment = Treatment {}
     /// In conflict, which has no versions.
     pub clash: bool = false
     /// The other file is still there: a copy and no rename.
@@ -39,6 +41,8 @@ pub struct Changes {
     pub stale: bool = false
     /// What git makes of files on disk whose line ends are converted, by their paths.
     pub turned: Map<Vec<u8>, Vec<u8>> = Map.new()
+    /// What git says about their line ends, for each file: to be said once it is certain that the original isn't asked.
+    pub said: Map<Vec<u8>, str> = Map.new()
 }
 
 pub const NOTHING: Version = Version { mode: 0, id: Oid { raw: [0; 20] }, on_disk: false }
@@ -52,11 +56,10 @@ pub fn Changes.disk(c: Changes, name: [u8]) -> Vec<u8> needs { std.os.Libc } fai
     std.bytes.Bytes.into_vec(move data)
 }
 
-/// Those of some files on disk that conversion of line ends changes, as objects would have them. With `tell` git's warnings about it are said.
-pub fn turn_disk(repo: Repo, mut store: Store, index: Index, names: Vec<Vec<u8>>, tell: bool) -> Map<Vec<u8>, Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys } fails { Pass } {
-    let out: Map<Vec<u8>, Vec<u8>> = Map.new()
+/// Reads which of some files on disk conversion of line ends changes, and what git has to say about it.
+pub fn Changes.turn_disk(mut c: Changes, repo: Repo, mut store: Store, index: Index, names: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc, ReadSys } fails { Pass } {
     let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, names)?
-    if turns.none() { return out }
+    if turns.none() { return }
     // Who only looks isn't stopped.
     if turns.safe == 'y' { turns.safe = 'w' }
     let st: std.sys.CStat = std.sys.zero_stat()
@@ -71,9 +74,18 @@ pub fn turn_disk(repo: Repo, mut store: Store, index: Index, names: Vec<Vec<u8>>
         let k: u64 = at
         while k < index.count() && std.bytes.eq(index.name(k), n) { let e: IndexEntry = index.entry(k); if id.is_none() || e.stage == 2 { id = .Some(e.id) }; k += 1 }
         let had: bool = r.turns == 'a' && if id is .Some(i) { bit.outgoing.had_crlf(mut store, i)? } else { false }
-        if tell { let said: str = turns.complaint(d, r, had, n); if !said.is_empty() { let _ = complain(said) } }
-        if bit.outgoing.clean(d, r, had) is .Some(t) { out.insert(n.clone(), t) }
+        let said: str = turns.complaint(d, r, had, n)
+        if !said.is_empty() { c.said.insert(n.clone(), said) }
+        if bit.outgoing.clean(d, r, had) is .Some(t) { c.turned.insert(n.clone(), t) }
     }
+}
+
+/// What git says about line ends of files on disk: of those in `some`, or of all the others.
+pub fn Changes.warnings(c: Changes, some: Set<Vec<u8>>, only: bool) -> str {
+    let names: Vec<Vec<u8>> = [n.clone() for n in c.said.keys() if some.contains(n) == only]
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    let out: str = ""
+    for n in names { out.push(c.said.lookup(n) ?? "") }
     out
 }
 
@@ -84,7 +96,7 @@ pub fn Changes.old_name(c: Changes, i: u64) -> [u8] from { c } { c.names.view_ra
 pub fn Changes.add(mut c: Changes, name: [u8], old: Version, new: Version) {
     let at: u64 = c.names.len()
     c.names.push_bytes(name)
-    c.list.push(Changed { at, to: c.names.len(), old_at: at, old_to: c.names.len(), old, new, score: 0, language: .Plain })
+    c.list.push(Changed { at, to: c.names.len(), old_at: at, old_to: c.names.len(), old, new, score: 0 })
 }
 
 /// Adds two versions with names of their own that aren't a rename.
@@ -111,7 +123,7 @@ pub fn Changes.clash(mut c: Changes, names: Vec<Vec<u8>>) {
         while k < names.len() && (i == c.list.len() || !(std.bytes.cmp(names[k], c.name(i)) is .Greater)) {
             let at: u64 = c.names.len()
             c.names.push_bytes(names[k])
-            list.push(Changed { at, to: c.names.len(), old_at: at, old_to: c.names.len(), old: NOTHING, new: NOTHING, score: 0, language: .Plain, clash: true })
+            list.push(Changed { at, to: c.names.len(), old_at: at, old_to: c.names.len(), old: NOTHING, new: NOTHING, score: 0, clash: true })
             k += 1
         }
         if i < c.list.len() { list.push(c.list[i]) }
@@ -125,6 +137,9 @@ pub fn Changes.turn(mut c: Changes) {
         let old: Version = e.old
         e.old = e.new
         e.new = old
+        let was: Treatment = e.was
+        e.was = e.kind
+        e.kind = was
         let (at, to): (u64, u64) = (e.old_at, e.old_to)
         e.old_at = e.at
         e.old_to = e.to
@@ -146,17 +161,24 @@ pub fn Changes.enter(mut c: Changes, folder: [u8]) {
     c.list = move list
 }
 
-/// Every name that takes part, for asking about attributes.
 /// Asks for the attributes of all files, and notes what they mean for each.
 pub fn Changes.ask(mut c: Changes, mut attributes: Attributes) needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { Pass } {
-    attributes.check(c.touched()?)?
+    attributes.look(c.touched()?)?
+    c.note(attributes)
+}
+
+/// [[Changes.ask]] for files whose attributes have been read.
+pub fn Changes.note(mut c: Changes, attributes: Attributes) {
     for i in 0..c.list.len() {
-        c.list[i].language = attributes.language(c.name(i))
-        // A file that is of another language since it was renamed.
-        if c.list[i].score > 0 && attributes.language(c.old_name(i)) != c.list[i].language { fail Pass {} }
+        // Only files have them, and links don't.
+        c.list[i].kind = attributes.kind(c.name(i))
+        c.list[i].was = if c.list[i].score > 0 { attributes.kind(c.old_name(i)) } else { c.list[i].kind }
+        if c.list[i].old.mode & 0xF000 != 0x8000 { c.list[i].was = Treatment {} }
+        if c.list[i].new.mode & 0xF000 != 0x8000 { c.list[i].kind = Treatment {} }
     }
 }
 
+/// Every name that takes part, for asking about attributes.
 pub fn Changes.touched(c: Changes) -> Vec<str> fails { Pass } {
     let names: Vec<str> = []
     for i in 0..c.list.len() {

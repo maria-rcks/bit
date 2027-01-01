@@ -62,7 +62,7 @@ pub fn find_renames(mut store: Store, mut c: Changes, lone: bool = false, far: M
         let e: Changed = c.list[i]
         if from.lookup(i) is .Some(match_) {
             let source: Changed = c.list[match_.0]
-            e = Changed { old_at: source.old_at, old_to: source.old_to, old: source.old, score: match_.1, ..e }
+            e = Changed { old_at: source.old_at, old_to: source.old_to, old: source.old, was: source.was, score: match_.1, ..e }
         }
         list.push(e)
     }
@@ -129,11 +129,12 @@ priv fn cut_all(mut store: Store, c: Changes, all_wanted: Vec<u64>, far: Map<Oid
     for k in 0..ids.len() { if away[k] { places.push(Place { pack: LOOSE, offset: 0 }) } else { places.push(found[next]); next += 1 } }
     let names: Vec<Option<str>> = []
     for k in 0..ids.len() { names.push(if away[k] { .Some(text(c.name(wanted[k]))?.clone()) } else { .None }) }
+    let sorts: Vec<u8> = [if c.list[i].old.mode == 0 { c.list[i].kind.sort } else { c.list[i].was.sort } for i in wanted]
     let all: Vec<Pieces> = []
     // Few files are cut before threads have started.
     let parts: Vec<(u64, u64)> = if wanted.len() < 32 { [(0, wanted.len())] } else { runs(wanted.len(), 8) }
-    if parts.len() == 1 { all = cut_some(store.packs, store.dirs, ids, places, names, c, parts[0]) } else {
-        let made: Vec<Vec<Pieces>> = std.tasks.par_map_dynamic(parts, 1) { part => cut_some(store.packs, store.dirs, ids, places, names, c, part) }
+    if parts.len() == 1 { all = cut_some(store.packs, store.dirs, ids, places, names, sorts, c, parts[0]) } else {
+        let made: Vec<Vec<Pieces>> = std.tasks.par_map_dynamic(parts, 1) { part => cut_some(store.packs, store.dirs, ids, places, names, sorts, c, part) }
         for some in move made { for one in move some { all.push(move one) } }
     }
     for p in all { if p.bad { fail Pass {} } }
@@ -147,23 +148,24 @@ priv fn cut_all(mut store: Store, c: Changes, all_wanted: Vec<u64>, far: Map<Oid
     out
 }
 
-priv fn cut_some(packs: Vec<Pack>, dir: str, ids: Vec<Oid>, places: Vec<Place>, names: Vec<Option<str>>, c: Changes, part: (u64, u64)) -> Vec<Pieces> needs { std.os.Libc } {
+priv fn cut_some(packs: Vec<Pack>, dir: str, ids: Vec<Oid>, places: Vec<Place>, names: Vec<Option<str>>, sorts: Vec<u8>, c: Changes, part: (u64, u64)) -> Vec<Pieces> needs { std.os.Libc } {
     let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
     let out: Vec<Pieces> = []
     for k in part.0..part.1 {
         out.push(try {
             let object: Object = if names[k] is .Some(file) { Object { kind: .Blob, data: c.disk(file)? } } else if places[k].pack == LOOSE { loose_object(dir, ids[k], mut scratch)? } else { unpack_with(packs[places[k].pack], places[k].offset, mut scratch)? }
-            cut(object.data)
+            cut(object.data, sorts[k])
         } catch { Pass {} => Pieces { counts: [], size: 0, bad: true } })
     }
     out
 }
 
 @overflow(wrap)
-priv fn cut(d: [u8]) -> Pieces {
+/// `sort`: see [[Treatment]].
+priv fn cut(d: [u8], sort: u8) -> Pieces {
     let raw: Vec<(u32, u64)> = []
     let window: u64 = std.num.min(d.len, 8000)
-    let text: bool = std.bytes.find_byte(d, 0, window, 0) == window
+    let text: bool = sort == 't' || sort == '-' && std.bytes.find_byte(d, 0, window, 0) == window
     let a: u32 = 0
     let b: u32 = 0
     let n: u64 = 0

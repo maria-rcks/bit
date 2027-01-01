@@ -2,12 +2,12 @@
 /// Filters, `ident` and other encodings are for the original.
 namespace bit.outgoing
 
-/// `rules` are those that convert in ways only the original knows. `lines` are all that say something about line ends or other conversions, the weakest first; `top` come
+/// `filters` are those the user set up. `lines` are all that say something about line ends or other conversions, the weakest first; `top` come
 /// after them, from `info/attributes`.
-priv struct Source { rules: Vec<lib.Rules>, lines: Vec<Line>, top: Vec<Line> }
+priv struct Source { filters: Vec<str>, lines: Vec<Line>, top: Vec<Line> }
 
-/// What one line says. `odd` is anything but `text` and `eol` with their usual values.
-priv struct Line { base: Vec<u8>, rules: lib.Rules, text: Word, eol: Word, odd: bool }
+/// What one line says. `others` are other conversions, see [[lib.converting]]. `odd` is a word about line ends that only the original understands.
+priv struct Line { base: Vec<u8>, rules: lib.Rules, text: Word, eol: Word, others: Vec<(u8, bool)>, odd: bool }
 
 @derive(Copy)
 priv enum Word { Silent, Set, Unset, Auto, None, Lf, Crlf }
@@ -27,24 +27,22 @@ priv fn read(d: [u8], base: [u8], top: bool, mut out: Source) fails { lib.Pass }
         if l[from] == '"' || l[from] == '[' && lib.starts(l[from..], b"[attr]") || l[from] == '!' { fail lib.Pass {} }
         let stop: u64 = from
         while stop < l.len && !lib.is_space(l[stop]) { stop += 1 }
-        let converts: bool = false
-        let line: Line = Line { base: base.to_vec(), rules: lib.parse_rules(l[from..stop], base), text: .Silent, eol: .Silent, odd: false }
+        let line: Line = Line { base: base.to_vec(), rules: lib.parse_rules(l[from..stop], base), text: .Silent, eol: .Silent, others: [], odd: false }
         let k: u64 = stop
         while k < l.len {
             while k < l.len && lib.is_space(l[k]) { k += 1 }
             let w: u64 = k
             while k < l.len && !lib.is_space(l[k]) { k += 1 }
             let word: [u8] = l[w..k]
-            line.hear(word)
-            for one in ["filter", "ident", "working-tree-encoding", "crlf"] { if lib.starts(word, std.bytes.of_str(one)) { converts = true } }
+            line.hear(word, out.filters)
         }
-        if line.odd || !(line.text is .Silent) || !(line.eol is .Silent) { if top { out.top.push(line) } else { out.lines.push(line) } }
-        if converts { out.rules.push(lib.parse_rules(l[from..stop], base)) }
+        if line.odd || !line.others.is_empty() || !(line.text is .Silent) || !(line.eol is .Silent) { if top { out.top.push(line) } else { out.lines.push(line) } }
     }
 }
 
-priv fn Line.hear(mut l: Line, word: [u8]) {
-    for one in ["filter", "-filter", "!filter", "ident", "-ident", "!ident", "working-tree-encoding", "-working-tree-encoding", "!working-tree-encoding", "crlf", "-crlf", "!crlf"] {
+priv fn Line.hear(mut l: Line, word: [u8], filters: Vec<str>) {
+    if lib.converting(word, filters) is .Some(one) { l.others.push(one) }
+    for one in ["crlf", "-crlf", "!crlf"] {
         if lib.starts(word, std.bytes.of_str(one)) && (word.len == one.len() || word[one.len()] == '=') { l.odd = true }
     }
     if std.bytes.eq(word, b"text") { l.text = .Set }
@@ -64,15 +62,18 @@ priv fn Line.hear(mut l: Line, word: [u8]) {
 priv fn words_for(s: Source, path: [u8]) -> (Word, Word) fails { lib.Pass } {
     let text: Word = .Silent
     let eol: Word = .Silent
+    let others: [bool; 3] = [false; 3]
     for part in [s.lines.view_of(), s.top.view_of()] {
         for l in part {
             // A file's rules hold below its folder only, and `judge` takes that for granted.
             if !lib.starts(path, l.base) || !(l.rules.judge(path, false, false) is .Some(true)) { continue }
             if l.odd { fail lib.Pass {} }
+            for (key, counts) in l.others { others[if key == 'f' { 0 } else if key == 'i' { 1 } else { 2 }] = counts }
             if !(l.text is .Silent) { text = l.text }
             if !(l.eol is .Silent) { eol = l.eol }
         }
     }
+    if others[0] || others[1] || others[2] { fail lib.Pass {} }
     (text, eol)
 }
 
@@ -296,14 +297,16 @@ pub fn shared_files(repo: lib.Repo) -> Vec<str> needs { std.sys.Env } fails { li
 
 /// The rules that hold for every folder.
 priv fn everywhere(repo: lib.Repo) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    let s: Source = Source { rules: [], lines: [], top: [] }
+    let s: Source = Source { filters: lib.filters_in(repo.config), lines: [], top: [] }
     for f in shared_files(repo)? {
         if lib.read_small(f, 1048576)? is .Some(data) { read(data, b"", f.ends_with("/info/attributes"), mut s)? }
     }
     s
 }
 
+/// Raises `Pass` when something else than line ends is converted in one of these files.
 priv fn judge(s: Source, paths: Vec<Vec<u8>>) fails { lib.Pass } {
-    if s.rules.len() == 0 { return }
-    for p in paths { for r in s.rules { if r.judge(p, false, false) is .Some(true) { fail lib.Pass {} } } }
+    let any: bool = false
+    for part in [s.lines.view_of(), s.top.view_of()] { for l in part { if l.odd { any = true }; for (_, counts) in l.others { if counts { any = true } } } }
+    if any { for p in paths { let _ = words_for(s, p)? } }
 }

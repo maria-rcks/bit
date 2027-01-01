@@ -1,42 +1,57 @@
-/// Which attributes matter to a command. Files that have one of those are left to git, but for the languages in
-/// [[Language]].
+/// Which attributes matter to a command: what they say about comparing a file, and whether something converts it that only the original can follow.
 namespace lib
 
-/// The attributes files looked at so far, and their lines that matter.
-pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, drivers: Drivers, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>> }
+/// The attributes files looked at so far, and their lines that matter, the weakest first.
+pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>> }
 
-/// What to make of `diff=NAME`, which names a language or a way to compare that the user set up.
-@derive(Copy, Eq)
-priv enum Drivers { Ignored, Headings, Foreign }
+/// The files a line of an attributes file is for, and what it says about them. `rank`: which file it is in, where the one closest to a path wins.
+priv struct Line { files: Rules, rank: u64, says: Vec<Word> }
 
-/// The files a line of an attributes file is for, and what it says about them.
-priv struct Line { files: Rules, says: Verdict }
+/// One attribute. `key`: `d` for `diff`, `b` for `binary`, `f` for filters, `i` for `ident`, `e` for encodings and `w` for white space. `counts`: whether it
+/// does anything.
+@derive(Copy)
+priv struct Word { key: u8, counts: bool, kind: Treatment }
 
-@derive(Copy, Eq)
-priv enum Verdict { Foreign, C }
-
-/// How git finds the line it shows after `@@`.
-@derive(Copy, Eq)
-pub enum Language { Plain, C }
+priv const KEYS: [(str, u8); 6] = [("diff", 'd'), ("binary", 'b'), ("filter", 'f'), ("ident", 'i'), ("working-tree-encoding", 'e'), ("whitespace", 'w')]
 
 /// The repository, when it can have left attributes files out.
 priv fn sparse_one(repo: Repo) -> Option<Repo> { if repo.is_sparse() ?? true { .Some(repo.clone()) } else { .None } }
 
-/// For commands that print changes: anything about diffs, binary files or conversions matters. `headings` says
-/// whether hunks are printed, and `faults` whether faults in white space are.
-pub fn Attributes.new(repo: Repo, headings: bool = true, faults: bool = true) -> Attributes {
-    let words: Vec<str> = ["diff", "binary", "[attr]", "filter", "ident", "encoding"]
+/// For commands that compare the contents of files. `faults` says whether faults in white space are shown, and `disk` whether files of the working tree
+/// take part, which have to be converted.
+pub fn Attributes.new(repo: Repo, faults: bool = true, disk: bool = true) -> Attributes needs { std.sys.Env } {
+    let words: Vec<str> = ["diff", "binary", "[attr]"]
     if faults { words.push("whitespace") }
-    let own: bool = for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "diff") && repo.config.sub(s).len() > 0 { break true } } else { false }
-    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, drivers: if own { .Foreign } else if headings { .Headings } else { .Ignored }, lines: [], sparse: sparse_one(repo), left: Map.new() }
+    if disk { for w in CONVERTING { words.push(w.clone()) } }
+    Attributes.about(repo, move words)
 }
+
+/// Keys of attributes that only the original can follow.
+priv const CONVERSIONS: [u8; 4] = ['f', 'i', 'e', 'w']
+
+priv const CONVERTING: [str; 3] = ["filter", "ident", "encoding"]
 
 /// For commands that only ask whether a file changed: what git does to its content on the way in. Line ends
 /// need no word here: `bit.outgoing` sees to them.
-pub fn Attributes.of_content(repo: Repo) -> Attributes { Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words: ["[attr]", "filter", "ident", "encoding"], drivers: .Ignored, lines: [], sparse: sparse_one(repo), left: Map.new() } }
+pub fn Attributes.of_content(repo: Repo) -> Attributes needs { std.sys.Env } { Attributes.about(repo, ["[attr]", "filter", "ident", "encoding"]) }
 
 /// For files whose attributes make no difference, but that git asks about: only what git complains about counts.
-pub fn Attributes.of_complaints(repo: Repo) -> Attributes { Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words: [], drivers: .Ignored, lines: [], sparse: sparse_one(repo), left: Map.new() } }
+pub fn Attributes.of_complaints(repo: Repo) -> Attributes needs { std.sys.Env } { Attributes.about(repo, []) }
+
+priv fn Attributes.about(repo: Repo, move words: Vec<str>) -> Attributes needs { std.sys.Env } {
+    let compares: bool = words.contains("diff")
+    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, own: if compares { own_drivers(repo.config) } else { [] }, filters: filters_in(repo.config), wide: if compares { reads_utf8() } else { .None }, lines: [], sparse: sparse_one(repo), left: Map.new() }
+}
+
+/// The filters that are set up. One that isn't does nothing.
+pub fn filters_in(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in c.settings { if s.has_sub && std.bytes.eq(lower(c.section(s)), b"filter") { out.push(text(c.sub(s)) catch { Pass {} => continue }) } }
+    out
+}
+
+/// Whether text is UTF-8 here, if that is known.
+pub fn reads_utf8() -> Option<bool> needs { std.sys.Env } { try { .Some(read.utf8_locale()?) } catch { Pass {} => if is_alone() { .Some(true) } else { .None } } }
 
 /// Raises [[Pass]] when the index lists an attributes file that the working tree lacks, which git would read from the index, or one
 /// that git complains about.
@@ -57,9 +72,9 @@ pub fn check_quiet(path: str) needs { std.os.Libc } fails { Pass } {
     if complained_of(data) { fail Pass {} }
 }
 
-/// Raises [[Pass]] when an attributes file gives one of `names` an attribute that matters and that only git
-/// understands. The current folder is the top one.
-pub fn Attributes.check(mut a: Attributes, names: Vec<str>) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+/// Reads what there is about `names`. Raises [[Pass]] when something about one of them matters that only the original understands. The current folder is
+/// the top one.
+pub fn Attributes.look(mut a: Attributes, names: Vec<str>) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
     a.check_top()?
     for name in names {
         let end: u64 = name.len()
@@ -68,20 +83,64 @@ pub fn Attributes.check(mut a: Attributes, names: Vec<str>) needs { std.sys.Env,
             if name.byte(end) != '/' { continue }
             // A folder seen before has had its parents checked too.
             if !a.seen.insert(name[0..end].clone()) { break }
-            a.read("${name[0..end]}/.gitattributes", "${name[0..end]}/")?
+            a.read("${name[0..end]}/.gitattributes", "${name[0..end]}/", end + 2)?
         }
     }
     if a.lines.len() == 0 { return }
-    for name in names { for line in a.lines { if line.says == .Foreign && line.is_for(name) { fail Pass {} } } }
+    for name in names {
+        if a.kind(name).odd(a.own) { fail Pass {} }
+        for key in CONVERSIONS { if a.word(name, key) is .Some(w) { if w.counts { fail Pass {} } } }
+    }
+}
+
+/// [[Attributes.look]] for whoever can't take a file for anything else than its content says.
+pub fn Attributes.check(mut a: Attributes, names: Vec<str>) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    a.look(names)?
+    if a.lines.len() > 0 { for name in names { if a.kind(name).sort != '-' { fail Pass {} } } }
 }
 
 priv fn Line.is_for(line: Line, name: [u8]) -> bool { starts(name, line.files.base) && line.files.judge(name, false, false) == .Some(true) }
 
-/// The language git takes a file for. Only after [[Attributes.check]].
-pub fn Attributes.language(a: Attributes, name: [u8]) -> Language {
-    for line in a.lines { if line.says == .C && line.is_for(name) { return .C } }
-    .Plain
+/// What is said last about one attribute of a file.
+priv fn Attributes.word(a: Attributes, name: [u8], key: u8) -> Option<Word> {
+    let k: u64 = a.lines.len()
+    while k > 0 {
+        k -= 1
+        let line: Line = a.lines[k]
+        let any: bool = for w in line.says { if w.key == key { break true } } else { false }
+        if !any || !line.is_for(name) { continue }
+        let n: u64 = line.says.len()
+        while n > 0 { n -= 1; if line.says[n].key == key { return .Some(line.says[n]) } }
+    }
+    .None
 }
+
+/// What the attributes say about comparing a file. Only after [[Attributes.look]].
+pub fn Attributes.kind(a: Attributes, name: [u8]) -> Treatment {
+    // `binary` stands for `-diff` where it is said, unless something after it takes it back.
+    let settled: bool = false
+    let k: u64 = a.lines.len()
+    while k > 0 {
+        k -= 1
+        let line: Line = a.lines[k]
+        let any: bool = for w in line.says { if w.key == 'd' || w.key == 'b' { break true } } else { false }
+        if !any || !line.is_for(name) { continue }
+        let n: u64 = line.says.len()
+        while n > 0 {
+            n -= 1
+            let w: Word = line.says[n]
+            if w.key == 'd' { return w.kind }
+            if w.key == 'b' && !settled { if w.counts { return Treatment { sort: 'b' } }; settled = true }
+        }
+    }
+    Treatment {}
+}
+
+/// Whether anything is said about comparing any file.
+pub fn Attributes.says_kinds(a: Attributes) -> bool { for l in a.lines { for w in l.says { if w.key == 'd' || w.key == 'b' { return true } } }; false }
+
+/// Which lines of a file name a function. Only after [[Attributes.look]].
+pub fn Attributes.headings(a: Attributes, name: [u8]) -> Headings fails { Pass } { headings_of(a.kind(name), a.own, a.wide) ?? { fail Pass {} } }
 
 /// [[Attributes.check]] for the files that speak for every name. Asked first, it saves the work of an answer
 /// that git has to give in the end. The current folder is the top one.
@@ -94,13 +153,12 @@ pub fn Attributes.check_top(mut a: Attributes) needs { std.sys.Env, std.os.Libc,
         .Some(value) if value.len() > 0 => text(value)?,
         _ => "$user/.config",
     }
-    if !env_flag("GIT_ATTR_NOSYSTEM")? { a.read("/etc/gitattributes", "")? }
-    for file in ["$xdg/git/attributes", "${a.repo}/info/attributes", ".gitattributes"] { a.read(file, "")? }
+    if !env_flag("GIT_ATTR_NOSYSTEM")? { a.read("/etc/gitattributes", "", 0)? }
+    for (file, rank) in [("$xdg/git/attributes", 0u64), (".gitattributes", 1u64), ("${a.repo}/info/attributes", 0xFFFFFFFFu64)] { a.read(file, "", rank)? }
 }
 
-/// Keeps the lines of one file that matter. Raises [[Pass]] for one that matters to every file, or that takes
-/// more than this to understand.
-priv fn Attributes.read(mut a: Attributes, path: str, base: str) needs { std.os.Libc } fails { Pass } {
+/// Keeps the lines of one file that matter. Raises [[Pass]] for one that takes more than this to understand.
+priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) needs { std.os.Libc } fails { Pass } {
     let found: Option<std.bytes.Bytes> = read_attributes(path)?
     if found.is_none() { if a.left.lookup(path) is .Some(kept) { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_bytes(kept); found = .Some(b) } }
     let .Some(data) = found else { return }
@@ -118,22 +176,21 @@ priv fn Attributes.read(mut a: Attributes, path: str, base: str) needs { std.os.
         let from: u64 = skip_gap(line, 0)
         if from == line.len || line[from] == '#' { continue }
         let to: u64 = word_end(line, from)
-        let says: Option<Verdict> = .None
+        let says: Vec<Word> = []
         let i: u64 = skip_gap(line, to)
         while i < line.len {
             let stop: u64 = word_end(line, i)
-            if a.weigh(line[i..stop]) is .Some(next) {
-                // Two different words about one pattern, where the last one counts, are git's to sort out.
-                says = if says.is_some() && says != .Some(next) { .Some(.Foreign) } else { .Some(next) }
-            }
+            if a.weigh(line[i..stop])? is .Some(w) { says.push(w) }
             i = skip_gap(line, stop)
         }
-        let .Some(verdict) = says else { continue }
+        if says.is_empty() { continue }
         let pattern: [u8] = line[from..to]
         // Quoted patterns, and ones that git refuses.
         if line.len > 2000 || pattern[0] == '"' || pattern[0] == '!' { fail Pass {} }
-        if verdict == .Foreign && base.len() == 0 && std.bytes.eq(pattern, b"*") { fail Pass {} }
-        a.lines.push(Line { files: parse_rules(pattern, base), says: verdict })
+        // Behind all that are weaker or as strong.
+        let n: u64 = a.lines.len()
+        while n > 0 && a.lines[n - 1].rank > rank { n -= 1 }
+        let _ = a.lines.insert(n, Line { files: parse_rules(pattern, base), rank, says }) catch { _ => fail Pass {} }
     }
 }
 
@@ -162,20 +219,38 @@ priv fn complained_of(d: [u8]) -> bool {
     false
 }
 
-/// What one attribute of a line means here. `None` when it doesn't matter.
-priv fn Attributes.weigh(a: Attributes, word: [u8]) -> Option<Verdict> {
-    let signed: bool = word[0] == '-' || word[0] == '!'
+/// What an attribute that converts files in other ways than by their line ends does: its key, and whether it does anything. `filters` are those that are set up.
+pub fn converting(word: [u8], filters: Vec<str>) -> Option<(u8, bool)> {
+    if word.len == 0 { return .None }
+    let on: bool = word[0] != '-' && word[0] != '!'
+    let from: u64 = if on { 0 } else { 1 }
+    let to: u64 = std.bytes.find_byte(word, from, word.len, '=')
+    let (name, value): ([u8], [u8]) = (word[from..to], word[std.num.min(to + 1, word.len)..])
+    if std.bytes.eq(name, b"ident") { return .Some(('i', on)) }
+    if std.bytes.eq(name, b"filter") { return .Some(('f', on && for f in filters { if std.bytes.eq(std.bytes.of_str(f), value) { break true } } else { false })) }
+    if std.bytes.eq(name, b"working-tree-encoding") { return .Some(('e', on && !std.bytes.eq(lower(value), b"utf-8") && !std.bytes.eq(lower(value), b"utf8"))) }
+    .None
+}
+
+/// What one attribute of a line means here. `None` when it isn't asked for.
+priv fn Attributes.weigh(a: Attributes, word: [u8]) -> Option<Word> fails { Pass } {
+    let sign: u8 = word[0]
+    let signed: bool = sign == '-' || sign == '!'
     let from: u64 = if signed { 1 } else { 0 }
     let to: u64 = std.bytes.find_byte(word, from, word.len, '=')
-    let name: [u8] = word[from..to]
-    let known: bool = for one in a.words { if std.bytes.eq(name, one) || (one.eq("encoding") && std.bytes.eq(name, b"working-tree-encoding")) { break true } } else { false }
-    if !known { return .None }
-    if std.bytes.eq(name, b"diff") && !signed && to < word.len && a.drivers != .Foreign {
-        // Without settings of its own, a language only decides which line is shown after `@@`.
-        if a.drivers == .Ignored { return .None }
-        if std.bytes.eq(word[to + 1..], b"cpp") { return .Some(.C) }
+    let (name, value): ([u8], [u8]) = (word[from..to], word[std.num.min(to + 1, word.len)..])
+    let key: u8 = for (one, k) in KEYS { if std.bytes.eq(name, std.bytes.of_str(one)) { break k } } else { return .None }
+    if !(for one in a.words { if std.bytes.eq(name, std.bytes.of_str(one)) || key == 'e' && one == "encoding" { break true } } else { false }) { return .None }
+    let bare: bool = to == word.len
+    let w: Word = Word { key, counts: !signed, kind: Treatment {} }
+    match key {
+        'd' => { w.kind = if sign == '-' { Treatment { sort: 'b' } } else if sign == '!' { Treatment {} } else if bare { Treatment { sort: 't' } } else { kind_named(value, a.own) } },
+        'b' => { if !signed && !bare { fail Pass {} } },
+        'f' | 'e' | 'i' => { if converting(word, a.filters) is .Some((_, counts)) { w.counts = counts } },
+        'w' => { w.counts = sign != '!' },
+        _ => {},
     }
-    .Some(.Foreign)
+    .Some(w)
 }
 
 priv fn skip_gap(d: [u8], from: u64) -> u64 {

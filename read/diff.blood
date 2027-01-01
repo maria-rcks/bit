@@ -75,7 +75,7 @@ pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, 
     q.shape.style.paint.settle(repo.config, "diff")?
     q.shape.habits(repo.config)?
     if q.shape.within == .Some("") && repo.prefix.is_empty() { q.shape.within = .None }
-    let attributes: lib.Attributes = q.shape.attributes(repo)
+    let attributes: lib.Attributes = q.shape.attributes(repo, !q.cached)
     attributes.check_top()?
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
@@ -220,6 +220,8 @@ priv fn compare(mut q: DiffQuery, repo: lib.Repo, sides: Sides, index: lib.Index
     let revs: Vec<lib.Named> = sides.revs.clone()
     let specs: Vec<lib.Spec> = sides.specs.clone()
     if q.joined && (revs.len() > 0 || q.cached) { fail lib.Pass {} }
+    // Two commits have no files to convert.
+    if revs.len() == 2 && revs[0].mode == 0 && revs[1].mode == 0 { attributes = q.shape.attributes(repo, false) }
     if revs.len() < 2 { q.shape.signed(if q.cached || revs.len() == 1 { "c/" } else { "i/" }, if q.cached { "i/" } else { "w/" }) }
     if index.rows.unmerged && revs.len() < 2 {
         // Without the conflicts it is an index like any other, with one side of each file. What is said about them comes on top.
@@ -250,8 +252,6 @@ priv fn conflicts(clashes: Vec<lib.Clash>, specs: Vec<lib.Spec>, trusts: bool) -
 
 priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: Vec<lib.Spec>, typed: Vec<str>, index: lib.Index, clashes: Vec<lib.Clash>, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store, notice: str = "") -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let c: lib.Changes = lib.Changes.new()
-    // Git looks into every file whose times changed, whatever is printed.
-    let tells: bool = true
     let files: u64 = 0
     for r in revs { if r.mode != 0 { files += 1 } }
     if files > 0 {
@@ -281,7 +281,8 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     }
     if revs.len() == 0 && !q.cached {
         lib.compare_disk(repo, index, specs, mut c)?
-        c.turned = lib.turn_disk(repo, mut store, index, [std.slice.to_vec(c.name(k)) for k in 0..c.list.len() if c.list[k].new.on_disk], tells)?
+        let names: Vec<Vec<u8>> = [std.slice.to_vec(c.name(k)) for k in 0..c.list.len() if c.list[k].new.on_disk]
+        c.turn_disk(repo, mut store, index, names)?
     } else if revs.len() == 2 && !q.cached {
         let a: lib.Oid = lib.peel_to_tree(mut store, revs[0].id)?
         let b: lib.Oid = lib.peel_to_tree(mut store, revs[1].id)?
@@ -307,7 +308,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
         let tree: lib.Object = lib.tree_of(mut store, id)?
         store.use_all()
         if index.root_tree()? != .Some(id) { store.sure(id)? }
-        compare_commit_to_disk(repo, mut store, tree, index, specs, q.shape.raw, tells, mut c)?
+        compare_commit_to_disk(repo, mut store, tree, index, specs, q.shape.raw, mut c)?
     } else { fail lib.Pass {} }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let known: Vec<Vec<u8>> = [k.name.clone() for k in clashes if lib.covers(specs, k.name)]
@@ -317,12 +318,13 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
         if q.cached { let names: Set<Vec<u8>> = Set.new(); for k in known { let _ = names.insert(k.clone()) }; c.leave_out(names) }
         if q.shape.patch && !q.cached && q.side == 0 {
             let both: Vec<lib.Many> = conflicts(clashes, specs, index.rows.modes)?
-            let turned: Map<Vec<u8>, Vec<u8>> = lib.turn_disk(repo, mut store, index, [m.name.clone() for m in both if m.now.mode != 0], tells)?
-            for k in 0..both.len() { both[k].body = turned.lookup(both[k].name) }
+            c.turn_disk(repo, mut store, index, [m.name.clone() for m in both if m.now.mode != 0])?
+            for k in 0..both.len() { both[k].body = c.turned.lookup(both[k].name) }
             let names: Vec<str> = []
             let shown: Set<Vec<u8>> = Set.new()
             for m in both { names.push(lib.text(m.name)?.clone()); let _ = shown.insert(m.name.clone()) }
-            attributes.check(names)?
+            attributes.look(names)?
+            for k in 0..both.len() { both[k].kind = attributes.kind(both[k].name) }
             if !q.shape.quiet { lib.put_many(mut store, both, lib.PatchStyle { format: .Patch, ..q.shape.style.clone() }, !q.wide, mut out)? }
             c.leave_out(shown)
             known.retain { n => !shown.contains(n) }
@@ -332,7 +334,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     for e in c.list { if e.new.on_disk && e.old.mode == e.new.mode { store.sure(e.old.id)? } }
     lib.check_raw_attributes(repo)?
     // Before the filter: files it drops have been looked at for renames too.
-    attributes.check(c.touched()?)?
+    c.ask(mut attributes)?
     // git shows an unchanged file in place of its object in the index, if nothing converts it. They differ when a rule that is gone by now
     // changed the file on its way in, and then the sizes do too. The object is the right one to show.
     if revs.len() < 2 && !lib.is_alone() {
@@ -351,15 +353,46 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     }
     if q.shape.back { c.turn() }
     if q.shape.within is .Some(folder) { c.enter(near(repo, folder)) }
+    // Git warns about line ends each time it reads a file: to see whether it changed, unless it is new or its mode says so, when an added one could be one that is gone, and for
+    // each kind of output.
+    let (fresh, added): (Set<Vec<u8>>, Set<Vec<u8>>) = (Set.new(), Set.new())
+    for i in 0..c.list.len() {
+        let e: lib.Changed = c.list[i]
+        if !e.new.on_disk || e.old.mode == e.new.mode { continue }
+        let _ = fresh.insert(std.slice.to_vec(c.name(i)))
+        if e.old.mode == 0 { let _ = added.insert(std.slice.to_vec(c.name(i))) }
+    }
+    let said: str = c.warnings(fresh, false)
+    if q.shape.renames && for e in c.list { if e.new.mode == 0 { break true } } else { false } { said.push(c.warnings(added, true)) }
     q.shape.settle(mut store, mut c)?
     if q.seek.looks() { if !known.is_empty() { fail lib.Pass {} }; q.seek.keep(mut store, mut c)? }
     if !known.is_empty() { c.clash(known); c.only(q.shape.filter) }
     if q.shape.within.is_none() { c.ask(mut attributes)? }
-    attributes.check(c.looked)?
+    attributes.look(c.looked)?
     // Names are seen from there, so files on disk have to be too.
     if q.shape.within is .Some(folder) { let to: str = near(repo, folder); if !to.is_empty() { try { lib.ReadSys.chdir(lib.c_path(to))? } catch { std.os.Errno { .. } => fail lib.Pass {} } } }
     let none: lib.Cooked = lib.Cooked.none()
     q.shape.put(mut store, c, mut out, mut none, 0)?
+    if c.said.len() > 0 && !q.shape.quiet {
+        let (shown, rest): (Set<Vec<u8>>, Set<Vec<u8>>) = (Set.new(), Set.new())
+        let counts: bool = q.shape.numbers || q.shape.stat || q.shape.short
+        for i in 0..c.list.len() {
+            let e: lib.Changed = c.list[i]
+            if !e.new.on_disk && !e.old.on_disk { continue }
+            let n: Vec<u8> = std.slice.to_vec(c.name(i))
+            // To say that a file is binary takes no look at it, only how large it is does.
+            let known: bool = e.kind.sort == 'b' || e.was.sort == 'b'
+            if fresh.contains(n) && (counts || !known) { let _ = rest.insert(n.clone()) }
+            if !known { let _ = shown.insert(n) }
+        }
+        if counts || q.shape.patch || q.shape.check { said.push(c.warnings(rest, true)) }
+        if counts && q.shape.patch {
+            // The content of a binary file stays at hand.
+            for n in [k.clone() for k in c.said.keys()] { if shown.contains(n) && lib.is_binary(c.disk(n)?) { let _ = shown.remove(n) } }
+            said.push(c.warnings(shown, true))
+        }
+    }
+    if !said.is_empty() { let _ = lib.complain(said) }
     if !notice.is_empty() { let _ = lib.complain(notice) }
     let code: u8 = if out.len() > 0 { lib.write_out(out)? } else { 0 }
     if c.stale { bit.renew.quietly(repo) }
@@ -383,7 +416,7 @@ priv fn head_tree(repo: lib.Repo, mut store: lib.Store) -> lib.Oid needs { std.o
 }
 
 /// `git diff COMMIT`: the commit against the working tree, for files the index knows.
-priv fn compare_commit_to_disk(repo: lib.Repo, mut store: lib.Store, tree: lib.Object, index: lib.Index, specs: Vec<lib.Spec>, ids: bool, tells: bool, mut c: lib.Changes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn compare_commit_to_disk(repo: lib.Repo, mut store: lib.Store, tree: lib.Object, index: lib.Index, specs: Vec<lib.Spec>, ids: bool, mut c: lib.Changes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let staged: lib.Changes = lib.Changes.new()
     lib.compare_index(mut store, tree, index, specs, mut staged)?
     let disk: lib.Changes = lib.Changes.new()
@@ -394,7 +427,7 @@ priv fn compare_commit_to_disk(repo: lib.Repo, mut store: lib.Store, tree: lib.O
     let names: Vec<Vec<u8>> = [std.slice.to_vec(disk.name(k)) for k in 0..disk.list.len() if disk.list[k].new.on_disk]
     for l in disk.looked { let n: Vec<u8> = std.slice.to_vec(std.bytes.of_str(l)); if !names.contains(n) { names.push(n) } }
     names.sort_by { a, b => std.bytes.cmp(a, b) }
-    c.turned = lib.turn_disk(repo, mut store, index, names, tells)?
+    c.turn_disk(repo, mut store, index, names)?
     let i: u64 = 0
     let j: u64 = 0
     while i < staged.list.len() || j < disk.list.len() {

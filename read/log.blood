@@ -294,7 +294,7 @@ pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bi
     // The plumbing listens to none of these.
     if q.kind != .RevList { q.habits(repo.config)? }
     if q.stashes && repo.no_files() { return lib.complain("fatal: this operation must be run in a work tree\n") }
-    let attributes: lib.Attributes = q.shape.attributes(repo)
+    let attributes: lib.Attributes = q.shape.attributes(repo, false)
     if q.shape.any() { attributes.check_top()? }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
@@ -626,7 +626,7 @@ priv fn ask_everywhere(repo: lib.Repo, mut attributes: lib.Attributes) needs { s
     lib.close_index(move index)
     let names: Vec<str> = []
     for name in found { names.push(lib.text(name)?) }
-    attributes.check(names)?
+    attributes.look(names)?
 }
 
 /// Which side each commit of `A...B` is on, where `a` is the left one.
@@ -754,9 +754,10 @@ priv fn changes_of(q: LogQuery, before: Option<lib.Oid>, tree: lib.Oid, mut stor
     lib.compare_trees(mut store, before, .Some(tree), b"", walk.specs, mut changes)?
     if changes.list.len() == 0 { return changes }
     // Before the filter and the search: files they drop have been looked at too.
-    if q.shape.filter.len() > 0 || q.seek.looks() { attributes.check(changes.touched()?)? }
+    if q.shape.filter.len() > 0 || q.seek.looks() { changes.ask(mut attributes)? }
     if q.shape.renames { lib.find_renames(mut store, mut changes, false, Map.new(), q.shape.alike)? }
     if q.seek.needle.len() > 0 { keep_seeking(mut store, mut changes, q.seek.needle, mut counts)? }
+    if q.seek.looks() { changes.note(attributes) }
     if q.seek.hunter is .Some(f) { keep_hunting(mut store, mut changes, f)? }
     changes.only(q.shape.filter)
     changes
@@ -795,7 +796,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let finds: bool = q.seek.any() || q.shape.filter.len() > 0
     // The trees of commits side by side, and files changed again and again, are built on each other.
     if finds || q.paths.len() > 0 || (q.shape.any() && q.kind == .Log && q.most > 1) { store.kept.on = true }
-    let attributes: lib.Attributes = q.shape.attributes(repo)
+    let attributes: lib.Attributes = q.shape.attributes(repo, false)
     let picked: Vec<u64> = []
     // What `show` was asked for that is no commit, each before the commit with this place in `picked`.
     let aside: Vec<(u64, Aside)> = []
@@ -882,7 +883,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             // The lines are those of one commit, from which everything else follows.
             let .Some((_, start)) = tip_of(q.words, .Lines, repo, packed, mut store, mut history)? else { fail lib.Pass {} }
             let at: u64 = history.load(mut store, start)?
-            let kinds: lib.Attributes = lib.Attributes.new(repo)
+            let kinds: lib.Attributes = lib.Attributes.new(repo, false, false)
             let lines: Vec<Stretch> = asked_lines(q.lines, repo, history.commits[at].tree, mut store, mut kinds)?
             let list: Vec<u64> = []
             while walk.step(mut store, mut history)? is .Some(i) { list.push(i) }
@@ -1035,7 +1036,8 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 let list: Vec<lib.Many> = lib.many_of(mut store, trees, c.tree, walk.specs, q.shape.renames)?
                 let names: Vec<str> = []
                 for m in list { names.push(lib.text(m.name)?.clone()) }
-                attributes.check(names)?
+                attributes.look(names)?
+                for k in 0..list.len() { list[k].kind = attributes.kind(list[k].name) }
                 if !blank { out.push_byte(stop) }
                 // What is counted is counted against the first parent.
                 let from: u64 = out.len()
@@ -1174,6 +1176,7 @@ priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut o
     page.push_str(lanes.show(rows.own, colours))
     let next: u64 = 0
     let d: [u8] = out
+    let (inside, piece): (bool, bool) = (false, false)
     let at: u64 = 0
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
@@ -1181,8 +1184,16 @@ priv fn weave(mut lanes: Lanes, i: u64, star: str, told: u64, apart: bool, mut o
         if at >= told && at > 0 { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
         // So it does when what is said ends with an empty line.
         if at > 0 && end == at && end + 1 == told { while next < rows.rest.len() { page.push_str("${lanes.show(rows.rest[next], colours)}\n"); next += 1 } }
-        // With `-L` git leaves this note without a drawing, and so it does the ends of lines with `--word-diff=porcelain`.
-        let bare: bool = at >= told && (traced && lib.starts(d[at..end], b"\\ No newline") || by_word && (std.bytes.eq(d[at..end], b"~") || std.bytes.eq(d[at..end], b"\x1b[m~")))
+        // With `-L` git leaves this note without a drawing.
+        let bare: bool = at >= told && traced && lib.starts(d[at..end], b"\\ No newline")
+        if by_word && at >= told {
+            // With `--word-diff=porcelain` only the first piece of each line has the drawing before it.
+            let t: [u8] = if d[at..end].len > 2 && d[at] == 27 { d[std.num.min(std.bytes.find_byte(d, at, end, 'm') + 1, end)..end] } else { d[at..end] }
+            if lib.starts(t, b"@@") { inside = true; piece = false } else if lib.starts(t, b"diff --") { inside = false; piece = false }
+            else if inside { bare = piece; piece = !std.bytes.eq(t, b"~") }
+        }
+        // Git leaves the drawing out before the modes of a file that a merge took from several sides.
+        if at > told && lib.starts(d[at..], b"mode ") && std.bytes.find_byte(d, at, d.len, ',') < end { bare = true }
         if at > 0 && !bare { if next < rows.rest.len() { page.push_str(lanes.show(rows.rest[next], colours)); next += 1 } else { page.push_str(lanes.show(lanes.still(), colours)) } }
         page.push_bytes(d[at..end])
         if end < d.len { page.push_byte('\n') }

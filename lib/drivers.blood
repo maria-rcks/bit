@@ -1,0 +1,199 @@
+/// How files of a kind are compared, as `diff=NAME` in an attributes file says: which lines name a function, what a word is, and
+/// whether they are text at all. NAME is a language that git knows or a `[diff "NAME"]` of the user.
+namespace lib
+
+/// What attributes say about one file. `sort`: `b` it is binary, `t` it is text, `-` its content tells. `driver`: 0 for none, then
+/// [[LANGUAGES]], and from [[OWN]] on those of the user.
+@derive(Copy, Eq)
+pub struct Treatment { pub sort: u8 = '-', pub driver: u8 = 0 }
+
+priv const OWN: u8 = 100
+
+/// A `[diff "NAME"]`. `same` is the language of that name, whose rules count where the user has none. `odd`: only the original can follow it.
+pub struct Driver { name: str, same: u8, headings: Option<str>, words: Option<WordRule>, sort: u8, odd: bool }
+
+/// The lines that name a function. `sort`: `p` those that start with a letter, `c` those of C, `r` what `rules` say: the first that matches decides.
+pub struct Headings { sort: u8, rules: Vec<HeadingRule> }
+
+/// `ends`: it has to reach the end of the line.
+priv struct HeadingRule { refuses: bool, ends: bool, m: regex.Matcher }
+
+/// Any letter outside ASCII, in a rule for words.
+priv const HIGH: str = "§"
+
+/// Languages with the lines that name a function, one rule in each line and `!` before one that refuses, and with their words. What is shown of a line
+/// is the first group, or all that matched. C is done by hand.
+priv const LANGUAGES: [(str, str, str); 25] = [
+    ("ada", "!(?i)^(.*[ \\t])?(is[ \\t]+new|renames|is[ \\t]+separate)([ \\t].*)?$\n!(?i)^[ \\t]*with[ \\t].*$\n(?i)^[ \\t]*((procedure|function)[ \\t]+.*)$\n(?i)^[ \\t]*((package|protected|task)[ \\t]+.*)$",
+        "[a-zA-Z][a-zA-Z0-9_]*|[\\-+]?[0-9][0-9#_.aAbBcCdDeEfF]*(?:[eE][+\\-]?[0-9_]+)?|=>|\\.\\.|\\*\\*|:=|/=|>=|<=|<<|>>|<>"),
+    ("bash", "^[ \\t]*(([a-zA-Z_][a-zA-Z0-9_]*[ \\t]*\\([ \\t]*\\))|function[ \\t]+[a-zA-Z_][a-zA-Z0-9_]*([ \\t]*\\([ \\t]*\\)|[ \\t]+)[ \\t]*(\\{|\\(\\(?|\\[\\[))",
+        "[^ \\t]+"),
+    ("bibtex", "(@[a-zA-Z]+[ \\t]*\\{?[ \\t]*[^ \\t\"@',\\\\#}{~%]*).*$",
+        "[={}\"]|[^={}\" \\t]+"),
+    ("cpp", "",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[0-9][0-9.]*(?:[Ee][\\-+]?[0-9]+)?[fFlLuU]*|0[xXbB][0-9a-fA-F]+[lLuU]*|\\.[0-9][0-9]*(?:[Ee][\\-+]?[0-9]+)?[fFlL]?|[\\-+*/<>%&\\^|=!]=|--|\\+\\+|<<=?|>>=?|&&|\\|\\||::|->\\*?|\\.\\*|<=>"),
+    ("csharp", "!(^|[ \\t])(do|while|for|foreach|if|else|new|default|return|switch|case|throw|catch|using|lock|fixed)([ \\t(]|$)\n^[ \\t]*(([\\]\\[\\p{Alphabetic}\\p{Nd}@_.]+(<[\\]\\[\\p{Alphabetic}\\p{Nd}@_, \\t<>.]+>[\\]\\[\\p{Alphabetic}\\p{Nd}@_.]*)?[ \\t]+)+[\\]\\[\\p{Alphabetic}\\p{Nd}@_.]+(<[\\]\\[\\p{Alphabetic}\\p{Nd}@_, \\t<>.]+>[\\]\\[\\p{Alphabetic}\\p{Nd}@_.]*)?[ \\t]*\\([^;]*)$\n^[ \\t]*(([\\]\\[\\p{Alphabetic}\\p{Nd}@_.]+(<[\\]\\[\\p{Alphabetic}\\p{Nd}@_, \\t<>.]+>[\\]\\[\\p{Alphabetic}\\p{Nd}@_.]*)?[ \\t]+)+[\\]\\[\\p{Alphabetic}\\p{Nd}@_.]+(<[\\]\\[\\p{Alphabetic}\\p{Nd}@_, \\t<>.]+>[\\]\\[\\p{Alphabetic}\\p{Nd}@_.]*)?[^;=:,()]*)$\n^[ \\t]*(((static|public|internal|private|protected|new|unsafe|sealed|abstract|partial)[ \\t]+)*(class|enum|interface|struct|record)[ \\t]+.*)$\n^[ \\t]*(namespace[ \\t]+.*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+[fFlL]?|0[xXbB]?[0-9a-fA-F]+[lL]?|[\\-+*/<>%&\\^|=!]=|--|\\+\\+|<<=?|>>=?|&&|\\|\\||::|->"),
+    ("css", "![:;][ \\t]*$\n^[:\\[@.#]?[_a-zA-Z0-9].*$",
+        "-?[_a-zA-Z][\\-_a-zA-Z0-9]*|-?[0-9]+|#[0-9a-fA-F]+"),
+    ("dts", "!;\n!=\n^[ \\t]*((/[ \\t]*\\{|&?[a-zA-Z_]).*)",
+        "[a-zA-Z0-9,._+?#\\-]+|[\\-+]?(?:0[xX][0-9a-fA-F]+|[0-9]+)|<<|>>|&&|\\|\\|"),
+    ("elixir", "^[ \\t]*((def(macro|module|impl|protocol|p)?|test)[ \\t].*)$",
+        "%[A-Za-z0-9_][{][}]?|[@:]?[a-zA-Z0-9@_?!]+|[\\-+]?0[xob][0-9a-fA-F]+|[\\-+]?[0-9][0-9_.]*(?:[eE][\\-+]?[0-9_]+)?|:?(?:\\+\\+|--|\\.\\.|~~~|<>|\\^\\^\\^|\\|>|\\|\\|\\|?|&&&?|=>|<-|\\\\\\\\|===?|!==?|=~|<=|>=|->|<<<|>>>|<<~|~>>|<~>|<~|~>|<<|>>)"),
+    ("fortran", "!(?i)^([C*]|[ \\t]*!)\n!(?i)^[ \\t]*MODULE[ \\t]+PROCEDURE[ \\t]\n(?i)^[ \\t]*((END[ \\t]+)?(PROGRAM|MODULE|BLOCK[ \\t]+DATA|([^!'\" \\t]+[ \\t]+)*(SUBROUTINE|FUNCTION))[ \\t]+[A-Za-z].*)$",
+        "[a-zA-Z][a-zA-Z0-9_]*|\\.(?:[Ee][Qq]|[Nn][Ee]|[Gg][TtEe]|[Ll][TtEe]|[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Aa][Nn][Dd]|[Oo][Rr]|[Nn]?[Ee][Qq][Vv]|[Nn][Oo][Tt])\\.|[\\-+]?[0-9.]+(?:[AaIiDdEeFfLlTtXx][Ss]?[\\-+]?[0-9.]*)?(?:_[a-zA-Z0-9][a-zA-Z0-9_]*)?|//|\\*\\*|::|[/<>=]="),
+    ("fountain", "(?i)^((\\.[^.]|(int|ext|est|int\\.?/ext|i/e)[. ]).*)$",
+        "[^ \\t\\-]+"),
+    ("golang", "^[ \\t]*(func[ \\t]*.*(\\{[ \\t]*)?)\n^[ \\t]*(type[ \\t].*(struct|interface)[ \\t]*(\\{[ \\t]*)?)",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+i?|0[xX]?[0-9a-fA-F]+i?|[\\-+*/<>%&\\^|=!]=|--|\\+\\+|<<=?|>>=?|&\\^=?|&&|\\|\\||<-|:=|\\.\\.\\."),
+    ("html", "^[ \\t]*(<[Hh][1-6]([ \\t].*)?>.*)$",
+        "[^<>= \\t]+"),
+    ("java", "!^[ \\t]*(catch|do|for|if|instanceof|new|return|switch|throw|while)\n^[ \\t]*((([a-z\\-]+[ \\t]+)*(class|enum|interface|record)[ \\t]+.*)$)\n^[ \\t]*(([A-Za-z_<>&][\\]\\[?&<>.,A-Za-z_0-9]*[ \\t]+)+[A-Za-z_][A-Za-z_0-9]*[ \\t]*\\([^;]*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+[fFlL]?|0[xXbB]?[0-9a-fA-F]+[lL]?|[\\-+*/<>%&\\^|=!]=|--|\\+\\+|<<=?|>>>?=?|&&|\\|\\|"),
+    ("kotlin", "^[ \\t]*(([a-z]+[ \\t]+)*(fun|class|interface)[ \\t]+.*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|0[xXbB][0-9a-fA-F_]+[lLuU]*|[0-9][0-9_]*(?:[.][0-9_]*)?(?:[Ee][\\-+]?[0-9]+)?[fFlLuU]*|[.][0-9][0-9_]*(?:[Ee][\\-+]?[0-9]+)?[fFlLuU]?|[\\-+*/<>%&\\^|=!]=|--|\\+\\+|&&|\\|\\||::|->|\\.\\*|!!|[?:.][.:]|[\\-+*/<>%&\\^|=!]==|<<=|>>="),
+    ("markdown", "^ {0,3}#{1,6}[ \\t].*",
+        "[^<>= \\t]+"),
+    ("matlab", "^[ \\t]*((classdef|function)[ \\t].*)$|^(%%%?|##)[ \\t].*$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+|[=~<>]=|\\.[*/\\\\\\^']|\\|\\||&&"),
+    ("objc", "!^[ \\t]*(do|for|if|else|return|switch|while)\n^[ \\t]*([\\-+][ \\t]*\\([ \\t]*[A-Za-z_][A-Za-z_0-9* \\t]*\\)[ \\t]*[A-Za-z_].*)$\n^[ \\t]*(([A-Za-z_][A-Za-z_0-9]*[ \\t]+)+[A-Za-z_][A-Za-z_0-9]*[ \\t]*\\([^;]*)$\n^(@(implementation|interface|protocol)[ \\t].*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+[fFlL]?|0[xXbB]?[0-9a-fA-F]+[lL]?|[\\-+*/<>%&\\^|=!]=|--|\\+\\+|<<=?|>>=?|&&|\\|\\||::|->"),
+    ("pascal", "^(((class[ \\t]+)?(procedure|function)|constructor|destructor|interface|implementation|initialization|finalization)[ \\t]*.*)$\n^(.*=[ \\t]*(class|record).*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+|0[xXbB]?[0-9a-fA-F]+|<>|<=|>=|:=|\\.\\."),
+    ("perl", "^package .*\n^sub [\\p{Alphabetic}\\p{Nd}_':]+[ \\t]*(\\([^)]*\\)[ \\t]*)?(:[^;#]*)?(\\{[ \\t]*)?(#.*)?$\n^(BEGIN|END|INIT|CHECK|UNITCHECK|AUTOLOAD|DESTROY)[ \\t]*(\\{[ \\t]*)?(#.*)?$\n^=head[0-9] .*",
+        "[\\p{Alphabetic}_'][\\p{Alphabetic}\\p{Nd}_']*|0[xb]?[0-9a-fA-F_]*|[0-9a-fA-F_]+(?:\\.[0-9a-fA-F_]+)?(?:[eE][\\-+]?[0-9_]+)?|=>|-[rwxoRWXOezsfdlpSugkbctTBMAC>]|~~|::|&&=|[|][|]=|//=|[*][*]=|&&|[|][|]|//|[+][+]|--|[*][*]|[.][.][.]?|[\\-+*/%.\\^&<>=!|]=|=~|!~|<<|<>|<=>|>>"),
+    ("php", "^[ \\t]*(((public|protected|private|static|abstract|final)[ \\t]+)*function.*)$\n^[ \\t]*((((final|abstract)[ \\t]+)?class|enum|interface|trait).*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+|0[xXbB]?[0-9a-fA-F]+|[\\-+*/<>%&\\^|=!.]=|--|\\+\\+|<<=?|>>=?|===|&&|\\|\\||::|->"),
+    ("python", "^[ \\t]*((class|(async[ \\t]+)?def)[ \\t].*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+[jJlL]?|0[xX]?[0-9a-fA-F]+[lL]?|[\\-+*/<>%&\\^|=!]=|//=?|<<=?|>>=?|\\*\\*=?"),
+    ("ruby", "^[ \\t]*((class|module|def)[ \\t].*)$",
+        "(?:@|@@|\\$)?[a-zA-Z_][a-zA-Z0-9_]*|[\\-+0-9.e]+|0[xXbB]?[0-9a-fA-F]+|\\?(?:\\\\C-)?(?:\\\\M-)?.|//=?|[\\-+*/<>%&\\^|=!]=|<<=?|>>=?|===|\\.{1,3}|::|[!=]~"),
+    ("rust", "^[ \\t]*((pub(\\([^)]+\\))?[ \\t]+)?((async|const|unsafe|extern([ \\t]+\"[^\"]+\"))[ \\t]+)?(struct|enum|union|mod|trait|fn|impl|macro_rules!)[< \\t]+[^;]*)$",
+        "[a-zA-Z_][a-zA-Z0-9_]*|[0-9][0-9_a-fA-Fiosuxz]*(?:\\.(?:[0-9]*[eE][+\\-]?)?[0-9_fF]*)?|[\\-+*\\\\/<>%&\\^|=!:]=|<<=?|>>=?|&&|\\|\\||->|=>|\\.{2}=|\\.{3}|::"),
+    ("scheme", "^[ \\t]*(\\(((define|def(struct|syntax|class|method|rules|record|proto|alias)?)[\\-*/ \\t]|(library|module|struct|class)[*+ \\t]).*)$",
+        "\\|(?:[^|\\\\]*(?:\\\\.)*)*\\||(?:[^\\]\\[)(}{ \\t])+"),
+    ("tex", "^(\\\\((sub)*section|chapter|part)\\*?\\{.*)$",
+        "\\\\[a-zA-Z@]+|\\\\.|(?:[a-zA-Z0-9]|§)+"),
+]
+
+/// What is no space.
+priv const REST: str = "[^\\x{9}-\\x{d} \\x{1680}\\x{2000}-\\x{2006}\\x{2008}-\\x{200a}\\x{2028}\\x{2029}\\x{205f}\\x{3000}]"
+
+/// The drivers the user set up, in the order of their names in the settings.
+pub fn own_drivers(c: Config) -> Vec<Driver> needs { std.sys.Env } {
+    let out: Vec<Driver> = []
+    for s in c.settings {
+        let section: [u8] = c.section(s)
+        if !std.bytes.eq_ignore_ascii_case(section, 0, section.len, "diff") || section.len != 4 || !s.has_sub { continue }
+        let name: str = text(c.sub(s)) catch { Pass {} => continue }
+        if for d in out { if d.name == name { break true } } else { false } { continue }
+        out.push(driver_of(c, name))
+    }
+    out
+}
+
+priv fn driver_of(c: Config, name: str) -> Driver needs { std.sys.Env } {
+    let d: Driver = Driver { name: name.clone(), same: language_number(name), headings: .None, words: .None, sort: '-', odd: false }
+    d.odd = try {
+        for key in ["command", "textconv", "algorithm"] { if c.last("diff", .Some(name.clone()), key).is_some() { fail Pass {} } }
+        let (usual, basic): (Option<std.bytes.Bytes>, Option<std.bytes.Bytes>) = (c.text("diff", .Some(name.clone()), "xfuncname")?, c.text("diff", .Some(name.clone()), "funcname")?)
+        // The later one counts.
+        if usual.is_some() && basic.is_some() { fail Pass {} }
+        for (raw, syntax) in [(usual, read.Syntax.Extended), (basic, read.Syntax.Basic)] {
+            let .Some(all) = raw else { continue }
+            let rules: str = ""
+            for one in text(all)?.split("\n") {
+                let refuses: bool = one.starts_with("!")
+                let p: read.Pattern = read.translate(if refuses { one[1..].clone() } else { one }, syntax, false, false, true)?
+                rules = "$rules${if rules.is_empty() { "" } else { "\n" }}${if refuses { "!" } else { "" }}${p.loose}"
+                if refuses && text(all)?.ends_with(one) { fail Pass {} }
+            }
+            d.headings = .Some(rules)
+        }
+        if c.text("diff", .Some(name.clone()), "wordregex")? is .Some(raw) { d.words = .Some(read.word_rule(text(raw)?.clone())?) }
+        if c.find("diff", .Some(name.clone()), "binary") is .Some(s) {
+            let auto: bool = if c.value(s) is .Some(v) { std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "auto") && v.len() == 4 } else { false }
+            if !auto { d.sort = if c.flag("diff", .Some(name.clone()), "binary", true)? { 'b' } else { 't' } }
+        }
+        false
+    } catch { Pass {} => true }
+    d
+}
+
+priv fn language_number(name: str) -> u8 { for k in 0..LANGUAGES.len() { if LANGUAGES[k].0 == name { break k.to_u8() + 1 } } else { 0 } }
+
+/// The kind of files with `diff=NAME`. A name that means nothing counts as none. Raises [[Pass]] for a driver that only the original can follow.
+fn kind_named(name: [u8], own: Vec<Driver>) -> Treatment {
+    for k in 0..own.len() { if std.bytes.eq(std.bytes.of_str(own[k].name), name) { return Treatment { sort: own[k].sort, driver: OWN + std.num.min(k, 150).to_u8() } } }
+    Treatment { driver: language_number(text(name) catch { Pass {} => "" }) }
+}
+
+/// Whether only the original can follow what is said about a file.
+fn Treatment.odd(k: Treatment, own: Vec<Driver>) -> bool { k.driver >= OWN && (k.driver >= OWN + 150 || own[(k.driver - OWN).to_u64()].odd) }
+
+/// Which lines name a function in such a file. `wide`: text is UTF-8, if that is known. Nothing when that can't be told.
+fn headings_of(k: Treatment, own: Vec<Driver>, wide: Option<bool>) -> Option<Headings> {
+    let n: u8 = k.driver
+    let rules: str = ""
+    if k.driver >= OWN {
+        let d: Driver = own[(k.driver - OWN).to_u64()]
+        n = d.same
+        if d.headings is .Some(h) { rules = h.clone() }
+    }
+    if rules.is_empty() {
+        if n == 0 { return .Some(Headings { sort: 'p', rules: [] }) }
+        let (name, known, _): (str, str, str) = LANGUAGES[n.to_u64() - 1]
+        if name == "cpp" { return .Some(Headings { sort: 'c', rules: [] }) }
+        rules = known.clone()
+    }
+    let unicode: bool = wide ?? { return .None }
+    if !unicode { rules = plainly(rules) }
+    let out: Headings = Headings { sort: 'r', rules: [] }
+    for one in rules.split("\n") {
+        let refuses: bool = one.starts_with("!")
+        out.rules.push(HeadingRule { refuses, ends: one.ends_with("$"), m: regex.Matcher.compile(if refuses { one[1..].clone() } else { one }, regex.CompileOptions { budget: .Runtime, unicode }) catch { regex.Refused { .. } => return .None } })
+    }
+    .Some(out)
+}
+
+/// A rule where only ASCII has letters.
+priv fn plainly(rule: str) -> str { rule.replace("\\p{Alphabetic}", "A-Za-z").replace("\\p{Nd}", "0-9") }
+
+/// What a word is in such a file, if it has rules of its own.
+fn words_of(k: Treatment, own: Vec<Driver>, wide: bool) -> Option<WordRule> {
+    let n: u8 = k.driver
+    if k.driver >= OWN {
+        let d: Driver = own[(k.driver - OWN).to_u64()]
+        if d.words is .Some(w) { return .Some(w.clone()) }
+        n = d.same
+    }
+    if n == 0 { return .None }
+    let (_, _, known): (str, str, str) = LANGUAGES[n.to_u64() - 1]
+    // Whatever no rule takes is a word by itself.
+    let rule: str = if wide { "${known.replace(HIGH, "[^\\x00-\\x7f]")}|$REST" } else { "${plainly(known).replace(HIGH, "[\\x80-\\xff]")}|[^\\x09-\\x0d ]|[\\xc0-\\xff][\\x80-\\xbf]+" }
+    .Some(WordRule { strict: rule, loose: .None, wide })
+}
+
+/// The part of a line that names a function, if it does.
+pub fn Headings.name(h: Headings, line: [u8]) -> Option<(u64, u64)> {
+    if h.sort == 'p' {
+        let b: u8 = if line.len > 0 { line[0] } else { 0 }
+        return if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' { .Some((0, line.len)) } else { .None }
+    }
+    if h.sort == 'c' { return if is_c_heading(line) { .Some((0, line.len)) } else { .None } }
+    let whole: [u8] = if line.len > 0 && line[line.len - 1] == '\n' { line[0..line.len - 1] } else { line }
+    // No rule gets past a broken character.
+    let good: u64 = whole_characters(whole)
+    let d: str = text(whole[0..good]) catch { Pass {} => return .None }
+    for r in h.rules {
+        if r.ends && good < whole.len || !regex.is_match(r.m, d) { continue }
+        if r.refuses { return .None }
+        let .Some(c) = r.m.captures(d) else { continue }
+        return if c.group(1).is_some() { c.group(1) } else { c.group(0) }
+    }
+    .None
+}
+
+/// Whether a line names a function, or what git takes for one.
+pub fn Headings.has(h: Headings, line: [u8]) -> bool { h.name(line).is_some() }
+pub fn Headings.plain() -> Headings { Headings { sort: 'p', rules: [] } }

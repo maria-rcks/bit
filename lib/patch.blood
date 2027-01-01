@@ -44,10 +44,14 @@ pub struct PatchStyle {
     pub huge: u64 = 536870912
     /// An empty line that didn't change has no space before it.
     pub bare: bool = false
-    /// `--word-diff`, and what a word is, unless that is what stands between spaces. `alone`: there is no git to ask.
+    /// `--word-diff`, and what a word is, unless that is what stands between spaces: by the command line, and by the settings for files whose attributes
+    /// don't say it.
     pub words: Words = .Off
     pub rule: Option<WordRule> = .None
-    pub alone: bool = false
+    pub usual: Option<WordRule> = .None
+    /// The drivers of the user, and whether text is UTF-8, if that is known.
+    pub own: Vec<Driver> = []
+    pub wide: Option<bool> = .None
     /// How many signs `--stat` draws at most, or 0.
     pub most_signs: u64 = 0
 }
@@ -114,6 +118,7 @@ pub fn cook_changes(mut store: Store, groups: Vec<Changes>, style: PatchStyle, f
 priv fn make_next(packs: Vec<Pack>, dir: str, sources: Vec<Source>, groups: Vec<Changes>, work: Vec<(u64, u64)>, order: Vec<u64>, runs_: Vec<(u64, u64)>, style: PatchStyle, next: std.sync.Atomic<u64>) -> Vec<(u64, Piece)> needs { std.os.Libc } {
     let kept: Kept = Kept.new(SHELF)
     let room: DiffRoom = DiffRoom.new()
+    let known: Vec<(Treatment, Headings)> = []
     let pair: Pair = Pair { old: [], new: [], bad: false }
     let out: Vec<(u64, Piece)> = []
     while true {
@@ -128,7 +133,7 @@ priv fn make_next(packs: Vec<Pack>, dir: str, sources: Vec<Source>, groups: Vec<
                 load_kept(packs, dir, s, s.new[i], e.new, groups[g].name(i), mut kept, mut pair.new, groups[g])?
                 false
             } catch { Pass {} => true }
-            out.push((order[k], make_piece(groups[g], i, pair, style, mut room)))
+            out.push((order[k], make_piece(groups[g], i, pair, style, mut room, mut known)))
         }
     }
     out
@@ -172,7 +177,9 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
             let e: Changed = c.list[i]
             if !e.is_turned() { parts.take_over(c, i); continue }
             parts.add(c.old_name(i), e.old, NOTHING)
+            parts.list[parts.list.len() - 1].was = e.was
             parts.add(c.name(i), NOTHING, e.new)
+            parts.list[parts.list.len() - 1].kind = e.kind
         }
         let none: Cooked = Cooked.none()
         return put_cooked(mut store, parts, style, mut out, mut none, 0)?
@@ -396,10 +403,11 @@ priv fn find_contents(mut store: Store, c: Changes) -> Source needs { std.os.Lib
 priv fn make_pieces(packs: Vec<Pack>, dir: str, source: Source, c: Changes, part: (u64, u64), style: PatchStyle) -> Vec<Piece> needs { std.os.Libc } {
     let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
     let room: DiffRoom = DiffRoom.new()
+    let known: Vec<(Treatment, Headings)> = []
     let out: Vec<Piece> = []
     for i in part.0..part.1 {
         let pair: Pair = load_pair(packs, dir, source, c, i, mut scratch)
-        out.push(make_piece(c, i, pair, style, mut room))
+        out.push(make_piece(c, i, pair, style, mut room, mut known))
     }
     out
 }
@@ -438,6 +446,9 @@ pub fn is_binary(d: [u8]) -> bool {
     std.bytes.find_byte(d, 0, n, 0) < n
 }
 
+/// Whether one side of a change counts as binary.
+priv fn not_text(d: [u8], k: Treatment, style: PatchStyle) -> bool { k.sort == 'b' || k.sort == '-' && (is_binary(d) || d.len > style.huge) }
+
 /// Without the space on lines that have nothing else.
 priv fn bared(d: std.bytes.Bytes) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -448,7 +459,7 @@ priv fn bared(d: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: DiffRoom) -> Piece {
+priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: DiffRoom, mut known: Vec<(Treatment, Headings)>) -> Piece {
     let e: Changed = c.list[i]
     let piece: Piece = Piece { text: std.bytes.Bytes.new(), added: 0, removed: 0, binary: false, bad: pair.bad }
     if piece.bad { return piece }
@@ -456,14 +467,14 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     let b: [u8] = pair.new.view_of()
     let same: bool = std.bytes.eq(a, b)
     if style.format == .Check {
-        if same || is_binary(b) || b.len > style.huge { return piece }
+        if same || not_text(b, e.kind, style) { return piece }
         let cut: u64 = if style.context == 0 { equal_end(a, b) } else { 0 }
         let diff: Diff = room.diff(a[0..a.len - cut], b[0..b.len - cut], false, false)
         put_faults(diff, c.name(i), a, b, style, mut piece.text)
         room.take_back(move diff)
         return piece
     }
-    if !(style.text && style.format == .Patch) && (is_binary(a) || is_binary(b) || a.len > style.huge || b.len > style.huge) {
+    if !(style.text && style.format == .Patch) && (not_text(a, e.was, style) || not_text(b, e.kind, style)) {
         piece.binary = !same || style.format != .Patch
         if !same && style.binary && style.format == .Patch { put_binary(a, b, mut piece.text) }
         // Equal contents show no sizes, but git knows them only by their names, and a file on disk has none yet.
@@ -486,12 +497,20 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     let diff: Diff = if style.blank == .Counts { room.diff(x, y, style.minimal, style.nice) } else { diff_blank(x, y, style.blank) }
     let idle: Vec<bool> = if style.no_empty { diff.idle(x, y, style.blank != .Counts) } else { [] }
     if style.format == .Patch {
-        put_hunks(diff, x, y, style.context, style.between, style.whole, e.language, mut piece.text, idle)
+        // The older side counts first.
+        let kind: Treatment = if e.was.driver != 0 { e.was } else { e.kind }
+        let at: u64 = for k in 0..known.len() { if known[k].0.driver == kind.driver { break k } } else { known.push((kind, headings_of(kind, style.own, style.wide) ?? { piece.bad = true; return piece })); known.len() - 1 }
+        put_hunks(diff, x, y, style.context, style.between, style.whole, known[at].1, mut piece.text, idle)
         if style.bare { piece.text = bared(piece.text) }
         if style.words != .Off {
-            // The words of a language are its own.
-            if style.rule.is_none() && e.language != .Plain && !style.alone { piece.bad = true; return piece }
-            piece.text = worded(piece.text, style.words, style.rule, style.paint) ?? { piece.bad = true; return piece }
+            let rule: Option<WordRule> = style.rule.clone()
+            if rule.is_none() && (e.was.driver != 0 || e.kind.driver != 0) {
+                let wide: bool = style.wide ?? { piece.bad = true; return piece }
+                rule = words_of(e.was, style.own, wide)
+                if rule.is_none() { rule = words_of(e.kind, style.own, wide) }
+            }
+            if rule.is_none() { rule = style.usual.clone() }
+            piece.text = worded(piece.text, style.words, rule, style.paint) ?? { piece.bad = true; return piece }
         } else if style.paint.on { piece.text = painted(piece.text, eof_blank(a, b), blank_tail(a), style.paint) }
     }
     if style.no_empty { let n: (u64, u64) = diff.counts(idle, style.context, style.between); piece.added = n.0; piece.removed = n.1 } else { for change in diff.changes {
@@ -927,7 +946,8 @@ fn Changes.take_over(mut c: Changes, other: Changes, i: u64) {
     c.add(other.name(i), other.list[i].old, other.list[i].new)
     let n: u64 = c.list.len() - 1
     c.list[n].score = other.list[i].score
-    c.list[n].language = other.list[i].language
+    c.list[n].was = other.list[i].was
+    c.list[n].kind = other.list[i].kind
     if other.list[i].score == 0 { return }
     let old_at: u64 = c.names.len()
     c.names.push_bytes(other.old_name(i))

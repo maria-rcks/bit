@@ -586,14 +586,19 @@ priv fn search(q: Query, engine: Engine, files: lib.Files, i: u64, d: [u8], mut 
     }
     if q.quiet { f.parts.push(Part { file: i, from: start, to: start }); return }
     if binary && !q.names_only && !q.counts {
-        f.out.push_str("Binary file ")
-        q.paint.put("grep.filename", name_of(q, files, i), mut f.out)
-        f.out.push_str(" matches\n")
+        put_binary(q, files, i, mut f.out)
         f.parts.push(Part { file: i, from: start, to: f.out.len(), binary: true })
         return
     }
     if q.names_only { put_whole(q, files, i, mut f.out) } else { put_lines(q, engine, m, files, i, d, line, mut f.out) }
     f.parts.push(Part { file: i, from: start, to: f.out.len() })
+}
+
+/// All there is to say about a binary file with a hit.
+priv fn put_binary(q: Query, files: lib.Files, i: u64, mut out: std.bytes.Bytes) {
+    out.push_str("Binary file ")
+    q.paint.put("grep.filename", name_of(q, files, i), mut out)
+    out.push_str(" matches\n")
 }
 
 /// The name of a file that is all there is to say about it.
@@ -740,11 +745,18 @@ priv fn finish(q: Query, repo: lib.Repo, files: lib.Files, found: Vec<Found>) ->
     let names: Vec<str> = []
     for (i, _, _) in order { names.push(lib.text(files.name(i))?) }
     let attributes: lib.Attributes = lib.Attributes.new(repo, false, false)
-    attributes.check(names)?
+    attributes.look(names)?
+    let kinds: Vec<u8> = [attributes.kind(std.bytes.of_str(n)).sort for n in names]
+    // A binary file that counts as text was left out, or listed as one without a hit.
+    if q.skip_binary && attributes.says_kinds() { fail lib.Pass {} }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let again: bool = false
-    for (_, lane, k) in order {
+    for n in 0..order.len() {
+        let (file, lane, k): (u64, u64, u64) = order[n]
         let part: Part = found[lane].parts[k]
+        // What attributes say about a file outdoes its content.
+        let turned: bool = kinds[n] == 'b' && !part.binary && !q.text && !q.names_only && !q.counts && !q.without && !q.quiet
+        if turned { part.binary = true } else if kinds[n] == 't' && part.binary { fail lib.Pass {} }
         // What parts two files: an empty line, or a mark where lines around the hits are shown. Every file with lines has it
         // before them, and the first line of all is left out: even where that is the word about a binary file.
         let parted: bool = (q.gaps || q.before + q.after > 0) && !q.names_only && !q.without && !q.counts
@@ -753,7 +765,7 @@ priv fn finish(q: Query, repo: lib.Repo, files: lib.Files, found: Vec<Found>) ->
             if !again { if part.binary { from = part.to } }
             else if !part.binary { if q.gaps { out.push_byte('\n') } else { q.paint.put("grep.separator", "--", mut out); out.push_byte('\n') } }
         }
-        out.push_bytes(found[lane].out.view_range(from, part.to))
+        if turned { if from < part.to { put_binary(q, files, file, mut out) } } else { out.push_bytes(found[lane].out.view_range(from, part.to)) }
         again = true
     }
     if order.len() == 0 { return 1 }
@@ -763,7 +775,7 @@ priv fn finish(q: Query, repo: lib.Repo, files: lib.Files, found: Vec<Found>) ->
 
 /// Whether libc reads text as UTF-8. Raises [[lib.Pass]] for a locale with rules of its own, or one
 /// that may not be installed.
-fn utf8_locale() -> bool needs { std.sys.Env } fails { lib.Pass } {
+pub fn utf8_locale() -> bool needs { std.sys.Env } fails { lib.Pass } {
     for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if std.os.env_bytes(name) is .Some(value) {
             if value.len() == 0 { continue }

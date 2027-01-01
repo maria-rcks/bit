@@ -99,7 +99,9 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object` | common forms, `read-tree --empty` |
 | `update-ref` | one ref, or with `--stdin`, `-z` too, any number at once: all are locked and checked before the first one changes. `prepare` keeps the locks until `commit` or `abort`. `symref-*` commands go to git |
 
-Line ends are converted both ways, as `text`, `eol`, `core.autocrlf`, `core.eol` and `core.safecrlf` say. Submodules, filters, `ident`, other encodings, SHA-256 and reftable go to the original.
+Line ends are converted both ways, as `text`, `eol`, `core.autocrlf`, `core.eol` and `core.safecrlf` say. Submodules, filters that are set up, `ident`, other encodings, SHA-256 and reftable go to the original.
+
+`diff`, `-diff` and `binary` in attributes files count, and so do git's 25 built-in languages: in the heading of a hunk, for `-W`, `-L :NAME` and `--word-diff`. So do `xfuncname`, `funcname`, `wordRegex` and `binary` of a `[diff "NAME"]` of your own. `textconv`, `command` and `algorithm` go to the original.
 
 A rebase, a cherry-pick or a revert that stops keeps the same notes in `.git` as git does, so either of the two can go on with what the other began. Work that `--autostash` puts away has its name on the disk before the first file changes. The help below a list to edit is in our own words.
 

@@ -665,7 +665,7 @@ pub fn Diff.counts(diff: Diff, idle: Vec<bool>, context: u64, between: u64) -> (
 }
 
 /// `idle` marks changes that don't count by themselves: they are shown where they stand close to one that does.
-pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole: bool, language: Language, mut out: std.bytes.Bytes, idle: Vec<bool> = []) {
+pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole: bool, headings: Headings, mut out: std.bytes.Bytes, idle: Vec<bool> = []) {
     let x: Side = diff.a
     let y: Side = diff.b
     let k: u64 = 0
@@ -679,11 +679,11 @@ pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole
         let s1: u64 = if first.old > context { first.old - context } else { 0 }
         let s2: u64 = if first.new > context { first.new - context } else { 0 }
         // Lines at the end belong to a function of their own, or to the last one there is.
-        let fresh: bool = first.old >= x.count() && for i in first.new..y.count() { if is_heading(y.line(b, i), language) { break true } } else { false }
+        let fresh: bool = first.old >= x.count() && for i in first.new..y.count() { if headings.has(y.line(b, i)) { break true } } else { false }
         if whole && !fresh && x.count() > 0 {
-            let from: u64 = heading_above(x, a, std.num.min(first.old, x.count() - 1).to_i64(), -1, language) ?? 0
+            let from: u64 = heading_above(x, a, std.num.min(first.old, x.count() - 1).to_i64(), -1, headings) ?? 0
             // With what stands right above it.
-            while from > 0 && !is_empty_line(x.line(a, from - 1)) && !is_heading(x.line(a, from - 1), language) { from -= 1 }
+            while from > 0 && !is_empty_line(x.line(a, from - 1)) && !headings.has(x.line(a, from - 1)) { from -= 1 }
             if from < s1 { s2 = if s2 > s1 - from { s2 - (s1 - from) } else { 0 }; s1 = from }
         }
         let last: u64 = k
@@ -702,17 +702,17 @@ pub fn put_hunks(diff: Diff, a: [u8], b: [u8], context: u64, between: u64, whole
             e2 = end.new + end.new_count + rest
             if !whole { break }
             let to: u64 = end.old + end.old_count
-            while to < x.count() && !is_heading(x.line(a, to), language) { to += 1 }
+            while to < x.count() && !headings.has(x.line(a, to)) { to += 1 }
             // The empty lines before the next function are of neither. At the end of the file they stay.
             if to < x.count() { while to > 0 && is_empty_line(x.line(a, to - 1)) { to -= 1 } }
             if to > e1 { e2 = std.num.min(e2 + (to - e1), y.count()); e1 = to }
             // The next change can be in there too, or in the same function behind it.
             if last + 1 >= diff.changes.len() { break }
             let next: u64 = std.num.min(diff.changes[last + 1].old, std.num.max(x.count(), 1) - 1)
-            if !(next <= e1 + context || heading_above(x, a, next.to_i64(), e1.to_i64(), language).is_none()) { break }
+            if !(next <= e1 + context || heading_above(x, a, next.to_i64(), e1.to_i64(), headings).is_none()) { break }
             last += 1
         }
-        find_function(x, a, s1.to_i64() - 1, searched, language, mut name)
+        find_function(x, a, s1.to_i64() - 1, searched, headings, mut name)
         searched = s1.to_i64() - 1
         out.push_str("@@ -")
         put_range(s1, e1 - s1, mut out)
@@ -758,12 +758,13 @@ pub fn put_diff_line(mark: u8, line: [u8], mut out: std.bytes.Bytes) {
 
 /// Looks up from line `from` for one that starts a function, and keeps the last name when there is
 /// none before `stop`.
-priv fn find_function(x: Side, a: [u8], from: i64, stop: i64, language: Language, mut name: std.bytes.Bytes) {
+priv fn find_function(x: Side, a: [u8], from: i64, stop: i64, headings: Headings, mut name: std.bytes.Bytes) {
     let i: i64 = from
     // git searches downwards when it starts above where it stopped, and finds nothing new.
     while i > stop && i >= 0 {
         let line: [u8] = x.line(a, i.to_u64())
-        if is_heading(line, language) {
+        if headings.name(line) is .Some((lo, hi)) {
+            line = line[lo..hi]
             let end: u64 = std.num.min(line.len, 80)
             while end > 0 && is_space(line[end - 1]) { end -= 1 }
             // Git stops at the first broken character, such as one cut in two here.
@@ -775,16 +776,10 @@ priv fn find_function(x: Side, a: [u8], from: i64, stop: i64, language: Language
     }
 }
 
-/// Whether a line starts a function, or what git takes for one.
-pub fn is_heading(line: [u8], language: Language) -> bool {
-    let b: u8 = if line.len > 0 { line[0] } else { 0 }
-    if language == .C { is_c_heading(line) } else { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' }
-}
-
 /// The first such line going up from line `from`, before `stop`.
-priv fn heading_above(x: Side, a: [u8], from: i64, stop: i64, language: Language) -> Option<u64> {
+priv fn heading_above(x: Side, a: [u8], from: i64, stop: i64, headings: Headings) -> Option<u64> {
     let i: i64 = from
-    while i > stop && i >= 0 { if is_heading(x.line(a, i.to_u64()), language) { return .Some(i.to_u64()) }; i -= 1 }
+    while i > stop && i >= 0 { if headings.has(x.line(a, i.to_u64())) { return .Some(i.to_u64()) }; i -= 1 }
     .None
 }
 
@@ -792,7 +787,7 @@ priv fn is_empty_line(line: [u8]) -> bool { for b in line { if !is_space(b) { br
 
 /// Whether git shows a line of a C file as the function a hunk is in: one that starts with a name, or with `::` and
 /// one, but not a label with nothing or a comment after it.
-priv fn is_c_heading(line: [u8]) -> bool {
+fn is_c_heading(line: [u8]) -> bool {
     let at: u64 = 0
     let global: bool = line.len > 2 && line[0] == ':' && line[1] == ':'
     if global {
@@ -814,7 +809,7 @@ priv fn is_c_heading(line: [u8]) -> bool {
 priv fn is_any_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
 
 /// How many bytes at the start are whole UTF-8 characters that git accepts.
-priv fn whole_characters(d: [u8]) -> u64 {
+fn whole_characters(d: [u8]) -> u64 {
     let at: u64 = 0
     while at < d.len {
         let b: u8 = d[at]

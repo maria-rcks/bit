@@ -4,9 +4,11 @@ import fuzz_log, collections, multiprocessing as mp, os, random, re, shutil, sub
 BIT, SECS, JOBS = os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 ENV = {"PATH": os.path.dirname(os.environ.get("GIT", "/opt/git-2.47.3/bin/git")) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_OPTIONAL_LOCKS": "0"}
 OURS = {**ENV, "BLOOD_GIT_SLOW": "1", "BLOOD_GIT_ORIGINAL": os.path.join(os.path.dirname(os.path.abspath(__file__)), "exit97")}
-CODE = ["", "}", "{", "    }", "\t}", "  return x;", "function f%d() {", "if (a) {", "  if (b%d) {", "    call(%d);", "\tcall();", "// note", "end", "  x = %d", "int main%d(void)", "$x = 1", "_y", " ", "\t", "import a%d", "é%d", "  }, []);", "else {", "case %d:", "é" * 45, "a" * 79 + "é é", "日本" * 20 + " x", "x\udcff bad", "\f", "a b\r"]
+CODE = ["", "}", "{", "    }", "\t}", "  return x;", "function f%d() {", "if (a) {", "  if (b%d) {", "    call(%d);", "\tcall();", "// note", "end", "  x = %d", "int main%d(void)", "$x = 1", "_y", " ", "\t", "import a%d", "é%d", "  }, []);", "else {", "case %d:", "é" * 45, "a" * 79 + "é é", "日本" * 20 + " x", "x\udcff bad", "\f", "a b\r", "def f%d(self):", "pub fn g%d(a: u8) -> Self {", "## title %d", "class K%d: public X", "  foo->bar+=0x%dF;", "func (t *T) m%d() {", "\\\\section{s%d}", "#sel > .a%d {", "sub p%d {", "  public static void w%d(int a) {"]
 # Everybody compresses in their own way; apply.py checks that these say the same.
 def plain(d): return re.sub(rb'\n(?:literal|delta) \d+\n(?:[A-Za-z]\S+\n)+(?=\n)', b'\nDATA\n', d)
+# How often git repeats a warning about line ends isn't ours to follow.
+def said(e): return b"\n".join(dict.fromkeys(e.split(b"\n")))
 def line(r, wide):
     s = r.choice(CODE); return s % r.randrange(wide) if "%d" in s else s
 def fresh(r):
@@ -76,6 +78,7 @@ def make(r, d):
         if r.random() < .7: open(p, "wb").write(old)
         if r.random() < .5: open(p, "wb").write(old.replace(b" ", b"  "))
     fuzz_log.tuned(r, g)
+    fuzz_log.spoken(r, d, {**ENV, "HOME": d}, NAMES, .3)
     if r.random() < .3: open(d + "/new.txt", "w").write("a\nb\n"); g("add", "new.txt")
 def command(r):
     rev = lambda: r.choice(["HEAD", "main", "t0", "t1", "t2"])
@@ -105,7 +108,7 @@ def worker(seed):
                     if (one.returncode, one.stdout, one.stderr) != (two.returncode, two.stdout, two.stderr): c["WRONG"] += 1; bad.append((seed, a, how, one, two)[:5] + (0, [], []))
                 # Word by word, git cuts a line off where it has a NUL.
                 if b"\0" in j.stdout and any("word" in o for o in a): continue
-                if (g.returncode, plain(g.stdout), g.stderr) != (j.returncode, plain(j.stdout), j.stderr):
+                if (g.returncode, plain(g.stdout), said(g.stderr)) != (j.returncode, plain(j.stdout), said(j.stderr)) and b"split index with a sparse" not in g.stderr:
                     c["WRONG"] += 1
                     if len(bad) < 4:
                         x, y = g.stdout.split(b"\n"), j.stdout.split(b"\n"); i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))

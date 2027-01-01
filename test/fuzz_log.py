@@ -90,6 +90,7 @@ def make(r, d):
     if r.random() < .15: g("init", "-q", "--separate-git-dir", d + r.choice(["/.real", "/src/.real"]))
     if r.random() < .3: g("worktree", "add", "-q", "--detach", "wt", "main")
     if r.random() < .25: g("worktree", "add", "-q", "-b", "elsewhere", ".git/wt2", f"main~{r.randrange(3)}"); g("-C", ".git/wt2", "commit", "-qm", "only there", "--allow-empty") if r.random() < .5 else None
+    spoken(r, d, {**ENV, "HOME": d}, FILES)
     tuned(r, g); ids = g("rev-list", "--all").stdout.decode().split(); links(r, g, d)
     if r.random() < .15 and ids:  # a history that ends early, as in a shallow clone
         p = os.path.join(d, g("rev-parse", "--git-common-dir").stdout.decode().strip(), "shallow"); open(p, "w").write("".join(i + "\n" for i in r.sample(ids, r.randrange(1, min(4, len(ids)) + 1))))
@@ -159,6 +160,26 @@ def lend(r, d, e):
     # The second is known by the first only.
     if len(names) == 2 and r.random() < .4: open(f"{top}/lender0/objects/info/alternates", "w").write(f"{top}/lender1/objects\n"); names.pop()
     open(own + "/info/alternates", "w").write("# from there\n" + "".join(x + "\n" for x in names))
+LANGUAGES = "ada bash bibtex cpp csharp css dts elixir fortran fountain golang html java kotlin markdown matlab objc pascal perl php python ruby rust scheme tex".split()
+def spoken(r, d, e, names, often=.15):
+    """Now and then attributes files that say what a file is for a diff, in several places that outdo each other, and drivers of the user."""
+    if r.random() > float(os.environ.get("ATTRS", often)): return
+    top = os.path.join(d, subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=d, env=e, capture_output=True, text=True).stdout.strip()); folders = sorted({os.path.dirname(n) for n in names if "/" in n})
+    say = lambda: r.choice(["diff=" + r.choice(LANGUAGES)] * 6 + ["diff=mine", "diff=mine", "diff=theirs", "diff=nobody", "diff", "-diff", "-diff", "!diff", "binary", "binary", "-binary", "!binary", "text", "-text", "filter=none", "-filter", "-ident", "linguist-generated", "merge=union", "working-tree-encoding=UTF-8", "export-ignore", "whitespace=-trailing-space"])
+    where = lambda at: r.choice(["*", "*.c", "*.txt", "f1*", "d0", "/d1/**", "sub/*", r.choice(names).replace(" ", "?").replace('"', "?"), os.path.basename(r.choice(names)).replace(" ", "?").replace('"', "?")])
+    for f in r.sample([d + "/.gitattributes"] * 3 + [f"{d}/{x}/.gitattributes" for x in folders] + [top + "/info/attributes"], r.choice([1, 1, 2, 3])):
+        if not os.path.isdir(os.path.dirname(f)):
+            if not f.startswith(top): continue
+            os.makedirs(os.path.dirname(f))
+        open(f, "w").write("# what is what\n" + "".join(f"{where(f)} {' '.join(say() for _ in range(r.choice([1, 1, 1, 2, 3])))}\n" for _ in range(r.choice([1, 2, 3, 5]))))
+    own = lambda *a: subprocess.run(["git", "config", *a], cwd=d, env=e, capture_output=True)
+    if r.random() < .5: own("diff.mine.xfuncname", r.choice(["^(.*[{])$", "!^ \n^[a-z].*", "(if|function) (.*)", "^import.*", "x( = )?[0-9]"]))
+    elif r.random() < .3: own("diff.mine.funcname", r.choice(["^\\(.*{\\)$", "^[a-z]"]))
+    if r.random() < .4: own("diff.mine.wordregex", r.choice(["[a-z]+", ".", "[^ ]+"]))
+    if r.random() < .3: own("diff.theirs.binary", r.choice(["true", "false", "auto"]))
+    if r.random() < .15: own("diff." + r.choice(LANGUAGES) + ".xfuncname", "^(.*[{]).*$")
+    if r.random() < .1: own("diff.wordregex", "[a-z]+")
+    if r.random() < .05: own("diff.mine.textconv", "cat")
 def sparse(r, d, e):
     """Now and then a checkout that leaves files out: by patterns or by folders, with some of the files back in place, or by hand."""
     lend(r, d, e)
