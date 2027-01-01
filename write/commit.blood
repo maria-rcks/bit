@@ -11,6 +11,8 @@ struct Ask {
     signs: Option<str> = .None
     quiet: bool = false
     all: bool = false
+    /// `--patch`: what goes in is chosen hunk by hunk.
+    patch: bool = false
     no_verify: bool = false
     amend: bool = false
     empty: bool = false
@@ -77,7 +79,10 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
 {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let kept: Option<str> = .None
-    let r: Result<bit.Outcome, lib.Pass> = try { .Ok(answer(args, mut kept)?) } catch { Stop { text, status, last } => { lib.report(text); if !last.is_empty() { let _ = bit.sys.say(last) }; .Ok(.Done { status }) }, lib.Pass {} => .Err(lib.Pass {}) }
+    // The index before hunks were chosen: without a commit it comes back.
+    let was: Option<(str, std.bytes.Bytes)> = .None
+    let r: Result<bit.Outcome, lib.Pass> = try { .Ok(answer(args, mut kept, mut was)?) } catch { Stop { text, status, last } => { lib.report(text); if !last.is_empty() { let _ = bit.sys.say(last) }; .Ok(.Done { status }) }, lib.Pass {} => .Err(lib.Pass {}) }
+    if was is .Some(old) { if !(r is .Ok(.Done { status: 0 })) { put_index_back(old.0, old.1) } }
     if r is .Ok(o) { return o }
     lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
     let .Some(saved) = kept else { return if nameless() { .Done { status: 128 } } else { .Original } }
@@ -91,6 +96,12 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
         again.push(b)
     }
     .Done { status: bit.sys.run_original(again) }
+}
+
+priv fn put_index_back(path: str, d: std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } {
+    let fresh: str = "$path.bit-kept"
+    bit.sys.write_file(fresh, d.view_of().to_vec()) catch { std.os.Errno { .. } => return }
+    std.sys.Fs.rename(fresh, path) catch { std.sys.IoError { .. } => std.os.unlink_bytes_quiet(fresh) }
 }
 
 /// On a machine without another git: whether a commit failed only because nobody said who commits. Says so.
@@ -134,7 +145,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
                 let c: u8 = a.byte(i)
                 i += 1
                 match c {
-                    'q' => { q.quiet = true }, 'a' => { q.all = true }, 'n' => { q.no_verify = true }, 's' => { q.sign_off = true }, 'e' => { q.edit = .Some(true) }, 'v' => { q.verbose = true }, 'S' => { q.signs = .Some("yes${std.text.from_utf8_lossy(a.view_range(i, a.len()))}"); i = a.len() }, 'i' => { q.include = true }, 'o' => { only = true },
+                    'q' => { q.quiet = true }, 'a' => { q.all = true }, 'p' => { q.patch = true }, 'n' => { q.no_verify = true }, 's' => { q.sign_off = true }, 'e' => { q.edit = .Some(true) }, 'v' => { q.verbose = true }, 'S' => { q.signs = .Some("yes${std.text.from_utf8_lossy(a.view_range(i, a.len()))}"); i = a.len() }, 'i' => { q.include = true }, 'o' => { only = true },
                     'm' | 'F' | 'C' | 'c' => {
                         let value: std.bytes.Bytes = std.bytes.Bytes.new()
                         if i < a.len() { value.push_bytes(a.view_range(i, a.len())) } else {
@@ -160,7 +171,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
         match word {
             "--" => { split = true },
             "--quiet" => { q.quiet = true },
-            "--all" => { q.all = true },
+            "--all" => { q.all = true }, "--patch" => { q.patch = true },
             "--no-verify" => { q.no_verify = true },
             "--amend" => { q.amend = true },
             "--no-edit" => { q.edit = .Some(false) },
@@ -196,6 +207,8 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
     if had.len() == 1 && q.message.is_some() && q.fixup.is_empty() { fail fatal("options '-m' and '${had[0]}' cannot be used together") }
     if !q.squash.is_empty() && !q.fixup.is_empty() { fail fatal("options '--squash' and '--fixup' cannot be used together") }
     if q.all && !q.paths.is_empty() { fail fatal("paths '${std.text.from_utf8_lossy(q.paths[0])} ...' with -a does not make sense") }
+    if q.patch && q.all { fail fatal("options '-a/--all' and '--interactive/-p/--patch' cannot be used together") }
+    if q.patch && (only || q.include || q.dry) { fail lib.Pass {} }
     if only && q.include { fail fatal("options '-i/--include' and '-o/--only' cannot be used together") }
     if (only || q.include) && q.paths.is_empty() { if q.include || !(q.amend || q.empty) { fail fatal("No paths with --include/--only does not make sense.") }; q.same = true }
     if q.reset_author && q.reuse.is_empty() && !q.amend { fail fatal("--reset-author can be used only with -C, -c or --amend.") }
@@ -221,7 +234,7 @@ priv fn take(mut q: Ask, letter: u8, value: [u8]) fails { lib.Pass, Stop } {
     q.message = .Some(all)
 }
 
-priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
+priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>, mut was: Option<(str, std.bytes.Bytes)>) -> bit.Outcome
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass, Stop }
 {
     let (rest, wish): (Vec<std.bytes.Bytes>, Option<str>) = bit.signed.take(args)
@@ -246,6 +259,13 @@ priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
         text = .Some(move data)
     } }
     let specs: Vec<lib.Spec> = []
+    if q.patch {
+        let (path, old): (str, std.bytes.Bytes) = (bit.env.index_of(repo)?, std.bytes.Bytes.new())
+        std.os.read_file_bytes(path, mut old) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        was = .Some((path, move old))
+        let _ = bit.write.choose.run(repo, bit.write.choose.deal(.Index, .None), [lib.text(p)?.clone() for p in q.paths])?
+        q.paths = []
+    }
     for p in q.paths { specs.push(repo.spec(p)?) }
     if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
     // Git asks for the author first, where that is another commit's only the committer counts.

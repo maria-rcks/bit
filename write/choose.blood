@@ -1,0 +1,550 @@
+/// `--patch`: changes one hunk at a time, as somebody answers. `add`, `commit`, `reset`, `checkout`, `restore` and `stash` have it.
+namespace bit.write.choose
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys }
+
+/// What becomes of a hunk that is chosen: how it is called, which changes there are, and where they go.
+pub struct Deal { verb: str, tail: str = "", doing: str, asks: Vec<str>, back: bool = false, staged: bool = false, disk: bool = false }
+
+/// Where chosen hunks come from and go to.
+@derive(Copy, Eq)
+pub enum Place { Index, Stash, Unstage, Both, Disk }
+
+/// `from`: a commit that was named. `HEAD` by this name is what is here.
+pub fn deal(place: Place, from: Option<str>) -> Deal {
+    let rev: str = if from is .Some(f) { f.clone() } else { "HEAD" }
+    if rev == "@" { rev = "HEAD" }
+    let other: bool = rev != "HEAD"
+    let (staged, disk): (bool, bool) = (place != .Disk, place == .Both || place == .Disk)
+    if place == .Index { return made("stage", "", "staging", [], false, staged, disk) }
+    if place == .Stash { return made("stash", "", "stashing", ["HEAD"], false, staged, disk) }
+    let asks: Vec<str> = if place == .Unstage { ["--cached"] } else { [] }
+    if other { asks.push("-R") }
+    if other || place != .Disk || from.is_some() { asks.push(rev) }
+    let where_: str = if place == .Unstage { "index" } else if place == .Both { "index and worktree" } else { "worktree" }
+    if other { return made("apply", " to $where_", "applying", asks, false, staged, disk) }
+    if place == .Unstage { return made("unstage", "", "unstaging", asks, true, staged, disk) }
+    made("discard", " from $where_", "discarding", asks, true, staged, disk)
+}
+
+fn made(verb: str, tail: str, doing: str, asks: Vec<str>, back: bool, staged: bool, disk: bool) -> Deal { Deal { verb: verb.clone(), tail: tail.clone(), doing: doing.clone(), asks: asks.clone(), back, staged, disk } }
+
+/// `kind`: `m` for another mode, `f` for a file that has nothing but a head, `h` for a run of lines. `use`: 0 open, 1 chosen, 2 left.
+struct Hunk { kind: u8, old: u64 = 0, old_count: u64 = 0, new: u64 = 0, new_count: u64 = 0, tail: str = "", lines: Vec<Vec<u8>> = [], shown: Vec<Vec<u8>> = [], choice: u8 = 0, top: Vec<u8> = [], grown: i64 = 0 }
+
+/// What changes in one file. `sort`: `a` for a new one, `d` for one that is gone.
+struct Part { head: Vec<Vec<u8>>, shown: Vec<Vec<u8>>, sort: u8 = 0, hunks: Vec<Hunk> }
+
+struct Table { deal: Deal, repo: lib.Repo, paint: lib.Paint, diffs: lib.Paint, seen: bool = false }
+
+/// Goes through the changes of the files that `specs` mean. They are as they were typed, and the folder is the one they were typed in.
+pub fn run(repo: lib.Repo, move d: Deal, specs: Vec<str>) -> u8 needs { Sys } fails { lib.Pass } {
+    let t: Table = Table { deal: move d, repo: repo.clone(), paint: lib.Paint.new(), diffs: lib.Paint.new() }
+    t.paint.settle(repo.config, "interactive")?
+    t.diffs.settle(repo.config, "diff")?
+    let _ = bit.write.pick.silently(["update-index", "-q", "--refresh"])
+    let plain: str = t.changes(specs, false)?
+    let shown: str = if t.paint.on || t.diffs.on { t.changes(specs, true)? } else { "" }
+    if !shown.is_empty() && t.diffs.on { if repo.config.text("interactive", .None, "difffilter")? is .Some(f) {
+        shown = filtered(repo, lib.text(f)?, shown)?
+        if lines_of(std.bytes.of_str(shown)).len() != lines_of(std.bytes.of_str(plain)).len() {
+            lib.report("fatal: mismatched output from interactive.diffFilter\nhint: Your filter must maintain a one-to-one correspondence\nhint: between its input and output lines.")
+            return 128
+        }
+    } }
+    let binary: u64 = 0
+    let parts: Vec<Part> = parts_of(std.bytes.of_str(plain), std.bytes.of_str(shown), mut binary)
+    if !repo.prefix.is_empty() { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+    if parts.is_empty() { t.wrong(if binary > 0 { "Only binary files changed." } else { "No changes." }); return 0 }
+    for p in mut parts { if t.go_through(mut p)? { break } }
+    0
+}
+
+/// What a command of the user's makes of a patch in colours.
+fn filtered(repo: lib.Repo, command: str, patch: str) -> str needs { Sys } fails { lib.Pass } {
+    let file: str = "${repo.git_dir}/bit-filter-${bit.sys.pid()}"
+    bit.sys.write_file(file, std.bytes.of_str(patch)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let done: Result<str, lib.Pass> = try {
+        let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([std.sys.RawCommand.new(bit.sys.words(["/bin/sh", "-c", "( $command\n) < \"$$1\"", "sh", file.clone()]))], 1) catch { _ => fail lib.Pass {} }
+        std.text.from_utf8_lossy(all[0].stdout).clone()
+    }
+    std.os.unlink_bytes_quiet(file)
+    done?
+}
+
+fn Table.changes(t: Table, specs: Vec<str>, coloured: bool) -> str needs { Sys } fails { lib.Pass } {
+    let words: Vec<str> = []
+    for one in ["noprefix=false", "mnemonicprefix=false", "context=3", "interhunkcontext=0", "suppressblankempty=false", "relative=false", "ignoresubmodules=dirty"] { words.push("-c"); words.push("diff.$one") }
+    for w in ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--submodule=short", if coloured { "--color=always" } else { "--no-color" }] { words.push(w.clone()) }
+    for w in t.deal.asks { words.push(w.clone()) }
+    words.push("--")
+    for s in specs { words.push(s.clone()) }
+    bit.write.pick.ask(words) catch { bit.write.pick.Stop { text, .. } => { lib.report(text); fail lib.Pass {} }, _ => ? }
+}
+
+fn lines_of(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < d.len { let end: u64 = std.bytes.find_byte(d, at, d.len, '\n'); out.push(std.slice.to_vec(d[at..end])); at = end + 1 }
+    out
+}
+
+/// Cuts a patch into files and hunks. Of binary files it only counts how many there are.
+fn parts_of(plain: [u8], coloured: [u8], mut binary: u64) -> Vec<Part> {
+    let (lines, shown): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (lines_of(plain), lines_of(coloured))
+    if shown.len() != lines.len() { shown = lines.clone() }
+    let out: Vec<Part> = []
+    let k: u64 = 0
+    while k < lines.len() {
+        let p: Part = Part { head: [lines[k].clone()], shown: [shown[k].clone()], hunks: [] }
+        let mode: Hunk = Hunk { kind: 'm' }
+        let odd: bool = false
+        k += 1
+        while k < lines.len() && !lib.starts(lines[k], b"@@ ") && !lib.starts(lines[k], b"diff --git ") {
+            let l: [u8] = lines[k]
+            if lib.starts(l, b"old mode ") || lib.starts(l, b"new mode ") { mode.lines.push(lines[k].clone()); mode.shown.push(shown[k].clone()); k += 1; continue }
+            if lib.starts(l, b"Binary files ") { odd = true }
+            if lib.starts(l, b"new file mode ") { p.sort = 'a' } else if lib.starts(l, b"deleted file mode ") { p.sort = 'd' }
+            p.head.push(lines[k].clone())
+            p.shown.push(shown[k].clone())
+            k += 1
+        }
+        if !mode.lines.is_empty() { p.hunks.push(move mode) }
+        while k < lines.len() && lib.starts(lines[k], b"@@ ") {
+            let h: Hunk = ranges(lines[k])
+            h.top = shown[k].clone()
+            k += 1
+            while k < lines.len() && !lib.starts(lines[k], b"@@ ") && !lib.starts(lines[k], b"diff --git ") { h.lines.push(lines[k].clone()); h.shown.push(shown[k].clone()); k += 1 }
+            p.hunks.push(move h)
+        }
+        if odd { binary += 1; continue }
+        if p.hunks.is_empty() { if p.sort == 0 { continue }; p.hunks.push(Hunk { kind: 'f' }) }
+        out.push(move p)
+    }
+    out
+}
+
+/// Reads `@@ -1,2 +3,4 @@ fn x`.
+fn ranges(l: [u8]) -> Hunk {
+    let h: Hunk = Hunk { kind: 'h', old_count: 1, new_count: 1 }
+    let n: Vec<u64> = []
+    let commas: Vec<bool> = []
+    let k: u64 = 3
+    while k < l.len && n.len() < 4 {
+        if l[k] == '@' { break }
+        if l[k] == '-' || l[k] == '+' || l[k] == ',' {
+            commas.push(l[k] == ',')
+            k += 1
+            let v: u64 = 0
+            while k < l.len && l[k] >= '0' && l[k] <= '9' { v = v * 10 + (l[k] - '0').to_u64(); k += 1 }
+            n.push(v)
+        } else { k += 1 }
+    }
+    let i: u64 = 0
+    if i < n.len() { h.old = n[i]; i += 1 }
+    if i < n.len() && commas[i] { h.old_count = n[i]; i += 1 }
+    if i < n.len() { h.new = n[i]; i += 1 }
+    if i < n.len() && commas[i] { h.new_count = n[i] }
+    let end: u64 = std.bytes.find(l, 3, l.len, b"@@")
+    if end + 2 < l.len { h.tail = std.text.from_utf8_lossy(l[end + 2..]).clone() }
+    h
+}
+
+fn Hunk.title(h: Hunk) -> str {
+    let (a, b): (str, str) = (if h.old_count == 1 { "" } else { ",${h.old_count}" }, if h.new_count == 1 { "" } else { ",${h.new_count}" })
+    "@@ -${h.old}$a +${h.new}$b @@"
+}
+
+/// Into how many a hunk can be split: one for each run of changes.
+fn Hunk.runs(h: Hunk) -> u64 {
+    if h.kind != 'h' { return 1 }
+    let (n, changes): (u64, bool) = (0, false)
+    for l in h.lines { let c: u8 = if l.is_empty() { ' ' } else { l[0] }; if c == '-' || c == '+' { if !changes { n += 1 }; changes = true } else if c != '\\' { changes = false } }
+    n
+}
+
+/// A hunk for each run of changes. What stands between two belongs to both.
+fn Hunk.split(h: Hunk) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let sort: Vec<u8> = []
+    for l in h.lines { let c: u8 = if l.is_empty() { ' ' } else { l[0] }; sort.push(if c == '\\' && !sort.is_empty() { sort[sort.len() - 1] } else { c }) }
+    let (k, old, new): (u64, u64, u64) = (0, h.old, h.new)
+    let total: u64 = h.runs()
+    for n in 0..total {
+        let one: Hunk = Hunk { kind: 'h', old, new, tail: if n == 0 { h.tail.clone() } else { "" } }
+        let (i, a, b): (u64, u64, u64) = (k, old, new)
+        while i < sort.len() && sort[i] == ' ' { one.take(h, i, mut a, mut b); i += 1 }
+        while i < sort.len() && sort[i] != ' ' { one.take(h, i, mut a, mut b); i += 1 }
+        // Here the next one starts.
+        k = i
+        old = a
+        new = b
+        while i < sort.len() && sort[i] == ' ' { one.take(h, i, mut a, mut b); i += 1 }
+        out.push(move one)
+    }
+    out
+}
+
+fn Hunk.take(mut one: Hunk, h: Hunk, i: u64, mut a: u64, mut b: u64) {
+    let c: u8 = if h.lines[i].is_empty() { ' ' } else { h.lines[i][0] }
+    one.lines.push(h.lines[i].clone())
+    one.shown.push(h.shown[i].clone())
+    if c == ' ' || c == '-' { one.old_count += 1; a += 1 }
+    if c == ' ' || c == '+' { one.new_count += 1; b += 1 }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = bit.sys.say(text) }
+
+/// One answer, without its end. `None` when there are no more. Byte by byte, for an editor to find the rest.
+fn answer() -> Option<str> needs { std.os.Libc } {
+    let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: i64 = std.os.Libc.read(0, mut one.slice_mut(0, 1)) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if n <= 0 { if all.len() == 0 { return .None }; break }
+        if one.byte(0) == '\n' { break }
+        all.push_byte(one.byte(0))
+    }
+    .Some(std.text.from_utf8_lossy(all).trim_end().clone())
+}
+
+fn Table.wrong(t: Table, text: str) needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    t.paint.put("interactive.error", text, mut out)
+    out.push_byte('\n')
+    let _ = bit.sys.say(out)
+}
+
+fn Table.show(t: Table, h: Hunk) needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if h.kind == 'h' && !h.top.is_empty() { out.push_bytes(h.top); out.push_byte('\n') }
+    else if h.kind == 'h' { t.diffs.put("diff.frag", h.title(), mut out); if !h.tail.is_empty() { t.diffs.put("diff.func", h.tail, mut out) }; out.push_byte('\n') }
+    for l in h.shown { out.push_bytes(l); out.push_byte('\n') }
+    let _ = bit.sys.say(out)
+}
+
+/// Goes through one file. `true` when somebody has had enough.
+fn Table.go_through(t: Table, mut p: Part) -> bool needs { Sys } fails { lib.Pass } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    for l in p.shown { head.push_bytes(l); head.push_byte('\n') }
+    let _ = bit.sys.say(head)
+    let (at, drawn): (u64, Option<u64>) = (0, .None)
+    let (quits, can): (bool, Vec<u8>) = (false, [])
+    while true {
+        if at >= p.hunks.len() { at = 0 }
+        let n: u64 = p.hunks.len()
+        let (before, after): (Option<u64>, Option<u64>) = (.None, .None)
+        for k in 0..at { if p.hunks[k].choice == 0 { before = .Some(k) } }
+        for k in at + 1..n { if p.hunks[k].choice == 0 { after = .Some(k); break } }
+        let h: Hunk = p.hunks[at].clone()
+        if before.is_none() && after.is_none() && h.choice != 0 { break }
+        if drawn != .Some(at) { t.show(h); drawn = .Some(at) }
+        let keys: str = "y,n,q,a,d"
+        let may: Vec<u8> = []
+        if before.is_some() { may.push('k') }
+        if at > 0 { may.push('K') }
+        if after.is_some() { may.push('j') }
+        if at + 1 < n { may.push('J') }
+        if n > 1 { may.push('g'); may.push('/') }
+        if h.runs() > 1 { may.push('s') }
+        if h.kind == 'h' && p.sort != 'd' { may.push('e') }
+        may.push('p')
+        // What was possible once in a file stays so, as with git.
+        for c in may { keys.push(","); keys.push(std.text.from_utf8_lossy([c])); if !can.contains(c) { can.push(c) } }
+        let what: str = if h.kind == 'm' { "mode change" } else if p.sort == 'd' { "deletion" } else if p.sort == 'a' { "addition" } else { "this hunk" }
+        let title: std.bytes.Bytes = std.bytes.Bytes.new()
+        t.paint.put("interactive.prompt", "(${at + 1}/$n) ${t.deal.verb[0..1].upper()}${t.deal.verb[1..]} $what${t.deal.tail} [$keys,?]? ", mut title)
+        let _ = bit.sys.say(title)
+        let .Some(said) = answer() else { break }
+        if said.is_empty() { continue }
+        let c: u8 = said.byte(0)
+        if said.len() > 1 && c != 'g' && c != '/' { t.wrong("Only one letter is expected, got '$said'"); continue }
+        match c {
+            'y' | 'Y' => { p.hunks[at].choice = 1; at = after ?? n },
+            'n' | 'N' => { p.hunks[at].choice = 2; at = after ?? n },
+            'a' | 'A' | 'd' | 'D' | 'q' | 'Q' => {
+                for k in at..n { if p.hunks[k].choice == 0 { p.hunks[k].choice = if c == 'a' || c == 'A' { 1 } else { 2 } } }
+                at = n
+                if c == 'q' || c == 'Q' { quits = true; break }
+            },
+            'K' => if can.contains('K') { at = if at > 0 { at - 1 } else { 0 } } else { t.wrong("No previous hunk") },
+            'J' => if can.contains('J') { at += 1 } else { t.wrong("No next hunk") },
+            'k' => if can.contains('k') { at = before ?? 0 } else { t.wrong("No previous hunk") },
+            'j' => if can.contains('j') { at = after ?? 0 } else { t.wrong("No next hunk") },
+            'g' => if can.contains('g') { if t.go_to(p, at, said[1..].trim().clone()) is .Some(k) { at = k } } else { t.wrong("No other hunks to goto") },
+            '/' => if can.contains('/') { if t.search(p, at, said[1..].clone()) is .Some(k) { at = k } } else { t.wrong("No other hunks to search") },
+            's' => if can.contains('s') {
+                let parts: Vec<Hunk> = h.split()
+                say("${t.paint.start("interactive.header")}Split into ${parts.len()} hunks.${t.paint.stop()}\n")
+                let all: Vec<Hunk> = []
+                for k in 0..n { if k == at { for one in parts { all.push(one.clone()) } } else { all.push(p.hunks[k].clone()) } }
+                p.hunks = all
+                drawn = .None
+            } else { t.wrong("Sorry, cannot split this hunk") },
+            'e' | 'E' => if can.contains('e') { if t.edit(p, h)? is .Some(made) { p.hunks[at] = made; at = after ?? n } } else { t.wrong("Sorry, cannot edit this hunk") },
+            'p' | 'P' => { drawn = .None },
+            '?' => t.help(may),
+            _ => t.wrong("Unknown command '$said' (use '?' for help)"),
+        }
+    }
+    let any: bool = for h in p.hunks { if h.choice == 1 { break true } } else { false }
+    if any { t.put(p)? }
+    say("\n")
+    quits
+}
+
+fn Table.help(t: Table, may: Vec<u8>) needs { std.sys.Stdio } {
+    let (v, tail): (str, str) = (t.deal.verb.clone(), t.deal.tail.clone())
+    let all: Vec<str> = ["y - $v this hunk$tail", "n - do not $v this hunk$tail", "q - quit; do not $v this hunk or any of the remaining ones", "a - $v this hunk and all later hunks in the file", "d - do not $v this hunk or any of the later hunks in the file"]
+    let keys: [(u8, str); 9] = [('j', "leave this hunk undecided, see next undecided hunk"), ('J', "leave this hunk undecided, see next hunk"), ('k', "leave this hunk undecided, see previous undecided hunk"), ('K', "leave this hunk undecided, see previous hunk"),
+        ('g', "select a hunk to go to"), ('/', "search for a hunk matching the given regex"), ('s', "split the current hunk into smaller hunks"), ('e', "manually edit the current hunk"), ('p', "print the current hunk, 'P' to use the pager")]
+    for (key, text) in keys {
+        if may.contains(key) { all.push("${std.text.from_utf8_lossy([key])} - $text") }
+    }
+    all.push("? - print help")
+    // The first ones are all in one colour.
+    say("${t.paint.start("interactive.help")}${all[0]}\n${all[1]}\n${all[2]}\n${all[3]}\n${all[4]}\n${t.paint.stop()}")
+    for l in all[5..] { say("${t.paint.start("interactive.help")}$l${t.paint.stop()}\n") }
+}
+
+/// A line of the list that `g` shows.
+fn Hunk.brief(h: Hunk) -> str {
+    let out: str = " -${h.old},${h.old_count} +${h.new},${h.new_count} "
+    while out.len() < 20 { out.push(" ") }
+    for l in h.lines { if l.len() > 0 && (l[0] == '-' || l[0] == '+') { out.push(std.text.from_utf8_lossy(l)); break } }
+    if out.len() > 80 { let cut: u64 = 80; while !out.is_char_boundary(cut) { cut -= 1 }; out = out[0..cut].clone() }
+    out
+}
+
+fn Table.go_to(t: Table, p: Part, at: u64, typed: str) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
+    let said: str = typed.clone()
+    let n: u64 = p.hunks.len()
+    let k: u64 = if at > 10 { at - 10 } else { 0 }
+    while said.is_empty() {
+        let end: u64 = std.num.min(k + 20, n)
+        while k < end { let h: Hunk = p.hunks[k].clone(); let no: str = "${k + 1}"; say("${if h.choice == 1 { "+" } else if h.choice == 2 { "-" } else { " " }}${if no.len() < 2 { " " } else { "" }}$no: ${h.brief()}\n"); k += 1 }
+        say(if k < n { "go to which hunk (<ret> to see more)? " } else { "go to which hunk? " })
+        said = (answer() ?? { return .None }).trim().clone()
+    }
+    let .Some(w) = try_number(said) else { t.wrong("Invalid number: '$said'"); return .None }
+    if w > 0 && w <= n { return .Some(w - 1) }
+    t.wrong("Sorry, only $n hunk${if n == 1 { "" } else { "s" }} available.")
+    .None
+}
+
+fn try_number(s: str) -> Option<u64> { let n: u64 = std.num.parse_u64(s) ?? { return .None }; .Some(n) }
+
+fn Table.search(t: Table, p: Part, at: u64, typed: str) -> Option<u64> needs { std.sys.Stdio, std.os.Libc } {
+    let want: str = typed.clone()
+    if want.is_empty() { say("search for regex? "); want = answer() ?? { return .None }; if want.is_empty() { return .None } }
+    let m: Result<regex.Matcher, lib.Pass> = try { let r: read.Pattern = read.translate(std.bytes.of_str(want), .Extended, false, false)?; try { regex.Matcher.compile(r.strict, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail lib.Pass {} } }
+    let .Ok(one) = m else { t.wrong("Malformed search regexp $want: Invalid regular expression"); return .None }
+    let n: u64 = p.hunks.len()
+    for j in 0..n {
+        let k: u64 = (at + j) % n
+        if regex.is_match(one, "${p.hunks[k].title()}${p.hunks[k].tail}") { return .Some(k) }
+        for l in p.hunks[k].lines { if regex.is_match(one, std.text.from_utf8_lossy(l)) { return .Some(k) } }
+    }
+    t.wrong("No hunk matches the given pattern")
+    .None
+}
+
+/// The chosen hunks of a file as a patch.
+fn Part.patch(p: Part, back: bool) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for l in p.head {
+        // Another mode stands behind the first line.
+        out.push_bytes(l)
+        out.push_byte('\n')
+        if lib.starts(l, b"diff --git ") { for h in p.hunks { if h.kind == 'm' && h.choice == 1 { for m in h.lines { out.push_bytes(m); out.push_byte('\n') } } } }
+    }
+    let (k, moved): (u64, i64) = (0, 0)
+    // For another mode alone the names say enough.
+    if p.sort == 0 && !(for h in p.hunks { if h.kind == 'h' && h.choice == 1 { break true } } else { false }) {
+        out.clear()
+        out.push_bytes(p.head[0])
+        out.push_byte('\n')
+        for h in p.hunks { if h.kind == 'm' && h.choice == 1 { for m in h.lines { out.push_bytes(m); out.push_byte('\n') } } }
+    }
+    while k < p.hunks.len() {
+        if p.hunks[k].kind != 'h' { k += 1; continue }
+        let h: Hunk = p.hunks[k].clone()
+        if h.choice != 1 { moved -= h.new_count.to_i64() - h.old_count.to_i64(); k += 1; continue }
+        // `apply` looks for the lines first where they are afterwards, and with lines that are all alike it takes what it finds there.
+        if back { h.old = std.num.max(h.old.to_i64() - moved, 0).to_u64() } else { h.new = std.num.max(h.new.to_i64() + moved, 0).to_u64() }
+        moved += h.grown
+        k += 1
+        // Two that share lines are one again.
+        let end: u64 = p.hunks[k - 1].old + p.hunks[k - 1].old_count
+        while k < p.hunks.len() && p.hunks[k].kind == 'h' && p.hunks[k].choice == 1 && p.hunks[k].old < end {
+            let next: Hunk = p.hunks[k].clone()
+            let skip: u64 = end - next.old
+            end = next.old + next.old_count
+            moved += next.grown
+            h.lines.truncate(h.lines.len() - std.num.min(skip, h.lines.len()))
+            for l in next.lines { h.lines.push(l.clone()) }
+            h.old_count += next.old_count - std.num.min(skip, next.old_count)
+            h.new_count += next.new_count - std.num.min(skip, next.new_count)
+            k += 1
+        }
+        out.push_str("${h.title()}\n")
+        for l in h.lines { out.push_bytes(l); out.push_byte('\n') }
+    }
+    out
+}
+
+/// Whether a patch goes in, and what there is to say when it doesn't.
+fn Table.apply(t: Table, patch: [u8], more: Vec<str>) -> Option<str> needs { Sys } fails { lib.Pass } {
+    let file: str = "${t.repo.git_dir}/bit-hunks-${bit.sys.pid()}"
+    bit.sys.write_file(file, std.slice.to_vec(patch)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let words: Vec<str> = ["apply"]
+    for w in more { words.push(w.clone()) }
+    if t.deal.back { words.push("-R") }
+    words.push(file.clone())
+    // What it says goes to the user, also where the patch goes in.
+    let bad: Result<Option<str>, std.sys.IoError> = try {
+        let all: Vec<str> = [std.sys.Process.self_path()?]
+        for w in words { all.push(w.clone()) }
+        let o: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([std.sys.RawCommand.new(bit.sys.words(all))], 1)?
+        let said: str = std.text.from_utf8_lossy(o[0].stderr).trim_end().clone()
+        if o[0].status is .Code { code: 0 } { if !said.is_empty() { lib.report(said) }; .None } else { .Some(said) }
+    }
+    std.os.unlink_bytes_quiet(file)
+    let .Ok(answer) = bad else { fail lib.Pass {} }
+    answer
+}
+
+/// Brings the chosen hunks to where they belong.
+fn Table.put(t: Table, p: Part) needs { Sys } fails { lib.Pass } {
+    let patch: std.bytes.Bytes = p.patch(t.deal.back)
+    if t.deal.staged && t.deal.disk {
+        let index: Option<str> = t.apply(patch, ["--check", "--cached"])?
+        let disk: Option<str> = t.apply(patch, ["--check"])?
+        if index.is_none() && disk.is_none() { let _ = t.apply(patch, ["--cached"])?; let _ = t.apply(patch, [])? }
+        else if index is .Some(why) {
+            lib.report(why)
+            t.wrong("The selected hunks do not apply to the index!")
+            let yes: bool = loop {
+                say("${t.paint.start("interactive.prompt")}Apply them to the worktree anyway? ${t.paint.stop()}")
+                let .Some(a) = answer() else { break false }
+                if a.is_empty() { continue }
+                if a.byte(0) == 'y' || a.byte(0) == 'Y' { break true }
+                if a.byte(0) == 'n' || a.byte(0) == 'N' { break false }
+            }
+            if yes { if t.apply(patch, [])? is .Some(e) { lib.report(e) } } else { t.wrong("Nothing was applied.\n") }
+        } else if disk is .Some(why) { lib.report(why) }
+    } else if t.apply(patch, if t.deal.staged { ["--cached"] } else { [] })? is .Some(why) { lib.report("$why\nerror: 'git apply' failed") }
+    let _ = bit.write.pick.silently(["update-index", "-q", "--refresh"])
+}
+
+/// Lets somebody change a hunk by hand. Nothing when it stays as it was.
+fn Table.edit(t: Table, p: Part, h: Hunk) -> Option<Hunk> needs { Sys } fails { lib.Pass } {
+    let file: str = "${t.repo.git_dir}/addp-hunk-edit.diff"
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_str("# Manual hunk edit mode -- see bottom for a quick guide.\n${h.title()}${h.tail}\n")
+    for l in h.lines { text.push_bytes(l); text.push_byte('\n') }
+    let (out, into): (str, str) = if t.deal.back { ("+", "-") } else { ("-", "+") }
+    text.push_str("# ---\n# To remove '$out' lines, make them ' ' lines (context).\n# To remove '$into' lines, delete them.\n# Lines starting with # will be removed.\n# If the patch applies cleanly, the edited hunk will immediately be marked for ${t.deal.doing}.\n# If it does not apply cleanly, you will be given an opportunity to\n# edit again.  If all lines of the hunk are removed, then the edit is\n# aborted and the hunk is left unchanged.\n")
+    while true {
+        bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        let who: std.bytes.Bytes = bit.ident.identity(t.repo.config, "author")?
+        let fine: bool = bit.write.edit.open(t.repo.config, file, ".git/index", t.repo.prefix, who, false)?
+        let typed: std.bytes.Bytes = lib.read_small(file, 1 << 30)? ?? std.bytes.Bytes.new()
+        std.os.unlink_bytes_quiet(file)
+        if !fine { return .None }
+        let made: Hunk = Hunk { kind: 'h', old: h.old, new: h.new, tail: h.tail.clone(), choice: 1 }
+        made.grown = h.grown
+        for l in lines_of(typed) {
+            if l.len() > 0 && l[0] == '#' { continue }
+            if lib.starts(l, b"@@ ") && made.lines.is_empty() { let r: Hunk = ranges(l); made.old = r.old; made.new = r.new; continue }
+            let c: u8 = if l.is_empty() { ' ' } else { l[0] }
+            if c == ' ' || c == '-' { made.old_count += 1 }
+            if c == ' ' || c == '+' { made.new_count += 1 }
+            made.lines.push(l.clone())
+            let drawn: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !t.diffs.on || c == ' ' || c == '\\' { drawn.push_bytes(l) } else { t.diffs.put(if c == '-' { "diff.old" } else { "diff.new" }, l, mut drawn) }
+            made.shown.push(std.slice.to_vec(drawn))
+        }
+        made.grown += made.new_count.to_i64() - made.old_count.to_i64() - (h.new_count.to_i64() - h.old_count.to_i64())
+        if made.lines.is_empty() { return .None }
+        // All that is chosen by now has to go in together.
+        let whole: Part = Part { head: p.head.clone(), shown: [], sort: p.sort, hunks: [] }
+        for one in p.hunks { if one.kind == 'h' && one.old == h.old && one.new == h.new { whole.hunks.push(made.clone()) } else { whole.hunks.push(one.clone()) } }
+        let bad: Option<str> = t.apply(whole.patch(t.deal.back), if t.deal.staged && !t.deal.disk { ["--check", "--cached"] } else { ["--check"] })?
+        let .Some(why) = bad else { return .Some(made) }
+        lib.report("$why\nerror: 'git apply --cached' failed")
+        let again: bool = loop {
+            say("${t.paint.start("interactive.prompt")}Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ${t.paint.stop()}")
+            let .Some(a) = answer() else { break false }
+            if a.is_empty() { continue }
+            if a.byte(0) == 'y' || a.byte(0) == 'Y' { break true }
+            if a.byte(0) == 'n' || a.byte(0) == 'N' { break false }
+        }
+        if !again { return .None }
+        text.clear()
+        text.push_bytes(typed)
+    }
+    .None
+}
+
+/// Whether `--patch` is asked for.
+pub fn wanted(args: Vec<std.bytes.Bytes>) -> bool {
+    for k in 1..args.len() { if std.bytes.eq(args[k], b"--") { return false }; if std.bytes.eq(args[k], b"-p") || std.bytes.eq(args[k], b"--patch") { return true } }
+    false
+}
+
+/// `add`, `reset`, `checkout` and `restore` with `--patch`.
+pub fn start(command: str, args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let here: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try { .Done { status: begin(command, args)? } } catch {
+        bit.write.pick.Stop { text, status } => { if !text.is_empty() { lib.report(text) }; .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(here) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn begin(command: str, args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let words: Vec<str> = []
+    let (split, source): (Option<u64>, Option<str>) = (.None, .None)
+    let (index, disk): (bool, bool) = (false, false)
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        k += 1
+        if split.is_some() || !a.starts_with("-") || a == "-" { words.push(a); continue }
+        match a {
+            "--" => { split = .Some(words.len()) },
+            "-p" | "--patch" => {},
+            "-A" | "--all" | "-u" | "--update" if command == "add" => {},
+            "-n" | "--dry-run" if command == "add" => fail bit.write.pick.Stop { text: "fatal: options '--dry-run' and '--interactive/--patch' cannot be used together", status: 128 },
+            "-b" | "-B" if command == "checkout" => fail bit.write.pick.Stop { text: "fatal: Cannot update paths and switch to branch '${if k < args.len() { lib.text(args[k])?.clone() } else { "" }}' at the same time.", status: 128 },
+            "-S" | "--staged" if command == "restore" => { index = true },
+            "-W" | "--worktree" if command == "restore" => { disk = true },
+            "-SW" | "-WS" if command == "restore" => { index = true; disk = true },
+            "-s" | "--source" if command == "restore" => { if k >= args.len() { fail lib.Pass {} }; source = .Some(lib.text(args[k])?.clone()); k += 1 },
+            "-q" | "--quiet" if command == "reset" || command == "checkout" => {},
+            "--hard" | "--soft" | "--mixed" | "--merge" | "--keep" if command == "reset" => fail bit.write.pick.Stop { text: "fatal: options '--patch' and '--{hard,mixed,soft}' cannot be used together", status: 128 },
+            _ => { if a.starts_with("--source=") && command == "restore" { source = .Some(a[9..].clone()) } else { fail lib.Pass {} } },
+        }
+    }
+    let repo: lib.Repo = bit.env.open_shared()?
+    bit.env.plain_index(repo, true)?
+    bit.settings.files(repo.config)?
+    let _ = bit.write.pick.head_of(repo) catch { _ => fail lib.Pass {} }
+    // A commit can stand before the paths.
+    if (command == "reset" || command == "checkout") && !words.is_empty() && split != .Some(0) {
+        let rev: str = words[0].clone()
+        let good: bool = bit.write.pick.silently(["rev-parse", "--verify", "-q", "$rev^{tree}"]) || command == "checkout" && rev.contains("...")
+        if good && split.is_none() && repo.has(rev) { fail lib.Pass {} }
+        if split == .Some(1) && !good || split is .Some(n) && n > 1 { fail lib.Pass {} }
+        if split.is_none() && !good && !repo.has(rev) && command == "reset" { fail bit.write.pick.Stop { text: "fatal: ambiguous argument '$rev': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", status: 128 } }
+        if good { source = .Some(rev); words = [words[j].clone() for j in 1..words.len()] }
+    }
+    // `A...B` is what both have in common.
+    if source is .Some(w) { let dots: u64 = std.bytes.find(w, 0, w.len(), "..."); if dots < w.len() && command != "reset" {
+        let (a, b): (str, str) = (w[0..dots].clone(), w[dots + 3..].clone())
+        source = .Some(bit.write.pick.ask(["merge-base", if a.is_empty() { "HEAD" } else { a }, if b.is_empty() { "HEAD" } else { b }])?.trim().clone())
+    } }
+    let place: Place = match command { "add" => .Index, "reset" => .Unstage, "checkout" => if source.is_some() { .Both } else { .Disk }, _ => if index && disk { .Both } else if index { .Unstage } else { .Disk } }
+    if command == "restore" && index && disk && source.is_none() { source = .Some("HEAD") }
+    run(repo, deal(place, source), words)?
+}

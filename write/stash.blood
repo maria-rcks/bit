@@ -10,6 +10,9 @@ struct Ask {
     ignored: bool = false
     /// `-k`: what is staged stays.
     keep: bool = false
+    /// `--patch`, and `--no-keep-index` beside it.
+    patch: bool = false
+    loose: bool = false
     /// `-S`: only what is staged.
     staged: bool = false
     /// The paths of `push`, as they were typed.
@@ -22,7 +25,7 @@ struct Ask {
 struct Kept { id: lib.Oid, base: lib.Oid, staged: lib.Oid, work: lib.Oid, untracked: Option<lib.Oid> }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+    needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let r: Option<u8> = try {
@@ -88,14 +91,14 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
         match a {
             "--quiet" => { q.quiet = true }, "--index" => { if !(q.deed is .Pop || q.deed is .Apply) { fail lib.Pass {} }; q.index = true },
             "--include-untracked" => { q.untracked = true }, "--no-include-untracked" => { q.untracked = false }, "--all" => { q.untracked = true; q.ignored = true },
-            "--keep-index" => { q.keep = true }, "--no-keep-index" => { q.keep = false }, "--staged" => { q.staged = true },
+            "--keep-index" => { q.keep = true }, "--no-keep-index" => { q.keep = false; q.loose = true }, "--patch" => { q.patch = true }, "--staged" => { q.staged = true },
             "--message" => { if k >= args.len() { fail lib.Pass {} }; text = .Some(lib.text(args[k])?); k += 1 },
             _ => {
                 if a.starts_with("--message=") { text = .Some(a[10..].clone()) } else if a.starts_with("--") { fail lib.Pass {} } else {
                     let i: u64 = 1
                     while i < a.len() {
                         match a.byte(i) {
-                            'q' => { q.quiet = true }, 'u' => { q.untracked = true }, 'a' => { q.untracked = true; q.ignored = true }, 'k' => { q.keep = true }, 'S' => { q.staged = true },
+                            'q' => { q.quiet = true }, 'u' => { q.untracked = true }, 'a' => { q.untracked = true; q.ignored = true }, 'k' => { q.keep = true }, 'p' => { q.patch = true }, 'S' => { q.staged = true },
                             'm' => {
                                 if i + 1 < a.len() { text = .Some(a[i + 1..].clone()) } else { if k >= args.len() { fail lib.Pass {} }; text = .Some(lib.text(args[k])?); k += 1 }
                                 i = a.len()
@@ -108,12 +111,14 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             },
         }
         // The others know only a few of these.
-        if !pushes && (q.untracked || q.keep || q.staged || (text.is_some() && !(q.deed is .Store))) { fail lib.Pass {} }
+        if !pushes && (q.untracked || q.keep || q.staged || q.patch || (text.is_some() && !(q.deed is .Store))) { fail lib.Pass {} }
         if text is .Some(t) { q.message = std.slice.to_vec(std.bytes.of_str(t)) }
     }
     if saves { if !words.is_empty() { q.message = std.slice.to_vec(std.bytes.of_str(joined(words))) }; words = [] }
     if pushes {
         for w in words { if w.is_empty() { fail lib.Pass {} } }
+        if q.patch && q.untracked { fail Stop { text: "Can't use --patch and --include-untracked or --all at the same time", status: 1 } }
+        if q.patch && q.staged { fail lib.Pass {} }
         // Git takes them apart in a way of its own then.
         if q.staged && (q.untracked || q.keep || !words.is_empty()) { fail lib.Pass {} }
         q.paths = words
@@ -211,9 +216,74 @@ pub fn work_of(repo: lib.Repo, mut store: lib.Store) -> Work
     Work { gone, puts, tree: bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)? }
 }
 
-priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid>) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+/// `--patch`: the hunks somebody chooses go into the stash and out of the files. The index stays as it is.
+priv fn push_some(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8 needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
+    let head: lib.Oid = bit.names.one(repo, mut store, "HEAD")?
+    let commit: lib.Commit = lib.read_commit(mut store, head)?
+    let look: Vec<str> = ["diff", "--quiet", "HEAD", "--"]
+    for p in q.paths { look.push(p.clone()) }
+    if bit.write.pick.silently(look) { if !q.quiet { let _ = bit.sys.say("No local changes to save\n") }; return 0 }
+    let staged: lib.Oid = lib.Oid.from_hex(asked(["write-tree"])?.trim()) ?? { fail lib.Pass {} }
+    // The hunks go into an index of their own, which starts as the last commit.
+    let apart: str = "${repo.git_dir}/index.stash.${bit.sys.pid()}"
+    let old: Option<std.bytes.Bytes> = std.os.env_bytes("GIT_INDEX_FILE")
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_INDEX_FILE"), lib.c_path(apart), 1)
+    let made: Result<str, lib.Pass> = try {
+        let _ = asked(["read-tree", "HEAD"])?
+        let _ = bit.write.choose.run(repo, bit.write.choose.deal(.Stash, .None), q.paths)?
+        asked(["write-tree"])?
+    }
+    if old is .Some(v) { let _ = lib.ReadSys.setenv(lib.c_path("GIT_INDEX_FILE"), lib.c_path(std.text.from_utf8_lossy(v)), 1) } else { let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_INDEX_FILE")) }
+    std.os.unlink_bytes_quiet(apart)
+    let work: lib.Oid = lib.Oid.from_hex(made?.trim()) ?? { fail lib.Pass {} }
+    if work == commit.tree { if !q.quiet { lib.report("No changes selected") }; return 1 }
+    let author: std.bytes.Bytes = person(repo, "author")?
+    let who: std.bytes.Bytes = person(repo, "committer")?
+    let branch: str = lib.current_branch(repo)? ?? "(no branch)"
+    let digits: u64 = bit.write.commit.abbrev(repo)? ?? store.usual_length(lib.is_alone())?
+    let on: std.bytes.Bytes = std.bytes.Bytes.new()
+    on.push_str("$branch: ${head.hex()[0..store.unique_length(head, digits)?]} ")
+    let _ = lib.put_subject(bit.messages.body_of(lib.message_of(commit)), 0, mut on)
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let first: lib.Oid = record(mut store, mut w, staged, [head], author, who, b"index on ", on, true)?
+    let title: std.bytes.Bytes = std.bytes.Bytes.new()
+    if q.message.len() > 0 { title.push_str("On $branch: "); title.push_bytes(q.message) } else { title.push_str("WIP on "); title.push_bytes(on) }
+    let id: lib.Oid = record(mut store, mut w, work, [head, first], author, who, b"", title, false)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    try { bit.refs.apply(repo, mut keeper, bit.refs.Change { name: "refs/stash", new: .Some(id), message: title.view_of().to_vec(), start_log: true }, who)? } catch {
+        bit.refs.Broken { .. } => { lib.report("Cannot save the current status"); return 1 },
+        lib.Pass {} => fail lib.Pass {},
+    }
+    if !q.quiet { let _ = bit.sys.say("Saved working directory and index state "); let _ = bit.sys.say(title); let _ = bit.sys.say("\n") }
+    // Out of the files it goes as a patch, for the rest to stay.
+    let patch: str = "${repo.git_dir}/bit-stash-${bit.sys.pid()}"
+    let out: Result<(), lib.Pass> = try {
+        let words: Vec<str> = []
+        for one in ["noprefix=false", "mnemonicprefix=false", "interhunkcontext=0", "suppressblankempty=false", "relative=false"] { words.push("-c"); words.push("diff.$one") }
+        for a in ["diff", "-U1", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", id.hex().clone(), "--"] { words.push(a.clone()) }
+        let text: str = asked(words)?
+        bit.sys.write_file(patch, std.bytes.of_str(text)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        let _ = bit.write.pick.ask(["apply", "-R", patch.clone()]) catch { bit.write.pick.Stop { text, .. } => { lib.report(text); fail lib.Pass {} }, _ => ? }
+    }
+    std.os.unlink_bytes_quiet(patch)
+    if out.is_err() { lib.report("Cannot remove worktree changes"); return 1 }
+    if q.loose {
+        let words: Vec<str> = ["reset", "-q", "--"]
+        for p in q.paths { words.push(p.clone()) }
+        if settle(.Reset, words) != 0 { return stuck() }
+    }
+    let _ = bit.write.pick.silently(["update-index", "-q", "--refresh"])
+    0
+}
+
+priv fn asked(words: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } fails { lib.Pass } { bit.write.pick.ask(words) catch { bit.write.pick.Stop { .. } => fail lib.Pass {}, _ => ? } }
+
+priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid>) -> u8
+    needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    if q.patch { return push_some(q, repo, mut store)? }
     let specs: Vec<lib.Spec> = []
     for p in q.paths { specs.push(repo.spec(p)?) }
     let path: str = bit.env.index_of(repo)?
@@ -424,7 +494,7 @@ priv fn before_has(before: Vec<bit.index.Put>, path: [u8]) -> bool { for p in be
 
 /// Brings files and index to what they should be, once all is safe.
 priv fn settle(command: bit.write.checkout.Command, words: Vec<str>, back: bool = false) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+    needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
     match bit.write.checkout.run(command, bit.sys.words(words), back, true) { .Done { status } => if status == 0 { 0 } else { 1 }, .Original => if bit.write.worktree.beside(words) == 0 { 0 } else { 1 } }
 }
@@ -437,7 +507,7 @@ priv fn stuck() -> u8 needs { std.sys.Stdio } {
 
 /// `create`: the commit, by its name, and nothing else.
 priv fn create(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let made: Vec<lib.Oid> = []
     let status: u8 = push(Ask { aside: true, ..q.clone() }, repo, mut store, mut made)?
@@ -470,7 +540,7 @@ priv fn keep_commit(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8 needs { 
 
 /// `branch`: a new branch where the stash was made, with all that is in it.
 priv fn branch(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let k: Kept = kept(repo, mut store, q.which)?
     let on: lib.Oid = lib.read_commit(mut store, k.id)?.parents[0]
@@ -508,7 +578,7 @@ priv fn called(repo: lib.Repo, typed: str, exclude: bool) -> str fails { lib.Pas
 }
 
 /// The commit a stash of everything would be, in no list and with the files as they were.
-pub fn aside(repo: lib.Repo) -> lib.Oid needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn aside(repo: lib.Repo) -> lib.Oid needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let made: Vec<lib.Oid> = []
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let r: Result<u8, lib.Pass> = try push(Ask { deed: .Push, quiet: true, message: std.bytes.of_str("autostash"), aside: true }, repo, mut store, mut made)
@@ -572,7 +642,7 @@ priv fn kept(repo: lib.Repo, mut store: lib.Store, which: u64) -> Kept needs { l
 }
 
 priv fn apply(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let k: Kept = kept(repo, mut store, q.which)?
     // Dropping it comes after the files, too late to find that the date or the log is one for git.
