@@ -259,7 +259,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
     if kind == .Show && q.seek.any() { fail lib.Pass {} }
     // Without a list of files, git shows nothing at all for these.
     if q.shape.filter.len() > 0 && q.shape.filter.byte(0) >= 'a' { fail lib.Pass {} }
-    if q.parents && (q.count || q.sided() || q.paths.len() > 0) { fail lib.Pass {} }
+    if q.parents && (q.count || q.sided()) { fail lib.Pass {} }
     if q.no_walk && (q.order != 0 || q.seek.any() || (kind == .RevList && (q.words.len() != 1 || q.words[0].starts_with("--") || q.words[0].contains("..")))) { fail lib.Pass {} }
     q
 }
@@ -658,7 +658,7 @@ priv fn pick(q: LogQuery, repo: lib.Repo, ready: Ready, mut store: lib.Store, mu
         for i in batch {
             // The walk may have cut parents off where paths don't change, so the first one is looked up again.
             let parents: Vec<lib.Oid> = history.commits[i].parents.clone()
-            if by_changes && walk.specs.len() > 0 { parents = if q.drawn { parents_told(i, history) } else { history.whole(mut store, i)?.parents } }
+            if by_changes && walk.specs.len() > 0 { parents = if q.drawn || q.parents { parents_told(i, history) } else { history.whole(mut store, i)?.parents } }
             let before: Option<lib.Oid> = if by_changes && (parents.len() == 1 || firsts && parents.len() > 1) {
                 let p: u64 = history.load(mut store, parents[0])?
                 .Some(history.commits[p].tree)
@@ -1009,10 +1009,10 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         }
         // A drawing has to know of each parent whether it is shown at all.
         let asked: (u64, u64) = (q.skip, q.most)
-        let thinned: bool = q.drawn && (q.merges.is_some() || q.roots || ready.reads_text() || ready.until != std.u64.MAX)
+        let thinned: bool = q.parents && walk.specs.len() > 0 && (q.most != std.u64.MAX || q.skip > 0) || q.drawn && (q.merges.is_some() || q.roots || ready.reads_text() || ready.until != std.u64.MAX)
         if thinned { q.skip = 0; q.most = std.u64.MAX }
         // With paths, a commit's parents are the next ones that touch them.
-        if q.parents && walk.specs.len() > 0 { fail lib.Pass {} }
+        if q.parents && walk.specs.len() > 0 && q.first_parent { fail lib.Pass {} }
         // Several ranges with paths: which parents of a merge count then is git's to say.
         if ranged && walk.specs.len() > 0 && q.words.len() > 1 && false { fail lib.Pass {} }
         // Git weighs hidden first parents in a way of its own here.
@@ -1162,7 +1162,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             for i in picked {
                 out.push_str(mark_of(q, i, sides))
                 out.push_str(history.commits[i].id.hex()[0..if q.short_ids { store.short_length(history.commits[i].id)? } else { 40 }])
-                if q.parents { for p in history.commits[i].parents { out.push_byte(' '); lib.put_hex(p, mut out) } }
+                if q.parents { for p in if walk.specs.len() > 0 { parents_told(i, history) } else { history.commits[i].parents.clone() } { out.push_byte(' '); lib.put_hex(p, mut out) } }
                 out.push_byte('\n')
             }
         }
@@ -1189,7 +1189,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             if lib.header_line(c, b"encoding ").is_some() { fail lib.Pass {} }
             if !(q.headless && q.layout == .Custom) {
                 out.push_str("${if q.layout == .Oneline { "" } else { "commit " }}${mark_of(q, i, sides)}${c.id.hex()[0..if q.short_ids { store.short_length(c.id)? } else { 40 }]}")
-                if q.parents { for p in c.parents { out.push_str(" ${p.hex()}") } }
+                if q.parents { for p in if walk.specs.len() > 0 { parents_told(i, history) } else { c.parents.clone() } { out.push_str(" ${p.hex()}") } }
                 out.push_byte(if q.layout == .Oneline { ' ' } else { '\n' })
             }
             if q.layout == .Custom {

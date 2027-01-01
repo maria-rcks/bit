@@ -1,0 +1,493 @@
+/// `git fast-export`, by git-fast-export(1) and git-fast-import(1): history as a stream of commands that `fast-import` and other programs read.
+/// Which commits there are, in which order and with which parents, our own `rev-list` says.
+namespace read
+
+bundle Flow = { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+/// Ends the call. What has been written stays.
+struct Halt { text: str }
+
+const EXPORT: str = "usage: git fast-export [<rev-list-opts>]\n\n    --[no-]progress <n>   show progress after <n> objects\n    --[no-]signed-tags <mode>\n                          select handling of signed tags\n    --[no-]tag-of-filtered-object <mode>\n                          select handling of tags that tag filtered objects\n    --[no-]reencode <mode>\n                          select handling of commit messages in an alternate encoding\n    --[no-]export-marks <file>\n                          dump marks to this file\n    --[no-]import-marks <file>\n                          import marks from this file\n    --[no-]import-marks-if-exists <file>\n                          import marks from this file if it exists\n    --[no-]fake-missing-tagger\n                          fake a tagger when tags lack one\n    --[no-]full-tree      output full tree for each commit\n    --[no-]use-done-feature\n                          use the done feature to terminate the stream\n    --no-data             skip output of blob data\n    --data                opposite of --no-data\n    --[no-]refspec <refspec>\n                          apply refspec to exported refs\n    --[no-]anonymize      anonymize output\n    --anonymize-map <from:to>\n                          convert <from> to <to> in anonymized output\n    --[no-]reference-excluded-parents\n                          reference parents which are not in fast-export stream by object id\n    --[no-]show-original-ids\n                          show original object ids of blobs/commits\n    --[no-]mark-tags      label tags with mark ids\n"
+
+/// Options of `fast-export` that have a value.
+const VALUED: [str; 8] = ["--progress", "--signed-tags", "--tag-of-filtered-object", "--reencode", "--export-marks", "--import-marks", "--import-marks-if-exists", "--refspec"]
+
+struct Export {
+    progress: u64 = 0, signed: str = "abort", lost: str = "abort", reencode: str = "abort", marks_to: str = "", marks_from: str = "", marks_maybe: str = ""
+    fake: bool = false, full: bool = false, done: bool = false, bare: bool = false, outer: bool = false, ids: bool = false, mark_tags: bool = false
+    refspecs: Vec<str> = []
+    renames: bool = false
+    /// What is for `rev-list`: options and names, and the paths after them.
+    words: Vec<str> = []
+    paths: Vec<str> = []
+    split: bool = false
+}
+
+/// The stream, and what has gone into it by now.
+struct Outflow { q: Export, out: std.bytes.Bytes, marks: Map<lib.Oid, u64> = Map.new(), last: u64 = 0, count: u64 = 0, sources: Map<lib.Oid, str> = Map.new(), written: bool = false, blobs: Set<lib.Oid> = Set.new(), used: Set<str> = Set.new(), closed: Vec<lib.Oid> = [] }
+
+/// A ref that no commit is written under: a tag object, or one more name for a commit.
+struct Extra { name: str, id: lib.Oid, tag: bool }
+
+fn parse_export(words: Vec<str>) -> Export needs { std.sys.Stdio } fails { lib.Pass, Halt } {
+    let q: Export = Export {}
+    let k: u64 = 1
+    while k < words.len() {
+        let a: str = words[k].clone()
+        k += 1
+        if q.split { q.words.push(a); continue }
+        // The first of these only ends the options. Git forgets it, so paths after it have to be there.
+        if a == "--" { q.split = true; continue }
+        if !a.starts_with("--") { if a == "-M" || a == "-C" || a.starts_with("-M") || a.starts_with("-C") { if a.len() > 2 { fail lib.Pass {} }; q.renames = true } else { q.words.push(a) }; continue }
+        let eq: u64 = std.bytes.find_byte(a, 0, a.len(), '=')
+        let name: str = a[0..eq].clone()
+        let value: str = if eq < a.len() { a[eq + 1..].clone() } else { "" }
+        if for v in VALUED { if v == name { break true } } else { false } {
+            if eq == a.len() { if k >= words.len() { fail Halt { text: "error: option `${name[2..]}' requires a value" } }; value = words[k].clone(); k += 1 }
+            match name {
+                "--progress" => { q.progress = std.num.parse_u64(value) catch { _ => fail lib.Pass {} } },
+                "--signed-tags" => { q.signed = among_ways(value, "abort verbatim ignore warn warn-verbatim warn-strip strip", "Unknown signed-tags mode")? },
+                "--tag-of-filtered-object" => { q.lost = among_ways(value, "abort drop rewrite", "Unknown tag-of-filtered mode")? },
+                "--reencode" => { q.reencode = among_ways(match value { "true" | "on" | "1" => "yes", "false" | "off" | "0" => "no", _ => value }, "abort yes no", "Unknown reencoding mode")? },
+                "--export-marks" => { q.marks_to = value }, "--import-marks" => { q.marks_from = value }, "--import-marks-if-exists" => { q.marks_maybe = value },
+                _ => { q.refspecs.push(value) },
+            }
+            continue
+        }
+        match a {
+            "--fake-missing-tagger" => { q.fake = true }, "--full-tree" => { q.full = true }, "--use-done-feature" => { q.done = true }, "--no-data" => { q.bare = true }, "--data" => { q.bare = false },
+            "--reference-excluded-parents" => { q.outer = true }, "--show-original-ids" => { q.ids = true }, "--mark-tags" => { q.mark_tags = true },
+            "--no-fake-missing-tagger" => { q.fake = false }, "--no-full-tree" => { q.full = false }, "--no-use-done-feature" => { q.done = false },
+            "--no-reference-excluded-parents" => { q.outer = false }, "--no-show-original-ids" => { q.ids = false }, "--no-mark-tags" => { q.mark_tags = false },
+            "--stdin" => fail lib.Pass {},
+            _ => { if a.starts_with("--anonymize") { fail lib.Pass {} }; q.words.push(a) },
+        }
+    }
+    q
+}
+
+fn among_ways(value: str, all: str, why: str) -> str fails { Halt } { for w in all.split(" ") { if w == value { return if value == "ignore" { "verbatim" } else { value.clone() } } }; fail Halt { text: "error: $why: $value" } }
+
+fn fast_export(words: Vec<str>, start: lib.Start) -> u8 needs { Flow } fails { lib.Pass } {
+    if words.len() == 1 || words[1] == "-h" { if words.len() == 1 { tell(EXPORT) } else { let _ = bit.sys.say("$EXPORT\n") }; return 129 }
+    let q: Export = parse_export(words) catch { Halt { text } => { tell(text); return 129 }, _ => ? }
+    let repo: lib.Repo = lib.open_anywhere(start)?
+    repo.config.plain("short")?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    let s: Outflow = Outflow { q: move q, out: std.bytes.Bytes.new() }
+    let store: lib.Store = lib.open_store_of(repo)?
+    let bad: str = ""
+    // An option that nobody knows.
+    let wrong: bool = false
+    let r: Result<(), lib.Pass> = try { .Ok(s.go(repo, packed, mut store)?) } catch { Halt { text } => { bad = text; wrong = text.is_empty(); .Ok(()) }, lib.Pass {} => .Err(lib.Pass {}) }
+    lib.close_store(move store)
+    if r.is_err() { if !s.written { fail lib.Pass {} }; bad = "fatal: fast-export had to stop: this history has something in it that can't be exported yet" }
+    if bad.is_empty() && s.q.done { s.out.push_str("done\n") }
+    let status: u8 = say_all(s.out)?
+    if wrong { tell(EXPORT); return 129 }
+    if !bad.is_empty() { tell(bad); return 128 }
+    if status == 0 && !s.q.marks_to.is_empty() { return s.keep_marks(repo) }
+    status
+}
+
+/// Writes what is waiting once it is much.
+fn Outflow.flush(mut s: Outflow) needs { std.os.Libc } fails { lib.Pass, Halt } {
+    if s.out.len() < 1 << 20 { return }
+    s.written = true
+    if lib.write_out(s.out)? != 0 { fail Halt { text: "fatal: write error" } }
+    s.out = std.bytes.Bytes.new()
+}
+
+fn place_typed(repo: lib.Repo, file: str) -> str { if file.starts_with("/") { file.clone() } else { "${repo.prefix}$file" } }
+
+fn Outflow.keep_marks(s: Outflow, repo: lib.Repo) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    let all: Vec<(u64, lib.Oid)> = []
+    // Files aren't in the list: another program has no use for their marks.
+    for id in s.marks.keys_view() { if s.blobs.contains(id) { continue }; all.push((s.marks.lookup(id) ?? 0, id)) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (n, id) in all { out.push_str(":$n ${id.hex()}\n") }
+    bit.sys.write_file(place_typed(repo, s.q.marks_to), out.view_of().to_vec()) catch { std.os.Errno { code } => { tell("fatal: Unable to open marks file ${s.q.marks_to} for writing.: ${std.sys.io_of(code, "").kind.message()}"); return 128 } }
+    0
+}
+
+fn Outflow.read_marks(mut s: Outflow, repo: lib.Repo, mut store: lib.Store) needs { Flow } fails { lib.Pass, Halt } {
+    for (file, must) in [(s.q.marks_from.clone(), true), (s.q.marks_maybe.clone(), false)] {
+        if file.is_empty() { continue }
+        let .Some(d) = lib.read_small(place_typed(repo, file), 1 << 30)? else { if must { fail Halt { text: "fatal: cannot read '$file': No such file or directory" } }; continue }
+        for l in lib.text(d)?.lines() {
+            let gap: u64 = std.bytes.find_byte(l, 0, l.len(), ' ')
+            if !l.starts_with(":") || gap == l.len() { fail Halt { text: "fatal: corrupt mark line: $l" } }
+            let n: u64 = std.num.parse_u64(l[1..gap]) catch { _ => fail Halt { text: "fatal: corrupt mark line: $l" } }
+            let .Some(id) = lib.Oid.from_hex(l[gap + 1..]) else { fail Halt { text: "fatal: corrupt mark line: $l" } }
+            s.last = std.num.max(s.last, n)
+            // Files have marks of their own in another program's list. Only commits count here.
+            if !lib.is_here(mut store, id)? { fail Halt { text: "fatal: object not found: ${id.hex()}" } }
+            if lib.kinds_of(mut store, [id])?[0] != .Commit { continue }
+            s.marks.insert(id, n)
+        }
+    }
+}
+
+fn Outflow.go(mut s: Outflow, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) needs { Flow } fails { lib.Pass, Halt } {
+    s.read_marks(repo, mut store)?
+    let extras: Vec<Extra> = []
+    let list: Vec<str> = ["rev-list", "--topo-order", "--reverse", "--parents"]
+    let tips: Vec<(str, lib.Oid)> = s.tips(repo, packed, mut store, mut extras)?
+    for w in s.q.words { if w != "--reverse" { list.push(w.clone()) } }
+    let specs: Vec<lib.Spec> = []
+    for p in s.q.paths { specs.push(repo.spec(p)?) }
+    // Who reads on with old marks may have other files than these paths, so every commit has all of its own.
+    if !specs.is_empty() && !(s.q.marks_from.is_empty() && s.q.marks_maybe.is_empty()) { s.q.full = true }
+    if !specs.is_empty() { list.push("--"); for p in s.q.paths { list.push(if p.starts_with(":") || repo.prefix.is_empty() { p.clone() } else { ":(top)${lib.text(repo.path(p)?)?}" }) } }
+    if s.q.done { s.out.push_str("feature done\n") }
+    if tips.is_empty() && extras.is_empty() { return }
+    let lines: Vec<str> = []
+    if !tips.is_empty() { lines = (bit.write.pick.ask(list) catch { bit.write.pick.Stop { text, .. } => fail Halt { text: if text.contains("usage: git rev-list") { "" } else { text } }, _ => ? }).lines() }
+    s.find_sources(tips, [lib.Oid.at_hex(l)? for l in lines], specs, mut store)?
+    for l in lines {
+        let ids: Vec<lib.Oid> = [lib.Oid.from_hex(one) ?? { fail lib.Pass {} } for one in l.split(" ")]
+        // One that an earlier call has exported.
+        if s.marks.contains(ids[0]) { continue }
+        s.commit(ids, specs, repo, mut store)?
+        s.flush()?
+    }
+    for k in 0..extras.len() {
+        let e: Extra = extras[extras.len() - 1 - k].clone()
+        if !e.tag && s.used.insert(e.name.clone()) { s.reset(e, specs, repo, mut store)? }
+    }
+    for k in 0..extras.len() {
+        let e: Extra = extras[extras.len() - 1 - k].clone()
+        if e.tag { s.tag(e, lines, mut store)? }
+    }
+}
+
+priv fn lib.Oid.at_hex(l: str) -> lib.Oid fails { lib.Pass } { if l.len() < 40 { fail lib.Pass {} }; lib.Oid.from_hex(l[0..40]) ?? { fail lib.Pass {} } }
+
+/// What was asked for by name. A commit goes by the first ref that names it; the others come at the end, and tags do too.
+fn Outflow.tips(mut s: Outflow, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut extras: Vec<Extra>) -> Vec<(str, lib.Oid)> needs { Flow } fails { lib.Pass, Halt } {
+    let named: Vec<(str, str)> = []
+    let against: bool = false
+    let held: Vec<str> = []
+    let rest: u64 = s.q.words.len()
+    for k in 0..s.q.words.len() {
+        let w: str = s.q.words[k].clone()
+        if w == "--" { rest = k; for p in s.q.words.view_of()[k + 1..] { s.q.paths.push(p.clone()) }; break }
+        if w == "--not" { against = !against; continue }
+        if w.starts_with("--exclude=") { held.push(w.clone()); continue }
+        if w == "--all" || w == "--branches" || w == "--tags" || w == "--remotes" || w.starts_with("--branches=") || w.starts_with("--tags=") || w.starts_with("--remotes=") || w.starts_with("--glob=") {
+            if against { continue }
+            let ask: Vec<str> = ["rev-parse", "--symbolic-full-name"]
+            for h in held { ask.push(h.clone()) }
+            held = []
+            ask.push(w.clone())
+            let short: u64 = if w.starts_with("--tags") { 10 } else if w.starts_with("--branches") { 11 } else if w.starts_with("--remotes") { 13 } else { 0 }
+            for n in (bit.write.pick.ask(ask) catch { bit.write.pick.Stop { .. } => fail lib.Pass {}, _ => ? }).lines() { named.push((n.clone(), n[short..].clone())) }
+            if w == "--all" && lib.follow_ref(repo, packed, "HEAD")?.is_some() { named.push(("HEAD", "HEAD")) }
+            continue
+        }
+        if w.starts_with("-") { continue }
+        if w.starts_with("^") { named.push((w[1..].clone(), "^")); continue }
+        // Of a range only its end is asked for.
+        let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
+        if dots < w.len() && !w.contains("@{") {
+            let three: bool = dots + 2 < w.len() && w.byte(dots + 2) == '.'
+            let right: str = w[dots + (if three { 3 } else { 2 })..].clone()
+            if three { { let one: str = if dots == 0 { "HEAD" } else { w[0..dots].clone() }; named.push((one.clone(), one)) } }
+            if right.is_empty() { right = "HEAD" }
+            named.push((right.clone(), if against { "^" } else { right }))
+            if !three { named.push((if dots == 0 { "HEAD" } else { w[0..dots].clone() }, "^")) }
+            continue
+        }
+        named.push((w.clone(), if against { "^" } else { w }))
+    }
+    let out: Vec<(str, lib.Oid)> = []
+    let h: lib.History = lib.open_history(repo)
+    for (name, shown) in named {
+        let found: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, name)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
+        if found.is_none() && !name.starts_with("refs/") && repo.has(name) {
+            // From here on they are paths.
+            let from: u64 = for k in 0..s.q.words.len() { if s.q.words[k] == name { break k } } else { fail lib.Pass {} }
+            let more: Vec<str> = []
+            for k in from..rest { more.push(s.q.words[k].clone()) }
+            for m in more { if !repo.has(m) { fail Halt { text: "fatal: ambiguous argument '$m': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'" } } }
+            for p in s.q.paths { more.push(p.clone()) }
+            s.q.paths = more
+            rest = from
+            break
+        }
+        let id: lib.Oid = found ?? { fail Halt { text: "fatal: ambiguous argument '$name': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'" } }
+        if shown == "^" { s.closed.push(lib.peel(mut store, id)?); continue }
+        let full: Option<str> = if name == "@" { .Some("HEAD") } else { lib.whole_name(repo, packed, name)? }
+        if full is .Some(f) { if lib.follow_ref(repo, packed, f)? is .Some((_, to)) { full = .Some(to) } }
+        let at: lib.Oid = id
+        let o: lib.Object = lib.read_object(mut store, at)?
+        // A tag of a tag is both, and the inner one comes first.
+        while o.kind == .Tag {
+            if full is .Some(f) { extras.push(Extra { name: s.renamed(f)?, id: at, tag: true }) }
+            at = tagged_by(o.data)?.0
+            o = lib.read_object(mut store, at)?
+        }
+        if o.kind != .Commit {
+            if full.is_some() && o.kind == .Blob { tell("warning: $shown: Unexpected object of type blob, skipping.") }
+            continue
+        }
+        if full is .Some(f) {
+            let called: str = s.renamed(f)?
+            // It is only needed where no commit goes by this name.
+            if at == id && !(for x in extras { if !x.tag && x.name == called { break true } } else { false }) { extras.push(Extra { name: called.clone(), id: at, tag: false }) }
+            if !s.sources.contains(at) { s.sources.insert(at, called) }
+        }
+        out.push((name.clone(), at))
+    }
+    s.q.words.truncate(rest)
+    for (name, id) in out { if !s.sources.contains(id) { s.sources.insert(id, name.clone()) } }
+    out
+}
+
+/// The name of a ref after `--refspec`.
+fn Outflow.renamed(s: Outflow, name: str) -> str fails { lib.Pass } {
+    for r in s.q.refspecs {
+        let bare: str = if r.starts_with("+") { r[1..].clone() } else { r.clone() }
+        let cut: u64 = std.bytes.find_byte(bare, 0, bare.len(), ':')
+        if cut == bare.len() { fail lib.Pass {} }
+        let from: str = bare[0..cut].clone()
+        let to: str = bare[cut + 1..].clone()
+        let star: u64 = std.bytes.find_byte(from, 0, from.len(), '*')
+        if star == from.len() { if from == name { return to.clone() }; continue }
+        let before: str = from[0..star].clone()
+        let after: str = from[star + 1..].clone()
+        if name.len() < before.len() + after.len() || !name.starts_with(before) || !name.ends_with(after) { continue }
+        let at: u64 = std.bytes.find_byte(to, 0, to.len(), '*')
+        if at == to.len() { fail lib.Pass {} }
+        let middle: str = name[before.len()..name.len() - after.len()].clone()
+        return "${to[0..at]}$middle${to[at + 1..]}"
+    }
+    name.clone()
+}
+
+/// Under which name each commit was reached: a walk from all of them at once, the youngest first, hands the name of a commit on to its parents.
+fn Outflow.find_sources(mut s: Outflow, tips: Vec<(str, lib.Oid)>, wanted: Vec<lib.Oid>, specs: Vec<lib.Spec>, mut store: lib.Store) needs { Flow } fails { lib.Pass } {
+    let left: u64 = 0
+    let asked: Set<lib.Oid> = Set.new()
+    for w in wanted { if !s.sources.contains(w) && asked.insert(w) { left += 1 } }
+    let straight: bool = for w in s.q.words { if w == "--first-parent" { break true } } else { false }
+    let whole: bool = for w in s.q.words { if w == "--full-history" || w == "--simplify-merges" || w == "--sparse" { break true } } else { false }
+    // The youngest is last, and of those of one age the one that came first.
+    let open: Vec<(u64, lib.Oid)> = []
+    let seen: Set<lib.Oid> = Set.new()
+    for (_, id) in tips { if seen.insert(id) { enter_by_date(mut open, lib.read_commit(mut store, id)?.date, id) } }
+    while left > 0 && !open.is_empty() {
+        let (_, id): (u64, lib.Oid) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let name: str = s.sources.lookup(id) ?? { fail lib.Pass {} }
+        let edge: bool = store.is_edge(id)?
+        if edge { continue }
+        let c: lib.Commit = lib.read_commit(mut store, id)?
+        let parents: Vec<lib.Oid> = c.parents.clone()
+        // Where one side of a merge has these paths as they are, only that side is followed.
+        if !specs.is_empty() && !whole && parents.len() > 1 { for p in c.parents { if untouched(mut store, .Some(lib.read_commit(mut store, p)?.tree), c.tree, specs)? { parents = [p]; break } } }
+        for k in 0..parents.len() {
+            if straight && k > 0 { break }
+            let p: lib.Oid = parents[k]
+            if !s.sources.contains(p) { s.sources.insert(p, name.clone()); if asked.contains(p) { left -= 1 } }
+            if seen.insert(p) { enter_by_date(mut open, lib.read_commit(mut store, p)?.date, p) }
+        }
+    }
+}
+
+fn enter_by_date(mut open: Vec<(u64, lib.Oid)>, date: u64, id: lib.Oid) {
+    let (lo, hi): (u64, u64) = (0, open.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if open[mid].0 < date { lo = mid + 1 } else { hi = mid } }
+    open.push((date, id))
+    for k in 0..open.len() - 1 - lo { let at: u64 = open.len() - 1 - k; let x: (u64, lib.Oid) = open[at - 1]; open[at] = x }
+    open[lo] = (date, id)
+}
+
+fn Outflow.next_mark(mut s: Outflow, id: lib.Oid) -> u64 { s.last += 1; s.marks.insert(id, s.last); s.last }
+
+fn Outflow.counted(mut s: Outflow) { s.count += 1; if s.q.progress > 0 && s.count % s.q.progress == 0 { s.out.push_str("progress ${s.count} objects\n") } }
+
+fn Outflow.blob(mut s: Outflow, id: lib.Oid, mut store: lib.Store) needs { std.os.Libc } fails { lib.Pass, Halt } {
+    if s.q.bare || s.marks.contains(id) { return }
+    let o: lib.Object = lib.read_object(mut store, id)?
+    if o.kind != .Blob { fail lib.Pass {} }
+    let n: u64 = s.next_mark(id)
+    let _ = s.blobs.insert(id)
+    s.out.push_str("blob\nmark :$n\n")
+    if s.q.ids { s.out.push_str("original-oid ${id.hex()}\n") }
+    s.out.push_str("data ${o.data.len()}\n")
+    s.out.push_bytes(o.data)
+    s.out.push_byte('\n')
+    s.counted()
+    s.flush()?
+}
+
+/// One commit: `ids` are its name and those of its parents as far as they are asked for.
+fn Outflow.commit(mut s: Outflow, ids: Vec<lib.Oid>, specs: Vec<lib.Spec>, repo: lib.Repo, mut store: lib.Store) needs { Flow } fails { lib.Pass, Halt } {
+    let c: lib.Commit = lib.read_commit(mut store, ids[0])?
+    let (head, body): ([u8], [u8]) = { let t: [u8] = c.text; let end: u64 = std.bytes.find(t, 0, t.len, "\n\n"); (t[0..std.num.min(end + 1, t.len)], t[std.num.min(end + 2, t.len)..]) }
+    let .Some(author) = lib.header_of(c.text, b"author ") else { fail Halt { text: "fatal: could not find author in commit ${c.id.hex()}" } }
+    let .Some(committer) = lib.header_of(c.text, b"committer ") else { fail Halt { text: "fatal: could not find committer in commit ${c.id.hex()}" } }
+    let _ = head
+    let based: bool = ids.len() > 1 && !s.q.full && (s.q.outer || s.marks.contains(ids[1]))
+    let changes: lib.Changes = lib.Changes.new()
+    let old: Option<lib.Oid> = if based { .Some(lib.read_commit(mut store, ids[1])?.tree) } else { .None }
+    if old != .Some(c.tree) { lib.compare_trees(mut store, old, .Some(c.tree), b"", specs, mut changes)? }
+    if s.q.renames { lib.find_renames(mut store, mut changes)? }
+    for e in changes.list { if e.new.mode != 0 && !bit.modules.is_one(e.new.mode) && !(e.score > 0 && e.old.id == e.new.id && e.old.mode == e.new.mode) { s.blob(e.new.id, mut store)? } }
+    let name: str = s.sources.lookup(c.id) ?? { fail lib.Pass {} }
+    let n: u64 = s.next_mark(c.id)
+    let _ = s.used.insert(name.clone())
+    if ids.len() == 1 { s.out.push_str("reset $name\n") }
+    s.out.push_str("commit $name\nmark :$n\n")
+    if s.q.ids { s.out.push_str("original-oid ${c.id.hex()}\n") }
+    s.out.push_str("author ")
+    s.out.push_bytes(author)
+    s.out.push_str("\ncommitter ")
+    s.out.push_bytes(committer)
+    s.out.push_byte('\n')
+    let text: Vec<u8> = body.to_vec()
+    if lib.header_of(c.text, b"encoding ") is .Some(code) {
+        let word: str = lib.text(code)?.clone()
+        if !(for w in ["utf-8", "utf8"] { if lib.text(lib.lower(code))? == w { break true } } else { false }) {
+            if s.q.reencode == "abort" { fail Halt { text: "fatal: Encountered commit-specific encoding $word in commit ${c.id.hex()}; use --reencode=[yes|no] to handle it" } }
+            if s.q.reencode == "yes" {
+                let low: str = lib.text(lib.lower(code))?.clone()
+                if low == "iso-8859-1" || low == "latin1" || low == "latin-1" { let wide: std.bytes.Bytes = std.bytes.Bytes.new(); for b in text { if b < 0x80 { wide.push_byte(b) } else { wide.push_byte(0xC0 | (b >> 6)); wide.push_byte(0x80 | (b & 0x3F)) } }; text = wide.view_of().to_vec() }
+                else if for b in text { if b >= 0x80 { break true } } else { false } { fail lib.Pass {} }
+            } else { s.out.push_str("encoding $word\n") }
+        }
+    }
+    s.out.push_str("data ${text.len()}\n")
+    s.out.push_bytes(text)
+    let first: bool = true
+    for p in ids.view_of()[1..] {
+        let mark: Option<u64> = s.marks.lookup(p)
+        if mark.is_none() && !s.q.outer { continue }
+        s.out.push_str("${if first { "from" } else { "merge" }} ${if mark is .Some(m) { ":$m" } else { p.hex() }}\n")
+        first = false
+    }
+    if s.q.full { s.out.push_str("deleteall\n") }
+    let order: Vec<u64> = [k for k in 0..changes.list.len()]
+    order.sort_by { a, b => deep_first(changes, a, b) }
+    for k in order {
+        let e: lib.Changed = changes.list[k]
+        if e.new.mode == 0 { s.out.push_str("D "); s.path(changes.name(k)); s.out.push_byte('\n'); continue }
+        if e.score > 0 {
+            s.out.push_str("R ")
+            s.path(changes.old_name(k))
+            s.out.push_byte(' ')
+            s.path(changes.name(k))
+            s.out.push_byte('\n')
+            if e.old.id == e.new.id && e.old.mode == e.new.mode { continue }
+        }
+        s.out.push_str("M ${bit.trees.octal(e.new.mode)} ")
+        let mark: Option<u64> = if s.q.bare || bit.modules.is_one(e.new.mode) { .None } else { s.marks.lookup(e.new.id) }
+        s.out.push_str(if mark is .Some(m) { ":$m " } else { "${e.new.id.hex()} " })
+        s.path(changes.name(k))
+        s.out.push_byte('\n')
+    }
+    s.out.push_byte('\n')
+    s.counted()
+}
+
+/// What is in a folder comes before what has the folder's name, and renames come last, so that no name is taken before it is free.
+fn deep_first(c: lib.Changes, a: u64, b: u64) -> std.Ordering {
+    let (x, y): ([u8], [u8]) = (c.name(a), c.name(b))
+    let n: u64 = std.num.min(x.len, y.len)
+    let first: std.Ordering = std.bytes.cmp(x[0..n], y[0..n])
+    if !(first is .Equal) { return first }
+    if x.len != y.len { return y.len.cmp(x.len) }
+    (if c.list[a].score > 0 { 1u8 } else { 0u8 }).cmp(if c.list[b].score > 0 { 1u8 } else { 0u8 })
+}
+
+fn Outflow.path(mut s: Outflow, name: [u8]) {
+    if !lib.needs_quotes(name, true) && std.bytes.find_byte(name, 0, name.len, ' ') < name.len { s.out.push_byte('"'); s.out.push_bytes(name); s.out.push_byte('"') } else { lib.put_name("", name, true, mut s.out) }
+}
+
+/// A name that no commit was written under. With paths it goes to the last commit before it that changed them, and nowhere when there is none.
+fn Outflow.reset(mut s: Outflow, e: Extra, specs: Vec<lib.Spec>, repo: lib.Repo, mut store: lib.Store) needs { Flow } fails { lib.Pass } {
+    let at: Option<lib.Oid> = .Some(e.id)
+    let h: lib.History = lib.open_history(repo)
+    while !specs.is_empty() && at is .Some(id) {
+        // What is left out stays as it is.
+        if for n in s.closed { if n == id || lib.merge_bases(mut store, mut h, n, id)?.contains(id) { break true } } else { false } { break }
+        let c: lib.Commit = lib.read_commit(mut store, id)?
+        let next: Option<lib.Oid> = .None
+        let same: bool = false
+        if c.parents.is_empty() { same = untouched(mut store, .None, c.tree, specs)? } else {
+            for p in c.parents { if untouched(mut store, .Some(lib.read_commit(mut store, p)?.tree), c.tree, specs)? { next = .Some(p); same = true; break } }
+        }
+        if !same { break }
+        at = next
+    }
+    let from: str = lib.NO_ID.hex()
+    if at is .Some(id) { if s.marks.lookup(id) is .Some(m) { from = ":$m" } else if s.q.outer { from = id.hex() } }
+    s.out.push_str("reset ${e.name}\nfrom $from\n\n")
+    s.counted()
+}
+
+fn untouched(mut store: lib.Store, old: Option<lib.Oid>, new: lib.Oid, specs: Vec<lib.Spec>) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    if old == .Some(new) { return true }
+    let c: lib.Changes = lib.Changes.new()
+    lib.compare_trees(mut store, old, .Some(new), b"", specs, mut c)?
+    c.list.is_empty()
+}
+
+/// What a tag names, and of which kind that is.
+fn tagged_by(d: [u8]) -> (lib.Oid, str) fails { lib.Pass } {
+    let .Some(id) = lib.header_of(d, b"object ") else { fail lib.Pass {} }
+    let .Some(kind) = lib.header_of(d, b"type ") else { fail lib.Pass {} }
+    (lib.Oid.from_hex(id) ?? { fail lib.Pass {} }, lib.text(kind)?.clone())
+}
+
+fn Outflow.tag(mut s: Outflow, e: Extra, lines: Vec<str>, mut store: lib.Store) needs { Flow } fails { lib.Pass, Halt } {
+    let o: lib.Object = lib.read_object(mut store, e.id)?
+    let d: [u8] = o.data
+    let (to, kind): (lib.Oid, str) = tagged_by(d)?
+    if kind == "tree" { tell("warning: omitting tag ${e.id.hex()},\nsince tags of trees (or tags of tags of trees, etc.) are not supported."); return }
+    let end: u64 = std.bytes.find(d, 0, d.len, "\n\n")
+    let text: [u8] = d[std.num.min(end + 2, d.len)..]
+    let who: str = if lib.header_of(d, b"tagger ") is .Some(t) { "tagger ${std.text.from_utf8_lossy(t)}\n" } else if s.q.fake { "tagger Unspecified Tagger <unspecified-tagger> 0 +0000\n" } else { "" }
+    let sign: u64 = std.bytes.find(text, 0, text.len, "-----BEGIN PGP SIGNATURE-----\n")
+    for other in ["-----BEGIN SSH SIGNATURE-----\n", "-----BEGIN SIGNED MESSAGE-----\n", "-----BEGIN PGP MESSAGE-----\n"] { sign = std.num.min(sign, std.bytes.find(text, 0, text.len, other)) }
+    if sign < text.len {
+        let hex: str = e.id.hex()
+        match s.q.signed {
+            "abort" => fail Halt { text: "fatal: encountered signed tag $hex; use --signed-tags=<mode> to handle it" },
+            "warn" | "warn-verbatim" => tell("warning: exporting signed tag $hex"),
+            "warn-strip" => { tell("warning: stripping signature from tag $hex"); text = text[0..sign] },
+            "strip" => { text = text[0..sign] }, _ => {},
+        }
+    }
+    let mark: Option<u64> = s.marks.lookup(to)
+    if mark.is_none() {
+        if s.q.lost == "drop" { return }
+        if s.q.lost == "abort" { fail Halt { text: "fatal: tag ${e.id.hex()} tags unexported object; use --tag-of-filtered-object=<mode> to handle it" } }
+        if kind == "tag" && !s.q.mark_tags { fail Halt { text: "fatal: Error: Cannot export nested tags unless --mark-tags is specified." } }
+        if kind != "commit" { fail Halt { text: "fatal: tag ${e.id.hex()} tags unexported object of type $kind" } }
+        // The nearest commit before it that was exported takes its place.
+        let here: Set<str> = Set.new()
+        for l in lines { let _ = here.insert(l[0..40].clone()) }
+        let at: lib.Oid = to
+        loop {
+            if s.marks.lookup(at) is .Some(m) { mark = .Some(m); break }
+            let c: lib.Commit = lib.read_commit(mut store, at)?
+            if c.parents.is_empty() { s.out.push_str("reset ${e.name}\nfrom ${lib.NO_ID.hex()}\n\n"); return }
+            if c.parents.len() > 1 { fail lib.Pass {} }
+            at = c.parents[0]
+        }
+    }
+    // The name was used for the inner one already.
+    if kind == "tag" { s.out.push_str("reset ${e.name}\nfrom ${lib.NO_ID.hex()}\n\n") }
+    s.out.push_str("tag ${if e.name.starts_with("refs/tags/") { e.name[10..] } else { e.name }}\n")
+    if s.q.mark_tags { let n: u64 = s.next_mark(e.id); s.out.push_str("mark :$n\n") }
+    if mark is .Some(m) { s.out.push_str("from :$m\n") }
+    if s.q.ids { s.out.push_str("original-oid ${e.id.hex()}\n") }
+    s.out.push_str(who)
+    s.out.push_str("data ${text.len}\n")
+    s.out.push_bytes(text)
+    s.out.push_byte('\n')
+}
