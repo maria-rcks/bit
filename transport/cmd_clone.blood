@@ -30,6 +30,7 @@ struct Ask {
     forced: bool = false
     /// `--recurse-submodules`, with the paths it names, or `.`. `slim`: of those only the last commit each.
     modules: Vec<str> = []
+    rejects: bool = false
     slim: bool = false
     jobs: str = ""
     /// Where the repository goes when it isn't to be in the folder.
@@ -94,6 +95,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
             "--no-local" => { q.link = false; q.forced = false },
             "--recurse-submodules" | "--recursive" => { q.modules.push(".") },
             "--no-recurse-submodules" => { q.modules.clear() },
+            "--reject-shallow" => { q.rejects = true }, "--no-reject-shallow" => { q.rejects = false },
             "--shallow-submodules" => { q.slim = true }, "--no-shallow-submodules" => { q.slim = false },
             "--separate-git-dir" => { q.apart = value ?? ""; if q.apart.is_empty() { fail lib.Pass {} } },
             "-j" | "--jobs" => { q.jobs = value ?? "" },
@@ -599,6 +601,8 @@ fn raw_of(hex: str) -> Vec<u8> {
     out
 }
 
+priv const REJECTED: str = "source repository is shallow, reject to clone."
+
 /// Fetches the pack and checks that it holds all it should, or, where `lent` has commits, that somebody lends the rest. `inner` gets what each tag comes down to.
 fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetch_pack.Ref>, wanted: Vec<str>, lent: Vec<str>, mut inner: Map<str, str>, mut s: transport.server.Server) -> transport.receive.Names
     needs { Sys } fails { Stop, std.sys.IoError }
@@ -615,12 +619,13 @@ fn bring(q: Ask, at: transport.reach.Place, plan: Plan, refs: Vec<transport.fetc
         let cut: transport.fetch_pack.Cut = transport.fetch_pack.Cut { new: [], gone: [] }
         let r: transport.receive.Receiver = transport.fetch_pack.take(mut s, mut turn, want, q.lazy, fd, mut cut)?
         ends = cut.new.clone()
+        if q.rejects && q.depth == 0 && !ends.is_empty() { fail transport.fetch_pack.Refused { why: REJECTED } }
         std.sys.Fs.sync(fd, .Stable)?
         .Ok(r)
     } catch {
         transport.server.Gone { why } => .Err(Stop.Failed { text: "the server broke off: $why" }),
         transport.fetch_pack.Odd { why } => .Err(Stop.Failed { text: "protocol error: $why" }),
-        transport.fetch_pack.Refused { why } => .Err(Stop.Failed { text: "remote error: $why" }),
+        transport.fetch_pack.Refused { why } => .Err(Stop.Failed { text: if why == REJECTED { why } else { "remote error: $why" } }),
         transport.receive.Bad { at, why } => .Err(Stop.Failed { text: "the server sent $why (at byte $at of the pack)" }),
         std.sys.IoError { kind, .. } => .Err(Stop.Failed { text: "cannot write the pack: ${kind.message()}" }),
     }

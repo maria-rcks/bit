@@ -331,9 +331,9 @@ fn absolute(typed: str) -> str needs { lib.ReadSys, lib.StatSys, std.os.Libc } f
     p
 }
 
-struct Ask { force: u64 = 0, make: str = "", reset: bool = false, detach: bool = false, fill: bool = true, locks: bool = false, why: str = "", quiet: bool = false, track: str = "", orphan: bool = false, words: Vec<str> = [] }
+struct Ask { force: u64 = 0, make: str = "", reset: bool = false, detach: bool = false, fill: bool = true, locks: bool = false, why: str = "", quiet: bool = false, track: str = "", orphan: bool = false, guess: Option<bool> = .None, words: Vec<str> = [] }
 
-fn parse(words: Vec<str>) -> Ask fails { lib.Pass } {
+fn parse(words: Vec<str>) -> Ask fails { lib.Pass, Stop } {
     let q: Ask = Ask {}
     let split: bool = false
     let k: u64 = 0
@@ -352,14 +352,33 @@ fn parse(words: Vec<str>) -> Ask fails { lib.Pass } {
             "-q" | "--quiet" => { q.quiet = true },
             "--track" => { q.track = "--track" }, "--no-track" => { q.track = "--no-track" },
             "--orphan" => { q.orphan = true },
-            "--no-guess-remote" => {},
+            "--guess-remote" => { q.guess = .Some(true) }, "--no-guess-remote" => { q.guess = .Some(false) },
             _ => fail lib.Pass {},
         }
     }
     if q.words.is_empty() || q.words.len() > 2 || (!q.make.is_empty() && q.detach) || (!q.why.is_empty() && !q.locks) { fail lib.Pass {} }
-    if q.orphan && (q.detach || q.words.len() > 1 || !q.fill || !q.track.is_empty()) { fail lib.Pass {} }
-    if !q.track.is_empty() && q.make.is_empty() { fail lib.Pass {} }
+    if q.orphan && q.detach { fail apart("--detach") }
+    if q.orphan && q.words.len() > 1 { fail fatal("option '--orphan' and commit-ish cannot be used together") }
+    q.conflict()?
+    if !q.track.is_empty() && q.make.is_empty() && (q.detach || q.words.len() > 1) { fail lib.Pass {} }
     q
+}
+
+fn apart(one: str) -> Stop { fatal("options '--orphan' and '$one' cannot be used together") }
+
+/// A worktree without a commit has nothing to follow and nothing to leave out.
+fn Ask.conflict(q: Ask) fails { Stop } { if q.orphan && !q.track.is_empty() { fail apart("--track") }; if q.orphan && !q.fill { fail apart("--no-checkout") } }
+
+/// Says that there is no commit to begin with, and how to do without one.
+fn no_start(repo: lib.Repo, q: Ask, branches: bool) needs { Sys } fails { lib.Pass, Stop } {
+    if !q.quiet {
+        if branches { std.sys.Stdio.eprintln("warning: HEAD points to an invalid (or orphaned) reference.\nHEAD path: '${repo.git_dir}/HEAD'\nHEAD contents: '${read_line("${repo.git_dir}/HEAD")? ?? ""}'") }
+        if repo.config.flag("advice", .None, "worktreeaddorphan", true)? {
+            let call: str = "git worktree add --orphan ${if q.make.is_empty() { "" } else { "-b ${q.make} " }}${q.words[0]}"
+            std.sys.Stdio.eprintln("hint: If you meant to create a worktree containing a new unborn branch\nhint: (branch with no commits) for this repository, you can do so\nhint: using the --orphan flag:\nhint:\nhint:     $call\nhint:\nhint: Disable this message with \"git config advice.worktreeAddOrphan false\"")
+        }
+    }
+    fail fatal("invalid reference: HEAD")
 }
 
 fn add(repo: lib.Repo, words: Vec<str>, start: i32) -> u8 needs { Sys } fails { lib.Pass, Stop } {
@@ -376,11 +395,17 @@ fn add(repo: lib.Repo, words: Vec<str>, start: i32) -> u8 needs { Sys } fails { 
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     if from == "-" { from = lib.earlier_branch(repo, "1")? ?? { fail fatal("invalid reference: @{-1}") } }
+    let guesses: bool = q.guess ?? c.flag("worktree", .None, "guessremote", false)?
     if from == "HEAD" && !q.orphan && lib.read_ref(repo, packed, "HEAD")?.is_none() {
         // Without any commit the new worktree starts without one too.
-        if !lib.list_refs(repo, packed, "refs/heads/")?.list.is_empty() || !lib.list_refs(repo, packed, "refs/remotes/")?.list.is_empty() || q.detach { fail lib.Pass {} }
-        if !q.quiet { std.sys.Stdio.eprintln("No possible source branch, inferring '--orphan'") }
-        q.orphan = true
+        let branches: bool = !lib.list_refs(repo, packed, "refs/heads/")?.list.is_empty()
+        let there: bool = guesses && !lib.list_refs(repo, packed, "refs/remotes/")?.list.is_empty()
+        if branches || q.detach || there && !(q.make.is_empty() && q.words.len() == 1 && bit.write.checkout.far_branch(repo, packed, last_part(path))?.is_some()) { no_start(repo, q, branches)? }
+        if !there {
+            if !q.quiet { std.sys.Stdio.eprintln("No possible source branch, inferring '--orphan'") }
+            q.orphan = true
+            q.conflict()?
+        }
     }
     // `branch` is what the worktree is on, or nothing for a commit alone; `made` is a branch to make first.
     let (branch, made, id): (str, str, Option<lib.Oid>) = ("", q.make.clone(), .None)
@@ -389,16 +414,17 @@ fn add(repo: lib.Repo, words: Vec<str>, start: i32) -> u8 needs { Sys } fails { 
         // The folder's name is the branch's.
         if !q.orphan && lib.plain_name("refs/heads/$last") && lib.read_ref(repo, packed, "refs/heads/$last")?.is_some() { from = last.clone() }
         // A branch that only a remote has, when a setting asks for that. It is made further down, as if it had been named.
-        else if !q.orphan && c.flag("worktree", .None, "guessremote", false)? && bit.write.checkout.far_branch(repo, packed, last)?.is_some() { from = last.clone() }
+        else if !q.orphan && guesses && bit.write.checkout.far_branch(repo, packed, last)?.is_some() { from = last.clone() }
         else { made = last.clone() }
     }
     if q.orphan && made.is_empty() { made = last.clone() }
     let track: str = q.track.clone()
+    let guessed: bool = false
     if !q.orphan {
         id = commit_of(repo, packed, from)?
         if id.is_none() && made.is_empty() && !q.detach && !from.contains("/") || (id.is_none() && q.words.len() > 1 && made.is_empty() && !q.detach) {
             // A branch that only a remote has.
-            if bit.write.checkout.far_branch(repo, packed, from)? is .Some(full) { made = from.clone(); from = full[13..].clone(); id = commit_of(repo, packed, full)?; track = "--track" }
+            if bit.write.checkout.far_branch(repo, packed, from)? is .Some(full) { guessed = true; made = from.clone(); from = full[13..].clone(); id = commit_of(repo, packed, full)?; track = "--track" }
         }
         if id.is_none() { fail fatal("invalid reference: $from") }
         if made.is_empty() && !q.detach && lib.plain_name("refs/heads/$from") && lib.read_ref(repo, packed, "refs/heads/$from")?.is_some() { branch = from.clone() }
@@ -408,7 +434,7 @@ fn add(repo: lib.Repo, words: Vec<str>, start: i32) -> u8 needs { Sys } fails { 
     let taken: str = ""
     for t in all { if !t.bare && ((!branch.is_empty() && t.branch == "refs/heads/$branch") || (!made.is_empty() && t.branch == "refs/heads/$made")) && taken.is_empty() { taken = t.path.clone() } }
     // One that is being rebased or searched there has a detached `HEAD`, and will want its branch back.
-    if taken.is_empty() { for b in [branch.clone(), made.clone()] { if !b.is_empty() && taken.is_empty() { if bit.write.checkout.in_use(repo, b)? { taken = bit.write.checkout.used_at(repo, b)? } } } }
+    if taken.is_empty() { for b in [branch.clone(), made.clone()] { if !b.is_empty() && taken.is_empty() { taken = bit.write.checkout.rebased_at(repo, b, true)? ?? "" }; if !b.is_empty() && taken.is_empty() { if bit.write.checkout.in_use(repo, b)? { taken = bit.write.checkout.used_at(repo, b)? } } } }
     if !made.is_empty() && q.reset && old.is_some() && q.force == 0 && !taken.is_empty() { fail fatal("'$made' is already used by worktree at '$taken'") }
     if !q.quiet {
         let short: str = if id is .Some(i) { brief_id(repo, i)? } else { "" }
@@ -439,7 +465,7 @@ fn add(repo: lib.Repo, words: Vec<str>, start: i32) -> u8 needs { Sys } fails { 
         if q.force == 0 { fail fatal("'$shown' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear") }
         if bit.files.clear_away("${repo.common}/worktrees/${t.name}", 0).is_some() { fail fatal("unable to re-add worktree '$shown'") }
     }
-    if !branch.is_empty() && made.is_empty() && !taken.is_empty() && q.force == 0 { fail fatal("'$branch' is already used by worktree at '$taken'") }
+    if !branch.is_empty() && (made.is_empty() || guessed) && !taken.is_empty() && q.force == 0 { fail fatal("'$branch' is already used by worktree at '$taken'") }
     let dir: str = make_home(repo, last)?
     let status: u8 = fill(q, repo, path, dir, branch, if q.orphan { made } else { "" }, id) catch { Stop { text, status } => { std.sys.Stdio.eprintln(text); status }, lib.Pass {} => { std.sys.Stdio.eprintln("fatal: could not set up the worktree"); 128 } }
     if status != 0 {

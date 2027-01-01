@@ -129,14 +129,29 @@ fn change(repo: lib.Repo, mut keeper: bit.lock.Keeper, c: bit.refs.Change, who: 
 /// Where a branch is checked out, or nothing.
 fn place_of(repo: lib.Repo, current: Option<str>, name: str) -> str needs { Sys } fails { lib.Pass } {
     if current == .Some(name.clone()) { return repo.root.clone() }
+    // While it is being rebased or searched here `HEAD` isn't on it, but will be again.
+    if bit.write.checkout.rebased_at(repo, name, true)? is .Some(at) { return at }
     if !bit.write.checkout.in_use(repo, name)? { return "" }
     bit.write.checkout.used_at(repo, name)?
+}
+
+/// The one commit two sides of `A...B` come from. Nothing when a side or that commit isn't there.
+fn base_of(repo: lib.Repo, mut store: lib.Store, mut h: lib.History, word: str) -> Option<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let dots: u64 = std.bytes.find(word, 0, word.len(), "...")
+    let sides: Vec<lib.Oid> = []
+    for side in [word[0..dots].clone(), word[dots + 3..].clone()] {
+        let one: Result<lib.Oid, lib.Pass> = try lib.peel_to_commit(mut store, bit.names.one(repo, mut store, if side.is_empty() { "HEAD" } else { side })?)
+        if one is .Ok(id) { sides.push(id) } else { return .None }
+    }
+    let found: Vec<lib.Oid> = lib.merge_bases(mut store, mut h, sides[0], sides[1])?
+    if found.len() == 1 { .Some(found[0]) } else { .None }
 }
 
 fn make(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, current: Option<str>, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     if q.words.is_empty() { fail fatal("branch name required") }
     if q.words.len() > 2 || q.far { fail lib.Pass {} }
-    let name: str = q.words[0].clone()
+    // `@{-1}` is the branch we were on before.
+    let name: str = if q.words[0].starts_with("@{-") && q.words[0].ends_with("}") { lib.earlier_branch(repo, q.words[0][3..q.words[0].len() - 1].clone())? ?? q.words[0].clone() } else { q.words[0].clone() }
     if !is_name(name) { fail odd_name(repo, name)? }
     let full: str = "refs/heads/$name"
     let old: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
@@ -147,7 +162,9 @@ fn make(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, curre
     }
     let start: str = if q.words.len() > 1 { q.words[1].clone() } else { current.clone() ?? "HEAD" }
     let h: lib.History = lib.open_history(repo)
-    let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut h, start)?.id } catch { lib.NoName { .. } => { if q.track == "direct" { fail no_upstream(repo, start)? }; fail fatal("not a valid object name: '$start'") }, lib.Pass {} => fail lib.Pass {} }
+    let between: Option<lib.Oid> = if start.contains("...") { base_of(repo, mut store, mut h, start)? } else { .None }
+    if between.is_none() && start.contains("...") { fail fatal("not a valid object name: '$start'") }
+    let id: lib.Oid = if between is .Some(b) { b } else { try { lib.name_rev(repo, packed, mut store, mut h, start)?.id } catch { lib.NoName { .. } => { if q.track == "direct" { fail no_upstream(repo, start)? }; fail fatal("not a valid object name: '$start'") }, lib.Pass {} => fail lib.Pass {} } }
     let to: lib.Oid = lib.peel(mut store, id)?
     let kind: lib.Type = lib.read_object(mut store, to)?.kind
     if !(kind is .Commit) { fail Stop { text: "error: object ${to.hex()} is a ${match kind { .Tree => "tree", .Blob => "blob", _ => "tag" }}, not a commit\nfatal: not a valid branch point: '$start'", status: 128 } }
@@ -282,6 +299,7 @@ fn shift(q: Ask, repo: lib.Repo, packed: std.ReadMap, current: Option<str>, who:
         return 0
     }
     if bit.refs.symbolic("${repo.common}/$from")? { fail Stop { status: 128, text: "error: refname $from is a symbolic ref, ${if copies { "copying" } else { "renaming" }} it is not supported\nfatal: branch $verb failed" } }
+    { if bit.write.checkout.rebased_at(repo, old)? is .Some(at) { fail fatal("branch $from is being rebased at $at") }; if bit.write.checkout.rebased_at(repo, old, true)? is .Some(at) { fail fatal("branch $from is being bisected at $at") } }
     // Other worktrees that are on it would lose their branch.
     let others: Vec<str> = if copies { [] } else { bit.write.checkout.homes_on(repo, old)? }
     let words: str = if copies { "Branch: copied $from to $to" } else { "Branch: renamed $from to $to" }
