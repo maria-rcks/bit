@@ -15,7 +15,11 @@ priv struct Version { mode: u32, id: lib.Oid }
 priv struct Info { path: Vec<u8>, stages: [Version; 3], files: u8, match_mask: u8, names: Vec<Vec<u8>>, torn: bool = false, moved: bool = false, away: bool = false, whole: u8 = 0 }
 
 /// What the sides are called in conflict markers and messages, and what settles conflicts.
-pub struct Names { pub ours: str = "HEAD", pub theirs: str, pub old: str, pub style: lib.MergeStyle = .Plain, pub favor: lib.MergeFavor = .None }
+pub struct Names { pub ours: str = "HEAD", pub theirs: str, pub old: str, pub style: lib.MergeStyle = .Plain, pub favor: lib.MergeFavor = .None,
+    /// Renames aren't looked for, or only those that are at least as alike as `least` says, of [[lib.FULL_SCORE]].
+    pub still: bool = false, pub least: u64 = 0,
+    /// How lines are compared, where that was said: `h` for histogram, `m` for Myers, and `s` for the smallest difference.
+    pub lines: u8 = 'h' }
 
 /// `tree` holds everything, conflict markers included. `clashes` is what the index gets instead of the merged
 /// entry, and `words` what to print; `notes` has the same by path.
@@ -353,14 +357,14 @@ priv fn find(mut store: lib.Store, ix: bit.index.Index, mut k: Work) -> Vec<Pair
     for side in 1..3 {
         let from: Map<u64, u64> = Map.new()
         let asked: bool = for s in k.seen[side] { if s.want != lib.UNASKED { break true } } else { false }
-        if asked {
+        if asked && !k.names.still {
             // Empty files are never taken for renamed.
             let gone: Vec<Seen> = [s for s in k.seen[side] if !s.add && k.infos[s.info].stages[0].id.raw != empty.raw]
             let come: Vec<Seen> = [s for s in k.seen[side] if s.add && k.infos[s.info].stages[side].id.raw != empty.raw]
             let c: lib.Changes = lib.Changes.new()
             for s in gone { c.add(k.infos[s.info].path, plain(k.infos[s.info].stages[0]), lib.NOTHING) }
             for s in come { c.add(k.infos[s.info].path, lib.NOTHING, plain(k.infos[s.info].stages[side])) }
-            let m: lib.Moves = lib.renames_for_merge(mut store, c, gone.len(), [s.want for s in gone], mut k.removed[side])?
+            let m: lib.Moves = lib.renames_for_merge(mut store, c, gone.len(), [s.want for s in gone], mut k.removed[side], k.names.least)?
             for (g, n) in m.pairs { from.insert(come[n - gone.len()].info, gone[g].info) }
             // Files don't follow their folders in an inner merge.
             for i in 0..if k.depth == 0 && !(k.moving is .Stay) { m.travels.from.len() } else { 0 } {
@@ -672,7 +676,7 @@ priv fn content(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer,
             _ => { k.say(path, "warning: Cannot merge binary files: $name ($label_ours vs. $label_theirs)"); clean = false; out.id = ours.id },
         }
     } else {
-        let way: lib.MergeWay = lib.MergeWay { style: k.names.style, favor: if rule.how is .Union { .Union } else { k.names.favor }, marker: rule.marker + more + 2 * k.depth, ours: .Some(std.bytes.of_str(label_ours)), old: .Some(std.bytes.of_str(label_old)), theirs: .Some(std.bytes.of_str(label_theirs)) }
+        let way: lib.MergeWay = lib.MergeWay { style: k.names.style, favor: if rule.how is .Union { .Union } else { k.names.favor }, marker: rule.marker + more + 2 * k.depth, histogram: k.names.lines == 'h', minimal: k.names.lines == 's', ours: .Some(std.bytes.of_str(label_ours)), old: .Some(std.bytes.of_str(label_old)), theirs: .Some(std.bytes.of_str(label_theirs)) }
         let (text, conflicts): (Vec<u8>, u64) = lib.merge_lines(a, b, c, way)
         if conflicts > 0 { clean = false }
         out.id = bit.trees.short(w.put_shared(mut store, .Blob, text) catch { _ => fail lib.Pass {} })?

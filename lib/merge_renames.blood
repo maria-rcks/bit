@@ -97,10 +97,11 @@ priv fn Travels.note(mut t: Travels, removed: Map<Vec<u8>, u8>, old: [u8], new: 
 /// `c` lists the deleted files, `gone` of them, and then the new ones, both in git's order. `wanted` says what
 /// the merge asks about each deleted file, and `removed` about each folder that is no more; what turns out to
 /// be settled is taken back there.
-pub fn renames_for_merge(mut store: Store, c: Changes, gone: u64, wanted: Vec<u8>, mut removed: Map<Vec<u8>, u8>) -> Moves needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+pub fn renames_for_merge(mut store: Store, c: Changes, gone: u64, wanted: Vec<u8>, mut removed: Map<Vec<u8>, u8>, least: u64 = 0) -> Moves needs { std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let out: Moves = Moves { pairs: [], travels: Travels { from: [], to: [], at: Map.new() } }
     if gone == 0 || gone == c.list.len() { return out }
     if other_order(gone) { fail Pass {} }
+    let low: u64 = if least == 0 { LEAST } else { least }
     let used: Vec<bool> = Vec.filled(c.list.len(), false)
     same_contents(c, gone, mut used, mut out.pairs)
     // By new files, as git counts them.
@@ -117,10 +118,10 @@ pub fn renames_for_merge(mut store: Store, c: Changes, gone: u64, wanted: Vec<u8
         let pieces: Vec<Pieces> = cut_all(mut store, c, all, Map.new())?
         let at: Vec<u64> = Vec.filled(c.list.len(), 0)
         for k in 0..all.len() { at[all[k]] = k }
-        kept_names(c, left, open, wanted, removed, pieces, at, mut used, mut out)
+        kept_names(c, left, open, wanted, removed, pieces, at, mut used, mut out, low + (FULL_SCORE - low) / 2)
         let from: Vec<u64> = [g for g in left if wanted[g] != UNASKED && !used[g]]
         from = still_asked(c, from, wanted, mut removed, mut out.travels)
-        by_likeness(c, from, [n for n in open if !used[n]], removed, pieces, at, mut used, mut out)?
+        by_likeness(c, from, [n for n in open if !used[n]], removed, pieces, at, mut used, mut out, low)?
     }
     // Only folders that are gone are of interest.
     let keep: Travels = Travels { from: [], to: [], at: Map.new() }
@@ -158,7 +159,7 @@ priv fn same_contents(c: Changes, gone: u64, mut used: Vec<bool>, mut out: Vec<(
 }
 
 /// Pairs files that kept the last part of their name.
-priv fn kept_names(c: Changes, left: Vec<u64>, open: Vec<u64>, wanted: Vec<u8>, removed: Map<Vec<u8>, u8>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Moves) {
+priv fn kept_names(c: Changes, left: Vec<u64>, open: Vec<u64>, wanted: Vec<u8>, removed: Map<Vec<u8>, u8>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Moves, low: u64) {
     // Where most equal files of a folder went, for files whose name alone doesn't tell.
     let guess: Map<Vec<u8>, Vec<u8>> = Map.new()
     for i in 0..out.travels.from.len() {
@@ -190,7 +191,7 @@ priv fn kept_names(c: Changes, left: Vec<u64>, open: Vec<u64>, wanted: Vec<u8>, 
             let .Some(there) = paths.lookup(to) else { continue }
             n = there
         }
-        if used[n] || likeness(c, g, n, pieces[at[g]], pieces[at[n]], LEAST_SAME_NAME) < LEAST_SAME_NAME { continue }
+        if used[n] || likeness(c, g, n, pieces[at[g]], pieces[at[n]], low) < low { continue }
         used[g] = true
         used[n] = true
         out.pairs.push((g, n))
@@ -238,14 +239,14 @@ priv fn still_asked(c: Changes, from: Vec<u64>, wanted: Vec<u8>, mut removed: Ma
 priv struct Rival { score: u64, named: bool, from: u64, to: u64 }
 
 /// Compares what is left with everything that is still new, and pairs the most alike first.
-priv fn by_likeness(c: Changes, from: Vec<u64>, to: Vec<u64>, removed: Map<Vec<u8>, u8>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Moves) needs { std.tasks.Tasks } fails { Pass } {
+priv fn by_likeness(c: Changes, from: Vec<u64>, to: Vec<u64>, removed: Map<Vec<u8>, u8>, pieces: Vec<Pieces>, at: Vec<u64>, mut used: Vec<bool>, mut out: Moves, low: u64) needs { std.tasks.Tasks } fails { Pass } {
     if from.len() == 0 || to.len() == 0 { return }
     if from.len() * to.len() > MOST_IN_MERGE * MOST_IN_MERGE { fail Pass {} }
     // git remembers four for each, and a better one takes the place of the worst.
     let best: Vec<Vec<Rival>> = std.tasks.par_map_dynamic(to, 1) { n =>
         let some: Vec<Rival> = []
         for g in from {
-            let one: Rival = Rival { score: likeness(c, g, n, pieces[at[g]], pieces[at[n]], LEAST), named: std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n))), from: g, to: n }
+            let one: Rival = Rival { score: likeness(c, g, n, pieces[at[g]], pieces[at[n]], low), named: std.bytes.eq(base_name(c.old_name(g)), base_name(c.name(n))), from: g, to: n }
             if some.len() < 4 { some.push(one); continue }
             let worst: u64 = 0
             for i in 1..4 { if better(some[worst], some[i]) is .Less { worst = i } }
@@ -254,7 +255,7 @@ priv fn by_likeness(c: Changes, from: Vec<u64>, to: Vec<u64>, removed: Map<Vec<u
         some
     }
     let all: Vec<Rival> = []
-    for some in best { for one in some { if one.score >= LEAST { all.push(one) } } }
+    for some in best { for one in some { if one.score >= low { all.push(one) } } }
     all.sort_by { a, b => better(a, b) }
     for one in all {
         if used[one.from] || used[one.to] { continue }

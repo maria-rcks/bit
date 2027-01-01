@@ -315,27 +315,28 @@ priv fn put_place(repo: lib.Repo, folder: str, file: str, full: bool, mut out: s
 
 pub fn merge_base(words: Vec<str>, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let how: str = ""
+    let every: bool = false
     let revs: Vec<str> = []
     for w in words {
         if w == "--is-ancestor" || w == "--fork-point" || w == "--octopus" || w == "--independent" { if !how.is_empty() { fail lib.Pass {} }; how = w.clone() }
-        else if w == "-a" || w == "--all" { if how == "" { how = "--all" } else if how != "--all" { fail lib.Pass {} } }
+        else if w == "-a" || w == "--all" { every = true }
         else if w == "--" && revs.is_empty() { }
         else if w.starts_with("-") { fail lib.Pass {} }
         else { revs.push(w.clone()) }
     }
-    if how == "--octopus" || how == "--independent" || (how == "--fork-point" && (revs.len() < 1 || revs.len() > 2)) || (how == "--is-ancestor" && revs.len() != 2) || (how != "--fork-point" && revs.len() < 2) || (revs.len() > 2) { fail lib.Pass {} }
+    if revs.is_empty() || (how == "--fork-point" && revs.len() > 2) || (how == "--is-ancestor" && revs.len() != 2) || (how.is_empty() && revs.len() < 2) || (every && (how == "--is-ancestor" || how == "--independent" || how == "--fork-point")) { fail lib.Pass {} }
     let repo: lib.Repo = lib.open_anywhere(start)?
     repo.config.plain("short")?
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     let store: lib.Store = lib.open_store_of(repo)?
-    let done: Option<u8> = try { .Some(bases(how, revs, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
+    let done: Option<u8> = try { .Some(bases(how, every, revs, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
     lib.close_store(move store)
     fail lib.Pass {}
 }
 
-priv fn bases(how: str, revs: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn bases(how: str, every: bool, revs: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let history: lib.History = lib.open_history(repo)
     let ids: Vec<lib.Oid> = []
     for r in revs {
@@ -344,10 +345,22 @@ priv fn bases(how: str, revs: Vec<str>, repo: lib.Repo, packed: std.ReadMap, mut
     }
     if how == "--fork-point" { return fork_point(revs[0], if ids.len() > 1 { ids[1] } else { lib.peel_to_commit(mut store, lib.resolve(repo, packed, mut store, "HEAD")?)? }, repo, packed, mut store, mut history)? }
     if how == "--is-ancestor" { return if lib.leads_to(mut store, mut history, ids[1], ids[0])? { 0 } else { 1 } }
-    let found: Vec<lib.Oid> = lib.merge_bases(mut store, mut history, ids[0], ids[1])?
+    let found: Vec<lib.Oid> = []
+    if how == "--independent" {
+        found = lib.without_ancestors(mut store, mut history, ids)?
+    } else if how == "--octopus" {
+        // What all of them have in common.
+        found = [ids[0]]
+        for k in 1..ids.len() {
+            let next: Vec<lib.Oid> = []
+            for f in found { for b in lib.merge_bases(mut store, mut history, f, ids[k])? { if !next.contains(b) { next.push(b) } } }
+            found = next
+        }
+        found = lib.without_ancestors(mut store, mut history, found)?
+    } else { found = lib.bases_with_all(mut store, mut history, ids[0], [ids[k] for k in 1..ids.len()])? }
     if found.len() == 0 { return 1 }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for i in 0..(if how == "--all" { found.len() } else { 1 }) { out.push_str("${found[i].hex()}\n") }
+    for i in 0..(if every || how == "--independent" { found.len() } else { 1 }) { out.push_str("${found[i].hex()}\n") }
     lib.write_out(out)?
 }
 

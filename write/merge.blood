@@ -31,10 +31,18 @@ struct Ask {
     cleanup: str = ""
     /// `ort`, or `recursive`, another name for it, or `ours`, which keeps our files whatever the others have.
     way: str = "ort"
+    /// `-s` was typed.
+    ways: bool = false
     strangers: bool = false
     into: Option<str> = .None
     stash: bool = false
     verify: bool = true
+    /// `-X find-renames` and `-X diff-algorithm`, as [[bit.ort.Names]] has them.
+    least: u64 = 0
+    lines: u8 = 'h'
+    /// With several branches: what `MERGE_HEAD` gets, and the parents of the new commit, when `HEAD` isn't simply the first of two.
+    heads: Vec<lib.Oid> = []
+    stems: Vec<lib.Oid> = []
 }
 
 /// The side that is merged in: the object as named, its commit, and what a message calls it.
@@ -110,7 +118,8 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.w
     let sides: Vec<Side> = []
     for w in q.words { sides.push(side(repo, w)?) }
     if sides.len() > 1 { sides = apart(repo, was, sides)? }
-    if sides.len() > 1 { fail lib.Pass {} }
+    if sides.len() > 1 { return several(repo, q, was, sides, branch)? }
+    if q.way == "octopus" && !(sides.is_empty() || ahead_of(repo, was, sides[0].commit)?) { fail lib.Pass {} }
     let to: Side = if sides.is_empty() { side(repo, q.words[0])? } else { Side { word: sides[0].word.clone(), id: sides[0].id, commit: sides[0].commit, title: sides[0].title.clone(), short: sides[0].short.clone(), body: sides[0].body.clone(), loose: sides[0].loose } }
     if to.loose && q.ff != .Has { q.ff = .Never }
     let all: str = "merge"
@@ -228,11 +237,14 @@ fn parse(args: Vec<str>, mut q: Ask, prefix: str) needs { std.os.Libc } fails { 
             match name {
                 "--message" => { add(mut q, std.bytes.of_str(v)) },
                 "--file" => { if v == "-" { fail lib.Pass {} }; add(mut q, (lib.read_small(v, 1 << 26)? ?? { fail bit.write.pick.Stop { text: "error: could not read file '$prefix$v'", status: 129 } }).view_of()) },
-                "--strategy-option" => { match v { "ours" => { q.favor = .Ours }, "theirs" => { q.favor = .Theirs }, _ => {
-                    for one in ["patience", "histogram", "diff-algorithm=", "subtree", "ignore-", "renormalize", "no-renormalize", "no-renames", "find-renames", "rename-threshold="] { if v.starts_with(one) { fail lib.Pass {} } }
+                "--strategy-option" => { match v { "ours" => { q.favor = .Ours }, "theirs" => { q.favor = .Theirs }, "histogram" | "diff-algorithm=histogram" => { q.lines = 'h' }, "diff-algorithm=myers" | "diff-algorithm=default" => { q.lines = 'm' }, "diff-algorithm=minimal" => { q.lines = 's' },
+                    // git 2.47 takes it and looks for renames all the same.
+                    "no-renames" | "no-renormalize" => {}, "find-renames" => { q.least = 0 }, _ => {
+                    if v.starts_with("find-renames=") || v.starts_with("rename-threshold=") { q.least = alike(v[std.bytes.find_byte(v, 0, v.len(), '=') + 1..].clone()) ?? { fail fatal("unknown strategy option: -X$v") }; continue }
+                    for one in ["patience", "diff-algorithm=", "subtree", "ignore-", "renormalize"] { if v.starts_with(one) { fail lib.Pass {} } }
                     fail fatal("unknown strategy option: -X$v")
                 } } },
-                "--strategy" => { if v == "octopus" || v == "resolve" || v == "subtree" { fail lib.Pass {} }; if v != "ort" && v != "recursive" && v != "ours" { fail bit.write.pick.Stop { text: "Could not find merge strategy '$v'.\nAvailable strategies are: octopus ours recursive resolve subtree.", status: 1 } }; q.way = v.clone() },
+                "--strategy" => { if v == "resolve" || v == "subtree" { fail lib.Pass {} }; if q.ways { fail lib.Pass {} }; q.ways = true; if v != "octopus" && v != "ort" && v != "recursive" && v != "ours" { fail bit.write.pick.Stop { text: "Could not find merge strategy '$v'.\nAvailable strategies are: octopus ours recursive resolve subtree.", status: 1 } }; q.way = v.clone() },
                 "--into-name" => { q.into = .Some(v.clone()) },
                 _ => { q.cleanup = v.clone() },
             }
@@ -403,8 +415,11 @@ fn signed(message: Vec<u8>, who: [u8]) -> Vec<u8> {
 }
 
 /// The commits that `--squash` makes one of, for the message.
-fn squashed(repo: lib.Repo, was: lib.Oid, to: lib.Oid) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
-    let list: str = bit.write.pick.ask(["log", "--no-decorate", "--no-color", "--format=medium", "--date=default", to.hex(), "^${was.hex()}"])?
+fn squashed(repo: lib.Repo, was: lib.Oid, to: lib.Oid, more: Vec<lib.Oid> = []) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let words: Vec<str> = ["log", "--no-decorate", "--no-color", "--format=medium", "--date=default", "^${was.hex()}"]
+    if more.is_empty() { words.push(to.hex().clone()) }
+    for t in more { words.push(t.hex().clone()) }
+    let list: str = bit.write.pick.ask(words)?
     bit.sys.write_file("${repo.git_dir}/SQUASH_MSG", std.bytes.of_str("Squashed commit of the following:\n\n$list")) catch { std.os.Errno { .. } => fail fatal("could not write '${repo.git_dir}/SQUASH_MSG'") }
     let _ = bit.sys.say("Squash commit -- not updating HEAD\n")
 }
@@ -537,8 +552,125 @@ priv fn show(was: lib.Oid, to: lib.Oid) needs { bit.sys.ProcSys, std.sys.Env, st
     }
 }
 
+/// `50`, `50%` or `.5` as a part of [[lib.FULL_SCORE]].
+fn alike(v: str) -> Option<u64> {
+    let d: str = if v.ends_with("%") { v[0..v.len() - 1].clone() } else { v.clone() }
+    if d.is_empty() || d.len() > 4 { return .None }
+    let n: u64 = std.num.parse_u64(d) catch { _ => return .None }
+    if v.ends_with("%") { return .Some(std.num.min(n, 100) * lib.FULL_SCORE / 100) }
+    // Without a sign they are the digits behind a point.
+    let all: u64 = 1
+    for _i in 0..d.len() { all *= 10 }
+    .Some(n * lib.FULL_SCORE / all)
+}
+
+fn ahead_of(repo: lib.Repo, was: lib.Oid, to: lib.Oid) -> bool needs { Sys } fails { lib.Pass } {
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let r: Result<bool, lib.Pass> = try leads_to(repo, mut store, was, to)
+    lib.close_store(move store)
+    r?
+}
+
+/// `branches 'a' and 'b', tag 'c'`, and commits without a name each by itself.
+fn titles(sides: Vec<Side>) -> str {
+    let (near, far, tags): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let parts: Vec<str> = []
+    // Where the names stand among the commits.
+    let place: Option<u64> = .None
+    for s in sides {
+        if s.title.starts_with("commit ") { parts.push(s.title.clone()); continue }
+        if place.is_none() { place = .Some(parts.len()); parts.push("") }
+        if s.title.starts_with("branch ") { near.push(s.title[7..].clone()) } else if s.title.starts_with("tag ") { tags.push(s.title[4..].clone()) } else { far.push(s.title[std.bytes.find_byte(s.title, 0, s.title.len(), '\'')..].clone()) }
+    }
+    if place is .Some(at) {
+        let out: str = ""
+        for (one, many, names) in [("branch", "branches", near.clone()), ("remote-tracking branch", "remote-tracking branches", far.clone()), ("tag", "tags", tags.clone())] {
+            if names.is_empty() { continue }
+            if !out.is_empty() { out.push(", ") }
+            out.push("${if names.len() == 1 { one } else { many }} ")
+            for i in 0..names.len() { out.push("${if i == 0 { "" } else if i + 1 == names.len() { " and " } else { ", " }}${names[i]}") }
+        }
+        parts[at] = out
+    }
+    let all: str = ""
+    for p in parts { all.push("${if all.is_empty() { "" } else { "; " }}$p") }
+    all
+}
+
+/// Merges several branches at once, one after the other, as long as nothing has to be settled by hand before the last of them.
+fn several(repo: lib.Repo, asked: Ask, was: lib.Oid, sides: Vec<Side>, branch: Option<str>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let q: Ask = asked.clone()
+    if !q.ways { q.way = "octopus" }
+    for s in sides { if s.word == "FETCH_HEAD" || !s.body.is_empty() { fail lib.Pass {} } }
+    if q.log > 0 || repo.config.find("pull", .None, "octopus").is_some() { fail lib.Pass {} }
+    if q.checks ?? repo.config.flag("merge", .None, "verifysignatures", false)? { for s in sides { vouch(repo, s.commit, q.quiet)? } }
+    let action: str = if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { lib.text(v)?.clone() } else { "merge" }
+    if std.os.env_bytes("GIT_REFLOG_ACTION").is_none() { for s in sides { action.push(" ${s.word}") } }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let mark: bit.refs.Change = bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: std.bytes.of_str("updating ORIG_HEAD") }
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let strange: bool = false
+    let ahead: bool = false
+    let looked: Result<(), lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        for s in sides {
+            let found: Vec<lib.Oid> = lib.merge_bases(mut store, mut h, was, s.commit)?
+            if found.is_empty() { strange = true }
+            if found.len() == 1 && found[0] == was { ahead = true }
+        }
+    }
+    lib.close_store(move store)
+    looked?
+    if q.ff == .Has || (strange && !q.strangers) {
+        let _ = refs(repo, mut keeper, [mark], bit.ident.logged(repo.config)?, true)?
+        if strange && !q.strangers { fail fatal("refusing to merge unrelated histories") }
+        fail diverged(repo.config)?
+    }
+    if strange { fail lib.Pass {} }
+    q.heads = [s.id for s in sides]
+    if !ahead || q.ff == .Never { q.stems.push(was) }
+    for s in sides { q.stems.push(s.commit) }
+    let to: Side = Side { word: sides[0].word.clone(), id: sides[0].id, commit: sides[0].commit, title: titles(sides), short: "", body: [] }
+    both(repo, mut keeper, q, was, to, [], branch, action, [Side { word: s.word.clone(), id: s.id, commit: s.commit, title: "", short: "", body: [] } for s in sides])?
+}
+
+/// One more branch for what is merged so far. `fine` says whether nothing was left to settle.
+struct Joined { tree: lib.Oid, clashes: Vec<bit.index.Clash>, out: str, err: str }
+
+fn join_one(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, base: lib.Oid, ours: lib.Oid, theirs: lib.Oid, word: str) -> Joined needs { Sys } fails { lib.Pass } {
+    let (a, c): (bit.index.Index, bit.index.Index) = (bit.index.Index.new(.Sha1), bit.index.Index.new(.Sha1))
+    bit.trees.read_beside(mut a, mut store, base, ix)?
+    bit.trees.read_beside(mut c, mut store, theirs, ix)?
+    let (out, err): (str, str) = ("", "")
+    // Files that both sides changed, each in its own way.
+    for e in c.entries {
+        let name: [u8] = c.path(e)
+        let was: Option<bit.index.Entry> = if a.at(name) is .Some(i) { .Some(a.entries[i]) } else { .None }
+        let now: Option<bit.index.Entry> = if ix.at(name) is .Some(i) { .Some(ix.entries[i]) } else { .None }
+        if was is .Some(o) { if o.mode == e.mode && o.id == e.id { continue } }
+        if now is .Some(n) { if n.mode == e.mode && n.id == e.id { continue } }
+        if was.is_none() && now.is_none() { if bit.write.unpack.tangled(ix, name) { fail lib.Pass {} }; continue }
+        // Added twice, or deleted by one side: what git leaves behind then is its own.
+        let .Some(o) = was else { fail lib.Pass {} }
+        let .Some(n) = now else { fail lib.Pass {} }
+        if o.mode == n.mode && o.id == n.id { continue }
+        for m in [o.mode, n.mode, e.mode] { if (m & 0o170000u32) != 0o100000u32 { fail lib.Pass {} } }
+        if n.mode != e.mode { fail lib.Pass {} }
+        if out.is_empty() { out = "Simple merge did not work, trying automatic merge.\n" }
+        out.push("Auto-merging ${lib.text(name)?}\n")
+    }
+    for e in a.entries { let name: [u8] = a.path(e); if c.at(name).is_none() { if ix.at(name) is .Some(i) { if ix.entries[i].mode != e.mode || ix.entries[i].id != e.id { fail lib.Pass {} } } } }
+    let names: bit.ort.Names = bit.ort.Names { theirs: word.clone(), old: "base", still: true }
+    if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
+    let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, base, ours, theirs, names)?
+    for k in m.clashes { err.push("ERROR: content conflict in ${lib.text(k.path)?}\n") }
+    if !err.is_empty() { err.push("fatal: merge program failed") }
+    if m.words.contains("binary") { fail lib.Pass {} }
+    Joined { tree: m.tree, clashes: [bit.index.Clash { path: k.path.clone(), old: k.old, ours: k.ours, theirs: k.theirs } for k in m.clashes], out, err }
+}
+
 /// Merges two histories. Raises `Pass` with nothing changed but objects nobody refers to.
-fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, was: lib.Oid, to: Side, bases: Vec<lib.Oid>, branch: Option<str>, action: str) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, was: lib.Oid, to: Side, bases: Vec<lib.Oid>, branch: Option<str>, action: str, sides: Vec<Side> = []) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     bit.write.checkout.able(repo)?
     bit.commits.check(repo)?
     if q.edit.is_none() && std.os.env_bytes("GIT_MERGE_AUTOEDIT").is_some() { fail lib.Pass {} }
@@ -554,7 +686,7 @@ fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, was: lib.Oid, to: S
     let message: Vec<u8> = words_for(repo, q, was, to, branch)?
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let refused: Option<bit.write.pick.Stop> = .None
-    let r: Result<u8, lib.Pass> = try { .Ok(join(repo, mut keeper, mut store, q, was, to, bases, message, author, who, action)?) } catch { bit.write.pick.Stop { text, status } => { refused = .Some(bit.write.pick.Stop { text, status }); .Ok(128) }, lib.Pass {} => .Err(lib.Pass {}) }
+    let r: Result<u8, lib.Pass> = try { .Ok(join(repo, mut keeper, mut store, q, was, to, bases, message, author, who, action, sides)?) } catch { bit.write.pick.Stop { text, status } => { refused = .Some(bit.write.pick.Stop { text, status }); .Ok(128) }, lib.Pass {} => .Err(lib.Pass {}) }
     lib.close_store(move store)
     // Whoever takes over finds the work where it was.
     if q.stash && r is .Err(_) { unstash(repo, false) }
@@ -562,7 +694,7 @@ fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, was: lib.Oid, to: S
     r?
 }
 
-fn join(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, q: Ask, was: lib.Oid, to: Side, bases: Vec<lib.Oid>, message: Vec<u8>, author: [u8], who: [u8], action: str) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+fn join(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, q: Ask, was: lib.Oid, to: Side, bases: Vec<lib.Oid>, message: Vec<u8>, author: [u8], who: [u8], action: str, sides: Vec<Side>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let (ours, theirs): (lib.Oid, lib.Oid) = (lib.read_commit(mut store, was)?.tree, lib.read_commit(mut store, to.commit)?.tree)
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = bit.settings.sync_of(repo.config)?.loose
@@ -590,9 +722,17 @@ fn join(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, q: As
     // What is staged stays out of the merge, which git then refuses.
     let held: bit.index.Index = ix.clone()
     if staged { ix = bit.index.Index.new(.Sha1); bit.trees.read_beside(mut ix, mut store, ours, held)? }
+    if sides.len() > 1 {
+        if q.way != "octopus" {
+            let _ = refs(repo, mut keeper, [mark], who, false)?
+            lib.report("error: Not handling anything other than two heads merge.\nMerge with strategy ${q.way} failed.")
+            return 2
+        }
+        return eight_arms(repo, mut keeper, mut store, mut w, mut ix, q, was, to, sides, staged, kept, message, author, who, action)?
+    }
     let h: lib.History = lib.open_history(repo)
     let (old, label): (lib.Oid, str) = bit.ort.ancestor(repo, mut store, mut w, ix, mut h, bases, 0)?
-    let names: bit.ort.Names = bit.ort.Names { theirs: if to.word == "FETCH_HEAD" { to.id.hex() } else { to.word.clone() }, old: label, favor: q.favor }
+    let names: bit.ort.Names = bit.ort.Names { theirs: if to.word == "FETCH_HEAD" { to.id.hex() } else { to.word.clone() }, old: label, favor: q.favor, least: q.least, lines: q.lines }
     if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s }
     let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut ix, old, ours, theirs, names)?
     if q.stash { put_away(repo, mut store, was, kept)?; if lib.named("${repo.git_dir}/MERGE_AUTOSTASH") { staged = false } }
@@ -617,6 +757,69 @@ fn join(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, q: As
     if status != 0 { return status }
     let _ = bit.sys.say(m.words)
     settle(repo, mut keeper, q, m, was, to, message, author, who, mut store, mut w, action)?
+}
+
+/// [[join]] for several branches.
+fn eight_arms(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, mut w: bit.objects.Writer, mut ix: bit.index.Index, q: Ask, was: lib.Oid, to: Side, sides: Vec<Side>, dirty: bool, kept: Option<lib.Oid>, message: Vec<u8>, author: [u8], who: [u8], action: str) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let ours: lib.Oid = lib.read_commit(mut store, was)?.tree
+    let mark: bit.refs.Change = bit.refs.Change { name: "ORIG_HEAD", new: .Some(was), message: std.bytes.of_str("updating ORIG_HEAD") }
+    let (now, clashes): (lib.Oid, Vec<bit.index.Clash>) = (ours, [])
+    let past: Vec<lib.Oid> = [was]
+    let (moved, stuck): (bool, bool) = (false, false)
+    // What is said on either stream, in order.
+    let said: Vec<(bool, str)> = []
+    for s in sides {
+        if !clashes.is_empty() { stuck = true; break }
+        let h: lib.History = lib.open_history(repo)
+        let bases: Vec<lib.Oid> = lib.bases_with_all(mut store, mut h, s.commit, past)?
+        if bases.len() != 1 { fail lib.Pass {} }
+        let base: lib.Oid = bases[0]
+        let theirs: lib.Oid = lib.read_commit(mut store, s.commit)?.tree
+        if base == s.commit { said.push((true, "Already up to date with ${s.word}\n")); continue }
+        if !moved && past.len() == 1 && base == past[0] {
+            said.push((true, "Fast-forwarding to: ${s.word}\n"))
+            past = [s.commit]
+            now = theirs
+            let next: bit.index.Index = bit.index.Index.new(.Sha1)
+            bit.trees.read_beside(mut next, mut store, now, ix)?
+            ix = next
+            continue
+        }
+        moved = true
+        said.push((true, "Trying simple merge with ${s.word}\n"))
+        let start: lib.Oid = lib.read_commit(mut store, base)?.tree
+        let one: Joined = join_one(repo, mut store, mut w, mut ix, start, now, theirs, s.word)?
+        if !one.out.is_empty() { said.push((true, one.out.clone())) }
+        if !one.err.is_empty() { said.push((false, one.err.clone())) }
+        now = one.tree
+        clashes = [bit.index.Clash { path: k.path.clone(), old: k.old, ours: k.ours, theirs: k.theirs } for k in one.clashes]
+        past.push(s.commit)
+    }
+    let staged: bool = dirty
+    if q.stash { put_away(repo, mut store, was, kept)?; if lib.named("${repo.git_dir}/MERGE_AUTOSTASH") { staged = false } }
+    let state: u8 = 0
+    if staged {
+        let list: str = (bit.write.pick.ask(["diff", "--cached", "--name-only"]) catch { bit.write.pick.Stop { .. } => fail lib.Pass {}, _ => ? }).trim_end().replace("\n", "\n    ")
+        let _ = bit.sys.say("Error: Your local changes to the following files would be overwritten by merge\n    $list\n")
+        let _ = refs(repo, mut keeper, [mark.clone(), bit.refs.Change { name: "HEAD", new: .Some(was), old: .Some(was), message: std.bytes.of_str("$action: updating HEAD") }], who, false)?
+        state = bit.write.checkout.REFUSED
+    } else {
+        // Nothing is said before it is certain that the files can change.
+        if !stuck { state = bit.write.checkout.bring(repo, mut keeper, mut store, was, ours, now, clashes)? }
+        if state != bit.write.checkout.REFUSED { for (fine, text) in said { if fine { let _ = bit.sys.say(text) } else { lib.report(text) } } }
+        if stuck { let _ = bit.sys.say("Automated merge did not work.\nShould not be doing an octopus.\n") }
+    }
+    if stuck || state == bit.write.checkout.REFUSED {
+        if !staged { let _ = refs(repo, mut keeper, [mark.clone()], who, false)? }
+        if kept is .Some(id) { let c: Result<lib.Commit, lib.Pass> = try lib.read_commit(mut store, id); if c is .Ok(k) { let _ = try bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${k.tree.hex()}\n")) } }
+        lib.report("Merge with strategy octopus failed.")
+        if q.stash { unstash(repo, false) }
+        return 2
+    }
+    if state != 0 { return state }
+    let status: u8 = refs(repo, mut keeper, [mark], who, false)?
+    if status != 0 { return status }
+    settle(repo, mut keeper, q, bit.ort.Merged { tree: now, clashes, words: "" }, was, to, message, author, who, mut store, mut w, action)?
 }
 
 /// Whether the message goes through an editor: when asked for, and where somebody sits at a terminal.
@@ -647,9 +850,11 @@ fn settle(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, merged: bit.ort.M
             if !q.squash || m.clashes.len() > 0 { bit.sys.write_file(file, text)? }
         }
         if wrote is .Err(e) { lib.report("fatal: could not write the state of the merge in '${repo.git_dir}': ${std.sys.io_of(e.code, "").kind.message()}"); return 128 }
-        if q.way == "ours" { std.os.unlink_bytes_quiet("${repo.git_dir}/AUTO_MERGE") }
-        if q.squash { squashed(repo, was, to.commit)?; after(repo, q) }
-        if m.clashes.len() == 0 { lib.report("Automatic merge went well; stopped before committing as requested") }
+        if q.way == "ours" || q.way == "octopus" { std.os.unlink_bytes_quiet("${repo.git_dir}/AUTO_MERGE") }
+        let first: bool = q.way == "octopus" && m.clashes.len() == 0
+        if first { lib.report("Automatic merge went well; stopped before committing as requested") }
+        if q.squash { squashed(repo, was, to.commit, q.heads)?; after(repo, q) }
+        if !first && m.clashes.len() == 0 { lib.report("Automatic merge went well; stopped before committing as requested") }
         if m.clashes.len() == 0 { if put_by { let _ = bit.sys.say(later) }; return 0 }
         bit.rerere.after(repo, q.again)
         let _ = bit.sys.say("Automatic merge failed; fix conflicts and then commit the result.\n")
@@ -696,7 +901,7 @@ fn settle(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, merged: bit.ort.M
         let _ = try { leave(repo, q, m, to.id)?; bit.sys.write_file(file, text)? }
         return 1
     }
-    let body: std.bytes.Bytes = bit.commits.body(tree, [was, to.commit], author, who, words)
+    let body: std.bytes.Bytes = bit.commits.body(tree, if q.stems.is_empty() { [was, to.commit] } else { q.stems }, author, who, words)
     if bit.commits.repair(mut body) { lib.report(bit.commits.WARNING) }
     body = bit.signed.commit(repo.config, body, who) catch { bit.signed.Failed { text } => { lib.report(text); return 128 } }
     let made: git.Oid = w.put_shared(mut store, .Commit, body) catch { _ => { lib.report("fatal: failed to write commit object"); return 128 } }
@@ -735,7 +940,10 @@ pub fn list_clashes(m: bit.ort.Merged, mut text: Vec<u8>) {
 
 priv fn leave(repo: lib.Repo, q: Ask, m: bit.ort.Merged, to: lib.Oid) needs { std.os.Libc } fails { std.os.Errno } {
     bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${m.tree.hex()}\n"))?
-    bit.sys.write_file("${repo.git_dir}/MERGE_HEAD", std.bytes.of_str("${to.hex()}\n"))?
+    let heads: str = ""
+    let all: Vec<lib.Oid> = if q.heads.is_empty() { Vec.filled(1, to) } else { q.heads.clone() }
+    for h in all { heads.push("${h.hex()}\n") }
+    bit.sys.write_file("${repo.git_dir}/MERGE_HEAD", std.bytes.of_str(heads))?
     bit.sys.write_file("${repo.git_dir}/MERGE_MODE", std.bytes.of_str(if q.ff == .Never || q.way == "ours" { "no-ff" } else { "" }))?
 }
 

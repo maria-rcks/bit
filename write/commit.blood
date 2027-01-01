@@ -48,6 +48,8 @@ struct Ask {
     look: Vec<str> = []
     /// The other side of the merge this finishes, or the commit that was picked.
     joins: Option<lib.Oid> = .None
+    /// The others, where several branches are merged at once.
+    more: Vec<lib.Oid> = []
     picked: Option<lib.Oid> = .None
     /// The author's date isn't simply now, so it is shown.
     dated: bool = false
@@ -250,7 +252,13 @@ priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
     if q.author.is_empty() && !q.amend && q.reuse.is_empty() && q.picked.is_none() { let _ = bit.ident.identity(repo.config, "author")? }
     let committer: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
     let free: bool = !q.quiet && abbrev(repo)?.is_none()
-    q.joins = head_in(repo, "MERGE_HEAD")?
+    if lib.read_small("${repo.git_dir}/MERGE_HEAD", 65536)? is .Some(d) {
+        for l in lib.text(d)?.lines() {
+            let id: lib.Oid = lib.Oid.from_hex(l) ?? { fail lib.Pass {} }
+            if q.joins.is_none() { q.joins = .Some(id) } else { q.more.push(id) }
+        }
+        if q.joins.is_none() { fail lib.Pass {} }
+    }
     if q.joins.is_none() { q.picked = head_in(repo, "CHERRY_PICK_HEAD")? }
     let doing: str = if q.joins.is_some() { "merge" } else if q.picked.is_some() { "cherry-pick" } else { "" }
     if !doing.is_empty() && q.amend { fail fatal("You are in the middle of a $doing -- cannot amend.") }
@@ -268,7 +276,7 @@ priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
     r?
 }
 
-/// The one commit in a file such as `MERGE_HEAD`, when it is there. Merges of more sides are for the original.
+/// The one commit in a file such as `CHERRY_PICK_HEAD`, when it is there.
 priv fn head_in(repo: lib.Repo, file: str) -> Option<lib.Oid> needs { std.os.Libc } fails { lib.Pass } {
     let .Some(d) = lib.read_small("${repo.git_dir}/$file", 4096)? else { return .None }
     if d.len() != 41 || d.byte(40) != '\n' { fail lib.Pass {} }
@@ -630,6 +638,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
         if !bit.sys.say(said) { return .Err(128) }
         return .Err(if changes { 0 } else { 1 })
     }
+    let leaves: bool = false
     if q.joins is .Some(other) {
         let .Some(head) = base.head else { fail lib.Pass {} }
         // A side that has come to contain the other one is no parent, unless `--no-ff` was asked for.
@@ -637,7 +646,12 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
         let mode: std.bytes.Bytes = lib.read_small("${repo.git_dir}/MERGE_MODE", 4096)? ?? std.bytes.Bytes.new()
         if !std.bytes.eq(mode, b"no-ff") {
             let h: lib.History = lib.open_history(repo)
-            for b in lib.merge_bases(mut store, mut h, head, other)? { if b.raw == head.raw || b.raw == other.raw { fail lib.Pass {} } }
+            let all: Vec<lib.Oid> = [head, other]
+            for m in q.more { all.push(m) }
+            let left: Vec<lib.Oid> = lib.without_ancestors(mut store, mut h, all)?
+            // Only the side we are on may have nothing of its own here, as after a merge of several branches.
+            if q.more.is_empty() && left.len() != 2 || left.len() + 1 < all.len() || left.len() < all.len() && left.contains(head) { fail lib.Pass {} }
+            leaves = !left.contains(head)
         }
     }
     let env: Vec<(str, std.bytes.Bytes)> = told(q, at.at, author)
@@ -729,6 +743,8 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     let parents: Vec<lib.Oid> = []
     if base.commit is .Some(c) { if q.amend { for p in c.parents { parents.push(p) } } else { parents.push(c.id) } }
     if q.joins is .Some(other) { parents.push(other) }
+    for m in q.more { parents.push(m) }
+    if leaves { let _ = try parents.remove(0) }
     let body: std.bytes.Bytes = bit.commits.body(s.tree, parents, author, committer, message)
     if bit.commits.repair(mut body) { lib.report(bit.commits.WARNING) }
     body = bit.signed.commit(repo.config, body, committer) catch { bit.signed.Failed { text } => fail Stop { text, status: 128 } }
