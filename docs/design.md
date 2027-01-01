@@ -155,7 +155,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`worktree prune`** in git takes a worktree whose `gitdir` it fails to read for abandoned. bit doesn't.
 - **It never fetches.** In a partial clone, what is missing stays missing. git's `gc` fetches such files one after the other when a clone has lost its `.promisor` marks.
 - **It gives up after 15 minutes**, or after `BLOOD_GIT_GC_LIMIT` seconds, says what it was doing, and has changed nothing by then.
-- **`repack -a -d` keeps unused objects of the last hour.** git throws all of them away. Whoever writes a commit or a stash stores its objects first and the ref last, and a `gc` in between may have put them in a pack already: git's `repack -a -d` then deletes what the ref is about to name. `gc --prune=now` takes everything at once, as in git.
+- **`repack -a -d` keeps unused objects of the last hour.** git throws all of them away. Whoever writes a commit or a stash stores its objects first and the ref last, and a `gc` in between may have put them in a pack already: git's `repack -a -d` then deletes what the ref is about to name. With git's `gc` and `repack -a -d` running beside `git stash`, 16 changes were lost in 1,085 stashes; here none in 8,506. git's `merge` beside them lost its new objects too, and bit's own `commit`, `merge` and `fetch` did before they were kept. Objects from the future stay as well, and the hour counts from when an object was written, so a `repack` every few minutes keeps no more than the last hour's. `gc --prune=now` takes everything at once, as in git.
 
 ### Known differences
 

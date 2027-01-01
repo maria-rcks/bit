@@ -119,7 +119,15 @@ fn work(q: Ask, repo: lib.Repo, prunes: bool) -> u8 needs { Sys } fails { lib.Pa
     // What others lend goes into the new pack, unless only one's own objects are asked for: afterwards nobody need lend anything.
     let lenders: Vec<str> = if how == 'a' && !q.local && !prunes { lib.lenders("$common/objects")? } else { [] }
     let k: bit.lock.Keeper = bit.lock.Keeper.new()
-    let busy: Option<str> = bit.gc.enter(common, mut k) catch { _ => fail lib.Pass {} }
+    // Two that start at once can be in each other's way for a moment. Another git is no help then: it would throw away what others are about to name.
+    let tries: u64 = 0
+    let busy: Option<str> = loop {
+        let r: Result<Option<str>, bit.lock.Error> = try bit.gc.enter(common, mut k)
+        if r is .Ok(b) { break b }
+        tries += 1
+        if tries >= 100 { fail fatal("gc.pid can't be made") }
+        std.time.sleep(std.time.millis(20))
+    }
     if busy is .Some(said) { fail Stop { text: said.trim_end().clone(), status: 128 } }
     transport.sys.hold_signals()
     let brought: Vec<str> = []
@@ -146,6 +154,7 @@ fn work(q: Ask, repo: lib.Repo, prunes: bool) -> u8 needs { Sys } fails { lib.Pa
 /// How old an unused object has to be before `repack -a -d` lets it go, in seconds. Git lets all of them go at once. But whoever writes a commit or
 /// a stash stores its objects first and the ref last, and a clean-up in between may have put them in a pack already: they would be gone
 /// with that pack, and the ref would lead nowhere. `gc --prune=now` still takes everything.
+/// Where the clock itself can't be right, all of them stay, and so do those from the future.
 const YOUNG: u64 = 3600
 
 /// Tries until nobody else is in the way, as the clean-up does.
@@ -162,7 +171,7 @@ fn attempt(q: Ask, repo: lib.Repo, how: u8, limit: transport.when.Limit, more: V
         let e: transport.repack.Error = try {
             return transport.repack.run(common, 20, "${bit.sys.pid()}", transport.repack.Options {
                 limit: transport.sys.Limit { at: 0 }, lazy: bit.gc.promisor_remote(repo.config) ?? false, window: q.window, depth: q.depth,
-                expire: if drops { (now - YOUNG).to_u32() } else { match limit { .At { secs } => secs.to_u32(), _ => 0 } },
+                expire: if drops { if now > YOUNG { std.num.min(now - YOUNG, 0xFFFFFFFF).to_u32() } else { 0 } } else { match limit { .At { secs } => secs.to_u32(), _ => 0 } },
                 expire_all: if how == 'p' { limit is .Now } else { !keeps && q.deletes && !drops || keeps && limit is .Now },
                 past_locks, late_ok: tries >= 3, logs: transport.reflog.Rules {},
                 how, deletes: q.deletes, loosens: q.loosens && !(limit is .Now), packs_only: drops, dry: q.dry, more: more.clone(), alone,
