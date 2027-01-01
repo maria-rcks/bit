@@ -25,13 +25,25 @@ struct Ask {
     /// Which of the values count.
     want: Option<str> = .None
     words: Vec<str> = []
+    /// What a new line says behind its value.
+    note: str = ""
     /// Only the last one of a search.
     last: bool = false
 }
 
+fn Ask.look_in(mut q: Ask, scope: u8) fails { Stop } {
+    if q.scope != 0 && q.scope != scope { fail Stop { text: "error: only one config file at a time", status: 129 } }
+    q.scope = scope
+}
+
+fn Ask.of_kind(mut q: Ask, kind: str) fails { Stop } {
+    if !q.kind.is_empty() && q.kind != kind { fail Stop { text: "error: only one type at a time", status: 129 } }
+    q.kind = kind.clone()
+}
+
 struct Stop { text: str, status: u8 }
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Clock, Sys } {
     try { .Done { status: answer(plan(args)?)? } } catch {
         Stop { text, status } => {
             // git shows no control characters.
@@ -59,6 +71,7 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
     if words.len() >= 2 && words.len() <= 3 && (command == "--get-colorbool" || command == "get-colorbool") { return Ask { what: .Coloured, words: [w.clone() for w in words.view_of()[1..]] } }
     let (all, append, regexp): (bool, bool, bool) = (false, false, false)
     let picked: Option<Do> = .None
+    let action: str = ""
     let k: u64 = if new { 1 } else { 0 }
     while k < words.len() {
         let w: str = words[k].clone()
@@ -71,14 +84,21 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             if w.starts_with("$name=") { value = .Some(w[name.len() + 1..].clone()); w = name.clone(); break }
             if w == name || (name == "--file" && w == "-f") { if k >= words.len() { fail lib.Pass {} }; value = .Some(words[k].clone()); k += 1; w = name.clone(); break }
         }
+        let (before, typed): (Option<Do>, str) = (picked, w.clone())
         match w {
-            "--global" => { q.scope = 'g' }, "--system" => { q.scope = 's' }, "--local" => { q.scope = 'l' }, "--worktree" => { q.scope = 'w' },
-            "--file" => { q.scope = 'f'; q.file = value ?? "" },
-            "--blob" => { q.scope = 'b'; q.file = value ?? "" },
-            "--type" => { q.kind = value ?? "" },
+            "--global" => { q.look_in('g')? }, "--system" => { q.look_in('s')? }, "--local" => { q.look_in('l')? }, "--worktree" => { q.look_in('w')? },
+            "--file" => { q.look_in('f')?; q.file = value ?? "" },
+            "--blob" => { q.look_in('b')?; q.file = value ?? "" },
+            "--type" => { q.of_kind(value ?? "")? },
             "--no-type" => { q.kind = "" },
-            "--bool" | "--int" | "--bool-or-int" | "--path" | "--expiry-date" => { q.kind = w[2..].clone() },
+            "--bool" | "--int" | "--bool-or-int" | "--path" | "--expiry-date" => { q.of_kind(w[2..].clone())? },
             "--default" => { q.usual = value },
+            "--comment" => {
+                let c: str = value ?? ""
+                if c.contains("\n") { fail Stop { text: "fatal: no multi-line comment allowed: '$c'", status: 128 } }
+                let bare: str = c.trim_start().clone()
+                q.note = if c.starts_with("#") { " $c" } else if bare.starts_with("#") { c } else { " # $c" }
+            },
             "--value" if new => { q.want = value },
             "-z" | "--null" => { q.nul = true },
             "--name-only" => { q.names_only = true },
@@ -100,8 +120,9 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             "--get-color" if !new => { picked = .Some(.Colour) },
             _ => fail lib.Pass {},
         }
+        if picked != before { if before.is_some() { fail Stop { text: "error: options '$typed' and '$action' cannot be used together", status: 129 } }; action = typed }
     }
-    if q.kind != "" && !(for one in ["bool", "int", "bool-or-int", "path", "expiry-date", "color"] { if q.kind == one { break true } } else { false }) { fail Stop { text: "error: unrecognized --type argument, ${q.kind}", status: 129 } }
+    if q.kind != "" && !(for one in ["bool", "int", "bool-or-int", "path", "expiry-date", "color"] { if q.kind == one { break true } } else { false }) { fail Stop { text: "fatal: unrecognized --type argument, ${q.kind}", status: 128 } }
     if new {
         match command {
             "list" => { q.what = .List; count(q, 0, 0)? },
@@ -123,6 +144,11 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
     let at: u64 = if what == .Set || what == .Replace { 2 } else { 1 }
     if what != .Rename && what != .Remove && what != .Colour && what != .Add && n > at { q.want = .Some(q.words[at].clone()) }
     if what == .Regexp { q.names = true }
+    if q.names_only && what != .List && what != .Regexp { fail Stop { text: "error: --name-only is only applicable to --list or --get-regexp", status: 129 } }
+    if q.usual.is_some() && what != .Get { fail Stop { text: "error: --default is only applicable to --get", status: 129 } }
+    if q.origin && !(what == .Get || what == .All || what == .Regexp || what == .List) { fail Stop { text: "error: --show-origin is only applicable to --get, --get-all, --get-regexp, and --list", status: 129 } }
+    if !q.note.is_empty() && !(what == .Set || what == .Add || what == .Replace) { fail Stop { text: "error: --comment is only applicable to add/set/replace operations", status: 129 } }
+    if q.fixed && q.want.is_none() { fail Stop { text: "error: --fixed-value only applies with 'value-pattern'", status: 129 } }
     q
 }
 
@@ -147,7 +173,7 @@ fn read_all(q: Ask, repo: Option<lib.Repo>) -> lib.Config needs { Sys } fails { 
     }
     for path in files_of(q, repo, false)? {
         let .Some(d) = lib.read_small(path, 67_108_864)? else {
-            if q.scope == 'f' || (q.scope == 'g' && q.what == .List) { fail Stop { text: "fatal: unable to read config file '$path': No such file or directory", status: 128 } }
+            if q.scope == 'f' && q.usual.is_none() && q.what == .List || (q.scope == 'g' || q.scope == 's') && q.what == .List { fail Stop { text: "fatal: unable to read config file '$path': No such file or directory", status: 128 } }
             continue
         }
         if q.includes == .Some(true) { let _ = c.add_file(level, path)? } else { c.add_plain(level, path, move d)? }
@@ -170,7 +196,7 @@ fn files_of(q: Ask, repo: Option<lib.Repo>, change: bool) -> Vec<str> needs { Sy
         let xdg: str = "${if std.os.env_bytes("XDG_CONFIG_HOME") is .Some(x) && x.len() > 0 { lib.text(x)?.clone() } else { "$home/.config" }}/git/config"
         let own: str = "$home/.gitconfig"
         if change { return [if !lib.named(own) && lib.named(xdg) { xdg } else { own }] }
-        return if lib.named(xdg) && lib.named(own) { [xdg, own] } else if lib.named(xdg) { [xdg] } else { [own] }
+        return if !lib.named(own) && lib.named(xdg) { [xdg] } else { [own] }
     }
     let .Some(r) = repo else { fail Stop { text: if q.scope == 'l' { "fatal: --local can only be used inside a git repository" } else if q.scope == 'w' { "fatal: --worktree can only be used inside a git repository" } else { "fatal: not in a git directory" }, status: 128 } }
     if q.scope == 'w' && r.config.flag("extensions", .None, "worktreeconfig", false)? { return ["${r.git_dir}/config.worktree"] }
@@ -190,7 +216,7 @@ fn before(q: Ask, c: lib.Config, s: lib.Setting, repo: Option<lib.Repo>, mut out
     let gap: u8 = if q.nul { 0 } else { '\t' }
     if q.scopes { out.push_str(if q.scope == 'f' || q.scope == 'b' { "command" } else { match s.level { .System => "system", .Global => "global", .Local => "local", .Worktree => "worktree", .Command => "command" } }); out.push_byte(gap) }
     if !q.origin { return }
-    let path: str = std.path.normalize(c.paths[s.file])
+    let path: str = c.paths[s.file].clone()
     if q.scope == 'b' { out.push_str(c.paths[s.file]); out.push_byte(gap); return }
     if s.level == .Command && q.scope != 'f' { out.push_str("command line:"); out.push_byte(gap); return }
     // git stands at the top of the working tree, and calls its files from there.
@@ -213,7 +239,7 @@ fn number(v: str) -> Option<i64> {
 }
 
 /// A value in the form of `--type`. `place` is for complaints.
-fn shaped(q: Ask, name: str, value: Option<str>, place: str, storing: bool) -> str needs { Sys } fails { lib.Pass, Stop } {
+fn shaped(q: Ask, name: str, value: Option<str>, place: str, storing: bool, line: str = "") -> str needs { std.sys.Clock, Sys } fails { lib.Pass, Stop } {
     let v: str = if value is .Some(x) { x.clone() } else { "" }
     let truth: Option<bool> = if value.is_none() { .Some(true) } else { match lib.text(lib.lower(v))?.clone() { "true" | "yes" | "on" => .Some(true), "false" | "no" | "off" | "" => .Some(false), _ => .None } }
     match q.kind {
@@ -222,15 +248,18 @@ fn shaped(q: Ask, name: str, value: Option<str>, place: str, storing: bool) -> s
         "int" => if number(v) is .Some(n) && value.is_some() { "$n" } else { fail Stop { text: "fatal: bad numeric config value '$v' for '$name'$place: invalid unit", status: 128 } },
         "bool-or-int" => if number(v) is .Some(n) && value.is_some() { "$n" } else if truth is .Some(b) { if b { "true" } else { "false" } } else { fail Stop { text: "fatal: bad numeric config value '$v' for '$name'$place: invalid unit", status: 128 } },
         "path" => {
+            if value.is_none() { fail Stop { text: "error: missing value for '$name'\n$line", status: 128 } }
             if storing || !v.starts_with("~") { return v }
+            if std.os.env_bytes("HOME").is_none() && (v == "~" || v.starts_with("~/")) { fail Stop { text: "fatal: failed to expand user dir in: '$v'", status: 128 } }
             if v != "~" && !v.starts_with("~/") { fail lib.Pass {} }
             "${lib.text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?}${v[1..]}"
         },
         "expiry-date" => {
             if storing { return v }
-            if v == "never" || v == "false" { "0" } else if v == "now" || v == "all" { "18446744073709551615" } else { fail lib.Pass {} }
+            if value.is_none() { fail Stop { text: "error: missing value for '$name'\n$line", status: 128 } }
+            if v == "never" || v == "false" { "0" } else if v == "now" || v == "all" { "18446744073709551615" } else { let at: Option<u64> = bit.write.reflog.limit(v)?; if at is .Some(t) { "$t" } else { fail Stop { text: "error: '$v' for '$name' is not a valid timestamp\n$line", status: 128 } } }
         },
-        _ => { let made: str = lib.colour(v) catch { lib.Pass {} => fail Stop { text: "error: invalid color value: $v\nfatal: cannot parse color '$v'", status: 128 } }; if storing { v } else { made } },
+        _ => { if value.is_none() && !storing { fail Stop { text: "error: missing value for '$name'\n$line", status: 128 } }; let made: str = lib.colour(v) catch { lib.Pass {} => fail Stop { text: "error: invalid color value: $v\n${if line.is_empty() { "fatal: cannot parse color '$v'" } else { line }}", status: 128 } }; if storing { v } else { made } },
     }
 }
 
@@ -254,7 +283,7 @@ fn matcher(w: str) -> regex.Matcher fails { lib.Pass, Stop } {
 
 fn Filter.takes(f: Filter, v: str) -> bool { if f.m is .Some(m) { regex.is_match(m, v) != f.not } else { v == f.word } }
 
-fn answer(q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+fn answer(q: Ask) -> u8 needs { std.sys.Clock, Sys } fails { lib.Pass, Stop } {
     if bit.env.overrides_parts() { fail lib.Pass {} }
     let repo: Option<lib.Repo> = if lib.in_repository()? { .Some(lib.open_any_with(lib.Start.none())?) } else { .None }
     if repo is .Some(r) && !r.root.is_empty() { lib.ReadSys.chdir(lib.c_path(r.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
@@ -282,7 +311,7 @@ fn put(q: Ask, name: str, value: Option<str>, shown: str, named: bool, mut out: 
     out.push_byte(if q.nul { 0 } else { '\n' })
 }
 
-fn look(q: Ask, repo: Option<lib.Repo>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+fn look(q: Ask, repo: Option<lib.Repo>) -> u8 needs { std.sys.Clock, Sys } fails { lib.Pass, Stop } {
     let name: Option<bit.config.Name> = .None
     if q.what == .Get || q.what == .All || q.what == .Colour { name = .Some(bit.config.name_of(q.words[0]) catch { bit.config.Error.Name { text, .. } => fail Stop { text: "error: $text", status: if q.what == .Colour { 128 } else { 1 } }, _ => fail lib.Pass {} }) }
     let c: lib.Config = read_all(q, repo)?
@@ -317,24 +346,24 @@ fn look(q: Ask, repo: Option<lib.Repo>) -> u8 needs { Sys } fails { lib.Pass, St
         let usual: Option<str> = if q.what == .Colour { .Some(if q.words.len() > 1 { q.words[1].clone() } else { "" }) } else { q.usual }
         let .Some(d) = usual else { return 1 }
         let shape: Ask = q.clone()
-        if q.what == .Colour { shape.kind = "color"; out.push_str(shaped(shape, q.words[0], .Some(d.clone()), "", false)?) } else { put(q, q.words[0], .Some(d.clone()), shaped(q, q.words[0], .Some(d.clone()), "", false)?, false, mut out) }
+        if q.what == .Colour { shape.kind = "color"; out.push_str(shaped(shape, q.words[0], .Some(d.clone()), "", false)?) } else { if q.scopes { out.push_str("command"); out.push_byte(if q.nul { 0 } else { '\t' }) }; if q.origin { out.push_str("command line:"); out.push_byte(if q.nul { 0 } else { '\t' }) }; put(q, q.words[0], .Some(d.clone()), shaped(q, q.words[0], .Some(d.clone()), "", false)?, false, mut out) }
         return if transport.lines.send(out) { 0 } else { 141 }
     }
     // Even of those that aren't shown each has to be of the right kind.
-    if q.what == .Get && !q.kind.is_empty() { for s in rows { let value: Option<str> = if c.value(s) is .Some(v) { .Some(lib.text(v)?.clone()) } else { .None }; let _ = shaped(q, name_of(c, s)?, value, place_of(c, s, q, repo), false)? } }
+    if q.what == .Get && !q.kind.is_empty() { for s in rows { let value: Option<str> = if c.value(s) is .Some(v) { .Some(lib.text(v)?.clone()) } else { .None }; let _ = shaped(q, name_of(c, s)?, value, place_of(c, s, q, repo), false, line_of(c, s, q, repo))? } }
     if q.what == .Get || q.what == .Colour || q.last { rows = [rows[rows.len() - 1]] }
     for s in rows {
         let value: Option<str> = if c.value(s) is .Some(v) { .Some(lib.text(v)?.clone()) } else { .None }
         let full: str = name_of(c, s)?
         let place: str = place_of(c, s, q, repo)
-        if q.what == .Colour { let shape: Ask = q.clone(); shape.kind = "color"; out.push_str(shaped(shape, full, value, place, false)?); continue }
+        if q.what == .Colour { let shape: Ask = q.clone(); shape.kind = "color"; out.push_str(shaped(shape, full, value, place, false, line_of(c, s, q, repo))?); continue }
         before(q, c, s, repo, mut out)?
-        put(q, full, value, shaped(q, full, value, place, false)?, q.names || q.names_only, mut out)
+        put(q, full, value, shaped(q, full, value, place, false, line_of(c, s, q, repo))?, q.names || q.names_only, mut out)
     }
     if transport.lines.send(out) { 0 } else { 141 }
 }
 
-fn change(q: Ask, repo: Option<lib.Repo>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+fn change(q: Ask, repo: Option<lib.Repo>) -> u8 needs { std.sys.Clock, Sys } fails { lib.Pass, Stop } {
     let value: str = ""
     if q.what == .Set || q.what == .Add || q.what == .Replace { value = shaped(q, q.words[0], .Some(q.words[1].clone()), "", true)? }
     if q.what != .Rename && q.what != .Remove { let _ = bit.config.name_of(q.words[0]) catch { bit.config.Error.Name { text, code } => fail Stop { text: "error: $text", status: code }, _ => fail lib.Pass {} } }
@@ -359,6 +388,13 @@ fn place_of(c: lib.Config, s: lib.Setting, q: Ask, repo: Option<lib.Repo>) -> st
     " in file $p"
 }
 
+/// What git says of the line whose value it can't take.
+fn line_of(c: lib.Config, s: lib.Setting, q: Ask, repo: Option<lib.Repo>) -> str {
+    let place: str = place_of(c, s, q, repo)
+    if place.is_empty() { return "fatal: unable to parse '${name_of(c, s) catch { lib.Pass {} => "" }}' from command-line config" }
+    "fatal: bad config line ${std.bytes.count_byte(c.files[s.file].view_range(0, c.end_of(s)), '\n') + 1}$place"
+}
+
 /// A name with its first and last part in small letters.
 fn canonical(w: str) -> str {
     let first: u64 = std.bytes.find_byte(w, 0, w.len(), '.')
@@ -376,6 +412,7 @@ fn changed(q: Ask, text: std.bytes.Bytes, value: str, filter: Option<Filter>) ->
             bit.config.moved(text, old, if q.what == .Rename { .Some(bit.config.section_of(q.words[1])?) } else { .None })?
         } else {
             let n: bit.config.Name = bit.config.name_of(q.words[0])?
+            n.note = q.note.clone()
             let mask: Vec<bool> = []
             for v in bit.config.values_of(text, n)? { mask.push(if filter is .Some(f) { f.takes(v) } else { true }) }
             let how: bit.config.Change = match q.what { .Set => .Set { value: value.clone() }, .Add => .Add { value: value.clone() }, .Replace => .ReplaceAll { value: value.clone() }, .Unset => .Unset, _ => .UnsetAll }

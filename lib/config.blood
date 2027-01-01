@@ -50,7 +50,8 @@ pub fn Config.add_file(mut c: Config, level: Level, path: str) -> bool needs { s
 priv fn Config.add_nested(mut c: Config, level: Level, path: str, depth: u64) -> bool needs { std.os.Libc, StatSys, ReadSys, std.sys.Env } fails { Pass } {
     if depth > 10 { fail Pass {} }
     let .Some(data) = read_small(path, 67108864)? else { return false }
-    let found: Vec<Setting> = parse_settings(level, c.files.len(), data)?
+    let (found, folds): (Vec<Setting>, Vec<Span>) = parse_settings(level, c.files.len(), data)?
+    for f in folds { fold(mut data, f) }
     c.paths.push(path.clone())
     c.files.push(move data)
     // What a file includes counts where the include stands.
@@ -164,7 +165,8 @@ pub fn is_real(path: str) -> bool needs { StatSys } {
 /// Adds settings from text in config syntax. Raises [[Pass]] for an include or a syntax error, so
 /// that git reports it or follows it.
 pub fn Config.add_text(mut c: Config, level: Level, path: str, move data: std.bytes.Bytes) fails { Pass } {
-    let found: Vec<Setting> = parse_settings(level, c.files.len(), data)?
+    let (found, folds): (Vec<Setting>, Vec<Span>) = parse_settings(level, c.files.len(), data)?
+    for f in folds { fold(mut data, f) }
     c.paths.push(path.clone())
     c.files.push(move data)
     for s in found {
@@ -175,7 +177,8 @@ pub fn Config.add_text(mut c: Config, level: Level, path: str, move data: std.by
 
 /// Adds settings from text and follows no include: for changing a file.
 pub fn Config.add_plain(mut c: Config, level: Level, path: str, move data: std.bytes.Bytes) fails { Pass } {
-    let found: Vec<Setting> = parse_settings(level, c.files.len(), data)?
+    let (found, folds): (Vec<Setting>, Vec<Span>) = parse_settings(level, c.files.len(), data)?
+    for f in folds { fold(mut data, f) }
     c.paths.push(path.clone())
     c.files.push(move data)
     for s in found { c.settings.push(s) }
@@ -184,8 +187,16 @@ pub fn Config.add_plain(mut c: Config, level: Level, path: str, move data: std.b
 /// Where a setting ends in its file.
 pub fn Config.end_of(c: Config, s: Setting) -> u64 { if s.has_value { s.value.to } else { s.key.to } }
 
-priv fn parse_settings(level: Level, file: u64, data: std.bytes.Bytes) -> Vec<Setting> fails { Pass } {
+priv fn fold(mut data: std.bytes.Bytes, f: Span) {
+    let small: std.bytes.Bytes = lower(data.view_range(f.from, f.to))
+    let part: [u8] = data.slice_mut(f.from, f.to)
+    for k in 0..small.len() { part[k] = small.byte(k) }
+}
+
+/// The settings, and the headings whose case doesn't matter, old spellings that have to be put in small letters.
+priv fn parse_settings(level: Level, file: u64, data: std.bytes.Bytes) -> (Vec<Setting>, Vec<Span>) fails { Pass } {
     let found: Vec<Setting> = []
+    let folds: Vec<Span> = []
     let d: [u8] = data.view_of()
     let at: u64 = if d.len >= 3 && std.bytes.eq(d[0..3], b"\xef\xbb\xbf") { 3 } else { 0 }
     let section: Span = Span { from: 0, to: 0 }
@@ -205,7 +216,15 @@ priv fn parse_settings(level: Level, file: u64, data: std.bytes.Bytes) -> Vec<Se
             has_sub = false
             sub = Span { from: at, to: at }
             // `[name.sub]` is an old spelling that folds the case of `sub`.
-            if start == at || std.bytes.find_byte(d, start, at, '.') < at { fail Pass {} }
+            if start == at { fail Pass {} }
+            let dot: u64 = std.bytes.find_byte(d, start, at, '.')
+            if dot < at {
+                if dot == start || at < d.len && d[at] != ']' { fail Pass {} }
+                folds.push(Span { from: start, to: at })
+                section = Span { from: start, to: dot }
+                sub = Span { from: dot + 1, to: at }
+                has_sub = true
+            }
             if at < d.len && (d[at] == ' ' || d[at] == '\t') {
                 while at < d.len && (d[at] == ' ' || d[at] == '\t') { at += 1 }
                 if at >= d.len || d[at] != '"' { fail Pass {} }
@@ -243,7 +262,7 @@ priv fn parse_settings(level: Level, file: u64, data: std.bytes.Bytes) -> Vec<Se
             found.push(Setting { level, file, section, sub, has_sub, key, value: Span { from, to: at }, has_value })
         }
     }
-    found
+    (found, folds)
 }
 
 /// Steps over a value to the end of its last line, through quotes, escapes and joined lines.

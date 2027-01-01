@@ -14,7 +14,7 @@ pub enum Error {
 }
 
 /// A setting's name taken apart: the section and the key in the letters they were typed in.
-pub struct Name { pub section: str, pub sub: Option<str>, pub key: str }
+pub struct Name { pub section: str, pub sub: Option<str>, pub key: str, pub note: str = "" }
 
 pub fn name_of(typed: str) -> Name fails { Error } {
     let first: u64 = std.bytes.find_byte(typed, 0, typed.len(), '.')
@@ -34,7 +34,7 @@ pub fn name_of(typed: str) -> Name fails { Error } {
 priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
 
 /// One section of the file: where its heading starts, where what is in it starts, and where the next one does.
-priv struct Part { name: str, sub: Option<str>, from: u64, body: u64, to: u64, raw: str = "" }
+priv struct Part { name: str, sub: Option<str>, from: u64, body: u64, to: u64, raw: str = "", fold: bool = false }
 
 /// One line of a section: where it starts and ends, with the lines it goes on in.
 priv struct Row { part: u64, key: str, value: str, from: u64, to: u64 }
@@ -61,7 +61,7 @@ priv fn read(d: [u8]) -> (Vec<Part>, Vec<Row>) fails { Error } {
             if parts.len() > 0 { let n: u64 = parts.len() - 1; parts[n].to = at }
             let (name, sub): (str, Option<str>) = heading(d[at + 1..close])
             let typed: [u8] = d[at + 1..close]
-            parts.push(Part { name, sub, from: at, body: close + 1, to: d.len, raw: std.text.from_utf8_lossy(typed[0..std.num.min(std.bytes.find_byte(typed, 0, typed.len, ' '), std.bytes.find_byte(typed, 0, typed.len, '"'))]).clone() })
+            parts.push(Part { fold: std.bytes.find_byte(typed, 0, typed.len, '"') == typed.len, name, sub, from: at, body: close + 1, to: d.len, raw: std.text.from_utf8_lossy(typed[0..std.num.min(std.bytes.find_byte(typed, 0, typed.len, ' '), std.bytes.find_byte(typed, 0, typed.len, '"'))]).clone() })
             at = close + 1
             continue
         }
@@ -89,7 +89,12 @@ priv fn heading_end(d: [u8], from: u64) -> u64 {
 
 priv fn heading(d: [u8]) -> (str, Option<str>) {
     let cut: u64 = std.bytes.find_byte(d, 0, d.len, '"')
-    if cut == d.len { return (std.text.from_utf8_lossy(lib.lower(d)).trim().clone(), .None) }
+    if cut == d.len {
+        let whole: str = std.text.from_utf8_lossy(lib.lower(d)).trim().clone()
+        let dot: u64 = std.bytes.find_byte(whole, 0, whole.len(), '.')
+        if dot == whole.len() { return (whole, .None) }
+        return ("${whole[0..dot]}", .Some("${whole[dot + 1..]}"))
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = cut + 1
     while i < d.len && d[i] != '"' { if d[i] == '\\' && i + 1 < d.len { i += 1 }; out.push_byte(d[i]); i += 1 }
@@ -97,6 +102,9 @@ priv fn heading(d: [u8]) -> (str, Option<str>) {
 }
 
 priv fn is_part(p: Part, n: Name) -> bool { std.bytes.eq(lib.lower(std.bytes.of_str(n.section)), std.bytes.of_str(p.name)) && p.sub == n.sub }
+
+/// Whether a new line for it can go there: `[a.b]`, the old spelling, takes `b` in any case.
+priv fn has_room(p: Part, n: Name) -> bool { is_part(p, n) || p.fold && n.sub is .Some(s) && is_part(p, Name { section: n.section.clone(), sub: .Some(std.text.from_utf8_lossy(lib.lower(std.bytes.of_str(s))).clone()), key: "" }) }
 
 /// A value as a config file has it.
 pub fn quoted(value: str) -> str {
@@ -139,7 +147,7 @@ pub fn changed(text: std.bytes.Bytes, n: Name, how: Change, only: Option<Vec<boo
             let p: u64 = rows[k].part
             let rest: u64 = 0
             for j in 0..rows.len() { if rows[j].part == p && !hits.contains(j) { rest += 1 } }
-            if rest == 0 && !has_words(d, parts[p], rows, p) && !is_told(d, parts[p].from) {
+            if rest == 0 && !has_words(d, parts[p], rows, p) && !is_told(d, parts[p].from, rows) {
                 if !done.insert(p) { continue }
                 // Empty ones of the same name next to it go along.
                 let (a, b): (u64, u64) = (p, p)
@@ -160,7 +168,7 @@ pub fn changed(text: std.bytes.Bytes, n: Name, how: Change, only: Option<Vec<boo
         out.push_bytes(d[at..])
         return out
     }
-    let line: str = "\t${n.key} = ${quoted(new ?? "")}\n"
+    let line: str = "\t${n.key} = ${quoted(new ?? "")}${n.note}\n"
     if hits.len() > 1 && how is .Set { .. } { fail Error.Several }
     if hits.len() > 0 && !(how is .Add { .. }) {
         // The first one makes room for the new value, all others go.
@@ -172,13 +180,15 @@ pub fn changed(text: std.bytes.Bytes, n: Name, how: Change, only: Option<Vec<boo
             while from == r.from && out.len() > 0 && out.byte(out.len() - 1) == ' ' { out.truncate(out.len() - 1) }
             if i + 1 == hits.len() { if from == r.from && from > 0 && d[from - 1] != '\n' { out.push_byte('\n') }; out.push_str(line) }
             at = r.to
+            // Behind a heading the end of its line stays.
+            if i + 1 < hits.len() && from == r.from && from > 0 && d[from - 1] != '\n' && d[at - 1] == '\n' { at -= 1 }
         }
         out.push_bytes(d[at..])
         return out
     }
     // Behind the last setting of the last such section, or in a new one at the end.
     let last: Option<u64> = .None
-    for p in 0..parts.len() { if is_part(parts[p], n) { last = .Some(p) } }
+    for p in 0..parts.len() { if has_room(parts[p], n) { last = .Some(p) } }
     if last is .Some(p) {
         let at: u64 = parts[p].body
         for r in rows { if r.part == p { at = r.to } }
@@ -241,7 +251,7 @@ priv fn is_empty(d: [u8], parts: Vec<Part>, rows: Vec<Row>, p: u64) -> bool {
 }
 
 /// Whether the line before a heading is a comment.
-priv fn is_told(d: [u8], from: u64) -> bool {
+priv fn is_told(d: [u8], from: u64, rows: Vec<Row>) -> bool {
     let at: u64 = 0
     let last: bool = false
     while at < from {
@@ -249,7 +259,8 @@ priv fn is_told(d: [u8], from: u64) -> bool {
         let line: [u8] = d[at..end]
         let i: u64 = 0
         while i < line.len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') { i += 1 }
-        if i < line.len { last = line[i] == '#' || line[i] == ';' }
+        // A value can go on over several lines.
+        if i < line.len { last = (line[i] == '#' || line[i] == ';') && !(for r in rows { if r.from < at + i && at + i < r.to { break true } } else { false }) }
         at = end + 1
     }
     last
@@ -264,9 +275,9 @@ pub fn moved(text: std.bytes.Bytes, old: Name, new: Option<Name>) -> std.bytes.B
     let any: bool = false
     for p in parts {
         // Here even the section's letters have to be the same.
-        if !is_part(p, old) || p.raw != old.section { continue }
+        if if p.fold && p.raw.contains(".") { p.raw != "${old.section}.${old.sub ?? ""}" } else { !is_part(p, old) || p.raw != old.section } { continue }
         any = true
-        out.push_bytes(d[at..p.from])
+        out.push_bytes(d[at..if new.is_some() { line_start(d, p.from) } else { p.from }])
         if new is .Some(n) {
             let h: str = heading_of(n)
             out.push_str(h[0..h.len() - 1])

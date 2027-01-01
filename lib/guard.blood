@@ -85,6 +85,40 @@ priv fn alike(small: [u8], key: [u8]) -> bool {
     true
 }
 
+/// What git reads before any command, but not before `config`, so that a wrong value ends them all.
+priv const ALWAYS: [(str, str); 5] = [("core", "filemode=b bare=b ignorecase=b symlinks=b trustctime=b checkstat=default|minimal quotepath=b logallrefupdates=b|always safecrlf=b|warn autocrlf=b|input precomposeunicode=b abbrev=a compression=z packedgitlimit=n packedgitwindowsize=n bigfilethreshold=n editor=t hookspath=t attributesfile=t"),
+    ("user", "name=t email=t"), ("author", "name=t email=t"), ("committer", "name=t email=t"), ("i18n", "commitencoding=t logoutputencoding=t")]
+
+/// Ends the program, in git's words, where a setting has a value that git can't read for any command.
+pub fn refuse(c: lib.Config, root: str) needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    for s in c.settings {
+        if s.has_sub { continue }
+        for (section, keys) in ALWAYS {
+            if !same(c.section(s), section) { continue }
+            for one in keys.split(" ") {
+                let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+                if !same(c.key(s), "${one[0..cut]}") { continue }
+                let kinds: str = "${one[cut + 1..]}"
+                if kinds == "t" { if s.has_value { continue } } else if allows(kinds, c.value(s)) || (kinds.starts_with("b") && c.value(s) is .Some(v) && is_number(v)) { continue }
+                let name: str = "$section.${one[0..cut]}"
+                let file: str = c.paths[s.file].clone()
+                if file.starts_with("$root/.git/") { file = "${file[root.len() + 1..]}" }
+                let typed: bool = s.level is .Command
+                let line: str = if typed { "fatal: unable to parse '$name' from command-line config\n" } else { "fatal: bad config line ${std.bytes.count_byte(c.files[s.file].view_range(0, c.end_of(s)), '\n') + 1} in file $file\n" }
+                let value: str = if c.value(s) is .Some(v) { std.text.from_utf8_lossy(v).clone() } else { "" }
+                if !s.has_value && !kinds.starts_with("b") { lib.die("error: missing value for '$name'\n$line"); fail lib.Pass {} }
+                let number: bool = if c.value(s) is .Some(v) { is_number(v) } else { false }
+                lib.die(if name == "core.checkstat" { "error: invalid value for '$name': '$value'\n$line" }
+                    else if kinds == "z" && number { "fatal: bad zlib compression level $value\n" }
+                    else if kinds == "a" && number { "error: abbrev length out of range: $value\n$line" }
+                    else if kinds == "n" || kinds == "z" || kinds == "a" { "fatal: bad numeric config value '$value' for '$name'${if typed { "" } else { " in file $file" }}: invalid unit\n" }
+                    else { "fatal: bad boolean config value '$value' for '$name'\n" })
+                fail lib.Pass {}
+            }
+        }
+    }
+}
+
 /// Raises `Pass` for a setting whose value git can't read.
 pub fn settings(c: lib.Config) fails { lib.Pass } {
     // Settings of one section follow each other, so its row is only looked for once.
