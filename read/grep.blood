@@ -11,6 +11,8 @@ priv const STEP: u64 = 8
 priv const BINARY_WINDOW: u64 = 8000
 
 pub struct Query {
+    /// `--recurse-submodules`, where it is said.
+    inner: Option<bool> = .None
     /// What to look for: a line counts when it has one of them.
     pub patterns: Vec<Vec<u8>> = []
     pub syntax: Syntax = .Basic
@@ -76,7 +78,7 @@ priv fn Query.wants(mut q: Query, words: [u8]) {
     }
 }
 
-pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { std.os.Libc } fails { lib.Pass } {
+pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
     let q: Query = Query { paint: lib.Paint.new() }
     let at: u64 = from
     let first: Option<u64> = .None
@@ -94,7 +96,7 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { std.os
             continue
         }
         // git reads no options after the first word.
-        if first.is_some() { fail lib.Pass {} }
+        if first.is_some() { q.revs.push(lib.text(a)?); continue }
         if a[1] == '-' {
             let word: str = lib.text(a)?
             let cut: u64 = std.bytes.find_byte(word, 0, word.len(), '=')
@@ -126,7 +128,8 @@ pub fn parse_grep(args: Vec<std.bytes.Bytes>, from: u64) -> Query needs { std.os
                 "untracked" => { q.untracked = true },
                 "null" => { q.nul = true },
                 "full-name" => { q.full_names = true },
-                "recursive" | "index" | "no-recurse-submodules" | "no-textconv" | "exclude-standard" | "no-ext-grep" | "ext-grep" | "no-column" | "no-heading" | "no-break" => {},
+                "recurse-submodules" => { q.inner = .Some(true) }, "no-recurse-submodules" => { q.inner = .Some(false) },
+                "recursive" | "index" | "no-textconv" | "exclude-standard" | "no-ext-grep" | "ext-grep" | "no-column" | "no-heading" | "no-break" => {},
                 "threads" => { let _ = number(value ?? "")? },
                 "max-count" => { q.most = number(value ?? "")? },
                 "context" => { q.before = number(value ?? "")?; q.after = q.before },
@@ -268,10 +271,13 @@ priv fn engine_of(q: Query) -> Engine needs { std.sys.Env } fails { lib.Pass } {
     } catch { regex.Refused { .. } => fail lib.Pass {} }
 }
 
-pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn grep(move q: Query, start: lib.Start) -> u8 needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     // A commit can be searched without any files around.
     let repo: lib.Repo = lib.open_anywhere(start)?
-    repo.config.plain(if lib.named(repo.on_disk(".gitmodules")) { "submodule.recurse disk" } else { "disk" })?
+    repo.config.plain("disk")?
+    let inner: bool = q.inner ?? repo.config.flag("submodule", .None, "recurse", false)?
+    if inner && q.untracked { return lib.complain("fatal: --untracked not supported with --recurse-submodules\n") }
+    if inner && !lib.named(repo.on_disk(".gitmodules")) { inner = false }
     q.settle(repo.config)?
     let engine: Engine = engine_of(q)?
     // For a pattern an empty line matches, git can report a line past the end of the file.
@@ -303,8 +309,14 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
         let store: lib.Store = lib.open_store_of(repo)?
         let done: Option<u8> = try {
             let places: Vec<lib.Place> = lib.place_all(mut store, ids)?
-            if places.len() == 0 { lib.ReadSys.leave(1) }
-            .Some(finish(q, repo, files, in_lanes(q, engine, files, places, store.packs, store.dirs))?)
+            if places.len() == 0 && !inner { lib.ReadSys.leave(1) }
+            let found: Vec<Found> = in_lanes(q, engine, files, places, store.packs, store.dirs)
+            if inner {
+                let more: Vec<Lot> = []
+                for (path, _) in links_in(repo)? { look_within(q, engine, repo, path, "", .None, 0, mut more)? }
+                join(mut files, mut found, move more)
+            }
+            .Some(finish(q, repo, files, found)?)
         } catch { lib.Pass {} => .None }
         if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
         lib.close_store(move store)
@@ -315,6 +327,7 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
         let sparse: bool = repo.is_sparse()?
         let files: lib.Files = lib.index_files(index, q.specs) { name => !sparse || !lib.named(lib.text(name) catch { lib.Pass {} => return true }) }?
         if q.untracked { add_untracked(repo, q.specs, mut files)? }
+        if inner { for (path, _) in links_in(repo)? { add_inner(q, repo, path, "", mut files)? }; in_order(mut files) }
         let none: Vec<lib.Pack> = Vec.new_linear<lib.Pack>()
         let found: Vec<Found> = in_lanes(q, engine, files, [], none, "")
         lib.close_packs(move none)
@@ -326,7 +339,7 @@ pub fn grep(move q: Query, start: lib.Start) -> u8 needs { std.sys.Env, std.os.L
     }
     defer lib.unmap(move packed)
     let store: lib.Store = lib.open_store_of(repo)?
-    let done: Option<u8> = try { .Some(grep_trees(q, engine, repo, packed, mut store)?) } catch { lib.Pass {} => .None }
+    let done: Option<u8> = try { .Some(grep_trees(q, engine, repo, packed, mut store, inner)?) } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
     lib.close_store(move store)
     fail lib.Pass {}
@@ -341,6 +354,7 @@ priv fn sort_words(repo: lib.Repo, mut q: Query) needs { std.os.Libc, lib.ReadSy
         let history: lib.History = lib.open_history(repo)
         let paths: bool = false
         for word in std.mem.take(mut q.words_left) {
+            if word.starts_with("-") { lib.die("fatal: option '$word' must come before non-option arguments\n") }
             if !paths && lib.sort_word(repo, packed, mut store, mut history, word, false)? {
                 if word.contains("..") || word.starts_with("^") { fail lib.Pass {} }
                 q.revs.push(word.clone())
@@ -393,7 +407,8 @@ priv fn Engine.finds_nothing(e: Engine) -> bool {
     regex.is_match(e.strict, "") || (e.loose is .Some(wide) && regex.is_match(wide, ""))
 }
 
-priv fn grep_trees(q: Query, engine: Engine, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn grep_trees(q: Query, engine: Engine, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, inner: bool) -> u8 needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let more: Vec<Lot> = []
     let files: lib.Files = lib.Files { names: std.bytes.Bytes.new(), list: [] }
     let n: u64 = 0
     let history: lib.History = lib.open_history(repo)
@@ -401,12 +416,110 @@ priv fn grep_trees(q: Query, engine: Engine, repo: lib.Repo, packed: std.ReadMap
         let id: lib.Oid = lib.resolve_rev(repo, packed, mut store, mut history, rev)?
         let tree: lib.Object = lib.tree_of(mut store, id)?
         lib.tree_files(mut store, tree, b"", q.specs, n, mut files)?
+        if inner { for (path, at) in links_of(mut store, lib.peel_to_tree(mut store, id)?)? { look_within(q, engine, repo, path, "", .Some(at), n, mut more)? } }
         n += 1
     }
     let ids: Vec<lib.Oid> = Vec.with_capacity(files.list.len())
     for file in files.list { ids.push(file.id) }
     let places: Vec<lib.Place> = lib.place_all(mut store, ids)?
-    finish(q, repo, files, in_lanes(q, engine, files, places, store.packs, store.dirs))?
+    let found: Vec<Found> = in_lanes(q, engine, files, places, store.packs, store.dirs)
+    if inner { join(mut files, mut found, move more) }
+    finish(q, repo, files, found)?
+}
+
+/// What was searched in one submodule.
+priv struct Lot { files: lib.Files, found: Vec<Found> }
+
+/// The submodules an index has, and the commits they should be at.
+priv fn links_in(repo: lib.Repo) -> Vec<(str, lib.Oid)> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let index: lib.Index = lib.open_index_of(repo)?
+    let r: Result<Vec<(str, lib.Oid)>, lib.Pass> = try { let out: Vec<(str, lib.Oid)> = []; for i in 0..index.count() { if index.entry(i).mode & 0xF000 == 0xE000 && index.entry(i).stage == 0 { out.push((lib.text(index.name(i))?.clone(), index.entry(i).id)) } }; out }
+    lib.close_index(move index)
+    r?
+}
+
+/// Those that a tree has.
+priv fn links_of(mut store: lib.Store, tree: lib.Oid) -> Vec<(str, lib.Oid)> needs { std.os.Libc } fails { lib.Pass } {
+    let c: lib.Changes = lib.Changes.new()
+    lib.compare_trees(mut store, .None, .Some(tree), b"", [], mut c)?
+    let out: Vec<(str, lib.Oid)> = []
+    for i in 0..c.list.len() { if bit.modules.is_one(c.list[i].new.mode) { out.push((lib.text(c.name(i))?.clone(), c.list[i].new.id)) } }
+    out
+}
+
+/// Whether paths lead to a submodule, or into it.
+priv fn leads(q: Query, path: str) -> bool { lib.covers_module(q.specs, std.bytes.of_str(path)) || lib.enters(q.specs, std.bytes.of_str(path)) }
+
+/// Only those that the paths cover, by their whole names.
+priv fn named_in(q: Query, from: lib.Files, under: str, rev: u64, mut to: lib.Files) fails { lib.Pass } {
+    for i in 0..from.list.len() {
+        let name: str = "$under${lib.text(from.name(i))?}"
+        if !lib.covers(q.specs, std.bytes.of_str(name)) { continue }
+        let at: u64 = to.names.len()
+        to.names.push_str(name)
+        to.list.push(lib.File { at, to: to.names.len(), id: from.list[i].id, rev })
+    }
+}
+
+/// Adds the files of a submodule to those that are read from disk.
+priv fn add_inner(q: Query, repo: lib.Repo, path: str, under: str, mut files: lib.Files) needs { bit.modules.Sys } fails { lib.Pass } {
+    if !leads(q, "$under$path") { return }
+    let (_, .Some(r)) = bit.modules.inner(repo, path)? else { return }
+    let index: std.ReadMap = lib.map_file(r.index)? ?? std.ReadMap.empty()
+    let own: Result<lib.Files, lib.Pass> = if index.len() == 0 { .Ok(lib.Files { names: std.bytes.Bytes.new(), list: [] }) } else { try lib.index_files(index, []) { _ => true } }
+    lib.unmap(move index)
+    named_in(q, own?, "$under$path/", 0, mut files)?
+    for (deeper, _) in links_in(r)? { add_inner(q, r, deeper, "$under$path/", mut files)? }
+}
+
+/// Searches the objects of a submodule: of its index, or of the commit `at`.
+priv fn look_within(q: Query, engine: Engine, repo: lib.Repo, path: str, under: str, at: Option<lib.Oid>, rev: u64, mut out: Vec<Lot>) needs { bit.modules.Sys, std.tasks.Tasks } fails { lib.Pass } {
+    if !leads(q, "$under$path") { return }
+    let (_, .Some(r)) = bit.modules.inner(repo, path)? else { return }
+    let store: lib.Store = lib.open_store_of(r)?
+    let done: Result<Vec<(str, lib.Oid)>, lib.Pass> = try {
+        let own: lib.Files = lib.Files { names: std.bytes.Bytes.new(), list: [] }
+        let links: Vec<(str, lib.Oid)> = []
+        if at is .Some(id) { let tree: lib.Object = lib.tree_of(mut store, id)?; lib.tree_files(mut store, tree, b"", [], rev, mut own)?; links = links_of(mut store, lib.peel_to_tree(mut store, id)?)? }
+        else {
+            let index: std.ReadMap = lib.map_file(r.index)? ?? std.ReadMap.empty()
+            let got: Result<lib.Files, lib.Pass> = if index.len() == 0 { .Ok(lib.Files { names: std.bytes.Bytes.new(), list: [] }) } else { try lib.index_files(index, []) { _ => false } }
+            lib.unmap(move index)
+            own = got?
+            links = links_in(r)?
+        }
+        let files: lib.Files = lib.Files { names: std.bytes.Bytes.new(), list: [] }
+        named_in(q, own, "$under$path/", rev, mut files)?
+        let places: Vec<lib.Place> = lib.place_all(mut store, [f.id for f in files.list])?
+        let found: Vec<Found> = in_lanes(q, engine, files, places, store.packs, store.dirs)
+        out.push(Lot { files, found })
+        links
+    }
+    lib.close_store(move store)
+    for (deeper, id) in done? { look_within(q, engine, r, deeper, "$under$path/", if at.is_some() { .Some(id) } else { .None }, rev, mut out)? }
+}
+
+/// Puts files in the order of their commits and names. Answers where each has gone.
+priv fn in_order(mut files: lib.Files) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..files.list.len()]
+    let (names, list): (std.bytes.Bytes, Vec<lib.File>) = (files.names.clone(), files.list.clone())
+    order.sort_by { a, b => if list[a].rev != list[b].rev { std.Ord.cmp(list[a].rev, list[b].rev) } else { std.bytes.cmp(names.view_range(list[a].at, list[a].to), names.view_range(list[b].at, list[b].to)) } }
+    files.list = [list[i] for i in order]
+    let went: Vec<u64> = Vec.filled(order.len(), 0)
+    for k in 0..order.len() { went[order[k]] = k }
+    went
+}
+
+/// Makes one result of all.
+priv fn join(mut files: lib.Files, mut found: Vec<Found>, move more: Vec<Lot>) {
+    for lot in move more {
+        let (from, first): (u64, u64) = (files.names.len(), files.list.len())
+        files.names.push_bytes(lot.files.names)
+        for f in lot.files.list { files.list.push(lib.File { at: f.at + from, to: f.to + from, id: f.id, rev: f.rev }) }
+        for one in lot.found { found.push(Found { out: one.out.clone(), parts: [Part { file: p.file + first, from: p.from, to: p.to, binary: p.binary } for p in one.parts], bad: one.bad }) }
+    }
+    let went: Vec<u64> = in_order(mut files)
+    for f in mut found { for p in mut f.parts { p.file = went[p.file] } }
 }
 
 /// Searches every file on a few threads that each take the next few. Without `places` the files

@@ -11,7 +11,7 @@ pub struct FilesAsk {
     tags: bool = false, marks: bool = false
     /// `--eol`: how the lines end.
     ends: bool = false
-    nul: bool = false, whole_names: bool = false, strict: bool = false, once: bool = false
+    nul: bool = false, whole_names: bool = false, strict: bool = false, once: bool = false, inner: bool = false
     abbrev: Option<u64> = .None, format: Option<str> = .None
     paths: Vec<str> = []
     /// Names beyond ASCII in quotes.
@@ -42,6 +42,9 @@ fn parse_files(words: Vec<str>) -> FilesAsk needs { lib.ReadSys, std.os.Libc } f
         else { fail lib.Pass {} }
     }
     if q.tags || q.marks { q.tags = true }
+    if q.inner && q.strict { q.wrong = "fatal: ls-files --recurse-submodules does not support --error-unmatch\n" }
+    if q.inner && (q.others || q.deleted || q.modified || q.unmerged) { q.wrong = "fatal: ls-files --recurse-submodules unsupported mode\n" }
+    if q.inner && q.ends { fail lib.Pass {} }
     if q.unmerged { q.stage = true }
     if q.format.is_some() && (q.stage || q.others || q.tags || q.once || q.unmerged || q.ends) { fail lib.Pass {} }
     if (q.tags || q.stage) { q.once = false }
@@ -61,8 +64,8 @@ priv fn FilesAsk.take(mut q: FilesAsk, w: str) -> bool {
         "--directory" => { q.folders = true }, "--no-empty-directory" => { q.empty = false }, "--empty-directory" => { q.empty = true },
         "-t" => { q.tags = true }, "-v" => { q.marks = true }, "-z" => { q.nul = true }, "--full-name" => { q.whole_names = true },
         "--error-unmatch" => { q.strict = true }, "--eol" => { q.ends = true }, "--no-eol" => { q.ends = false }, "--deduplicate" => { q.once = true },
-        // There are no submodules to go into, or the original has to.
-        "--no-recurse-submodules" | "--sparse" => {},
+        "--recurse-submodules" => { q.inner = true }, "--no-recurse-submodules" => { q.inner = false },
+        "--sparse" => {},
         _ => return false,
     }
     true
@@ -169,6 +172,12 @@ priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<l
         let name: [u8] = index.name(i)
         let e: lib.IndexEntry = index.entry(i)
         // A submodule's name can be typed with a slash.
+        if q.inner && e.mode & 0xF000 == 0xE000 && e.stage == 0 && (lib.covers_module(specs, name) || lib.enters(specs, name)) {
+            let (wanted, other): (bool, Option<lib.Repo>) = bit.modules.inner(repo, lib.text(name)?)?
+            // Patterns that leave files out aren't asked about those in there.
+            if other is .Some(r) && !q.ignored { q.put_inner(r, "${lib.text(name)?}/", repo.prefix, specs, prefix, asked, mut out)? }
+            if wanted { continue }
+        }
         let hit_as_one: bool = specs.len() > 0 && e.mode & 0xF000 == 0xE000 && lib.covers_module(specs, name)
         if !hit_as_one && !(if asked { lib.covers(specs, name) } else { lib.starts(name, repo.prefix) && lib.covers(specs, name) }) { continue }
         if (q.cached || q.stage) && (!q.unmerged || e.stage != 0) && (!q.ignored || q.leaves_out(repo, name)?) {
@@ -183,6 +192,28 @@ priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<l
         if q.modified && state != lib.SAME { q.note(specs, name, mut hit); q.entry("C", name, e, prefix, if digits.is_empty() { 40 } else { digits[i] }, if q.ends { ends[i] } else { "" }, mut out)? }
     }
     hit
+}
+
+/// Lists what is in a submodule, with the way to it in front.
+priv fn FilesAsk.put_inner(q: FilesAsk, r: lib.Repo, under: str, from: str, specs: Vec<lib.Spec>, prefix: str, asked: bool, mut out: std.bytes.Bytes) needs { bit.modules.Sys, std.tasks.Tasks } fails { lib.Pass } {
+    let index: lib.Index = lib.open_index_of(r)?
+    let done: Result<(), lib.Pass> = try {
+        for i in 0..index.count() {
+            let e: lib.IndexEntry = index.entry(i)
+            let name: str = "$under${lib.text(index.name(i))?}"
+            if e.mode & 0xF000 == 0xE000 && e.stage == 0 {
+                let (wanted, other): (bool, Option<lib.Repo>) = bit.modules.inner(r, lib.text(index.name(i))?)?
+                if other is .Some(deeper) { q.put_inner(deeper, "$name/", from, specs, prefix, asked, mut out)? }
+                if wanted { continue }
+            }
+            let bytes: Vec<u8> = std.bytes.of_str(name)
+            if !(asked || lib.starts(bytes, from)) || !lib.covers(specs, bytes) { continue }
+            let digits: u64 = if q.abbrev is .Some(n) { let store: lib.Store = lib.open_store_of(r)?; let d: Result<u64, lib.Pass> = try { let least: u64 = if n == 0 { store.usual_length()? } else { n }; store.unique_length(e.id, least)? }; lib.close_store(move store); d? } else { 40 }
+            q.entry(if e.stage != 0 { "M" } else if q.tags && index.absent(i) { "S" } else { "H" }, bytes, e, prefix, digits, "", mut out)?
+        }
+    }
+    lib.close_index(move index)
+    done?
 }
 
 /// A word and the spaces up to its column.

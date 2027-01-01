@@ -2,152 +2,20 @@
 /// goes to `git-bit-https` over a pipe, and is never printed.
 namespace transport.login
 
-pub struct Login { pub user: str, pub secret: str, pub helpers: Vec<str>, pub ask: str }
+pub struct Login { pub user: str, pub secret: str, card: Option<transport.credential.Card> = .None }
 
-bundle Sys = { std.sys.Env, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+bundle Sys = { transport.credential.Sys }
 
-/// What a helper is told, and tells.
-priv fn lines_of(scheme: str, host: str, path: str, user: str) -> str {
-    let out: str = "protocol=$scheme\nhost=$host\n"
-    if !path.is_empty() { out.push("path=$path\n") }
-    if !user.is_empty() { out.push("username=$user\n") }
-    out
-}
-
-/// Whether a `credential.URL` section is about this server.
-priv fn fits(pattern: str, scheme: str, host: str, path: str) -> bool {
-    let cut: u64 = std.bytes.find(pattern, 0, pattern.len(), "://")
-    let rest: str = pattern.clone()
-    if cut < pattern.len() { if pattern[0..cut] != scheme { return false }; rest = pattern[cut + 3..].clone() }
-    let slash: u64 = std.bytes.find_byte(rest, 0, rest.len(), '/')
-    let there: str = rest[0..slash].clone()
-    let login: u64 = std.bytes.find_byte(there, 0, there.len(), '@')
-    if login < there.len() { there = there[login + 1..].clone() }
-    let below: str = if slash < rest.len() { rest[slash + 1..].clone() } else { "" }
-    while below.ends_with("/") { below = below[0..below.len() - 1].clone() }
-    if there.starts_with("*.") { let end: str = there[1..].clone(); if !host.ends_with(end) || host[0..host.len() - end.len()].contains(".") { return false } }
-    else if there != host { return false }
-    below.is_empty() || path == below || path.starts_with("$below/")
-}
-
-/// The helpers for a server in the order they are asked, the user name the settings give, and whether helpers hear of the path.
-priv fn settings(c: lib.Config, scheme: str, host: str, path: str) -> (Vec<str>, str, bool) fails { lib.Pass } {
-    let helpers: Vec<str> = []
-    let user: str = ""
-    let paths: bool = false
-    for s in c.settings {
-        if c.section(s).len != 10 || !std.bytes.eq_ignore_ascii_case(c.section(s), 0, 10, "credential") { continue }
-        if s.has_sub && !fits(lib.text(c.sub(s))?, scheme, host, path) { continue }
-        let key: str = lib.text(lib.lower(c.key(s)))?.clone()
-        let value: str = lib.text(c.value(s) ?? std.bytes.Bytes.new())?.clone()
-        // An empty one takes back those before it.
-        if key == "helper" { if value.is_empty() { helpers.clear() } else { helpers.push(value) } }
-        else if key == "username" { user = value }
-        else if key == "usehttppath" { paths = value == "true" || value == "yes" || value == "on" || value == "1" || !s.has_value }
-    }
-    (helpers, user, paths)
-}
-
-/// Runs one helper with a word and lines on its input. Answers what it said.
-priv fn call(helper: str, word: str, input: str) -> str needs { Sys } {
-    // A path, a line for the shell, or a name behind `git credential-`.
-    if helper == "store" || helper.starts_with("store ") { return store(helper, word, input) }
-    let command: str = if helper.starts_with("!") { "${helper[1..]} $word" } else if helper.starts_with("/") { "$helper $word" } else { "git-credential-$helper $word" }
-    let cmd = std.sys.Command { program: "/bin/sh", args: ["-c", command], cwd: "", env: .None, stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
-    try {
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
-        // One that doesn't want to know closes its input.
-        let _ = try child.write_all(input)
-        std.sys.IoChild.close_stdin(mut child)
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        while (child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }) > 0 { if out.len() > 65536 { break } }
-        let _ = std.sys.IoChild.close_exit(move child)?
-        std.text.from_utf8_lossy(out).clone()
-    } catch { std.sys.IoError { .. } => "" }
-}
-
-/// `git credential-store`, which reads a file of addresses with logins. Writing to it is left alone: a login that works is there.
-priv fn store(helper: str, word: str, input: str) -> str needs { Sys } {
-    if word != "get" { return "" }
-    let files: Vec<str> = []
-    let at: u64 = std.bytes.find(helper, 0, helper.len(), "--file")
-    if at < helper.len() { files.push(helper[at + 7..].trim().clone()) } else {
-        let home: str = std.sys.Env.var("HOME") ?? ""
-        files.push("$home/.git-credentials")
-        files.push("${std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"}/git/credentials")
-    }
-    let (scheme, host, user): (str, str, str) = (value_of(input, "protocol"), value_of(input, "host"), value_of(input, "username"))
-    for f in files {
-        let data: Option<std.bytes.Bytes> = lib.read_small(f, 1048576) catch { lib.Pass {} => .None }
-        let .Some(d) = data else { continue }
-        for line in std.text.from_utf8_lossy(d).split("\n") {
-            let kind: transport.address.Kind = transport.address.read(line.trim()) catch { lib.Pass {} => continue }
-            let .Http { user: u, secret, clean } = kind else { continue }
-            let .Some(p) = secret else { continue }
-            let there: str = clean[std.bytes.find(clean, 0, clean.len(), "://") + 3..].clone()
-            if clean.starts_with("$scheme://") && there[0..std.bytes.find_byte(there, 0, there.len(), '/')] == host && (user.is_empty() || user == u) { return "username=$u\npassword=$p\n" }
-        }
-    }
-    ""
-}
-
-priv fn value_of(lines: str, key: str) -> str {
-    let out: str = ""
-    for l in lines.split("\n") { if l.starts_with("$key=") { out = l[key.len() + 1..].clone() } }
-    out
-}
-
-/// Asks the helpers for a login, then the person at the terminal. `None` when nobody has one.
-pub fn find(c: lib.Config, origin: str, path: str, known_user: str) -> Option<Login> needs { Sys } fails { lib.Pass } {
-    let cut: u64 = std.bytes.find(origin, 0, origin.len(), "://")
-    let (scheme, host): (str, str) = (origin[0..cut].clone(), origin[cut + 3..].clone())
-    let inner: str = path.clone()
-    while inner.starts_with("/") { inner = inner[1..].clone() }
-    let (helpers, usual, paths): (Vec<str>, str, bool) = settings(c, scheme, host, inner)?
-    let user: str = if known_user.is_empty() { usual } else { known_user.clone() }
-    let secret: str = ""
-    for h in helpers {
-        let said: str = call(h, "get", lines_of(scheme, host, if paths { inner } else { "" }, user))
-        let u: str = value_of(said, "username")
-        let p: str = value_of(said, "password")
-        if !u.is_empty() { user = u }
-        if !p.is_empty() { secret = p }
-        if !user.is_empty() && !secret.is_empty() { break }
-        let quit: str = value_of(said, "quit")
-        if quit == "1" || quit == "true" { return .None }
-    }
-    let ask: str = lines_of(scheme, host, if paths { inner } else { "" }, "")
-    if secret.is_empty() {
-        let shown: str = "$scheme://$host"
-        if user.is_empty() { let .Some(u) = question(c, "Username for '$shown': ")? else { return .None }; user = u }
-        let .Some(p) = question(c, "Password for '$scheme://$user@$host': ")? else { return .None }
-        secret = p
-    }
-    .Some(Login { user, secret, helpers, ask })
-}
-
-/// Puts a question to the program for that. A terminal is asked by it too.
-priv fn question(c: lib.Config, words: str) -> Option<str> needs { Sys } fails { lib.Pass } {
-    let program: str = std.sys.Env.var("GIT_ASKPASS") ?? ""
-    if program.is_empty() { if c.text("core", .None, "askpass")? is .Some(p) { program = lib.text(p)?.clone() } }
-    if program.is_empty() { program = std.sys.Env.var("SSH_ASKPASS") ?? "" }
-    if program.is_empty() { return .None }
-    let cmd = std.sys.Command { program: "/bin/sh", args: ["-c", "$program \"$$@\"", program, words.clone()], cwd: "", env: .None, stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
-    try {
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        while (child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }) > 0 { if out.len() > 65536 { break } }
-        let status = std.sys.IoChild.close_exit(move child)?
-        if !(status is .Code { code } && code == 0) { return .None }
-        let t: str = std.text.from_utf8_lossy(out).clone()
-        .Some(t[0..std.bytes.find_byte(t, 0, t.len(), '\n')].clone())
-    } catch { std.sys.IoError { .. } => .None }
+/// Asks the helpers for a login, then the person at the terminal. Raises git's words when nobody has one.
+pub fn find(c: lib.Config, origin: str, path: str, known_user: str) -> Login needs { Sys } fails { lib.Pass, transport.credential.Stop } {
+    let card: transport.credential.Card = transport.credential.card_for("$origin${if path.starts_with("/") { "" } else { "/" }}$path")?
+    if !known_user.is_empty() { card.user = .Some(known_user.clone()) }
+    transport.credential.fill(c, mut card)?
+    Login { user: card.user.clone() ?? "", secret: card.secret.clone() ?? "", card: .Some(card.clone()) }
 }
 
 /// Tells the helpers how it went: one that worked is kept, one that didn't is forgotten.
-pub fn Login.tell(l: Login, good: bool) needs { Sys } {
-    for h in l.helpers { let _ = call(h, if good { "store" } else { "erase" }, "${l.ask}username=${l.user}\npassword=${l.secret}\n") }
-}
+pub fn Login.tell(l: Login, c: lib.Config, good: bool) needs { Sys } { if l.card is .Some(k) { let card: transport.credential.Card = k.clone(); let _: Option<()> = try transport.credential.tell(c, mut card, good) } }
 
 /// The line that logs in.
 pub fn Login.header(l: Login) -> str { "Authorization: Basic ${base64("${l.user}:${l.secret}")}" }

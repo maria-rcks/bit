@@ -273,3 +273,26 @@ pub fn place(repo: lib.Repo, path: str) -> str needs { std.sys.Env, std.os.Libc,
 
 /// Whether one commit is in the history of another.
 pub fn leads(dir: str, from: str, to: str) -> bool needs { Sys } fails { lib.Pass } { answer(dir, ["merge-base", "--is-ancestor", from.clone(), to.clone()])?.is_some() }
+
+/// Another repository inside this one, opened where it is, for commands that look into all of them at once. Nothing where the user
+/// doesn't want it. The answer says whether it is wanted at all.
+pub fn inner(repo: lib.Repo, path: str) -> (bool, Option<lib.Repo>) needs { Sys } fails { lib.Pass } {
+    // These would lead back to the outer one.
+    if std.os.env_bytes("GIT_DIR").is_some() || std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
+    let wanted: bool = for m in all(repo)? { if m.path == path { break bit.write.submodule.active(repo, m)? } } else { false }
+    if !wanted { return (false, .None) }
+    if !lib.named("${repo.root}/$path/.git") {
+        // Its repository may be kept without any files around.
+        let kept: str = place(repo, path)?
+        if kept.is_empty() { return (true, .None) }
+        let c: lib.Config = lib.Config.empty()
+        let _ = c.add_file(.Local, "$kept/config")?
+        return (true, .Some(lib.Repo { root: "${repo.root}/$path", git_dir: kept.clone(), common: kept.clone(), prefix: "", index: "$kept/index", outside: false, config: c }))
+    }
+    let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    defer std.os.close_quiet(std.os.from_raw(back))
+    lib.ReadSys.chdir(lib.c_path("${repo.root}/$path")) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let r: Result<lib.Repo, lib.Pass> = try lib.open_anywhere(lib.Start.none())
+    lib.ReadSys.fchdir(back) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    (true, .Some(r?))
+}

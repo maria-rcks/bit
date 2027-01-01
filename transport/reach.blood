@@ -34,9 +34,11 @@ pub fn place_for(url: str, service: str, c: Option<lib.Config>) -> Place needs {
             Place { origin: "", path, url: url.clone(), start: words }
         },
         .Http { user, secret, clean } => {
+            // A line feed in an address would say more to those who keep logins than it should. Nobody is asked, and nothing is connected.
+            if clean.lower().contains("%0a") || user.contains("\n") || (secret ?? "").contains("\n") { lib.die("fatal: credential url cannot be parsed: it has a line feed in it\n") }
             for i in 0..clean.len() {
                 let b: u8 = clean.byte(i)
-                let fine: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ':' || b == '.' || b == '-' || b == '_' || b == '~' || b == '+' || b == '%' || b == ','
+                let fine: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ':' || b == '.' || b == '-' || b == '_' || b == '~' || b == '+' || b == '=' || b == ',' || b == '@' || b == '%' || b == ','
                 if !fine { fail lib.Pass {} }
             }
             let from: u64 = if clean.starts_with("https://") { 8 } else { 7 }
@@ -117,17 +119,17 @@ pub fn direct() needs { std.sys.Env } fails { lib.Pass } {
 bundle Login = { std.sys.Env, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
 
 /// What the server at `at` offers. A redirect moves `at`, and `s` to another server if need be. One that asks for a login gets it.
-pub fn greet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.Config) -> transport.fetch_pack.Offer needs { Login } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
+pub fn greet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.Config) -> transport.fetch_pack.Offer needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, transport.sys.PollSys, transport.sys.DetachSys, std.sys.Clock, transport.credential.NetSys, std.sys.Stdio, Login } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
     let hops: u64 = 0
     let login: Option<transport.login.Login> = .None
     loop {
         let o: transport.fetch_pack.Offer = transport.fetch_pack.greet(mut s, at.path)?
         if o.locked {
-            if login is .Some(l) { l.tell(false); fail transport.server.Gone { why: "Authentication failed for '${at.origin}${at.path}/'" } }
+            if login is .Some(l) { l.tell(c, false); fail transport.server.Gone { why: "Authentication failed for '${at.origin}${at.path}/'" } }
             login = .Some(log_in(mut s, at, c)?)
             continue
         }
-        if o.moved.is_empty() { if login is .Some(l) { l.tell(true) }; return o }
+        if o.moved.is_empty() { if login is .Some(l) { l.tell(c, true) }; return o }
         hops += 1
         let tail: str = "/info/refs?service=git-upload-pack"
         let full: str = if o.moved.starts_with("/") { "${at.origin}${o.moved}" } else { o.moved.clone() }
@@ -137,17 +139,17 @@ pub fn greet(mut s: transport.server.Server, program: str, mut at: Place, c: lib
 }
 
 /// What the server at `at` has, for someone who wants to push there. Redirects and logins as in [[greet]].
-pub fn meet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.Config) -> transport.advert.Advert needs { Login } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
+pub fn meet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.Config) -> transport.advert.Advert needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, transport.sys.PollSys, transport.sys.DetachSys, std.sys.Clock, transport.credential.NetSys, std.sys.Stdio, Login } fails { transport.server.Gone, transport.fetch_pack.Odd, lib.Pass } {
     let hops: u64 = 0
     let login: Option<transport.login.Login> = .None
     loop {
         let a: transport.advert.Advert = transport.advert.read(mut s, at.path, "git-receive-pack")?
         if a.locked {
-            if login is .Some(l) { l.tell(false); fail transport.server.Gone { why: "Authentication failed for '${at.origin}${at.path}/'" } }
+            if login is .Some(l) { l.tell(c, false); fail transport.server.Gone { why: "Authentication failed for '${at.origin}${at.path}/'" } }
             login = .Some(log_in(mut s, at, c)?)
             continue
         }
-        if a.moved.is_empty() { if login is .Some(l) { l.tell(true) }; return a }
+        if a.moved.is_empty() { if login is .Some(l) { l.tell(c, true) }; return a }
         hops += 1
         let tail: str = "/info/refs?service=git-receive-pack"
         let full: str = if a.moved.starts_with("/") { "${at.origin}${a.moved}" } else { a.moved.clone() }
@@ -171,12 +173,9 @@ pub fn follow(mut s: transport.server.Server, program: str, mut at: Place, url: 
 }
 
 /// Finds a login and has it sent with everything from now on.
-pub fn log_in(mut s: transport.server.Server, at: Place, c: lib.Config) -> transport.login.Login needs { Login } fails { transport.server.Gone, lib.Pass } {
-    let l: transport.login.Login = if at.secret is .Some(p) { transport.login.Login { user: at.user.clone(), secret: p.clone(), helpers: [], ask: "" } } else {
-        let .Some(found) = transport.login.find(c, at.origin, at.path, at.user)? else {
-            let who: str = if at.user.is_empty() { "Username for '${at.origin}'" } else { "Password for '${at.origin[0..std.bytes.find(at.origin, 0, at.origin.len(), "://") + 3]}${at.user}@${at.origin[std.bytes.find(at.origin, 0, at.origin.len(), "://") + 3..]}'" }
-            fail transport.server.Gone { why: "could not read $who: ${if std.sys.Env.var("GIT_TERMINAL_PROMPT") == .Some("0") { "terminal prompts disabled" } else { "No such device or address" }}" }
-        }
+pub fn log_in(mut s: transport.server.Server, at: Place, c: lib.Config) -> transport.login.Login needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, transport.sys.PollSys, transport.sys.DetachSys, std.sys.Clock, transport.credential.NetSys, std.sys.Stdio, Login } fails { transport.server.Gone, lib.Pass } {
+    let l: transport.login.Login = if at.secret is .Some(p) { transport.login.Login { user: at.user.clone(), secret: p.clone() } } else {
+        let found: transport.login.Login = transport.login.find(c, at.origin, at.path, at.user) catch { transport.credential.Stop { text, .. } => fail transport.server.Gone { why: if text.starts_with("fatal: ") { text[7..].clone() } else { text } }, lib.Pass {} => fail lib.Pass {} }
         found
     }
     s.with_header(l.header())?
