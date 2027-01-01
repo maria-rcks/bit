@@ -1,0 +1,216 @@
+/// Small commands that scripts put between others: `mktree` and `stripspace`.
+namespace bit.write.plumbing
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DetachSys }
+
+struct Stop { text: str, status: u8 }
+
+priv const TREE: str = "usage: git mktree [-z] [--missing] [--batch]\n\n    -z                    input is NUL terminated\n    --[no-]missing        allow missing objects\n    --[no-]batch          allow creation of more than one tree\n"
+priv const STRIP: str = "usage: git stripspace [-s | --strip-comments]\n   or: git stripspace [-c | --comment-lines]\n\n    -s, --strip-comments  skip and remove all lines starting with comment character\n    -c, --comment-lines   prepend comment character and space to each line\n"
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let i: Input = Input { held: std.bytes.Bytes.new() }
+    try { .Done { status: if std.bytes.eq(args[0], b"mktree") { mktree(args, mut i)? } else { stripspace(args, mut i)? } } } catch {
+        Stop { text, status } => { if !text.is_empty() { lib.report(text) }; .Done { status } },
+        lib.Pass {} => {
+            // Nothing has changed, and the original gets to read all of it again.
+            if i.answered { lib.report("fatal: this can't be done in one go with what came before"); return .Done { status: 128 } }
+            if i.at > 0 || i.held.len() > 0 {
+                while i.more() {}
+                if !bit.write.apply.hand_back(i.held) { lib.report("fatal: could not pass the input on"); return .Done { status: 128 } }
+            }
+            .Original
+        },
+    }
+}
+
+/// Standard input, as far as it has been read.
+priv struct Input { held: std.bytes.Bytes, at: u64 = 0, over: bool = false, answered: bool = false }
+
+/// Reads on. False at the end.
+priv fn Input.more(mut i: Input) -> bool needs { std.os.Libc } {
+    if i.over { return false }
+    let chunk: Vec<u8> = Vec.filled(65_536, 0u8)
+    let n: i64 = std.os.Libc.read(0i32, mut chunk) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true }; -1 } }
+    if n <= 0 { i.over = true; return false }
+    i.held.push_bytes(chunk.view_of()[0..n.to_u64()])
+    true
+}
+
+/// The next line without its end. Whoever writes them may wait for an answer first, so no more is read than is needed.
+priv fn Input.next(mut i: Input, end: u8) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let from: u64 = i.at
+    let to: u64 = std.bytes.find_byte(i.held, from, i.held.len(), end)
+    while to >= i.held.len() {
+        let seen: u64 = i.held.len()
+        if !i.more() { break }
+        to = std.bytes.find_byte(i.held, seen, i.held.len(), end)
+    }
+    if from >= i.held.len() { return .None }
+    i.at = std.num.min(to + 1, i.held.len())
+    .Some(i.held.view_range(from, to).to_vec())
+}
+
+priv fn unknown(a: str, usage: str) -> Stop { Stop { text: "error: unknown ${if a.starts_with("--") { "option `${a[2..]}'" } else { "switch `${a[1..2]}'" }}\n$usage", status: 129 } }
+
+/// A long option by any beginning that no other one has.
+priv fn whole(a: str, all: [str]) -> str {
+    if !a.starts_with("--") || a.len() < 3 { return a.clone() }
+    let hit: str = ""
+    for one in all { if one == a { return a.clone() }; if one.starts_with(a) { if !hit.is_empty() { return a.clone() }; hit = one.clone() } }
+    if hit.is_empty() { a.clone() } else { hit }
+}
+
+priv struct Leaf { mode: u32, name: Vec<u8>, id: lib.Oid }
+
+priv fn mktree(args: Vec<std.bytes.Bytes>, mut i: Input) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (end, missing, many): (u8, bool, bool) = ('\n', false, false)
+    for k in 1..args.len() {
+        let a: str = whole(lib.text(args[k])?, ["--missing", "--no-missing", "--batch", "--no-batch"])
+        match a {
+            "-z" => { end = 0 }, "--missing" => { missing = true }, "--no-missing" => { missing = false }, "--batch" => { many = true }, "--no-batch" => { many = false },
+            "--" => break,
+            "-h" => { let _ = bit.sys.say("$TREE\n"); return 129 },
+            _ => { if a.starts_with("-") && a != "-" { fail unknown(a, TREE) } },
+        }
+    }
+    let repo: lib.Repo = bit.env.open_bare()?
+    bit.settings.objects(repo.config)?
+    let sync: bool = bit.settings.sync_of(repo.config)?.loose
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync
+    let r: Result<(), lib.Pass> = try { .Ok(trees(repo, mut store, mut w, mut i, end, missing, many)?) } catch { Stop { text, status } => { lib.close_store(move store); fail Stop { text, status } }, lib.Pass {} => .Err(lib.Pass {}) }
+    lib.close_store(move store)
+    r?
+    0
+}
+
+/// One tree, or with `many` one for every part that an empty line ends.
+priv fn trees(repo: lib.Repo, mut store: lib.Store, mut w: bit.objects.Writer, mut i: Input, end: u8, missing: bool, many: bool) needs { Sys } fails { lib.Pass, Stop } {
+    loop {
+        let list: Vec<Leaf> = []
+        let over: bool = false
+        loop {
+            let .Some(l) = i.next(end) else { over = true; break }
+            if l.is_empty() {
+                if many { break }
+                fail Stop { text: "fatal: input format error: (blank line only valid in batch mode)", status: 128 }
+            }
+            list.push(leaf(repo, mut store, l, end != 0, missing)?)
+        }
+        // After the last empty line nothing is left to do.
+        if over && many && list.is_empty() { return }
+        list.sort_by { a, b => as_sorted(a, b) }
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        for e in list {
+            body.push_str("${plain_octal(e.mode)} ")
+            body.push_bytes(e.name)
+            body.push_byte(0u8)
+            for b in e.id.raw { body.push_byte(b) }
+        }
+        let id: git.Oid = w.put_shared(mut store, .Tree, body) catch { e => fail Stop { text: e.text(".git/objects"), status: 128 } }
+        i.answered = true
+        let _ = bit.sys.say("${id.to_hex()}\n")
+        if over || !many { return }
+    }
+}
+
+/// Folders are sorted as if their names ended with a slash.
+priv fn as_sorted(a: Leaf, b: Leaf) -> std.Ordering {
+    let n: u64 = std.num.min(a.name.len(), b.name.len())
+    let first: std.Ordering = std.bytes.cmp(a.name.view_of()[0..n], b.name.view_of()[0..n])
+    if !(first is .Equal) { return first }
+    std.bytes.cmp([after(a, n)], [after(b, n)])
+}
+
+priv fn after(x: Leaf, n: u64) -> u8 { if x.name.len() > n { x.name[n] } else if (x.mode & 0o170000u32) == 0o040000u32 { '/' } else { 0u8 } }
+
+priv fn plain_octal(mode: u32) -> str {
+    let out: str = ""
+    let on: bool = false
+    for k in 0..11u32 { let d: u32 = (mode >> ((10 - k) * 3)) & 7; if d != 0 { on = true }; if on { out.push("$d") } }
+    if on { out } else { "0" }
+}
+
+/// One line as `ls-tree` prints it.
+priv fn leaf(repo: lib.Repo, mut store: lib.Store, l: Vec<u8>, quoted: bool, missing: bool) -> Leaf needs { Sys } fails { lib.Pass, Stop } {
+    let wrong: Stop = Stop { text: "fatal: input format error: ${std.text.from_utf8_lossy(l)}", status: 128 }
+    let d: [u8] = l
+    let at: u64 = 0
+    let mode: u32 = 0
+    while at < d.len && d[at] >= '0' && d[at] <= '7' { mode = (mode << 3) | (d[at] - '0').to_u32(); at += 1 }
+    if at == 0 || at == d.len || d[at] != ' ' { fail wrong }
+    let kind_at: u64 = at + 1
+    let kind_to: u64 = std.bytes.find_byte(d, kind_at, d.len, ' ')
+    if kind_to + 42 > d.len || d[kind_to + 41] != '\t' { fail wrong }
+    let .Some(id) = lib.Oid.from_hex(d[kind_to + 1..kind_to + 41]) else { fail wrong }
+    let kind: str = std.text.from_utf8_lossy(d[kind_at..kind_to]).clone()
+    if !(kind == "blob" || kind == "tree" || kind == "commit" || kind == "tag") { fail Stop { text: "fatal: invalid object type \"$kind\"", status: 128 } }
+    let name: Vec<u8> = d[kind_to + 42..].to_vec()
+    if quoted && !name.is_empty() && name[0] == '"' { name = lib.unquoted(name) ?? { fail Stop { text: "fatal: invalid quoting", status: 128 } } }
+    let shown: str = std.text.from_utf8_lossy(name).clone()
+    let sort: u32 = mode & 0o170000u32
+    let meant: str = if sort == 0o040000u32 { "tree" } else if sort == 0o160000u32 { "commit" } else { "blob" }
+    if meant != kind { fail Stop { text: "fatal: entry '$shown' object type ($kind) doesn't match mode type ($meant)", status: 128 } }
+    // The commit of a submodule is in its own repository.
+    let found: Option<lib.Type> = try { .Some(lib.kinds_of(mut store, [id])?[0]) } catch { lib.Pass {} => .None }
+    let there: bool = found.is_some()
+    if kind != "commit" || there {
+        if !there {
+            if !missing {
+                if repo.config.find("extensions", .None, "partialclone").is_some() { fail lib.Pass {} }
+                fail Stop { text: "fatal: entry '$shown' object ${id.hex()} is unavailable", status: 128 }
+            }
+        } else {
+            let real: str = match found ?? .Blob { .Blob => "blob", .Tree => "tree", .Commit => "commit", .Tag => "tag" }
+            if real != kind { fail Stop { text: "fatal: entry '$shown' object ${id.hex()} is a $real but specified type was ($kind)", status: 128 } }
+        }
+    }
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { fail Stop { text: "fatal: path $shown contains slash", status: 128 } }
+    Leaf { mode, name, id }
+}
+
+priv fn stripspace(args: Vec<std.bytes.Bytes>, mut i: Input) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let way: u8 = '-'
+    for k in 1..args.len() {
+        let a: str = whole(lib.text(args[k])?, ["--strip-comments", "--comment-lines"])
+        let now: u8 = match a { "-s" | "--strip-comments" => 's', "-c" | "--comment-lines" => 'c', "-h" => { let _ = bit.sys.say("$STRIP\n"); return 129 }, _ => { if a.starts_with("-") && a != "-" { fail unknown(a, STRIP) }; fail Stop { text: STRIP, status: 129 } } }
+        if way != '-' && way != now { fail Stop { text: "error: options '${lib.text(args[k])?}' and '${lib.text(args[k - 1])?}' cannot be used together", status: 129 } }
+        way = now
+    }
+    let sign: std.bytes.Bytes = std.bytes.Bytes.new()
+    if way != '-' { sign = comment_sign(try { bit.env.open_bare()?.config } catch { lib.Pass {} => { let c: lib.Config = lib.user_config("")?; let start: lib.Start = lib.Start.none(); start.apply(mut c)?; c } })? }
+    while i.more() {}
+    let d: [u8] = i.held
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        if way == 'c' {
+            out.push_bytes(sign)
+            if l.len > 0 && l[0] != '\t' { out.push_byte(' ') }
+            out.push_bytes(l)
+            out.push_byte('\n')
+        } else if way == '-' || !lib.starts(l, sign) { out.push_bytes(l); out.push_byte('\n') }
+    }
+    if way != 'c' { out = bit.messages.tidy(out) }
+    lib.write_out(out)?
+}
+
+/// What a comment starts with: `core.commentChar` and `core.commentString` are one setting with two names.
+priv fn comment_sign(c: lib.Config) -> std.bytes.Bytes fails { lib.Pass, Stop } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("#")
+    for s in c.settings {
+        if s.idle || s.has_sub || !(c.names(s, "core", .None, "commentchar") || c.names(s, "core", .None, "commentstring")) { continue }
+        let .Some(v) = c.value(s) else { fail lib.Pass {} }
+        if v.len() == 0 && s.level is .Command { let name: str = "core.${std.text.from_utf8_lossy(lib.lower(c.key(s)))}"; fail Stop { text: "error: $name must have at least one character\nfatal: unable to parse '$name' from command-line config", status: 128 } }
+        if v.len() == 0 || std.bytes.find_byte(v, 0, v.len(), '\n') < v.len() { fail lib.Pass {} }
+        out = std.bytes.Bytes.new()
+        if std.bytes.eq(v, b"auto") { out.push_str("#") } else { out.push_bytes(v) }
+    }
+    out
+}

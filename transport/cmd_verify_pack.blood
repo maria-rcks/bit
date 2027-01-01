@@ -1,0 +1,172 @@
+/// `git verify-pack`: whether a pack and its index are whole and belong together, and with `-v` what the pack holds.
+namespace transport.verify_pack
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+priv struct Stop { text: str }
+
+priv const USAGE: str = "usage: git verify-pack [-v | --verbose] [-s | --stat-only] [--] <pack>.idx...\n\n    -v, --[no-]verbose    verbose\n    -s, --[no-]stat-only  show statistics only\n    --[no-]object-format <hash>\n                          specify the hash algorithm to use\n"
+
+/// SHA-1, the only names of objects that these packs have.
+priv const WIDTH: u64 = 20
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let (wordy, counts, split): (bool, bool, bool) = (false, false, false)
+    let format: str = ""
+    let packs: Vec<str> = []
+    let k: u64 = 1
+    while k < args.len() {
+        let a: str = args[k].to_str() ?? { return .Original }
+        k += 1
+        if split || !a.starts_with("-") || a == "-" { packs.push(a.clone()); continue }
+        match a {
+            "--" => { split = true }, "-v" | "--verbose" => { wordy = true }, "--no-verbose" => { wordy = false },
+            "-s" | "--stat-only" | "--stat" => { counts = true }, "--no-stat-only" => { counts = false }, "-vs" | "-sv" => { wordy = true; counts = true },
+            "--object-format" => { if k >= args.len() { lib.report("error: option `object-format' requires a value"); return .Done { status: 129 } }; format = args[k].to_str() ?? { return .Original }; k += 1 },
+            "-h" => { let _ = bit.sys.say("$USAGE\n"); return .Done { status: 129 } },
+            _ => {
+                if a.starts_with("--object-format=") { format = a[16..].clone(); continue }
+                lib.report("error: unknown ${if a.starts_with("--") { "option `${a[2..]}'" } else { "switch `${a[1..2]}'" }}\n$USAGE")
+                return .Done { status: 129 }
+            },
+        }
+    }
+    if packs.is_empty() { lib.report(USAGE); return .Done { status: 129 } }
+    if !format.is_empty() && format != "sha1" { if format != "sha256" { lib.report("fatal: unknown hash algorithm '$format'"); return .Done { status: 1 } }; return .Original }
+    let status: u8 = 0
+    for one in packs {
+        let base: str = if one.ends_with(".idx") { one[0..one.len() - 4].clone() } else if one.ends_with(".pack") { one[0..one.len() - 5].clone() } else { one.clone() }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let good: bool = try { check(base, wordy || counts, !counts, mut out)? } catch { Stop { text } => { lib.report(text); false }, lib.Pass {} => return .Original }
+        if wordy || counts { if !good { out.push_str("$base.pack: bad\n") } else if !counts { out.push_str("$base.pack: ok\n") } }
+        if !good { status = 1 }
+        if (lib.write_out(out) catch { lib.Pass {} => 1 }) != 0 { return .Done { status: 128 } }
+    }
+    .Done { status }
+}
+
+/// Checks one pack. False when the index is not the one that belongs to it, which `check` says itself.
+priv fn check(base: str, shows: bool, lists: bool, mut out: std.bytes.Bytes) -> bool needs { Sys } fails { lib.Pass, Stop } {
+    let .Some(pack) = lib.map_file("$base.pack")? else { fail Stop { text: "fatal: Cannot open existing pack file '$base.idx'" } }
+    defer lib.unmap(move pack)
+    let .Some(idx) = lib.map_file("$base.idx")? else { fail Stop { text: "fatal: Cannot open existing pack idx file for '$base.idx'" } }
+    defer lib.unmap(move idx)
+    if fault(idx, "$base.idx") is .Some(why) { fail Stop { text: "error: $why\nfatal: Cannot open existing pack idx file for '$base.idx'" } }
+    let d: [u8] = pack.view_of()
+    let p: transport.index_pack.Parsed = transport.index_pack.parse(d, WIDTH) catch { transport.index_pack.Bad { at, why } => fail Stop { text: trouble(d, at, why) } }
+    let n: u64 = p.entries.len()
+    let order: Vec<u32> = p.entries.by_oid()
+    let whole: bool = std.bytes.eq(idx.view_of(), if second(idx) { transport.idx.idx_bytes(p.entries, order, p.sum) } else { first_bytes(p.entries, order, p.sum) })
+    if !whole { lib.report("fatal: sha1 file '$base.idx' validation error") }
+    if !shows { return whole }
+    // The deltas that lead to each object, and the object the last of them stands on.
+    let depth: Vec<u32> = Vec.filled(n, 0u32)
+    let on: Vec<u32> = Vec.filled(n, 0u32)
+    let sizes: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let h: transport.index_pack.Head = transport.index_pack.head_at(d, WIDTH, p.entries.offsets[i]) catch { transport.index_pack.Bad { .. } => fail lib.Pass {} }
+        sizes[i] = h.size
+        if h.kind == 6 { on[i] = (transport.index_pack.find_offset(p.entries.offsets, h.base) ?? { fail lib.Pass {} }).to_u32() + 1 }
+        else if h.kind == 7 { on[i] = (place_of(p.entries, order, d[h.base..h.base + WIDTH]) ?? { fail lib.Pass {} }) + 1 }
+    }
+    let way: Vec<u64> = []
+    let most: u32 = 0
+    for i in 0..n {
+        let at: u64 = i
+        while on[at] != 0 && depth[at] == 0 { way.push(at); at = on[at].to_u64() - 1 }
+        for k in 0..way.len() { let w: u64 = way[way.len() - 1 - k]; depth[w] = depth[on[w].to_u64() - 1] + 1 }
+        way.clear()
+        most = std.num.max(most, depth[i])
+    }
+    let tally: Vec<u64> = Vec.filled(most.to_u64() + 1, 0u64)
+    for i in 0..n {
+        tally[depth[i].to_u64()] += 1
+        if !lists { continue }
+        let to: u64 = if i + 1 < n { p.entries.offsets[i + 1] } else { d.len - WIDTH }
+        out.push_str("${transport.odb.hex(p.entries.oid(i))} ${match p.kinds[i] { 1 => "commit", 2 => "tree  ", 3 => "blob  ", _ => "tag   " }} ${sizes[i]} ${to - p.entries.offsets[i]} ${p.entries.offsets[i]}")
+        if on[i] != 0 { out.push_str(" ${depth[i]} ${transport.odb.hex(p.entries.oid(on[i].to_u64() - 1))}") }
+        out.push_byte('\n')
+    }
+    for k in 0..tally.len() {
+        if tally[k] == 0 { continue }
+        out.push_str(if k == 0 { "non delta: " } else { "chain length = $k: " })
+        out.push_str("${tally[k]} object${if tally[k] == 1 { "" } else { "s" }}\n")
+    }
+    whole
+}
+
+priv fn place_of(e: transport.idx.Entries, order: Vec<u32>, id: [u8]) -> Option<u32> {
+    let (lo, hi): (u64, u64) = (0, order.len())
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        match std.bytes.cmp(e.oid(order[mid].to_u64()), id) { .Less => { lo = mid + 1 }, .Greater => { hi = mid }, .Equal => return .Some(order[mid]) }
+    }
+    .None
+}
+
+/// Whether an index is of the second version, which begins with a mark. The first has none.
+priv fn second(d: std.ReadMap) -> bool { let v: [u8] = d.view_of(); v.len >= 8 && std.bytes.load_u32_be(v, 0) == 0xff74_4f63 }
+
+/// What keeps git from opening an index at all.
+priv fn fault(m: std.ReadMap, name: str) -> Option<str> {
+    let d: [u8] = m.view_of()
+    if d.len < 1024 + 40 { return .Some("index file $name is too small") }
+    let from: u64 = 0
+    if second(m) {
+        let version: u32 = std.bytes.load_u32_be(d, 4)
+        if version != 2 { return .Some("index file $name is version $version and is not supported by this binary (try upgrading GIT to a newer version)") }
+        from = 8
+    }
+    let last: u32 = 0
+    for k in 0..256 {
+        let now: u32 = std.bytes.load_u32_be(d, from + k * 4)
+        if now < last { return .Some("non-monotonic index $name") }
+        last = now
+    }
+    let n: u64 = last.to_u64()
+    if from == 0 { return if d.len == 1024 + n * 24 + 40 { .None } else { .Some("wrong index v1 file size in $name") } }
+    let least: u64 = 1032 + n * 28 + 40
+    // Each object but the first may have its place among the large ones.
+    if d.len < least || d.len > least + (if n > 0 { n - 1 } else { 0 }) * 8 || (d.len - least) % 8 != 0 { return .Some("wrong index v2 file size in $name") }
+    .None
+}
+
+/// An index of the first version: how many names begin with each byte, then each place and name.
+priv fn first_bytes(e: transport.idx.Entries, order: Vec<u32>, sum: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for b in 0..256 {
+        while at < order.len() && e.oid(order[at].to_u64())[0].to_u64() == b { at += 1 }
+        out.push_u32_be(at.to_u32())
+    }
+    for i in order { out.push_u32_be((e.offsets[i.to_u64()] & 0xffff_ffff).to_u32()); out.push_bytes(e.oid(i.to_u64())) }
+    out.push_bytes(sum)
+    let own: Vec<u8> = []
+    transport.hash.sum_into(WIDTH, [], out, mut own)
+    out.push_bytes(own)
+    out
+}
+
+/// What is wrong with a pack. An object that can't be read says more than a sum that isn't right, so that is looked for first.
+priv fn trouble(d: [u8], where: u64, why: transport.index_pack.Why) -> str {
+    if d.len < 12 { return "fatal: early EOF" }
+    if std.bytes.load_u32_be(d, 0) != 0x5041_434b { return "fatal: pack signature mismatch" }
+    if why is .Version { return "fatal: pack version ${std.bytes.load_u32_be(d, 4)} unsupported" }
+    let at: u64 = 12
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let data: Vec<u8> = []
+    for _ in 0..std.bytes.load_u32_be(d, 8).to_u64() {
+        if at >= d.len { return "fatal: early EOF" }
+        let kind: u8 = (d[at] >> 4) & 7
+        if kind == 0 || kind == 5 { return "fatal: pack has bad object at offset $at: unknown object type $kind" }
+        let next: Option<u64> = try { .Some(transport.index_pack.inflate_at(d, d.len, transport.index_pack.head_at(d, WIDTH, at)?, mut scratch, mut data)?) } catch { transport.index_pack.Bad { .. } => .None }
+        at = next ?? { return "error: inflate: data stream error\nfatal: pack has bad object at offset $at: inflate returned -3" }
+    }
+    if at + WIDTH > d.len { return "fatal: early EOF" }
+    if at + WIDTH < d.len {
+        let sum: Vec<u8> = []
+        transport.hash.sum_into(WIDTH, [], d[0..at], mut sum)
+        return if std.bytes.eq(sum, d[at..at + WIDTH]) { "fatal: pack has junk at the end" } else { "fatal: pack is corrupted (SHA1 mismatch)" }
+    }
+    match why { .Trailer => "fatal: pack is corrupted (SHA1 mismatch)", .Delta => "fatal: failed to apply delta", .Base | .Missing => "fatal: pack has unresolved deltas", _ => "fatal: pack has bad object at offset $where" }
+}
