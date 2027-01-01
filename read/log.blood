@@ -58,6 +58,9 @@ pub struct LogQuery {
     late: Vec<(u64, str)>
     /// `-m`: a merge is compared with each parent. `1` for the first parent only, `c` for all at once, `d` for what is usual.
     merge_diffs: u8 = 'd'
+    /// With `-m` no side of a merge is passed over, whatever is said about merges after it.
+    whole: bool = false
+    full: bool = false
     /// `-c` or `--cc` was typed, which asks for patches too.
     joined: bool = false
     /// `--max-parents=0`: only commits that begin a history.
@@ -104,6 +107,8 @@ fn number(s: str) -> u64 fails { lib.Pass } {
 }
 
 pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQuery needs { lib.ReadSys, std.os.Libc, std.sys.Env } fails { lib.Pass } {
+    // `--diff-merges=` was typed.
+    let told: bool = false
     let q: LogQuery = LogQuery {
         kind, layout: .Medium, format: [], ends: false, short_ids: false, shape: Shape.new(true), seek: Seek.new(), dates: .Usual, pattern: "", decorate: if kind is .RevList { 0 } else { 'a' },
         most: std.u64.MAX, skip: 0, reverse: false, first_parent: false, merges: .None, count: false, parents: false, left_right: false, no_walk: false,
@@ -182,10 +187,11 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         }
         else if q.seek.take(a, next, mut both)? { }
         else if q.paint.take(a) { }
-        else if a.eq("-m") || a.eq("--diff-merges=separate") || a.eq("--diff-merges=m") || a.eq("--diff-merges=on") { if q.joined { fail lib.Pass {} }; q.merge_diffs = 'm' }
-        else if a.eq("--diff-merges=first-parent") || a.eq("--diff-merges=1") { q.merge_diffs = '1' }
-        else if a.eq("-c") || a.eq("--diff-merges=combined") || a.eq("--diff-merges=c") { if q.merge_diffs == 'm' { fail lib.Pass {} }; q.merge_diffs = 'C'; q.joined = true }
-        else if a.eq("--cc") || a.eq("--diff-merges=dense-combined") || a.eq("--diff-merges=cc") { if q.merge_diffs == 'm' { fail lib.Pass {} }; q.merge_diffs = 'c'; q.joined = true }
+        else if a.eq("-m") || a.eq("--diff-merges=separate") || a.eq("--diff-merges=m") || a.eq("--diff-merges=on") { q.merge_diffs = 'm'; q.whole = true; if a != "-m" { told = true } }
+        else if a.eq("--full-history") { q.full = true }
+        else if a.eq("--diff-merges=first-parent") || a.eq("--diff-merges=1") { q.merge_diffs = '1'; q.whole = true; told = true }
+        else if a.eq("-c") || a.eq("--diff-merges=combined") || a.eq("--diff-merges=c") { q.merge_diffs = 'C'; q.joined = true }
+        else if a.eq("--cc") || a.eq("--diff-merges=dense-combined") || a.eq("--diff-merges=cc") { q.merge_diffs = 'c'; q.joined = true }
         else if a.eq("--diff-merges=off") || a.eq("--diff-merges=none") || a.eq("--no-diff-merges") { q.merge_diffs = '-' }
         else if kind == .RevList && (a == "--abbrev-commit" || a == "--no-abbrev-commit") { q.short_ids = a == "--abbrev-commit" }
         else if kind == .RevList {
@@ -242,6 +248,8 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         if both { k += 1 }
     }
     q.plain = !q.formatted
+    // Without a format git then shows patches, but those of merges only.
+    if told && kind == .Log && !q.shape.any() { fail lib.Pass {} }
     q.shape.finish(kind == .Show || q.joined || !q.lines.is_empty())?
     if !q.lines.is_empty() { only_lines(mut q)? }
     if q.follow && q.unfollowable() { fail lib.Pass {} }
@@ -902,6 +910,9 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let ranged: bool = for w in q.words { if (w.contains("..") && lib.colon_of(w) == w.len()) || w.starts_with("^") || w.eq("--not") { break true } } else { false }
     walk.strict = ranged && q.words.len() > 1
     walk.alone = lib.is_alone()
+    walk.sides = (q.whole || q.full) && !q.first_parent
+    // With parents that are told or drawn, the joints of the history count too, which is another walk.
+    if q.full && walk.specs.len() + q.paths.len() > 0 && (q.parents || q.drawn || q.first_parent) { fail lib.Pass {} }
     let both: bool = for w in q.words { if w.contains("...") { break true } } else { false }
     // With paths, whether a merge follows a parent also depends on what is known to be hidden by then.
     if both && (q.paths.len() > 0 || q.words.len() > 1) { walk.strict = true }
@@ -919,8 +930,6 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         let (left, right): (u64, u64) = lib.ahead_behind(mut store, mut history, a, b)?
         return lib.write_out("$left\t$right\n")?
     }
-    // git then keeps merges that it would leave out otherwise.
-    if q.merge_diffs == 'm' && (q.paths.len() > 0 || walk.specs.len() > 0) { fail lib.Pass {} }
     let finds: bool = q.seek.any() || q.shape.filter.len() > 0
     // The trees of commits side by side, and files changed again and again, are built on each other.
     if finds || q.paths.len() > 0 || (q.shape.any() && q.kind == .Log && q.most > 1) { store.kept.on = true }
