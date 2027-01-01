@@ -29,9 +29,8 @@ pub struct BlameRun {
 /// How to look. `moves`: lines moved within the file count with this score and more. `copies`: 1 looks in files the commit changed
 /// too, 2 in all files of the parent where the file is new, and 3 always.
 /// `first`: only first parents. `back`: what stands as parents in the history are children. `oldest`: where commits get older than this, nothing is
-/// handed on, as at those the history hides. `ignored`: commits whose lines go to where they may have come from. `alone`: there is no git to
-/// ask how it would do that.
-pub struct Blaming { pub blank: bool = false, pub moves: Option<u64> = .None, pub copies: u8 = 0, pub copy_score: u64 = 40, pub first: bool = false, pub ignored: Vec<Oid> = [], pub alone: bool = false, pub back: bool = false, pub oldest: u64 = 0 }
+/// handed on, as at those the history hides. `ignored`: commits whose lines go to where they may have come from.
+pub struct Blaming { pub blank: bool = false, pub moves: Option<u64> = .None, pub copies: u8 = 0, pub copy_score: u64 = 40, pub first: bool = false, pub ignored: Vec<Oid> = [], pub back: bool = false, pub oldest: u64 = 0 }
 
 pub struct Blame {
     how: Blaming
@@ -47,7 +46,7 @@ pub struct Blame {
     /// The versions read last, newest last: what is old in one diff is new in the next.
     versions: Vec<(Oid, Numbered)>
     pub lines: Vec<Blamed>
-    /// By line: 1 where an ignored commit was passed over, and 2 where that wasn't possible.
+    /// By line: 1 where an ignored commit was passed over, and 2 more where that wasn't possible.
     pub marks: Map<u64, u8> = Map.new()
     /// Files compared to find an older name, for asking about attributes.
     pub asked: Vec<str>
@@ -62,7 +61,7 @@ pub fn find_blame(mut store: Store, mut h: History, starts: Vec<u64>, path: str,
     let count: u64 = 0
     let spans: Vec<Stretch> = []
     for (at, many) in ranges { spans.push(Stretch { at, count: many, final: count }); count += many }
-    let b: Blame = Blame { how: Blaming { blank: how.blank, moves: how.moves, copies: how.copies, copy_score: how.copy_score, first: how.first, ignored: how.ignored.clone(), alone: how.alone, back: how.back, oldest: how.oldest }, letters: [0], earlier: Map.new(), runs: [], paths: [], walks: [], open: [], book: LineBook.new(how.blank), versions: [], lines: Vec.filled(if incremental { 0 } else { count }, Blamed { commit: ON_DISK, path: 0, line: 0 }), asked: [] }
+    let b: Blame = Blame { how: Blaming { blank: how.blank, moves: how.moves, copies: how.copies, copy_score: how.copy_score, first: how.first, ignored: how.ignored.clone(), back: how.back, oldest: how.oldest }, letters: [0], earlier: Map.new(), runs: [], paths: [], walks: [], open: [], book: LineBook.new(how.blank), versions: [], lines: Vec.filled(if incremental { 0 } else { count }, Blamed { commit: ON_DISK, path: 0, line: 0 }), asked: [] }
     let _ = b.path_number(path)
     if disk is .Some(now) {
         b.from_disk(mut store, mut h, repo, starts, path, now, ranges, move spans)?
@@ -129,6 +128,8 @@ priv fn Blame.from_disk(mut b: Blame, mut store: Store, mut h: History, repo: Re
     }
     if b.lines.is_empty() { for s in left { b.runs.push(BlameRun { commit: ON_DISK, path: 0, first: s.at, final: s.final, count: s.count, previous: if sources.is_empty() { .None } else { .Some((sources[0].0, sources[0].1)) } }) } }
 }
+
+priv fn Blame.mark(mut b: Blame, s: Stretch, how: u8) { for k in s.final..s.final + s.count { b.marks.insert(k, (b.marks.lookup(k) ?? 0) | how) } }
 
 priv fn Blame.path_number(mut b: Blame, path: str) -> u64 {
     for i in 0..b.paths.len() { if b.paths[i].eq(path) { return i } }
@@ -230,17 +231,16 @@ priv fn Blame.settle(mut b: Blame, mut store: Store, mut h: History, repo: Repo,
         }
     }
     if left.len() > 0 && b.how.ignored.contains(h.commits[i].id) {
-        if !b.how.alone && sources.len() > 0 { fail Pass {} }
         for (p, path, id) in sources {
             if left.len() == 0 { break }
             let now: u64 = b.version(mut store, s.blob, .None)?
             let old: u64 = b.version(mut store, id, .Some(now))?
             now = b.version(mut store, s.blob, .None)?
             let passed: Vec<Stretch> = pass_over(b.book.changes(b.versions[old].1, b.versions[now].1), read_object(mut store, id)?.data, read_object(mut store, s.blob)?.data, mut left)
-            for one in passed { for k in 0..one.count { b.marks.insert(one.final + k, 1) } }
+            for one in passed { b.mark(one, 1) }
             b.give(h, p, path, id, passed)
         }
-        for one in left { for k in 0..one.count { b.marks.insert(one.final + k, 2) } }
+        for one in left { b.mark(one, 2) }
     }
     if sources.len() > 0 && !b.earlier.contains((i, s.path)) { b.earlier.insert((i, s.path), (sources[0].0, sources[0].1)) }
     if b.how.moves.is_some() && left.len() > 0 && n > 0 {
@@ -409,13 +409,15 @@ priv fn Blame.version(mut b: Blame, mut store: Store, id: Oid, near: Option<u64>
 priv fn pass_over(changes: Vec<Change>, old: [u8], new: [u8], mut left: Vec<Stretch>) -> Vec<Stretch> {
     let (was, now): (Vec<u64>, Vec<u64>) = (line_starts(old), line_starts(new))
     let (passed, kept): (Vec<Stretch>, Vec<Stretch>) = ([], [])
+    let g: Guess = Guess.new([old[was[k]..was[k + 1]] for k in 0..was.len() - 1])
     for c in changes {
-        if c.new_count == 0 || !for s in left { if s.at < c.new + c.new_count && s.at + s.count > c.new { break true } } else { false } { continue }
-        let found: Vec<Option<u64>> = guess_lines([old[was[k]..was[k + 1]] for k in c.old..c.old + c.old_count], [new[now[k]..now[k + 1]] for k in c.new..c.new + c.new_count])
+        if c.new_count == 0 { continue }
+        // Lines that nobody asked for take their part of the old ones too.
+        let found: Vec<Option<u64>> = g.lines(c.old, c.old_count, c.new, [new[now[k]..now[k + 1]] for k in c.new..c.new + c.new_count])
         for s in left {
             for at in std.num.max(s.at, c.new)..std.num.min(s.at + s.count, c.new + c.new_count) {
                 let final: u64 = s.final + at - s.at
-                if found[at - c.new] is .Some(o) { passed.push(Stretch { at: c.old + o, count: 1, final }) } else { kept.push(Stretch { at, count: 1, final }) }
+                if found[at - c.new] is .Some(o) { passed.push(Stretch { at: o, count: 1, final }) } else { kept.push(Stretch { at, count: 1, final }) }
             }
         }
     }

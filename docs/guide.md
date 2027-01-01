@@ -40,8 +40,6 @@ Before it writes or prints anything, bit decides whether it covers a call. If no
 
 On a machine without another git such a call fails and says that the original git was not found.
 
-One answer can differ from git's without a word: `blame` where commits are ignored, by option or by the `blame.ignoreRevsFile` setting, and only where there is no other git. Both guess where such lines came from, and bit guesses in its own way.
-
 [docs/design.md](design.md) has the full list. It also says where bit is more careful than git: its `gc` stops when a ref, a reflog or an index is damaged, where git often goes on and deletes the work that hung on it.
 
 ## How far to trust it

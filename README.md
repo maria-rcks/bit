@@ -25,7 +25,6 @@ Faster than git 2.47.3 in 25 of 28 native read commands (within 10% in 1, behind
 
 [What still goes to the original](docs/design.md#what-it-answers)
 
-**`blame` with ignored commits can differ from git.** With `--ignore-rev`, `--ignore-revs-file` or a `blame.ignoreRevsFile` setting, git guesses where the lines of an ignored commit came from. Where there is no other git to hand over to, bit answers with a guess of its own, so it can name another commit or line than git would. Nothing in the output says so.
 
 [In detail](docs/guide.md)
 

@@ -168,7 +168,6 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`stash push -- PATH` of a file whose mode changed:** git can leave a mode that was staged by itself as it is, or give up with "No valid patches in input". bit takes it back to the last commit like the rest. Git also speaks up about spaces at line ends then.
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
 - **`--word-diff` of a line with a NUL byte:** git cuts the line off there, with its mark. bit shows all of it.
-- **`blame --ignore-rev`, without a git to ask:** which older line a changed one came from is a guess, in git too. bit takes the most similar one near by, in order. So it can name other lines than git does: in random edits 90 of 100 lines came out the same, and nearly all where code was only laid out anew. A line that was replaced by something else stays with the ignored commit, where git often finds it some neighbour.
 - **`rev-list --objects` with hidden commits and paths:** in 1 or 2 of 100 random ranges bit lists some objects that the other side has already. git leaves those out.
 - **`cherry-pick` and `revert` without a name to commit with:** git changes the files and then refuses. bit refuses first.
 - **`clone --reference X --dissociate`:** git 2.47 fails to check out files when `X` has everything. bit's clone works.

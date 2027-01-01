@@ -187,7 +187,6 @@ priv fn print_blame(mut q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut 
     let path: str = lib.text(spec.text)?
     for w in revs { check_rev(repo, packed, mut store, mut history, w)? }
     // What is to be ignored has to be there before anything else is looked at.
-    q.how.alone = lib.is_alone()
     for f in q.skip_files {
         if f.is_empty() { q.how.ignored.clear(); continue }
         let from: str = if f.starts_with("/") || repo.prefix.is_empty() { f.clone() } else { "${repo.root}/${repo.prefix}$f" }
@@ -325,6 +324,15 @@ priv fn put_commit(q: BlameQuery, mut store: lib.Store, mut history: lib.History
     if !q.root && c.parents.len() == 0 || !history.is_open(at) { out.push_str("boundary\n") }
 }
 
+/// How many lines from here on belong together: one commit's in a row, and passed over in the same way.
+priv fn together(q: BlameQuery, found: lib.Blame, k: u64) -> u64 {
+    let one: lib.Blamed = found.lines[k]
+    let how: u8 = found.marks.lookup(k) ?? 0
+    let n: u64 = 1
+    while k + n < found.lines.len() && found.lines[k + n].commit == one.commit && found.lines[k + n].path == one.path && found.lines[k + n].line == one.line + n && q.rows[k + n] == q.rows[k] + n && (found.marks.lookup(k + n) ?? 0) == how { n += 1 }
+    n
+}
+
 /// `--porcelain`: lines that belong together share a head, and a commit is described where it comes first.
 priv fn put_facts(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut history: lib.History, found: lib.Blame, file: [u8], ends: Vec<u64>, path: str) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let look: lib.Look = lib.Look { people: lib.people_of(repo, packed, mut store)?, dates: .Raw, pattern: "", now: now(), marks: .None }
@@ -343,8 +351,7 @@ priv fn put_facts(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
         out.push_str("$hex ${one.line + 1} ${q.rows[k] + 1}")
         let begins: bool = left == 0
         if begins {
-            left = 1
-            while k + left < found.lines.len() && found.lines[k + left].commit == one.commit && found.lines[k + left].path == one.path && found.lines[k + left].line == one.line + left && q.rows[k + left] == q.rows[k] + left { left += 1 }
+            left = together(q, found, k)
             out.push_str(" $left")
         }
         left -= 1
@@ -470,7 +477,7 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
         let .Some(s) = shown.get_view(one.commit) else { fail lib.Pass {} }
         // Lines that belong together have the colour of repetition from the second one on.
         let hue: str = if q.repeats && left > 0 { again } else { s.hue }
-        if left == 0 { while k + left < found.lines.len() && found.lines[k + left].commit == one.commit && found.lines[k + left].path == one.path && found.lines[k + left].line == one.line + left && q.rows[k + left] == q.rows[k] + left { left += 1 } }
+        if left == 0 { left = together(q, found, k) }
         left -= 1
         out.push_str(hue)
         let hex: str = if one.commit == lib.ON_DISK { "0000000000000000000000000000000000000000" } else { history.commits[one.commit].id.hex() }
@@ -478,7 +485,7 @@ priv fn put_blame(q: BlameQuery, repo: lib.Repo, packed: std.ReadMap, mut store:
             let marked: bool = s.root && !q.old_form
             if marked { out.push_byte('^') }
             let how: u8 = found.marks.lookup(k) ?? 0
-            let sign: str = if how == 2 && q.fails { "*" } else if how == 1 && q.tells { "?" } else { "" }
+            let sign: str = "${if how >= 2 && q.fails { "*" } else { "" }}${if how % 2 == 1 && q.tells { "?" } else { "" }}"
             out.push_str(sign)
             out.push_str(hex[0..size - sign.len() - (if marked { 1u64 } else { 0u64 })])
         }

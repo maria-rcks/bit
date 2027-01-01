@@ -1,70 +1,101 @@
-/// Where a line may have come from when the commit that changed it is to be passed over: the line before that is most like it.
-/// Git has rules of its own for this, which it doesn't tell. These are ours.
+/// Where the lines of an ignored commit came from. Nobody can know that, so it is a guess, and it is the same one as git's: found by asking git
+/// about some twenty thousand small files, not in its source.
 namespace lib
 
-/// How far from its place in proportion a line is looked for.
-priv const NEAR: u64 = 10
+/// How far from its place, in lines, the old line may be.
+const NEARBY: u64 = 10
+/// How much a pair counts beside a line of distance.
+const PAIR_WEIGHT: u64 = 1000
+/// What a line of any other place has to share at least.
+const ENOUGH: u64 = 10
 
-/// For each of the lines `new` of a change the one of `old` it most likely was. The order stays, and several can come from one.
-fn guess_lines(old: Vec<[u8]>, new: Vec<[u8]>) -> Vec<Option<u64>> {
-    let out: Vec<Option<u64>> = Vec.filled(new.len(), .None)
-    if old.is_empty() { return out }
-    let olds: Vec<Vec<u16>> = [pairs_of(l) for l in old]
-    // The best sum of all lines so far, by the last line of `old` that was taken, and for each step which one was taken before.
-    let best: Vec<u64> = Vec.filled(old.len(), 0)
-    let steps: Vec<(u64, Vec<(u64, Option<u64>)>)> = []
-    for t in 0..new.len() {
-        let mine: Vec<u16> = pairs_of(new[t])
-        let middle: u64 = if new.len() == 1 { 0 } else { t * (old.len() - 1) / (new.len() - 1) }
-        let low: u64 = if new.len() == 1 { 0 } else { middle - std.num.min(middle, NEAR) }
-        let high: u64 = if new.len() == 1 { std.num.min(old.len(), 2 * NEAR) } else { std.num.min(old.len(), middle + NEAR + 1) }
-        let (sum, from): (u64, Option<u64>) = (0, .None)
-        for o in 0..low { if best[o] > sum { sum = best[o]; from = .Some(o) } }
-        let took: Vec<(u64, Option<u64>)> = []
-        let next: Vec<(u64, u64)> = []
-        for o in low..high {
-            if best[o] > sum { sum = best[o]; from = .Some(o) }
-            let same: u64 = common(mine, olds[o])
-            let least: u64 = std.num.min(mine.len(), olds[o].len())
-            // A few letters that two lines happen to share say nothing.
-            if same == 0 || same * 3 < least { continue }
-            let far: u64 = if o > middle { o - middle } else { middle - o }
-            next.push((o, sum + same * 64 + same * 64 / (mine.len() + olds[o].len()) - std.num.min(same * 32, far)))
-            took.push((o, from))
-        }
-        for (o, s) in next { if s > best[o] { best[o] = s } else { took.retain { x => x.0 != o } } }
-        steps.push((t, took))
-    }
-    let at: Option<u64> = .None
-    let sum: u64 = 0
-    for o in 0..old.len() { if best[o] > sum { sum = best[o]; at = .Some(o) } }
-    for k in 0..steps.len() {
-        let t: u64 = steps.len() - 1 - k
-        let .Some(o) = at else { break }
-        for (one, from) in steps[t].1 { if one == o { out[t] = .Some(o); at = from; break } }
-    }
-    out
-}
+/// The pairs of neighbours in a line, sorted, each with how often it is there.
+struct Pairs { keys: Vec<u16>, counts: Vec<u32> }
 
-/// The pairs of letters in a line, in order, without white space and whether they are large or small. A line of one sign has that.
-priv fn pairs_of(d: [u8]) -> Vec<u16> {
-    let out: Vec<u16> = []
+/// Capitals count as small letters, and white space as the edge of the line. Two edges side by side are no pair.
+fn pairs_of(line: [u8]) -> Pairs {
+    let all: Vec<u16> = []
+    let end: u64 = line.len
+    while end > 0 && (line[end - 1] == '\n') { end -= 1 }
     let last: u16 = 0
-    let n: u64 = 0
-    for b in d {
-        if is_gap(b) { continue }
-        let c: u16 = (if b >= 'A' && b <= 'Z' { b | 32 } else { b }).to_u16()
-        if n > 0 { out.push(last << 8 | c) }
-        last = c
-        n += 1
+    for k in 0..end + 1 {
+        let c: u8 = if k == end { 0 } else { line[k] }
+        let now: u16 = if c == ' ' || c == '\t' || c == '\n' || c == '\r' { 0 } else if c >= 'A' && c <= 'Z' { (c + 32).to_u16() } else { c.to_u16() }
+        if last != 0 || now != 0 { all.push((last << 8) | now) }
+        last = now
     }
-    if n == 1 { out.push(last) }
-    out.sort()
-    out
+    all.sort()
+    let p: Pairs = Pairs { keys: [], counts: [] }
+    for k in all { if p.keys.len() > 0 && p.keys[p.keys.len() - 1] == k { p.counts[p.counts.len() - 1] += 1 } else { p.keys.push(k); p.counts.push(1) } }
+    p
 }
 
-priv fn common(a: Vec<u16>, b: Vec<u16>) -> u64 {
-    let (i, j, n): (u64, u64, u64) = (0, 0, 0)
-    while i < a.len() && j < b.len() { if a[i] == b[j] { n += 1; i += 1; j += 1 } else if a[i] < b[j] { i += 1 } else { j += 1 } }
-    n
+/// How many pairs two lines share.
+fn shared(a: Pairs, b: Pairs) -> u64 {
+    let (i, j, sum): (u64, u64, u64) = (0, 0, 0)
+    while i < a.keys.len() && j < b.keys.len() {
+        let (x, y): (u16, u16) = (a.keys[i], b.keys[j])
+        if x == y { sum += std.num.min(a.counts[i], b.counts[j]).to_u64(); i += 1; j += 1 } else if x < y { i += 1 } else { j += 1 }
+    }
+    sum
+}
+
+/// Takes out of an old line what a new one has found in it. The rest is there for others.
+fn take_out(mut a: Pairs, b: Pairs) {
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.keys.len() && j < b.keys.len() {
+        let (x, y): (u16, u16) = (a.keys[i], b.keys[j])
+        if x == y { a.counts[i] -= std.num.min(a.counts[i], b.counts[j]); i += 1; j += 1 } else if x < y { i += 1 } else { j += 1 }
+    }
+}
+
+fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The old lines of a whole file, and of each what nobody has found yet.
+struct Guess { was: Vec<Pairs> }
+
+fn Guess.new(old: Vec<[u8]>) -> Guess { Guess { was: [pairs_of(l) for l in old] } }
+
+/// For each new line of one place that changed, the old line it may have been. `from` and `count` say which old lines stood there, and `first`
+/// is the number of the first new one.
+///
+/// At first lines only look around their own place, and never cross each other. The one that is surest goes first: the one whose best
+/// is far better than its second best. What finds nothing then looks through the whole file, for a line that is a lot like it.
+fn Guess.lines(mut g: Guess, from: u64, count: u64, first: u64, new: Vec<[u8]>) -> Vec<Option<u64>> {
+    let now: Vec<Pairs> = [pairs_of(l) for l in new]
+    let found: Vec<Option<u64>> = Vec.filled(new.len(), .None)
+    let (n, m): (u64, u64) = (new.len(), count)
+    // Parts still to be done: new lines, and the old ones they may have.
+    let parts: Vec<(u64, u64, u64, u64)> = if n > 0 && m > 0 { [(0, n, 0, m)] } else { [] }
+    while !parts.is_empty() {
+        let (a, b, c, d): (u64, u64, u64, u64) = parts[parts.len() - 1]
+        parts.truncate(parts.len() - 1)
+        let sure: Option<(u64, u64, u64)> = .None
+        for i in a..b {
+            let place: u64 = (2 * i + 1) * m / (2 * n)
+            let (best, second, at): (u64, u64, u64) = (0, 0, 0)
+            for j in std.num.max(c, if place > NEARBY { place - NEARBY } else { 0 })..std.num.min(d, place + NEARBY + 1) {
+                let like: u64 = shared(g.was[from + j], now[i]) * (PAIR_WEIGHT - apart(j, place))
+                if like > best { second = best; best = like; at = j } else if like > second { second = like }
+            }
+            if best == 0 { continue }
+            let clear: u64 = 2 * best - second
+            if sure is .Some((most, _, _)) { if clear <= most { continue } }
+            sure = .Some((clear, i, at))
+        }
+        let .Some((_, i, j)) = sure else { continue }
+        found[i] = .Some(from + j)
+        take_out(mut g.was[from + j], now[i])
+        // The left part first. An old line can have become several new ones.
+        if i + 1 < b { parts.push((i + 1, b, j, d)) }
+        if a < i { parts.push((a, i, c, j + 1)) }
+    }
+    for i in 0..n {
+        if found[i].is_some() { continue }
+        let (best, at): (u64, u64) = (0, 0)
+        // Of several that are as good the nearest, and then the later one.
+        for j in 0..g.was.len() { let like: u64 = shared(g.was[j], now[i]); if like > best || like == best && apart(j, first + i) <= apart(at, first + i) { best = like; at = j } }
+        if best >= ENOUGH { found[i] = .Some(at) }
+    }
+    found
 }
