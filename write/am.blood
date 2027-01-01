@@ -12,8 +12,11 @@ struct Stop { text: str, status: u8 }
 struct Ask {
     act: str = ""
     three: Option<bool> = .None
-    quiet: bool = false
-    sign: bool = false
+    /// Said again for a list that is under way, these two are about the patch it stands at.
+    quiet: Option<bool> = .None
+    sign: Option<bool> = .None
+    /// `--patch-format`.
+    format: str = ""
     /// `-k`, and `--keep-non-patch`.
     keep: bool = false
     keep_others: bool = false
@@ -67,10 +70,10 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
         let v: str = value ?? ""
         match a {
             "--continue" | "-r" | "--resolved" => act(mut q, "continue")?, "--skip" => act(mut q, "skip")?, "--abort" => act(mut q, "abort")?, "--quit" => act(mut q, "quit")?, "--retry" => act(mut q, "retry")?,
-            "--allow-empty" => { q.allow_empty = true; if q.act.is_empty() { q.act = "continue" } },
-            "--show-current-patch" | "--show-current-patch=raw" => act(mut q, "show")?, "--show-current-patch=diff" => { act(mut q, "show")?; q.raw = false },
+            "--allow-empty" => { if !q.act.is_empty() && q.act != "allow-empty" { act(mut q, "allow-empty")? }; q.allow_empty = true; q.act = "allow-empty" },
+            "--show-current-patch" | "--show-current-patch=raw" => act(mut q, if a.contains("=") { "show-current-patch=raw" } else { "show-current-patch" })?, "--show-current-patch=diff" => { act(mut q, "show-current-patch=diff")?; q.raw = false },
             "-3" | "--3way" => { q.three = .Some(true) }, "--no-3way" => { q.three = .Some(false) },
-            "-q" | "--quiet" => { q.quiet = true }, "--no-quiet" => { q.quiet = false }, "-s" | "--signoff" => { q.sign = true }, "--no-signoff" => { q.sign = false },
+            "-q" | "--quiet" => { q.quiet = .Some(true) }, "--no-quiet" => { q.quiet = .Some(false) }, "-s" | "--signoff" => { q.sign = .Some(true) }, "--no-signoff" => { q.sign = .Some(false) },
             "-k" | "--keep" => { q.keep = true; q.keep_others = false }, "--no-keep" => { q.keep = false; q.keep_others = false }, "--keep-non-patch" => { q.keep = false; q.keep_others = true },
             "-m" | "--message-id" => { q.named = .Some(true) }, "--no-message-id" => { q.named = .Some(false) },
             "-c" | "--scissors" => { q.cut = .Some(true) }, "--no-scissors" => { q.cut = .Some(false) },
@@ -79,7 +82,11 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             "-b" | "--binary" => { q.old = true },
             "-n" | "--no-verify" => { q.verify = false }, "--verify" => { q.verify = true },
             "-u" | "--utf8" | "--no-gpg-sign" | "--no-rerere-autoupdate" | "--no-interactive" => {},
-            "--patch-format" => { if v != "mbox" { fail lib.Pass {} } },
+            "--patch-format" => {
+                if v == "mboxrd" { fail lib.Pass {} }
+                if v != "mbox" && v != "stgit" && v != "stgit-series" && v != "hg" { fail Stop { text: "error: invalid value for '--patch-format': '$v'", status: 129 } }
+                q.format = v
+            },
             "--empty" => { if v != "stop" && v != "drop" && v != "keep" { fail Stop { text: "error: invalid value for '--empty': '$v'", status: 129 } }; q.empty = v },
             "-C" | "-p" => q.way.push("$a$v"), "--whitespace" | "--directory" | "--exclude" | "--include" => q.way.push("$a=$v"),
             "--reject" | "--ignore-space-change" | "--ignore-whitespace" => q.way.push(a.clone()),
@@ -138,7 +145,7 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop 
         return match q.act {
             "quit" => { d.clear(); 0 },
             "abort" => abort(repo, d)?,
-            "show" => { let text: std.bytes.Bytes = lib.read_small("${d.dir}/${if q.raw { four(d.get("next")?) } else { "patch" }}", 1 << 30)? ?? { fail lib.Pass {} }; lib.write_out(text)? },
+            "show-current-patch" | "show-current-patch=raw" | "show-current-patch=diff" => { let text: std.bytes.Bytes = lib.read_small("${d.dir}/${if q.raw { four(d.get("next")?) } else { "patch" }}", 1 << 30)? ?? { fail lib.Pass {} }; lib.write_out(text)? },
             "skip" => skip(q, repo, d)?,
             "retry" => work(q, repo, d)?,
             _ => resolved(q, repo, d)?,
@@ -161,7 +168,22 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop 
             }
             std.os.read_file_bytes(name, mut text) catch { std.os.Errno { code } => fail fatal("could not open '$name' for reading: ${std.sys.io_of(code, "").kind.message()}") }
         }
-        if !is_mail(text) { fail Stop { text: "Patch format detection failed.", status: 128 } }
+        // Only the first of them is looked at.
+        if q.format.is_empty() { q.format = if name == "-" && !is_mail(text) { "mbox" } else { format_of(text) } }
+        if q.format.is_empty() { fail Stop { text: "Patch format detection failed.", status: 128 } }
+        if q.format == "stgit-series" {
+            if names.len() > 1 { fail Stop { text: "error: Only one StGIT patch series can be applied at once\nerror: Failed to split patches.", status: 128 } }
+            let folder: str = if name.contains("/") { name[0..last_slash(name) + 1].clone() } else { "" }
+            for l in lib.text(text)?.lines() {
+                if l.is_empty() || l.starts_with("#") { continue }
+                let one: std.bytes.Bytes = std.bytes.Bytes.new()
+                std.os.read_file_bytes("$folder$l", mut one) catch { std.os.Errno { code } => fail Stop { text: "error: could not open '$folder$l' for reading: ${std.sys.io_of(code, "").kind.message()}\nerror: Failed to split patches.", status: 128 } }
+                mails.push(from_stgit(one))
+            }
+            continue
+        }
+        if q.format == "stgit" { mails.push(from_stgit(text)); continue }
+        if q.format == "hg" { mails.push(from_hg(text)?); continue }
         for m in split(text, returns) { mails.push(m.clone()) }
     }
     if mails.is_empty() { return 0 }
@@ -175,8 +197,8 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop 
     let n: u64 = mails.len()
     for k in 0..n { d.put(four("${k + 1}"), mails[k])? }
     d.line("threeway", flag(q.three ?? repo.config.flag("am", .None, "threeway", false)?))?
-    d.line("quiet", flag(q.quiet))?
-    d.line("sign", flag(q.sign))?
+    d.line("quiet", flag(q.quiet ?? false))?
+    d.line("sign", flag(q.sign ?? false))?
     d.line("utf8", "t")?
     d.line("keep", if q.keep { "t" } else if q.keep_others { "b" } else { "f" })?
     d.line("messageid", flag(named))?
@@ -236,6 +258,70 @@ fn begins(l: [u8]) -> bool {
         for later in words.view_of()[k + 1..] { if later.len() == 4 && later.byte(0) >= '1' && later.byte(0) <= '9' { return true } }
     }
     false
+}
+
+fn last_slash(s: str) -> u64 { let k: u64 = s.len(); while k > 0 { k -= 1; if s.byte(k) == '/' { return k } }; 0 }
+
+/// What kind of patch a file holds, by its first lines. Nothing where that isn't clear.
+fn format_of(d: [u8]) -> str {
+    let at: u64 = 0
+    while at < d.len && (d[at] == '\n' || d[at] == '\r') { at += 1 }
+    if lib.starts(d[at..], b"From ") || lib.starts(d[at..], b"From: ") { return "mbox" }
+    if lib.starts(d[at..], b"# This series applies on GIT commit") { return "stgit-series" }
+    if lib.starts(d[at..], b"# HG changeset patch") { return "hg" }
+    let one: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+    let two: u64 = std.num.min(std.bytes.find_byte(d, one, d.len, '\n') + 1, d.len)
+    let gap: bool = (for b in d[one..two] { if !lib.is_space(b) { break false } } else { true })
+    if gap && two < d.len { for w in ["From:", "Author:", "Date:"] { if lib.starts(d[two..], std.bytes.of_str(w)) { return "stgit" } } }
+    if is_mail(d) { "mbox" } else { "" }
+}
+
+/// A patch of StGit as a mail: its title is the first line that says nothing else.
+fn from_stgit(d: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let titled: bool = false
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        let l: [u8] = d[at..end]
+        at = end
+        if for b in l { if !lib.is_space(b) { break false } } else { true } { continue }
+        if lib.starts(l, b"Author:") { out.push_str("From:"); out.push_bytes(l[7..]) }
+        else if lib.starts(l, b"From") || lib.starts(l, b"Date") { out.push_bytes(l) }
+        else if !titled { out.push_str("Subject: "); out.push_bytes(l); titled = true }
+        else { out.push_byte('\n'); out.push_bytes(l); break }
+    }
+    out.push_bytes(d[at..])
+    out
+}
+
+/// A patch of Mercurial as a mail.
+fn from_hg(d: [u8]) -> std.bytes.Bytes fails { lib.Pass, Stop } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        let l: [u8] = d[at..end]
+        at = end
+        if lib.starts(l, b"# User ") { out.push_str("From: "); out.push_bytes(l[7..]) }
+        else if lib.starts(l, b"# Date ") {
+            // Seconds, and how many of them the zone is behind.
+            let words: Vec<str> = [w.clone() for w in lib.text(l[7..])?.trim().split(" ") if !w.is_empty()]
+            if words.is_empty() { fail Stop { text: "error: invalid timestamp\nerror: Failed to split patches.", status: 128 } }
+            let time: u64 = std.num.parse_u64(words[0]) catch { _ => fail Stop { text: "error: invalid timestamp\nerror: Failed to split patches.", status: 128 } }
+            if words.len() < 2 { fail Stop { text: "error: invalid Date line\nerror: Failed to split patches.", status: 128 } }
+            let east: bool = words[1].starts_with("-")
+            let off: u64 = std.num.parse_u64(if east { words[1][1..].clone() } else { words[1].clone() }) catch { _ => fail Stop { text: "error: invalid timezone offset\nerror: Failed to split patches.", status: 128 } }
+            let zone: i64 = (off / 3600 * 100 + off % 3600 / 60).to_i64()
+            out.push_str("Date: ")
+            lib.put_rfc(time, if east { zone } else { -zone }, mut out)?
+            out.push_byte('\n')
+        }
+        else if lib.starts(l, b"# ") { continue }
+        else { out.push_byte('\n'); out.push_bytes(l); break }
+    }
+    out.push_bytes(d[at..])
+    out
 }
 
 fn split(d: [u8], returns: bool) -> Vec<std.bytes.Bytes> {
@@ -538,7 +624,7 @@ fn staged(repo: lib.Repo) -> Vec<str> needs { lib.ReadSys, std.sys.Process, std.
 
 /// Takes the mails that are left, one after the other.
 fn work(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
-    let quiet: bool = q.quiet || d.yes("quiet")?
+    let quiet: bool = q.quiet ?? d.yes("quiet")?
     let last: u64 = std.num.parse_u64(d.get("last")?) catch { _ => fail lib.Pass {} }
     // Files that only look changed must not stop a patch.
     let _ = own(["update-index", "-q", "--refresh"], false)
@@ -567,7 +653,7 @@ fn work(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, S
         whole.push_str("${m.subject}\n\n")
         whole.push_bytes(m.text)
         let text: std.bytes.Bytes = bit.messages.tidy(whole)
-        if q.sign || d.yes("sign")? {
+        if q.sign ?? d.yes("sign")? {
             let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
             bit.trailers.sign(mut text, who.view_range(0, std.bytes.find_byte(who, 0, who.len(), '>') + 1))
         }
@@ -630,7 +716,7 @@ fn commit(q: Ask, repo: lib.Repo, d: Desk) needs { Sys } fails { lib.Pass, Stop 
     let tree: lib.Oid = lib.Oid.from_hex(ask(["write-tree"])?.trim()) ?? { fail lib.Pass {} }
     let head: Option<lib.Oid> = bit.write.pick.head_if_any(repo)?
     let parents: Vec<lib.Oid> = []
-    if head is .Some(id) { parents.push(id) } else if !q.quiet && !d.yes("quiet")? { std.sys.Stdio.eprintln("applying to an empty history") }
+    if head is .Some(id) { parents.push(id) } else if !(q.quiet ?? d.yes("quiet")?) { std.sys.Stdio.eprintln("applying to an empty history") }
     let text: std.bytes.Bytes = lib.read_small("${d.dir}/final-commit", 1 << 30)? ?? std.bytes.Bytes.new()
     if std.bytes.find_byte(text, 0, text.len(), 0u8) < text.len() { fail Stop { text: "error: a NUL byte in commit log message not allowed.\nfatal: failed to write commit object", status: 128 } }
     let sync: bool = bit.settings.sync_of(repo.config)?.loose
@@ -846,7 +932,7 @@ fn backwards(words: str, title: str, before: str, after: str, head: lib.Oid) -> 
 
 /// Goes on after somebody has put it right.
 fn resolved(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
-    let quiet: bool = q.quiet || d.yes("quiet")?
+    let quiet: bool = q.quiet ?? d.yes("quiet")?
     if !d.has("final-commit") { fail fatal("cannot resume: ${d.shown}/final-commit does not exist.") }
     say(quiet, "Applying: ${first_line(d)?}")
     if bit.index.conflicts_in(bit.env.index_of(repo)?) ?? { fail lib.Pass {} } {
@@ -860,12 +946,18 @@ fn resolved(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pas
             fail give_up(repo, bare)?
         }
     }
+    if q.sign == .Some(true) {
+        let text: std.bytes.Bytes = lib.read_small("${d.dir}/final-commit", 1 << 30)? ?? { fail lib.Pass {} }
+        let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+        bit.trailers.sign(mut text, who.view_range(0, std.bytes.find_byte(who, 0, who.len(), '>') + 1))
+        d.put("final-commit", text)?
+    }
     commit(q, repo, d)?
     next(d, std.num.parse_u64(d.get("next")?) catch { _ => fail lib.Pass {} })?
     let rest: Ask = q.clone()
     // From here on it is as it was when it began.
-    rest.quiet = false
-    rest.sign = false
+    rest.quiet = .None
+    rest.sign = .None
     rest.three = .None
     work(rest, repo, d)?
 }
@@ -916,7 +1008,10 @@ fn to_nothing(repo: lib.Repo, head: Option<lib.Oid>) needs { Sys } fails { lib.P
 fn skip(q: Ask, repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     if bit.write.pick.head_if_any(repo)? is .Some(id) { back_to(id.hex(), "am --skip")? } else { to_nothing(repo, .None)? }
     next(d, std.num.parse_u64(d.get("next")?) catch { _ => fail lib.Pass {} })?
-    work(q, repo, d)?
+    let rest: Ask = q.clone()
+    rest.quiet = .None
+    rest.sign = .None
+    work(rest, repo, d)?
 }
 
 fn abort(repo: lib.Repo, d: Desk) -> u8 needs { Sys } fails { lib.Pass, Stop } {
