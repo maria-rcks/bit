@@ -56,6 +56,7 @@ One program. It answers a command itself or hands the whole call to the git that
 | `cherry`, `whatchanged` | all but a limit for `cherry` | `whatchanged --graph` |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
 | `patch-id` | `--stable`, `--unstable`, `--verbatim` | |
+| `show-branch` | every option; `--reflog=N,BASE` with a number as its base | `--reflog=N,DATE` |
 | `format-patch` | ranges, `-N`, `--root`, paths, `--stdout`, `-o`, `-n`, `-N`, `-k`, `-v`, `-s`, `--cover-letter`, `--rfc`, `--subject-prefix`, `--from`, `--to`, `--cc`, `--in-reply-to`, `--thread`, `--signature`, `--suffix`, `--numbered-files`, `--zero-commit`, the options of `diff`, and the `format` settings for these | `--attach`, `--inline`, `--output`, `--base`, `--thread=deep`, notes |
 | `fsck` | every option: `--full`, `--strict`, `--connectivity-only`, `--unreachable`, `--no-dangling`, `--no-reflogs`, `--cache`, `--root`, `--tags`, `--lost-found`, `--name-objects`, `--verbose`, `--progress`, objects to start from, and the `fsck` settings with `skipList`; loose objects, packs with their indexes, the commit graph and the multi-pack index. Exit status and words are git's | repositories with alternates, pack indexes of version 1 |
 | `range-diff` | every way to name the two sides, with paths, `-s`, `-U`, `--creation-factor`, `--left-only`, `--right-only` | colours, `--stat`, notes, more than 1,500 commits |

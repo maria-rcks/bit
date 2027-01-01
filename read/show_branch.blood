@@ -1,0 +1,348 @@
+/// `git show-branch`, by git-show-branch(1): branches side by side, a column for each, down to the commit that all of them have.
+namespace read
+
+const BRANCHES: str = "usage: git show-branch [-a | --all] [-r | --remotes] [--topo-order | --date-order]\n                       [--current] [--color[=<when>] | --no-color] [--sparse]\n                       [--more=<n> | --list | --independent | --merge-base]\n                       [--no-name | --sha1-name] [--topics]\n                       [(<rev> | <glob>)...]\n   or: git show-branch (-g | --reflog)[=<n>[,<base>]] [--list] [<ref>]\n\n    -a, --[no-]all        show remote-tracking and local branches\n    -r, --[no-]remotes    show remote-tracking branches\n    --[no-]color[=<when>] color '*!+-' corresponding to the branch\n    --[no-]more[=<n>]     show <n> more commits after the common ancestor\n    --[no-]list           synonym to more=-1\n    --no-name             suppress naming strings\n    --name                opposite of --no-name\n    --[no-]current        include the current branch\n    --[no-]sha1-name      name commits with their object names\n    --[no-]merge-base     show possible merge bases\n    --[no-]independent    show refs unreachable from any other ref\n    --topo-order          show commits in topological order\n    --[no-]topics         show only commits not on the first branch\n    --[no-]sparse         show merges reachable from only one tip\n    --date-order          topologically sort, maintaining date order where possible\n    -g, --reflog[=<n>[,<base>]]\n                          show <n> most recent ref-log entries starting at base\n"
+
+/// As many columns as there can be.
+const COLUMNS: u64 = 26
+
+/// One column: what it is called, where it stands, and for an entry of a reflog what it says.
+struct Column { name: str, id: lib.Oid, said: str = "" }
+
+/// How a commit is called: by a name, and how many first parents back from it.
+struct Called { head: str, back: u64 }
+
+struct Board {
+    /// The commits seen so far, and for each of them which columns lead to it, one bit for each, and whether it is of no more interest.
+    seen: Vec<lib.Oid> = [], reach: Map<lib.Oid, u32> = Map.new(), dull: Set<lib.Oid> = Set.new(), facts: Map<lib.Oid, (u64, Vec<lib.Oid>, str)> = Map.new(), names: Map<lib.Oid, Called> = Map.new()
+}
+
+fn show_branch(words: Vec<str>, start: lib.Start) -> u8 needs { Flow } fails { lib.Pass } {
+    let (all, remotes, current, bases, alone, topics, sparse, dated, plain, hexed): (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) = (false, false, false, false, false, false, false, false, false, false)
+    let more: i64 = 0
+    let past: Option<(u64, str)> = .None
+    let typed: Vec<str> = []
+    let paint: lib.Paint = lib.Paint.new()
+    let repo: lib.Repo = lib.open_anywhere(start)?
+    let args: Vec<str> = words.view_of()[1..].to_vec()
+    if args.is_empty() {
+        for s in repo.config.settings { if !s.idle && repo.config.names(s, "showbranch", .None, "default") { if repo.config.value(s) is .Some(v) { args.push(lib.text(v)?.clone()) } } }
+    }
+    let wrong: str = ""
+    let ended: bool = false
+    for a in args {
+        if ended || !a.starts_with("-") || a == "-" { typed.push(a.clone()); continue }
+        if a == "--" { ended = true; continue }
+        if paint.take(a) { continue }
+        match a {
+            "-a" | "--all" => { all = true }, "-r" | "--remotes" => { remotes = true }, "--current" => { current = true }, "--merge-base" => { bases = true }, "--independent" => { alone = true },
+            "--topics" => { topics = true }, "--sparse" => { sparse = true }, "--date-order" => { dated = true }, "--topo-order" => { dated = false }, "--no-name" => { plain = true }, "--name" => { plain = false },
+            "--sha1-name" => { hexed = true }, "--list" => { more = -1 }, "--more" => { more = 1 }, "--no-more" | "--no-list" => { more = 0 },
+            "--no-all" => { all = false }, "--no-remotes" => { remotes = false }, "--no-current" => { current = false }, "--no-merge-base" => { bases = false }, "--no-independent" => { alone = false },
+            "--no-topics" => { topics = false }, "--no-sparse" => { sparse = false }, "--no-sha1-name" => { hexed = false },
+            "-h" => { let _ = bit.sys.say("$BRANCHES\n"); return 129 },
+            "-g" | "--reflog" => { past = .Some((4, "")) },
+            _ => {
+                let v: str = if a.starts_with("--more=") { a[7..].clone() } else { "" }
+                if !v.is_empty() {
+                    let n: i64 = (std.num.parse_u64(if v.starts_with("-") { v[1..].clone() } else { v }) catch { _ => fail lib.Pass {} }).to_i64()
+                    more = if v.starts_with("-") { -n } else { n }
+                } else if a.starts_with("--reflog=") || a.starts_with("-g") {
+                    let what: str = if a.starts_with("-g") { a[2..].clone() } else { a[9..].clone() }
+                    let cut: u64 = std.bytes.find_byte(what, 0, what.len(), ',')
+                    let n: u64 = if cut == 0 { 4 } else { std.num.parse_u64(what[0..cut]) catch { _ => { tell("error: unrecognized reflog param '$what'"); return 129 } } }
+                    past = .Some((if n == 0 { 4 } else { n }, if cut < what.len() { what[cut + 1..].clone() } else { "" }))
+                } else if wrong.is_empty() { wrong = a.clone() }
+            },
+        }
+    }
+    if !wrong.is_empty() { tell("error: unknown ${if wrong.starts_with("--") { "option `${wrong[2..]}'" } else { "switch `${wrong[1..2]}'" }}\n$BRANCHES"); return 129 }
+    if (more != 0 || past.is_some()) && (alone || bases) { tell(BRANCHES); return 129 }
+    paint.settle(repo.config, "showbranch")?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    let store: lib.Store = lib.open_store_of(repo)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let status: u8 = 0
+    let r: Result<(), lib.Pass> = try {
+        let bad: str = ""
+        let columns: Vec<Column> = if past is .Some((n, from)) { past_columns(repo, packed, typed, n, from, mut bad)? } else { named_columns(repo, packed, mut store, typed, topics && typed.len() == 1 && !all && !remotes, all || remotes, remotes && !all, mut bad)? }
+        let head: Option<str> = .None
+        if bad.is_empty() {
+            head = .Some(if lib.current_branch(repo)? is .Some(b) { "refs/heads/$b" } else { "HEAD" })
+            if current && past.is_none() && !(for c in columns { if is_current(c.name, head ?? "") { break true } } else { false }) {
+                if lib.follow_ref(repo, packed, "HEAD")? is .Some((id, name)) { columns.push(Column { name: if name.starts_with("refs/heads/") { name[11..].clone() } else { name }, id: lib.peel_to_commit(mut store, id)? }) }
+            }
+        }
+        if !bad.is_empty() { tell(bad); status = 128 } else if columns.is_empty() { let _ = lib.complain("No revs to be shown.\n") }
+        else if bases { status = put_bases(repo, columns, mut store, mut out)? }
+        else if alone {
+            let h: lib.History = lib.open_history(repo)
+            let left: Vec<lib.Oid> = lib.without_ancestors(mut store, mut h, [c.id for c in columns])?
+            let said: Set<lib.Oid> = Set.new()
+            for c in columns { if left.contains(c.id) && said.insert(c.id) { out.push_str("${c.id.hex()}\n") } }
+        } else {
+            let hues: Vec<str> = []
+            if paint.on { for n in USUAL_HUES { hues.push(lib.colour(n)?) } }
+            let b: Board = Board {}
+            b.fill(columns, if more < 0 { 0 } else { more }, mut store)?
+            b.put(columns, head ?? "", more, topics, sparse, dated, plain, hexed, hues, past.is_some(), mut store, mut out)?
+        }
+    }
+    lib.close_store(move store)
+    r?
+    let wrote: u8 = say_all(out)?
+    if wrote != 0 { wrote } else { status }
+}
+
+/// Whether a column is the branch we are on.
+fn is_current(name: str, head: str) -> bool {
+    if name == head { return true }
+    let short: str = if head.starts_with("refs/heads/") { head[11..].clone() } else { return false }
+    name == short || name == "heads/$short"
+}
+
+/// Names, patterns, or all branches.
+fn named_columns(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, typed: Vec<str>, beside: bool, far: bool, only_far: bool, mut bad: str) -> Vec<Column> needs { Flow } fails { lib.Pass } {
+    let out: Vec<Column> = []
+    let lists: Vec<(str, u64)> = []
+    if !only_far && (far || beside || typed.is_empty()) { lists.push(("refs/heads/", 11)) }
+    if far { lists.push(("refs/remotes/", 13)) }
+    let h: lib.History = lib.open_history(repo)
+    for w in typed {
+        let id: Option<lib.Oid> = try { .Some(lib.name_rev(repo, packed, mut store, mut h, w)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
+        if id is .Some(at) { enter(mut out, w, at, mut store)?; continue }
+        if lib.has_wildcards(w) {
+            // As many parts of a name as the pattern has are compared with it, from the end.
+            let parts: u64 = std.bytes.count_byte(w, '/')
+            let refs: lib.Refs = lib.list_refs(repo, packed, "refs/")?
+            let before: u64 = out.len()
+            for i in 0..refs.list.len() {
+                let name: str = lib.text(refs.name(i))?.clone()
+                let slashes: u64 = std.bytes.count_byte(name, '/')
+                if slashes < parts { continue }
+                let skip: u64 = slashes - parts
+                let at: u64 = 0
+                while skip > 0 { at = std.bytes.find_byte(name, at, name.len(), '/') + 1; skip -= 1 }
+                if !lib.wildmatch(w, name[at..], false, false) { continue }
+                enter(mut out, if name.starts_with("refs/heads/") { name[11..].clone() } else if name.starts_with("refs/tags/") { name[5..].clone() } else { name[5..].clone() }, refs.list[i].id, mut store)?
+            }
+            if out.len() == before { tell("error: no matching refs with $w") }
+            continue
+        }
+        bad = "fatal: bad sha1 reference $w"
+        return []
+    }
+    for (prefix, cut) in lists {
+        let refs: lib.Refs = lib.list_refs(repo, packed, prefix)?
+        for i in 0..refs.list.len() { enter(mut out, lib.text(refs.name(i))?[cut..].clone(), refs.list[i].id, mut store)? }
+    }
+    out
+}
+
+/// One more column, unless it is there already or there are too many.
+fn enter(mut out: Vec<Column>, name: str, id: lib.Oid, mut store: lib.Store) needs { Flow } fails { lib.Pass } {
+    let at: lib.Oid = lib.peel(mut store, id)?
+    if lib.read_object(mut store, at)?.kind != .Commit { return }
+    for c in out { if c.name == name { return } }
+    if out.len() >= COLUMNS { tell("warning: ignoring $name; cannot handle more than $COLUMNS refs"); return }
+    out.push(Column { name: name.clone(), id: at })
+}
+
+/// The newest entries of a reflog.
+fn past_columns(repo: lib.Repo, packed: std.ReadMap, typed: Vec<str>, most: u64, from: str, mut bad: str) -> Vec<Column> needs { Flow } fails { lib.Pass } {
+    if typed.len() > 1 { bad = "fatal: --reflog option needs one branch name"; return [] }
+    let name: str = if typed.is_empty() { (lib.follow_ref(repo, packed, "HEAD")? ?? { bad = "fatal: no branches given, and HEAD is not valid"; return [] }).1 } else { typed[0].clone() }
+    if most > COLUMNS { bad = "fatal: only $COLUMNS entries can be shown at one time."; return [] }
+    let .Some(full) = lib.whole_name(repo, packed, name)? else { bad = "fatal: no such ref $name"; return [] }
+    let lines: Vec<lib.LogLine> = lib.read_reflog(repo, full)? ?? []
+    let first: u64 = 0
+    // A date as the place to start is git's own matter.
+    if !from.is_empty() { first = std.num.parse_u64(from) catch { _ => fail lib.Pass {} } }
+    let out: Vec<Column> = []
+    let now: u64 = now()
+    for k in first..first + most {
+        if k >= lines.len() { break }
+        let l: lib.LogLine = lines[lines.len() - 1 - k].clone()
+        let ago: std.bytes.Bytes = std.bytes.Bytes.new()
+        lib.put_ago(l.time, now, mut ago)?
+        out.push(Column { name: "$name@{$k}", id: l.new, said: "(${lib.text(ago)?}) ${if l.text.trim().is_empty() { "(none)" } else { l.text.trim() }}" })
+    }
+    out
+}
+
+fn put_bases(repo: lib.Repo, columns: Vec<Column>, mut store: lib.Store, mut out: std.bytes.Bytes) -> u8 needs { Flow } fails { lib.Pass } {
+    let _ = repo
+    let b: Board = Board {}
+    b.fill(columns, 0, mut store)?
+    let whole: u32 = b.whole(columns.len())
+    let status: u8 = 1
+    let seen: Vec<lib.Oid> = b.by_date()
+    for id in seen {
+        if (b.reach.lookup(id) ?? 0) != whole { continue }
+        // What a better one leads to is none.
+        if b.dull.contains(id) { continue }
+        out.push_str("${id.hex()}\n")
+        status = 0
+    }
+    status
+}
+
+fn Board.whole(b: Board, n: u64) -> u32 { let _ = b; ((1u64 << n) - 1).to_u32() }
+
+fn Board.know(mut b: Board, id: lib.Oid, mut store: lib.Store) -> (u64, Vec<lib.Oid>, str) needs { Flow } fails { lib.Pass } {
+    if b.facts.lookup(id) is .Some(f) { return f }
+    let c: lib.Commit = lib.read_commit(mut store, id)?
+    let title: std.bytes.Bytes = std.bytes.Bytes.new()
+    lib.put_subject_of(c, mut title)
+    let f: (u64, Vec<lib.Oid>, str) = (c.date, c.parents.clone(), std.text.from_utf8_lossy(title).clone())
+    b.facts.insert(id, f.clone())
+    f
+}
+
+/// Walks back from all columns at once, the youngest commit first, until all that is left is in every one of them, and `more` commits further.
+fn Board.fill(mut b: Board, columns: Vec<Column>, more: i64, mut store: lib.Store) needs { Flow } fails { lib.Pass } {
+    let whole: u32 = b.whole(columns.len())
+    let open: Vec<(u64, lib.Oid)> = []
+    let left: i64 = more
+    for k in 0..columns.len() {
+        let id: lib.Oid = columns[k].id
+        let old: u32 = b.reach.lookup(id) ?? 0
+        b.reach.insert(id, old | (1u32 << k.to_u32()))
+        if old == 0 { b.seen.push(id); enter_by_date(mut open, b.know(id, mut store)?.0, id) }
+    }
+    while !open.is_empty() {
+        let live: bool = for (_, id) in open { if !b.dull.contains(id) { break true } } else { false }
+        if !live && left <= 0 { break }
+        let (_, id): (u64, lib.Oid) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let bits: u32 = b.reach.lookup(id) ?? 0
+        let dull: bool = b.dull.contains(id) || bits == whole
+        for p in b.know(id, mut store)?.1 {
+            let old: u32 = b.reach.lookup(p) ?? 0
+            if old & bits == bits && (!dull || b.dull.contains(p)) { continue }
+            if old == 0 { b.seen.push(p); if !live { left -= 1 } }
+            b.reach.insert(p, old | bits)
+            if dull { let _ = b.dull.insert(p) }
+            enter_by_date(mut open, b.know(p, mut store)?.0, p)
+        }
+    }
+    // What was found late is handed on to all that is known.
+    loop {
+        let changed: bool = false
+        for id in b.seen.clone() {
+            let bits: u32 = b.reach.lookup(id) ?? 0
+            if bits != whole && !b.dull.contains(id) { continue }
+            for p in b.know(id, mut store)?.1 { if b.reach.contains(p) && b.dull.insert(p) { changed = true } }
+        }
+        if !changed { break }
+    }
+}
+
+fn Board.by_date(b: Board) -> Vec<lib.Oid> {
+    let out: Vec<(u64, lib.Oid)> = []
+    for k in 0..b.seen.len() { let id: lib.Oid = b.seen[b.seen.len() - 1 - k]; out.push((if b.facts.lookup(id) is .Some(f) { f.0 } else { 0 }, id)) }
+    out.sort_by { x, y => y.0.cmp(x.0) }
+    [o.1 for o in out]
+}
+
+/// No parent before its children: one line of history after the other, or the youngest first.
+fn Board.sorted(b: Board, dated: bool) -> Vec<lib.Oid> {
+    let list: Vec<lib.Oid> = b.by_date()
+    let waits: Map<lib.Oid, u64> = Map.new()
+    for id in list { waits.insert(id, 0) }
+    for id in list { if b.facts.lookup(id) is .Some(f) { for p in f.1 { if waits.lookup(p) is .Some(n) { waits.insert(p, n + 1) } } } }
+    let open: Vec<(u64, lib.Oid)> = []
+    for k in 0..list.len() { let id: lib.Oid = list[if dated { k } else { list.len() - 1 - k }]; if waits.lookup(id) == .Some(0) { if dated { enter_by_date(mut open, (b.facts.lookup(id) ?? { continue }).0, id) } else { open.push((0, id)) } } }
+    let out: Vec<lib.Oid> = []
+    while !open.is_empty() {
+        let (_, id): (u64, lib.Oid) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        out.push(id)
+        if b.facts.lookup(id) is .Some(f) { for p in f.1 { if waits.lookup(p) is .Some(n) {
+            waits.insert(p, n - 1)
+            if n == 1 { if dated { enter_by_date(mut open, (b.facts.lookup(p) ?? { continue }).0, p) } else { open.push((0, p)) } }
+        } } }
+    }
+    out
+}
+
+/// Gives each commit a name that starts with one of the columns.
+fn Board.call(mut b: Board, columns: Vec<Column>, list: Vec<lib.Oid>) {
+    for id in list { for c in columns { if c.id == id { if !b.names.contains(id) { b.names.insert(id, Called { head: c.name.clone(), back: 0 }) }; break } } }
+    loop { let n: u64 = 0; for id in list { n += b.call_line(id) }; if n == 0 { break } }
+    loop {
+        let n: u64 = 0
+        for id in list {
+            let .Some(c) = b.names.lookup(id) else { continue }
+            let .Some(f) = b.facts.lookup(id) else { continue }
+            for k in 0..f.1.len() {
+                if b.names.contains(f.1[k]) { continue }
+                let base: str = "${c.head}${match c.back { 0 => "", 1 => "^", _ => "~${c.back}" }}"
+                b.names.insert(f.1[k], Called { head: if k == 0 { "$base^" } else { "$base^${k + 1}" }, back: 0 })
+                n += 1 + b.call_line(f.1[k])
+            }
+        }
+        if n == 0 { break }
+    }
+}
+
+/// Names the first parents one after the other.
+fn Board.call_line(mut b: Board, from: lib.Oid) -> u64 {
+    let n: u64 = 0
+    let at: lib.Oid = from
+    loop {
+        let .Some(c) = b.names.lookup(at) else { break }
+        let .Some(f) = b.facts.lookup(at) else { break }
+        if f.1.is_empty() || b.names.contains(f.1[0]) { break }
+        b.names.insert(f.1[0], Called { head: c.head.clone(), back: c.back + 1 })
+        n += 1
+        at = f.1[0]
+    }
+    n
+}
+
+fn Board.line(b: Board, id: lib.Oid, plain: bool, hexed: bool, mut store: lib.Store, mut out: std.bytes.Bytes) needs { Flow } fails { lib.Pass } {
+    let title: str = if b.facts.lookup(id) is .Some(f) { f.2.clone() } else { "" }
+    if title.starts_with("[PATCH] ") { title = title[8..].clone() }
+    if !plain {
+        if hexed { out.push_str("[${id.hex()[0..store.short_length(id)?]}] ") }
+        else if b.names.lookup(id) is .Some(c) { out.push_str("[${c.head}${match c.back { 0 => "", 1 => "^", _ => "~${c.back}" }}] ") }
+    }
+    out.push_str("$title\n")
+}
+
+fn hue_of(hues: Vec<str>, k: u64) -> str { if hues.is_empty() { "" } else { hues[k % hues.len()].clone() } }
+
+fn Board.put(mut b: Board, columns: Vec<Column>, head: str, more: i64, topics: bool, sparse: bool, dated: bool, plain: bool, hexed: bool, hues: Vec<str>, past: bool, mut store: lib.Store, mut out: std.bytes.Bytes) needs { Flow } fails { lib.Pass } {
+    let n: u64 = columns.len()
+    let on: Option<u64> = for k in 0..n { if is_current(columns[k].name, head) { break .Some(k) } } else { .None }
+    let stop: str = if hues.is_empty() { "" } else { "\x1b[m" }
+    // One alone needs no heading.
+    if n > 1 || more < 0 { for k in 0..n {
+        if more < 0 { out.push_str("${if on == .Some(k) { "*" } else { " " }} ") }
+        else { for _ in 0..k { out.push_byte(' ') }; out.push_str("${hue_of(hues, k)}${if on == .Some(k) { "*" } else { "!" }}$stop ") }
+        if past { out.push_str("[${columns[k].name}] ${columns[k].said}\n"); continue }
+        // A column goes by its own name here, whatever the commit is called below.
+        out.push_str("[${columns[k].name}] ")
+        b.line(columns[k].id, true, false, mut store, mut out)?
+    } }
+    if more < 0 { return }
+    if n > 1 { for _ in 0..n { out.push_byte('-') }; out.push_byte('\n') }
+    let list: Vec<lib.Oid> = b.sorted(dated)
+    if !hexed && !plain { b.call(columns, list) }
+    let whole: u32 = b.whole(n)
+    let (left, met): (i64, bool) = (more, false)
+    for id in list {
+        let bits: u32 = b.reach.lookup(id) ?? 0
+        let common: bool = bits == whole
+        if common { met = true }
+        let merge: bool = (if b.facts.lookup(id) is .Some(f) { f.1.len() } else { 0 }) > 1
+        if n > 1 && topics && !common && bits & 1 != 0 { continue }
+        // A merge that only one column has is no news, unless the column stands on it.
+        if n > 1 && merge && !sparse && bits & (bits - 1) == 0 && !(for c in columns { if c.id == id { break true } } else { false }) { continue }
+        if n > 1 { for k in 0..n { if bits & (1u32 << k.to_u32()) == 0 { out.push_byte(' ') } else { out.push_str("${hue_of(hues, k)}${if merge { "-" } else if on == .Some(k) { "*" } else { "+" }}$stop") } }; out.push_byte(' ') }
+        b.line(id, plain, hexed, mut store, mut out)?
+        if met { left -= 1; if left < 0 { break } }
+    }
+}
