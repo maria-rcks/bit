@@ -14,6 +14,8 @@ struct Ask {
     single: Option<bool> = .None
     tags: bool = true
     checkout: bool = true
+    /// `--no-hardlinks`: the objects of a folder nearby are copied, for a clone that has to stand by itself.
+    copies: bool = false
     /// `--filter=blob:none`: files come when they are needed.
     lazy: bool = false
     bare: bool = false
@@ -95,7 +97,8 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask needs { lib.StatSys, std.sys.Env } f
             "--shallow-submodules" => { q.slim = true }, "--no-shallow-submodules" => { q.slim = false },
             "--separate-git-dir" => { q.apart = value ?? ""; if q.apart.is_empty() { fail lib.Pass {} } },
             "-j" | "--jobs" => { q.jobs = value ?? "" },
-            "-v" | "--verbose" | "--progress" | "--no-progress" | "--tags" | "--no-hardlinks" => {},
+            "-v" | "--verbose" | "--progress" | "--no-progress" | "--tags" => {},
+            "--no-hardlinks" => { q.copies = true }, "--hardlinks" => { q.copies = false },
             _ => { if a.starts_with("--recurse-submodules=") { q.modules.push(a[21..].clone()); continue }; if a.starts_with("-") || a.is_empty() || free.len() == 2 { fail lib.Pass {} }; free.push(a) },
         }
     }
@@ -208,13 +211,13 @@ fn answer(asked: Ask) -> u8 needs { transport.sys.PollSys, transport.credential.
     }
     if q.forced && source.is_none() { mine.notes.push("--local") }
     if bundle.is_some() && (q.depth > 0 || q.lazy || q.link && q.forced) { fail lib.Pass {} }
-    let to: transport.reach.Place = if bundle.is_some() { transport.reach.Place { origin: "", path: "", url: url.clone(), start: [""] } } else { transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))? }
-    let program: str = transport.reach.helper(to, c)?
     let there: bool = try { std.sys.Fs.exists(top)? } catch { std.sys.IoError { .. } => fail lib.Pass {} }
     if there {
         let inside = std.sys.Fs.list(top) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("fatal: destination path '${q.folder}' already exists and is not an empty directory."); return 128 } }
         if inside.len() > 0 { std.sys.Stdio.eprintln("fatal: destination path '${q.folder}' already exists and is not an empty directory."); return 128 }
     }
+    let to: transport.reach.Place = if bundle.is_some() { transport.reach.Place { origin: "", path: "", url: url.clone(), start: [""] } } else { transport.reach.place_for(url, "git-upload-pack", .Some(c.clone()))? }
+    let program: str = transport.reach.helper(to, c)?
     let who: std.bytes.Bytes = bit.ident.logged(c)?
     lib.warn_of_flushing(c)?
     let sync: bool = bit.settings.sync_of(c)?.refs
@@ -384,7 +387,7 @@ fn whole(q: Ask, c: lib.Config, first: transport.reach.Place, program: str, sour
             if q.shared && !q.whole { borrow(home, "${common_of(dir)?}/objects")?; let _ = tips_of(dir)?; if !here(home, wanted)? { fail Stop.Failed { text: "the repository changed while it was cloned" } } }
             else if !wanted.is_empty() {
                 // Linked files would still lack what is lent over there. A server sends all of it.
-                if q.whole && lib.named("${common_of(dir)?}/objects/info/alternates") { let _ = bring(q, at, plan, refs, wanted, [], mut inner, mut s)? } else { link_all(dir, home, wanted)? }
+                if q.whole && lib.named("${common_of(dir)?}/objects/info/alternates") { let _ = bring(q, at, plan, refs, wanted, [], mut inner, mut s)? } else { link_all(dir, home, wanted, q.copies)? }
             }
         } else if !lent.is_empty() && !wanted.is_empty() {
             for r in refs { if !r.peeled.is_empty() { inner.insert(r.oid.clone(), r.peeled.clone()) } }
@@ -488,7 +491,7 @@ fn here(home: str, wanted: Vec<str>) -> bool needs { Sys } fails { lib.Pass } {
 
 /// Takes over the objects of a repository on the same machine. Their files never change, so a second name for each is as good as a
 /// copy; across disks they are copied. A clean-up over there takes away its names and not ours.
-fn link_all(from: str, home: str, wanted: Vec<str>) needs { Sys } fails { Stop, std.sys.IoError, lib.Pass } {
+fn link_all(from: str, home: str, wanted: Vec<str>, copies: bool) needs { Sys } fails { Stop, std.sys.IoError, lib.Pass } {
     let common: str = from.clone()
     if lib.read_small("$from/commondir", 8192)? is .Some(d) { let t: str = lib.text(d)?.trim().clone(); common = if t.starts_with("/") { t } else { "$from/$t" } }
     // Objects can live elsewhere, or be left out.
@@ -519,15 +522,22 @@ fn link_all(from: str, home: str, wanted: Vec<str>) needs { Sys } fails { Stop, 
         for n in names {
             if n.starts_with("tmp_") || n.ends_with(".lock") || n.ends_with(".keep") || n.starts_with("multi-pack-index") || n.ends_with(".mtimes") { continue }
             let (a, b): (str, str) = ("$common/objects/$f/$n", "$home/objects/$f/$n")
-            let done: Result<(), std.os.Errno> = try std.os.link_bytes(a, b)
+            let done: Result<(), std.os.Errno> = if copies && lib.named(a) { .Err(std.os.Errno { code: 0 }) } else { try std.os.link_bytes(a, b) }
             if done is .Err(e) {
                 // Someone cleaned up over there. What is missing shows below.
                 if e.code == std.os.ENOENT { if f == "pack" && again < 10 { again += 1; at = folders.len() - 1 }; continue }
                 if e.code == std.os.EEXIST { continue }
-                let data = std.sys.Fs.read(a)?
+                // In pieces: a pack can be larger than the memory.
+                let source: std.os.Fd = std.sys.Fs.open(a, .Read)?
+                defer std.sys.Fs.close_quiet(move source)
                 let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(b), .CreateNew, 0o444)?
                 defer std.sys.Fs.close(move fd)?
-                std.sys.Fs.write_all(fd, data)?
+                let piece: Vec<u8> = Vec.filled(1048576, 0u8)
+                loop {
+                    let got: u64 = source.read(mut piece.view_of_mut()) catch { std.os.Errno { code } => fail std.sys.io_of(code, a) }
+                    if got == 0 { break }
+                    std.sys.Fs.write_all(fd, piece.view_of()[0..got])?
+                }
             }
         }
     }

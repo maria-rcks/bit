@@ -8,9 +8,30 @@ pub struct Place { pub origin: str, pub path: str, pub url: str, pub start: Vec<
 /// Sorts an address for fetching.
 pub fn place(url: str) -> Place needs { std.sys.Env, std.sys.Process, lib.StatSys, lib.ReadSys, std.os.Libc } fails { lib.Pass } { place_for(url, "git-upload-pack", .None)? }
 
+/// Ends the command when `protocol.allow`, or `GIT_ALLOW_PROTOCOL` before it, rules out a way to reach a repository. Nothing has been connected by then.
+pub fn check_way(way: str, c: Option<lib.Config>) needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { lib.Pass } { if !is_allowed(way, c)? { lib.die("fatal: transport '$way' not allowed\n") } }
+
+/// By git-config(1): `user` means that somebody asked for it, and not a program on its own.
+pub fn is_allowed(way: str, c: Option<lib.Config>) -> bool needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { lib.Pass } {
+    if std.sys.Env.var("GIT_ALLOW_PROTOCOL") is .Some(list) { return for one in list.split(":") { if one == way { break true } } else { false } }
+    let how: str = if way == "ext" { "never" } else if way == "file" { "user" } else { "always" }
+    if c is .Some(config) {
+        for (key, sub) in [("protocol.$way.allow", way.clone()), ("protocol.allow", "")] {
+            let .Some(v) = config.text("protocol", if sub.is_empty() { .None } else { .Some(sub.clone()) }, "allow")? else { continue }
+            how = lib.text(v)?.lower()
+            if how != "always" && how != "never" && how != "user" { lib.die("fatal: unknown value for config '$key': ${lib.text(v)?}\n") }
+            break
+        }
+    }
+    how == "always" || how == "user" && (std.os.env_bytes("GIT_PROTOCOL_FROM_USER").is_none() || lib.env_flag("GIT_PROTOCOL_FROM_USER")?)
+}
+
 /// Sorts an address for one of the two services. `c` may name another `ssh`.
 pub fn place_for(url: str, service: str, c: Option<lib.Config>) -> Place needs { std.sys.Env, std.sys.Process, lib.StatSys, lib.ReadSys, std.os.Libc } fails { lib.Pass } {
-    match transport.address.read(url)? {
+    let where_to: transport.address.Kind = transport.address.read(url)?
+    let way: str = match where_to { .Other => fail lib.Pass {}, .Folder { .. } => "file", .Ssh { .. } => "ssh", .Http { clean, .. } => if clean.starts_with("https:") { "https" } else { "http" } }
+    check_way(way, c)?
+    match where_to {
         .Other => fail lib.Pass {},
         .Folder { path } => {
             let own: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail lib.Pass {} }
@@ -160,7 +181,7 @@ pub fn meet(mut s: transport.server.Server, program: str, mut at: Place, c: lib.
 
 /// Goes where a server sends us, but never from an encrypted address to a plain one, and never with a login to another server.
 pub fn follow(mut s: transport.server.Server, program: str, mut at: Place, url: str, logged_in: bool, c: lib.Config) needs { Login } fails { transport.server.Gone, lib.Pass } {
-    let next: Place = place(url)?
+    let next: Place = place_for(url, "git-upload-pack", .Some(c.clone()))?
     if at.origin.starts_with("https:") && !next.origin.starts_with("https:") || !next.start.is_empty() { fail lib.Pass {} }
     if next.origin != at.origin {
         if logged_in { fail lib.Pass {} }

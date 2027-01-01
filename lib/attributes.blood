@@ -52,7 +52,7 @@ pub fn filters_in(c: Config) -> Vec<str> {
 pub fn reads_utf8() -> Option<bool> needs { std.sys.Env } { try { .Some(read.utf8_locale()?) } catch { Pass {} => if is_alone() { .Some(true) } else { .None } } }
 
 /// Raises [[Pass]] when git complains about an attributes file.
-pub fn check_missing_attributes(index: Index) needs { std.os.Libc, StatSys } fails { Pass } {
+pub fn check_missing_attributes(index: Index) needs { std.sys.Env, lib.ReadSys, std.os.Libc, StatSys } fails { Pass } {
     for i in 0..index.count() {
         let name: [u8] = index.name(i)
         if name.len >= 14 && name[name.len - 1] == 's' && std.bytes.eq(name[name.len - 14..], b".gitattributes") {
@@ -62,7 +62,7 @@ pub fn check_missing_attributes(index: Index) needs { std.os.Libc, StatSys } fai
 }
 
 /// Raises [[Pass]] when git has something to say about an attributes file. One that is missing is read from the index by whoever asks.
-pub fn check_quiet(path: str) needs { std.os.Libc } fails { Pass } {
+pub fn check_quiet(path: str) needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { Pass } {
     let .Some(data) = read_small(path, 1048576)? else { return }
     if complained_of(data, !path.contains("/")) { fail Pass {} }
 }
@@ -159,7 +159,7 @@ pub fn Attributes.check_top(mut a: Attributes) needs { std.sys.Env, std.os.Libc,
 }
 
 /// Keeps the lines of one file that matter. Raises [[Pass]] for one that takes more than this to understand.
-priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) needs { std.os.Libc } fails { Pass } {
+priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { Pass } {
     let found: Option<std.bytes.Bytes> = read_attributes(path)?
     if found.is_none() { if a.left.lookup(path) is .Some(kept) { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_bytes(kept); found = .Some(b) } }
     let .Some(data) = found else { return }
@@ -187,7 +187,8 @@ priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) need
         // `[attr]` gives a name to several attributes at once.
         if starts(line[from..], b"[attr]") { let name: Vec<u8> = line[from + 6..to].to_vec(); a.macros.retain { m => m.0 != name }; a.macros.push((name, says)); continue }
         if says.is_empty() { continue }
-        if line.len > 2000 || line[from] == '!' { fail Pass {} }
+        if line.len > 2000 { fail Pass {} }
+        if line[from] == '!' || line[from] == '"' && from + 1 < line.len && line[from + 1] == '!' { continue }
         let pattern: Vec<u8> = if line[from] == '"' { unquoted(line[from..to]) ?? { fail Pass {} } } else { line[from..to].to_vec() }
         // Behind all that are weaker or as strong.
         let n: u64 = a.lines.len()
@@ -198,7 +199,7 @@ priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) need
 
 /// Whether git could have something to say about a line, whatever the attribute is: a name it doesn't allow, a pattern that starts with
 /// `!`, or a line it finds too long. It says so on every command that reads the file.
-priv fn complained_of(d: [u8], top: bool) -> bool {
+priv fn complained_of(d: [u8], top: bool) -> bool needs { std.sys.Env, lib.ReadSys, std.os.Libc } {
     let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
@@ -207,7 +208,8 @@ priv fn complained_of(d: [u8], top: bool) -> bool {
         if line.len > 2000 { return true }
         let from: u64 = skip_gap(line, 0)
         if from == line.len || line[from] == '#' { continue }
-        if line[from] == '!' || starts(line[from..], b"[attr]") && !top { return true }
+        if line[from] == '!' || line[from] == '"' && from + 1 < line.len && line[from + 1] == '!' { warn_of_negative(); continue }
+        if starts(line[from..], b"[attr]") && !top { return true }
         if line[from] == '"' { if unquoted(line[from..word_end(line, from)]).is_none() { return true } }
         let i: u64 = skip_gap(line, word_end(line, from))
         while i < line.len {
@@ -273,9 +275,16 @@ priv fn word_end(d: [u8], from: u64) -> u64 {
     at
 }
 
+/// Says, once, that lines with a `!` before the pattern don't count. Whoever reads the rules leaves them out.
+pub fn warn_of_negative() needs { std.sys.Env, std.os.Libc, ReadSys } {
+    if std.os.env_bytes("BLOOD_GIT_NEGATIVE").is_some() { return }
+    let _ = ReadSys.setenv(c_path("BLOOD_GIT_NEGATIVE"), c_path("1"), 1)
+    let _ = complain("warning: Negative patterns are ignored in git attributes\nUse '\\!' for literal leading exclamation.\n")
+}
+
 /// Raises [[Pass]] for an attributes file that git warns about, or takes for something else than it looks like: a NUL
 /// ends a line early, and a line that is too long, begins with `!` or has a wrong name in it doesn't count.
-pub fn check_lines(d: [u8]) fails { Pass } {
+pub fn check_lines(d: [u8]) needs { std.sys.Env, lib.ReadSys, std.os.Libc } fails { Pass } {
     if std.bytes.find_byte(d, 0, d.len, 0u8) < d.len { fail Pass {} }
     let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
     while at < d.len {
@@ -286,7 +295,8 @@ pub fn check_lines(d: [u8]) fails { Pass } {
         let k: u64 = 0
         while k < l.len && is_space(l[k]) { k += 1 }
         if k == l.len || l[k] == '#' { continue }
-        if l[k] == '!' || starts(l[k..], b"\xef\xbb\xbf") { fail Pass {} }
+        if l[k] == '!' || l[k] == '"' && k + 1 < l.len && l[k + 1] == '!' { warn_of_negative(); continue }
+        if starts(l[k..], b"\xef\xbb\xbf") { fail Pass {} }
         if l[k] == '"' {
             k += 1
             while k < l.len && l[k] != '"' { k += if l[k] == '\\' { 2 } else { 1 } }

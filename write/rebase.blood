@@ -694,6 +694,18 @@ fn leave_at(s: State, mut keeper: bit.lock.Keeper, note: str, who: [u8]) needs {
 
 fn State.count(s: State) needs { std.sys.Stdio } { if !s.q.quiet { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Rebasing (${s.done.len()}/${s.done.len() + s.todo.len()})\r")) } }
 
+/// Takes over what a command has made of the list.
+fn State.heed(mut s: State) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let was: str = ""
+    for i in s.todo { was.push("${i.line()}\n") }
+    let now: str = s.get("git-rebase-todo")? ?? ""
+    if now == was { return }
+    let read: Result<(Vec<Item>, str), lib.Pass> = try read_list(s.repo, now, true)
+    let .Ok((list, why)) = move read else { fail error("the command has put a step on the list that isn't supported yet.\nTake it out with 'git rebase --edit-todo' and go on with 'git rebase --continue', or go back with 'git rebase --abort'.") }
+    if !why.is_empty() { fail bit.write.pick.Stop { text: "${why}error: please fix this using 'git rebase --edit-todo'.", status: 1 } }
+    s.todo = move list
+}
+
 fn work(mut s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     while !s.todo.is_empty() {
         let i: Item = Item { what: s.todo[0].what.clone(), id: s.todo[0].id, rest: s.todo[0].rest.clone() }
@@ -706,7 +718,7 @@ fn work(mut s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop 
         match i.what {
             "noop" | "drop" => {},
             "break" => { std.sys.Stdio.eprintln("Stopped at ${s.at()?}"); return 0 },
-            "exec" => { let r: u8 = s.execute(i.rest)?; if r != 0 { return 1 } },
+            "exec" => { let r: u8 = s.execute(i.rest)?; if r != 0 { return 1 }; s.heed()? },
             _ => {
                 let end: u8 = step(mut s, i) catch { lib.Pass {} => {
                     // Beyond us. Nothing has happened yet, and with the step back on the list anybody can go on.
@@ -731,7 +743,7 @@ fn State.at(s: State) -> str needs { Sys } fails { lib.Pass } {
 }
 
 fn State.execute(s: State, command: str) -> u8 needs { Sys } fails { lib.Pass } {
-    std.sys.Stdio.eprintln("Executing: $command")
+    if !s.q.quiet { std.sys.Stdio.eprintln("Executing: $command") }
     let c: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut c, "-c")
     std.sys.arg(mut c, command)

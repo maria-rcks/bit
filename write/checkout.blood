@@ -49,6 +49,8 @@ struct Ask {
     fresh: bool = false
     /// `stash` takes changes back, which git does with a patch. All of the files named are changed.
     back: bool = false
+    /// Another command asks, and no hook hears of it.
+    inner: bool = false
     /// It is a merge that asks.
     merging: bool = false
     /// To print before a refusal.
@@ -76,13 +78,14 @@ struct Target { name: str, id: lib.Oid, tree: lib.Oid, branch: Option<str> }
 /// Where `HEAD` was.
 struct Old { branch: Option<str>, id: Option<lib.Oid>, tree: Option<lib.Oid> }
 
-pub fn run(command: Command, args: Vec<std.bytes.Bytes>, back: bool = false) -> bit.Outcome
+pub fn run(command: Command, args: Vec<std.bytes.Bytes>, back: bool = false, inner: bool = false) -> bit.Outcome
     needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let done: bit.Outcome = try {
         let q: Ask = if command is .Reset { parse_reset(args)? } else { parse(command, args)? }
         q.back = back
+        q.inner = inner
         let repo: lib.Repo = if command is .Reset && q.reach is .Soft { bit.env.open_bare()? } else { bit.env.open_shared()? }
         // Paths are seen from the top from here on.
         if repo.prefix.len() > 0 {
@@ -470,6 +473,19 @@ priv fn holds_work(repo: lib.Repo, dir: str, gone: Set<Vec<u8>>, depth: u64) -> 
 
 /// Files from the index or a tree.
 priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, typed: Vec<std.bytes.Bytes>, to_disk: bool, to_index: bool, tell: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let status: u8 = bring_paths(q, repo, mut store, tree, typed, to_disk, to_index, tell)?
+    if status != 0 || q.inner { return status }
+    let hook: Option<str> = bit.hooks.find(repo, "post-checkout") catch { lib.Pass {} => .None }
+    if hook.is_none() { return status }
+    // The commit stays the same, and the 0 says that it was about files.
+    let at: lib.Oid = bit.names.one(repo, mut store, "HEAD") catch { lib.Pass {} => lib.NO_ID }
+    let code: u64 = bit.hooks.run(repo, "post-checkout", [at.hex().clone(), at.hex().clone(), "0"], [], false) catch { lib.Pass {} => 1 }
+    std.num.min(code, 255).to_u8()
+}
+
+priv fn bring_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, typed: Vec<std.bytes.Bytes>, to_disk: bool, to_index: bool, tell: bool) -> u8
     needs { std.sys.Fs, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     if q.log { std.sys.Stdio.eprintln("fatal: '-l' cannot be used with updating paths"); return 128 }
@@ -971,7 +987,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
     if hook.is_some() {
         if list.len() > 0 { let _ = bit.sys.say(list); list.clear() }
         let code: u64 = bit.hooks.run(repo, "post-checkout", [was.hex().clone(), to.id.hex().clone(), "1"], [], false) catch { lib.Pass {} => 1 }
-        if code != 0 && state == 0 { return std.num.min(code, 255).to_u8() }
+        if code != 0 && state == 0 { return 1 }
     }
     state
 }

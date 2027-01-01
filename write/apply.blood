@@ -452,16 +452,37 @@ priv fn read_bare(d: [u8], mut at: u64, q: Ask, file: str, mut marks: Marks) -> 
         a = side(from[4..], way)?
         b = side(to[4..], way)?
     }
-    p.makes = a.is_empty()
-    p.drops = b.is_empty()
+    // Old programs have no other way to say that a file isn't there than the first second there is.
+    p.makes = a.is_empty() || is_epoch(from)
+    p.drops = b.is_empty() || is_epoch(to)
     if p.makes && p.drops { fail lib.Pass {} }
     // Of two names the shorter counts when the other only has more behind it.
-    let name: Vec<u8> = if p.makes { b.clone() } else if p.drops { a.clone() } else if lib.starts(b, a) { a.clone() } else { b.clone() }
+    let name: Vec<u8> = if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else if lib.starts(b, a) { a.clone() } else { b.clone() }
     p.old = joined(q.prefix, name)
     p.new = p.old.clone()
     marks.mute = !q.wants(p)
-    while at < d.len && lib.starts(line_at(d, at), b"@@ -") { p.hunks.push(read_hunk(d, mut at, q, p.makes, p.drops, file, mut marks)?) }
+    while at < d.len && lib.starts(line_at(d, at), b"@@ -") { p.hunks.push(read_hunk(d, mut at, q, p.makes, p.drops, p.old, file, mut marks)?) }
     p
+}
+
+/// Whether the time behind a name is the start of 1970, in any zone.
+priv fn is_epoch(l: [u8]) -> bool {
+    let d: [u8] = l[std.num.min(std.bytes.find_byte(l, 0, l.len, '\t') + 1, l.len)..]
+    // `1970-01-01 00:00:00.000000000 +0000`, and with another zone the time it was there.
+    if d.len < 25 || d[10] != ' ' || d[13] != ':' || d[16] != ':' { return false }
+    let digits: [u64; 6] = [0; 6]
+    for (k, at) in [(0u64, 11u64), (1, 12), (2, 14), (3, 15), (4, 17), (5, 18)] { if d[at] < '0' || d[at] > '9' { return false }; digits[k] = (d[at] - '0').to_u64() }
+    let k: u64 = 19
+    if d[k] == '.' { k += 1; while k < d.len && d[k] == '0' { k += 1 } }
+    if k + 6 > d.len || d[k] != ' ' || d[k + 1] != '+' && d[k + 1] != '-' { return false }
+    let zone: [u8] = d[k + 2..d.len]
+    while zone.len > 4 && (zone[zone.len - 1] == '\r' || zone[zone.len - 1] == ' ') { zone = zone[0..zone.len - 1] }
+    if zone.len != 4 { return false }
+    for b in zone { if b < '0' || b > '9' { return false } }
+    let off: u64 = ((zone[0] - '0').to_u64() * 10 + (zone[1] - '0').to_u64()) * 60 + (zone[2] - '0').to_u64() * 10 + (zone[3] - '0').to_u64()
+    let minutes: u64 = (digits[0] * 10 + digits[1]) * 60 + digits[2] * 10 + digits[3]
+    if digits[4] + digits[5] != 0 { return false }
+    if d[k + 1] == '+' { std.bytes.eq(d[0..10], b"1970-01-01") && minutes == off } else if off == 0 { std.bytes.eq(d[0..10], b"1970-01-01") && minutes == 0 } else { std.bytes.eq(d[0..10], b"1969-12-31") && minutes + off == 1440 }
 }
 
 /// How many folders to leave out of a name for it to fit the folder we are in, or -1 when it doesn't say.
@@ -583,7 +604,7 @@ priv fn read_part(d: [u8], mut at: u64, q: Ask, file: str, mut marks: Marks) -> 
     while at < d.len && lib.starts(line_at(d, at), b"@@ -") {
         // Lines without names before them.
         if sides != 2 { fail lib.Pass {} }
-        p.hunks.push(read_hunk(d, mut at, q, p.makes, p.drops, file, mut marks)?)
+        p.hunks.push(read_hunk(d, mut at, q, p.makes, p.drops, p.old, file, mut marks)?)
     }
     // git takes a part that changes nothing for garbage.
     let says: bool = p.makes || p.drops || p.moves || (p.old_mode != 0 && p.new_mode != 0 && p.old_mode != p.new_mode)
@@ -618,7 +639,7 @@ priv fn range(l: [u8], mut at: u64) -> (u64, u64) fails { lib.Pass } {
     (start, count)
 }
 
-priv fn read_hunk(d: [u8], mut at: u64, q: Ask, makes: bool, drops: bool, file: str, mut marks: Marks) -> Hunk fails { lib.Pass, Stop } {
+priv fn read_hunk(d: [u8], mut at: u64, q: Ask, makes: bool, drops: bool, name: Vec<u8>, file: str, mut marks: Marks) -> Hunk fails { lib.Pass, Stop } {
     let top: u64 = at
     let l: [u8] = line_at(d, at)
     let k: u64 = 4
@@ -641,7 +662,10 @@ priv fn read_hunk(d: [u8], mut at: u64, q: Ask, makes: bool, drops: bool, file: 
             way += one.len + 1
         }
     }
-    if (makes && old_left > 0) || (drops && new_left > 0) { fail lib.Pass {} }
+    if (makes && old_left > 0) || (drops && new_left > 0) {
+        if makes { fail lib.Pass {} }
+        fail Stop { text: "error: deleted file ${std.text.from_utf8_lossy(name)} still has contents", status: 128 }
+    }
     // Lines that are too many count below zero, until one comes that is none.
     let (olds, news): (i64, i64) = (old_left.to_i64(), new_left.to_i64())
     let h: Hunk = Hunk { top, old_at, new_at, from: at, to: at, lead: 0, trail: 0, unseen: marks.unseen }
@@ -763,6 +787,15 @@ priv fn check_names(parts: Vec<Part>) fails { lib.Pass } {
 /// A file as it is now, or as an earlier part leaves it.
 struct Now { data: Vec<u8>, mode: u32, there: bool, fresh: bool = false, sides: Vec<Vec<u8>> = [], rejects: Vec<u8> = [] }
 
+/// Whether an old kind of patch has a single hunk that starts from nothing, without saying that the file is new.
+priv fn Part.starts_empty(p: Part) -> bool { p.bare && !p.makes && !p.drops && p.hunks.len() == 1 && p.hunks[0].old_at == 0 }
+
+priv fn is_there(name: Vec<u8>, ix: Option<bit.index.Index>, q: Ask) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    if ix is .Some(x) { if x.at(name).is_some() { return true } }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    !q.cached && std.os.lstat_bytes_code(name, mut st) == 0
+}
+
 /// Works out every file. Whatever is wrong is said in git's words, for all parts, and then nothing changes.
 priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, parts: Vec<Part>, names: Vec<str>, mut marks: Marks, mut said: std.bytes.Bytes, mut failed: Option<u64>) -> Vec<Job> needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let known: Map<Vec<u8>, Now> = Map.new()
@@ -781,7 +814,10 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
     let trusts: bool = if repo is .Some(r) { r.config.flag("core", .None, "filemode", true)? } else { true }
     let going: Map<Vec<u8>, u8> = Map.new()
     let (safe, line): (Map<Vec<u8>, Now>, Vec<Vec<u8>>) = (Map.new(), [])
-    for p in parts {
+    for one in parts {
+        let p: Part = one.clone()
+        // A patch that says nothing about it may still make the file, when it starts from no lines and there is none.
+        if p.starts_empty() && !known.contains(p.old) && !safe.contains(p.old) && !is_there(p.old, ix, q)? { p.makes = true }
         if p.at != turn {
             if torn || (q.reject && turn != std.u64.MAX && (bad || lost)) { break }
             if !q.acts() { known = Map.new(); order = [] }
@@ -1414,6 +1450,7 @@ priv fn put_numbers(parts: Vec<Part>, texts: Vec<std.bytes.Bytes>, q: Ask, mut o
 priv fn put_summary(p: Part, done: bool, mut out: std.bytes.Bytes) {
     if p.makes { out.push_str(if p.new_mode == 0 && !done { " create " } else { " create mode ${mode_text(p.new_mode)} " }); lib.put_name("", p.new, false, mut out); out.push_byte('\n'); return }
     if p.drops { out.push_str(if p.old_mode == 0 { " delete " } else { " delete mode ${mode_text(p.old_mode)} " }); lib.put_name("", p.old, false, mut out); out.push_byte('\n'); return }
+    if p.bare && p.hunks.len() == 1 && (p.hunks[0].old_at == 0 || p.hunks[0].new_at == 0) { out.push_str(if p.hunks[0].old_at == 0 { " create " } else { " delete " }); lib.put_name("", p.new, false, mut out); out.push_byte('\n'); return }
     let turned: bool = p.old_mode != 0 && p.new_mode != 0 && p.old_mode != p.new_mode
     if p.moves { out.push_str(" rename "); lib.put_rename(p.old, p.new, false, mut out); out.push_str(" (${p.like}%)\n") }
     if turned {
