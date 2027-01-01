@@ -564,13 +564,13 @@ struct Named { at: u64, id: git.Oid, mode: u32, known: bool, returns: bool, bad:
 
 /// Names every file, then stores what is new. Contents aren't kept in between: reading a file twice
 /// costs less than holding all of them.
-pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, afresh: bool = false, last: str = "", gone: Vec<bool> = []) -> Vec<bit.index.Put> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, afresh: bool = false, last: str = "", gone: Vec<bool> = [], order: Vec<Vec<u8>> = []) -> Vec<bit.index.Put> needs { std.sys.Stdio, bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if for i in items { if is_folder(i.st) { break true } } else { false } {
         // Of a repository inside this one only the commit it is at counts.
         let some: Vec<Item> = [Item { path: i.path.clone(), st: i.st } for i in items if !is_folder(i.st)]
         let paths: Vec<str> = [lib.text(i.path)?.clone() for i in items if is_folder(i.st)]
         let heads: Vec<lib.Oid> = bit.modules.heads(repo, paths)?
-        let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last, gone)? }
+        let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last, gone, order)? }
         for k in 0..paths.len() {
             if heads[k] == lib.NO_ID { fail lib.Pass {} }
             out.push(bit.index.Put { path: std.slice.to_vec(std.bytes.of_str(paths[k])), mode: 0o160000u32, id: git.Oid.from_sha1(heads[k].raw), st: std.os.lstat_bytes(paths[k]) catch { std.os.Errno { .. } => fail lib.Pass {} } })
@@ -578,21 +578,51 @@ pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, 
         out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
         return out
     }
-    let links: Map<u64, std.bytes.Bytes> = Map.new()
-    let dropped: Vec<Vec<u8>> = [ix.path(ix.entries[k]).to_vec() for k in 0..gone.len() if gone[k] && bit.outgoing.speaks(ix.path(ix.entries[k]))]
-    if !dropped.is_empty() {
-        // By the rules that still hold, some haven't changed at all. Those stay as they are.
-        let now: bit.index.Index = ix.clone()
-        let _ = now.refresh(repo, true)?
-        let same: Vec<Option<u64>> = [if now.at(i.path) is .Some(k) { if now.fresh[k] { .Some(k) } else { .None } } else { .None } for i in items]
-        if same.len() > 0 && (for s in same { if s.is_some() { break true } } else { false }) {
-            let some: Vec<Item> = [Item { path: items[n].path.clone(), st: items[n].st } for n in 0..items.len() if same[n].is_none()]
-            let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last, gone)? }
-            for n in 0..items.len() { if same[n] is .Some(k) { out.push(bit.index.Put { path: items[n].path.clone(), mode: now.entries[k].mode, id: now.entries[k].id, st: items[n].st }) } }
-            out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
-            return out
-        }
+    let leaving: Vec<Vec<u8>> = [ix.path(ix.entries[k]).to_vec() for k in 0..gone.len() if gone[k] && bit.outgoing.speaks(ix.path(ix.entries[k]))]
+    if leaving.is_empty() { return store_by(repo, ix, items, sync, afresh, last, [])? }
+    // A file that could have changed within the second of the index is judged by the rules that still held then.
+    let now: bit.index.Index = ix.clone()
+    let _ = now.refresh(repo, true)?
+    let out: Vec<bit.index.Put> = []
+    let some: Vec<Item> = []
+    for i in items {
+        if now.at(i.path) is .Some(k) { if now.fresh[k] && ix.same_facts(ix.entries[k], i.st) { out.push(bit.index.Put { path: i.path.clone(), mode: now.entries[k].mode, id: now.entries[k].id, st: i.st }); continue } }
+        some.push(Item { path: i.path.clone(), st: i.st })
     }
+    for (group, dropped) in in_turn(ix, some, leaving, order) { for p in store_by(repo, ix, group, sync, afresh, last, dropped)? { out.push(p.clone()) } }
+    out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    out
+}
+
+/// The files in groups, each with the attributes files that leave by the same command and no longer count for it.
+/// `order`: the paths as they come, where that isn't the order of the index with new files behind.
+priv fn in_turn(ix: bit.index.Index, items: Vec<Item>, leaving: Vec<Vec<u8>>, order: Vec<Vec<u8>>) -> Vec<(Vec<Item>, Vec<Vec<u8>>)> {
+    let steps: Vec<Vec<u8>> = order.clone()
+    if steps.is_empty() {
+        for i in items { if ix.at(i.path).is_some() { steps.push(i.path.clone()) } }
+        for l in leaving { steps.push(l.clone()) }
+        steps.sort_by { a, b => std.bytes.cmp(a, b) }
+        for i in items { if ix.at(i.path).is_none() { steps.push(i.path.clone()) } }
+    }
+    let where_is: Map<Vec<u8>, u64> = Map.new()
+    let plain: Set<Vec<u8>> = Set.new()
+    for k in 0..items.len() { where_is.insert(items[k].path.clone(), k); if (std.sys.stat_mode(items[k].st).to_u32() & 0o170000u32) != 0o100000u32 { let _ = plain.insert(items[k].path.clone()) } }
+    let going: Set<Vec<u8>> = Set.new()
+    for l in leaving { let _ = going.insert(l.clone()) }
+    steps.retain { p => going.contains(p) || where_is.contains(p) }
+    let passed: Vec<Vec<Vec<u8>>> = bit.outgoing.in_turn(steps, going, plain, false)
+    let out: Vec<(Vec<Item>, Vec<Vec<u8>>)> = []
+    for s in 0..steps.len() {
+        let .Some(k) = where_is.lookup(steps[s]) else { continue }
+        let item: Item = Item { path: items[k].path.clone(), st: items[k].st }
+        let n: u64 = for g in 0..out.len() { if out[g].1 == passed[s] { break g } } else { out.len() }
+        if n == out.len() { out.push(([item], passed[s].clone())) } else { out[n].0.push(item) }
+    }
+    out
+}
+
+priv fn store_by(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, afresh: bool, last: str, dropped: Vec<Vec<u8>>) -> Vec<bit.index.Put> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.sys.Stdio, std.tasks.Tasks } fails { lib.Pass } {
+    let links: Map<u64, std.bytes.Bytes> = Map.new()
     bit.outgoing.entering(repo, [i.path.clone() for i in items], dropped)?
     let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items], dropped)?
     turns.afresh = afresh

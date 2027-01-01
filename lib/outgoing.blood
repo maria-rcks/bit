@@ -341,24 +341,82 @@ pub fn check(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, paths: V
 }
 
 /// [[check]] for files that are named, which git writes by the attributes files of the working tree, and by those of the index where
-/// one is missing or written too.
-pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Going needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+/// one is missing or written too. `paths` are in the order in which git writes them. `elsewhere`: they go to another place, and the
+/// attributes files of the working tree stay as they are.
+pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>, elsewhere: bool = false) -> Going needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     if paths.len() == 0 { return Going { rules: [], filters: [] } }
-    let s: Source = inward(repo, paths, unseen(repo, ix, paths)?)?
     let (auto, crlf, _): (u8, bool, u8) = settings_of(repo.config)?
-    judge(s, paths)?
-    Going { rules: [rule_of(s, auto, crlf, p)? for p in paths], filters: s.filters.clone() }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let coming: Set<Vec<u8>> = Set.new()
+    let links: Set<Vec<u8>> = Set.new()
+    if !elsewhere {
+        for p in paths {
+            if speaks(p) && std.os.lstat_bytes_code(p, mut st) == 0 { let _ = coming.insert(p.clone()) }
+            if ix.at(p) is .Some(i) { if (ix.entries[i].mode & 0o170000u32) != 0o100000u32 { let _ = links.insert(p.clone()) } }
+        }
+    }
+    let known: Map<str, Vec<u8>> = unseen(repo, ix, coming)?
+    if coming.len() == 0 {
+        let s: Source = inward(repo, paths, known)?
+        judge(s, paths)?
+        return Going { rules: [rule_of(s, auto, crlf, p)? for p in paths], filters: s.filters.clone() }
+    }
+    // Git takes the old file away before it writes the new one. Until then the old one counts.
+    let passed: Vec<Vec<Vec<u8>>> = in_turn(paths, coming, links, true)
+    let out: Going = Going { rules: Vec.filled(paths.len(), Rule { turns: '-', crlf: false }), filters: [] }
+    let done: Vec<bool> = Vec.filled(paths.len(), false)
+    for k in 0..paths.len() {
+        if done[k] { continue }
+        let some: Vec<u64> = [n for n in k..paths.len() if !done[n] && passed[n] == passed[k]]
+        let left: Map<str, Vec<u8>> = known.clone()
+        for c in coming.items_view() { if !passed[k].contains(c.clone()) { let _ = left.remove(lib.text(c)?) } }
+        let those: Vec<Vec<u8>> = [paths[n].clone() for n in some]
+        let s: Source = inward(repo, those, left)?
+        judge(s, those)?
+        for n in some { out.rules[n] = rule_of(s, auto, crlf, paths[n])?; done[n] = true }
+        out.filters = s.filters.clone()
+    }
+    out
 }
+
+/// For each of `steps`, which attributes files among `turning` had had their turn when its rules were read. Git takes one path after the
+/// other, reads the rules of a folder when it first has a file below it to convert, and keeps them until it is through with the
+/// folder. `plain`: paths that are never converted. `itself`: whether those in `turning` are converted as well, and not just go.
+pub fn in_turn(steps: Vec<Vec<u8>>, turning: Set<Vec<u8>>, plain: Set<Vec<u8>>, itself: bool) -> Vec<Vec<Vec<u8>>> {
+    let left: Set<Vec<u8>> = Set.new()
+    // The folders whose rules are at hand, and whether their file had had its turn by then.
+    let open: Vec<(Vec<u8>, bool)> = []
+    let out: Vec<Vec<Vec<u8>>> = []
+    for p in steps {
+        let turns_now: bool = turning.contains(p)
+        if turns_now { let _ = left.insert(p.clone()) }
+        if !(turns_now && !itself) && !plain.contains(p) {
+            while !open.is_empty() && !lib.starts(p, open[open.len() - 1].0) { open.truncate(open.len() - 1) }
+            let first: bool = open.is_empty()
+            let end: u64 = if first { 0 } else { open[open.len() - 1].0.len() }
+            loop {
+                if !first { end = std.bytes.find_byte(p, end, p.len(), '/') + 1; if end > p.len() { break } }
+                first = false
+                let dir: Vec<u8> = p.view_of()[0..end].to_vec()
+                open.push((dir.clone(), left.contains(beside(dir))))
+            }
+        }
+        let had: Vec<Vec<u8>> = []
+        for (dir, gone) in open { if gone && lib.starts(p, dir) { had.push(beside(dir)) } }
+        out.push(had)
+    }
+    out
+}
+
+priv fn beside(dir: Vec<u8>) -> Vec<u8> { let file: Vec<u8> = dir.clone(); file.push_str(".gitattributes"); file }
 
 /// Whether a path is that of an attributes file.
 pub fn speaks(path: [u8]) -> bool { path.len >= 14 && std.bytes.eq(path[path.len - 14..], b".gitattributes") }
 
 /// [[lib.absent_attributes]] for an index that isn't saved yet, and with those that are about to be written.
-priv fn unseen(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Map<str, Vec<u8>> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+priv fn unseen(repo: lib.Repo, ix: bit.index.Index, coming: Set<Vec<u8>>) -> Map<str, Vec<u8>> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let out: Map<str, Vec<u8>> = Map.new()
     let st: std.sys.CStat = std.sys.zero_stat()
-    let coming: Set<Vec<u8>> = Set.new()
-    for p in paths { if speaks(p) { let _ = coming.insert(p.clone()) } }
     for e in ix.entries {
         let p: [u8] = ix.path(e)
         if !speaks(p) || (p.len > 14 && p[p.len - 15] != '/') || (e.stage() != 0 && e.stage() != 2) || (e.mode & 0o170000u32) != 0o100000u32 || (!coming.contains(p.to_vec()) && std.os.lstat_bytes_code(p, mut st) == 0) { continue }
