@@ -34,6 +34,8 @@ pub struct Shape {
     given: str = ""
     /// The names in a patch say what is compared.
     signs: bool = false
+    /// Options that exclude each other.
+    torn: bool = false
     /// For a letter, which has fewer habits.
     pub letter: bool = false
 }
@@ -51,6 +53,8 @@ pub fn Shape.any(s: Shape) -> bool { s.names || s.status || s.raw || s.numbers |
 /// Takes one option, or returns false when it is none of these.
 pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
     if a.starts_with("-") { s.given.push(" ${a[0..std.bytes.find_byte(a, 0, a.len(), '=')]}") }
+    // What prints something takes back an earlier `-s`, but for the lists that exclude it.
+    if s.none { for w in ["-p", "-u", "-U", "--patch", "--unified=", "--binary", "--stat", "--shortstat", "--numstat", "--summary", "--raw", "--compact-summary"] { if if w.ends_with("=") || w == "-U" || w.starts_with("--patch") || w.starts_with("--stat") { a.starts_with(w) } else { a == w } { s.none = false } } }
     if a.starts_with("-U") || a.starts_with("--unified=") {
         s.style.context = number(if a.starts_with("-U") { a[2..].clone() } else { a[10..].clone() })?
         s.patch = true
@@ -76,7 +80,7 @@ pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
     else if a.eq("--raw") { s.raw = true }
     else if a.eq("--name-only") { s.names = true }
     else if a.eq("--name-status") { s.status = true }
-    else if a.eq("-s") || a.eq("--no-patch") { s.none = true }
+    else if a.eq("-s") || a.eq("--no-patch") { s.lone(); s.none = true }
     else if a.eq("--check") { s.check = true }
     else if a == "--color-moved" { s.style.moving.how = 'z' }
     else if a == "--no-color-moved" { s.style.moving.how = 'n' }
@@ -92,6 +96,7 @@ pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
     else if a.eq("-z") { s.style.nul = true }
     else if a.eq("--full-index") { s.style.full = true }
     else if a.eq("--no-abbrev") { s.style.digits = lib.WHOLE }
+    else if a.eq("--abbrev") { s.style.digits = 0 }
     else if a.starts_with("--abbrev=") { s.style.digits = std.num.clamp(number(a[9..].clone())?, 4, 40) }
     else if a.eq("--no-prefix") { s.style.before = ""; s.style.after = "" }
     else if a.eq("--default-prefix") { s.style.before = "a/"; s.style.after = "b/" }
@@ -161,18 +166,11 @@ priv fn portion(text: str) -> u64 fails { lib.Pass } {
 pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib.Pass } {
     let lists: u64 = 0
     for one in [s.names, s.status, s.none, s.check] { if one { lists += 1 } }
-    // Some of these exclude each other, and git says so.
-    if lists > 1 || (s.check && (s.quiet || s.code || s.style.blank != .Counts)) { fail lib.Pass {} }
-    if s.none && (s.any() || s.style.nul) { fail lib.Pass {} }
-    // Together they show a binary file as text, but name it in full.
-    if s.style.text && s.style.binary { fail lib.Pass {} }
+    s.torn = lists > 1
     if usual && !s.none && !s.any() { s.patch = true }
-    if (s.style.blank != .Counts || s.style.no_empty) && (s.quiet || s.code) { fail lib.Pass {} }
-    if s.style.no_empty && (s.check || s.style.whole) { fail lib.Pass {} }
-    // Alone, the summary leaves the exit code as it is.
-    if s.code && s.summary && !(s.raw || s.numbers || s.stat || s.short || s.patch) { fail lib.Pass {} }
+    if s.style.no_empty && s.style.whole && !s.check { fail lib.Pass {} }
     // These lists win over all others.
-    if s.names || s.status || s.check { s.raw = false; s.numbers = false; s.stat = false; s.short = false; s.summary = false; s.patch = false }
+    if s.names || s.status || s.check { let (names, status, check): (bool, bool, bool) = (s.names, s.status, s.check); s.lone(); s.names = names; s.status = status; s.check = check }
     if s.style.nul && (s.patch || s.stat || s.short || s.summary) { fail lib.Pass {} }
     if s.style.words != .Off {
         if s.word is .Some(typed) { s.style.rule = .Some(word_rule(typed)?) }
@@ -182,6 +180,25 @@ pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib
         s.style.width = number(lib.text(columns)?)?
         if s.style.width == 0 || s.style.width > 10000 { fail lib.Pass {} }
     }
+}
+
+/// Takes back every list and patch that was asked for.
+priv fn Shape.lone(mut s: Shape) { s.names = false; s.status = false; s.check = false; s.raw = false; s.numbers = false; s.stat = false; s.short = false; s.summary = false; s.patch = false }
+
+/// Stops where options exclude each other.
+pub fn Shape.sound(s: Shape) needs { lib.ReadSys, std.os.Libc } { if s.torn { lib.die("fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together\n") } }
+
+/// Whether these changes count as some for the exit code. `told` is for the commands that show commits. What ignores white space has to
+/// look at the contents for it, and the summary alone never says so.
+pub fn Shape.found(s: Shape, mut store: lib.Store, c: lib.Changes, told: bool) -> bool needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    if !(s.code || s.quiet) || c.list.is_empty() { return false }
+    let alike: bool = s.style.blank == .Counts && (told || !s.style.no_empty)
+    if s.summary && !s.quiet && !(s.raw || s.numbers || s.stat || s.short || s.patch) { return told && alike }
+    if alike || !s.quiet && (s.names || s.status || s.raw || s.check && !told) { return true }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let none: lib.Cooked = lib.Cooked.none()
+    lib.put_cooked(mut store, c, lib.PatchStyle { format: .NumStat, ..s.style.clone() }, mut out, mut none, 0)?
+    out.len() > 0
 }
 
 /// What `--ws-error-highlight` takes, see `PatchStyle.watch`.
@@ -226,7 +243,7 @@ pub fn Shape.pairs(mut s: Shape, c: lib.Config) fails { lib.Pass } {
 
 /// What the settings of `diff` say where the command line says nothing. Raises `Pass` for those that change what is printed here in
 /// a way of their own. The colours have to be settled.
-pub fn Shape.habits(mut s: Shape, c: lib.Config) needs { std.sys.Env } fails { lib.Pass } {
+pub fn Shape.habits(mut s: Shape, c: lib.Config) needs { lib.ReadSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     if !s.any() { return }
     let (lines, on): (bool, bool) = (s.patch || s.stat || s.numbers || s.short, s.style.paint.on)
     for key in ["context", "interhunkcontext", "statnamewidth"] {

@@ -78,9 +78,18 @@ pub fn text(d: [u8]) -> str fails { Pass } {
 /// The whole of a small file, or `None` when there is no such file.
 pub fn read_small(path: str, most: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Pass } { read_opened(path, most, 0)? }
 
-/// [[read_small]] for a ref. Raises [[Pass]] when it is a symbolic link: git then takes where it points for
-/// the name of another ref, and what the system finds behind it can be nothing or something else.
-pub fn read_ref_file(path: str) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Pass } { read_opened(path, 8192, no_follow())? }
+/// [[read_small]] for a ref. Of a symbolic link git takes where it points for the name of another ref, when it looks like one.
+pub fn read_ref_file(path: str) -> Option<std.bytes.Bytes> needs { ReadSys, std.os.Libc } fails { Pass } {
+    let r: Result<Option<std.bytes.Bytes>, Pass> = try { read_opened(path, 8192, no_follow())? }
+    if r is .Ok(d) { return d.clone() }
+    // A link to another ref says what a file with `ref:` says. Any other is followed.
+    let to: [u8; 1024] = [0; 1024]
+    let got: i64 = ReadSys.readlink(c_path(path), mut to)
+    if got <= 0 || got >= 1024 { fail Pass {} }
+    let there: [u8] = to[0..got.to_u64()]
+    if starts(there, b"refs/") { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str("ref: "); b.push_bytes(there); b.push_byte('\n'); return .Some(b) }
+    read_opened(path, 8192, 0)?
+}
 
 /// [[read_small]] for an attributes file. Those of the working tree are never read through a link: git warns instead.
 pub fn read_attributes(path: str) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { Pass } { read_opened(path, 1048576, if path.ends_with(".gitattributes") { no_follow() } else { 0 })? }
@@ -145,7 +154,7 @@ priv fn read_opened(path: str, most: u64, flags: i32) -> Option<std.bytes.Bytes>
 /// Maps a file git never changes in place, or `None` when there is no such file.
 pub fn map_file(path: str) -> Option<std.ReadMap> needs { std.os.Libc } fails { Pass } {
     let fd: std.os.Fd = std.os.from_raw(try { std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)? } catch {
-        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        std.os.Errno { code } if code == std.os.ENOENT || code == std.os.ENOTDIR => return .None,
         std.os.Errno { .. } => fail Pass {},
     })
     defer std.os.close_quiet(move fd)

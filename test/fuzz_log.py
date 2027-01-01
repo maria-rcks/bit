@@ -237,7 +237,10 @@ def command(r, ids, refs):
         if a[0] == "log" and r.random() < .3: a += r.choice([[f"-S{r.randrange(6)}"], ["-S", r.choice(["1\n2", "3", "00", "nope"])], [f"-G{r.randrange(6)}"], ["-G", r.choice(["^[34]$", "nope", "1|5", "^.$", "0+", "[^0-9]"])]])
         # Less usual ways to search, and what goes with them.
         if a[0] == "log" and r.random() < .08: a += r.choice([["-S[34]", "--pickaxe-regex"], ["-S^3", "--pickaxe-regex", "-i"], ["-S3", "-i"], ["-S3", "--pickaxe-all"], ["-G[12]", "--pickaxe-all"], ["-S3", "-G4"], ["-G3", "--pickaxe-regex"], ["--pickaxe-all"], ["-S3", "-m"], ["-G[12]", "-m", "--first-parent"], ["--diff-filter=M", "-m"], ["--find-object=HEAD:" + r.choice(FILES).replace(" ", "?")], ["--find-object=HEAD~1:a.txt"], ["--find-object=main:src/b.txt"]])
+        # What tells by the exit code, and how long names are.
+        if r.random() < float(os.environ.get("CODES", .08)): a += r.sample(["--check", "--exit-code", "--check", "--exit-code", "--abbrev=" + r.choice(["4", "8", "12", "40", "2", "99"]), "--no-abbrev", "--abbrev", "-s", "-w", "--ignore-blank-lines", "-m", "--cc", "--raw"], r.choice([1, 1, 2, 3]))
     elif r.random() < .4: a.append("--count")
+    elif r.random() < .2: a += r.choice([["--abbrev-commit", "--abbrev=9"], ["--abbrev=9"], ["--no-abbrev", "--abbrev-commit"], ["--abbrev-commit"]])
     if a[0] != "show" and r.random() < .3:
         for _ in range(r.choice([1, 1, 2])): a += r.choice([["--grep=" + r.choice(["fix", "body", "FIX", "^more", "line.*two", "é", "nope", "a.b"])], ["--grep", "feat"], ["-i", "--grep=FIX"], ["-E", "--grep=(fix|feat)"], ["-F", "--grep=feat(x)"], ["--author=" + r.choice(["Ann", "bo@", "^Bo", "org>$", "Zoë", "nope", "ann.*org"])], ["--committer=Ann"], [f"--since={1700000000 + r.randrange(90000)}"], [f"--until=@{1700000000 + r.randrange(90000)}"], ["--since=2023-11-15"], ["--until", "2023-11-15 01:00"], ["--since=2023-11-15T00:30:00Z"], ["--before=2 days ago"], ["--after=yesterday"]])
     if a[0] != "show" and r.random() < .2: a += r.choice([["--graph"], ["--graph"], ["--graph", "--date-order"], ["--topo-order"], ["--date-order"], ["--author-date-order"]])
@@ -256,10 +259,10 @@ def worker(seed):
             ids, refs = make(r, d); sparse(r, d, {**ENV, "HOME": d})
             for _ in range(80):
                 a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True, stdin=subprocess.DEVNULL); c["commands"] += 1
-                if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; continue
+                if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; os.environ.get("HANDS") and print("HAND", *f, *a); continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True, stdin=subprocess.DEVNULL); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
                 if g.returncode == -6: continue  # git's own mistake, as it says
-                if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
+                if (g.returncode, g.stdout, g.stderr if g.returncode != 129 else g.stderr.split(b"\n")[0]) != (j.returncode, j.stdout, j.stderr if g.returncode != 129 else j.stderr.split(b"\n")[0]):  # how it is used is told in short
                     c["WRONG"] += 1
                     if len(bad) < int(os.environ.get("SHOW", 3)):
                         x, y = g.stdout.split(b"\n"), j.stdout.split(b"\n"); i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))

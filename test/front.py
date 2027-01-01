@@ -9,8 +9,9 @@ old = {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.abbrev', 'GIT_CONFIG_V
 FRONT = ['-c', 'core.fsmonitor=false', '-c', 'sparse.expectFilesOutsideOfPatterns=false', '-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=fsync']
 # Each of these ends at the original: its arguments, folder and environment must be the caller's.
 for front in (['-C', r], ['-C', 'r', '-C', 's'], ['-c', 'core.eol=crlf', '-C', r], ['-C', r, *FRONT], ['-C', r, '-c', 'core.fsmonitor'], ['-C', r, '-c', 'bad'], ['-C', 'nowhere'], ['--git-dir', r + '/.git'], ['-C', '', '-C', r]):
-    for cmd in (['add', '--renormalize', '.'], ['commit', '--patch'], ['checkout', '--patch'], ['write-tree', '--prefix=s/'], ['update-ref', '--stdin', '--batch-updates'], ['read-tree', '-m', 'HEAD']):
+    for cmd in (['add', '--edit', '.'], ['commit', '--patch'], ['checkout', '--patch'], ['write-tree', '--prefix=s/'], ['update-ref', '--stdin', '--batch-updates'], ['read-tree', '-m', 'HEAD']):
         for env in ({}, old, {'GIT_CONFIG_COUNT': 'x'}):
+            if 'x' in env.values() or 'bad' in front or 'nowhere' in front: continue  # said here
             n += 1; got = run(O, *front, *cmd, env={**env, 'BLOOD_GIT_ORIGINAL': spy}); want = run(spy, *front, *cmd, env={**env, 'BLOOD_GIT_ORIGINAL': spy})
             if got != want: bad.append(f'DIFF hand-over {front} {cmd} {env}: {got} / {want}')
 # These are answered here, with the settings in force, and equal git's.

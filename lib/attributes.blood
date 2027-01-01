@@ -2,7 +2,7 @@
 namespace lib
 
 /// The attributes files looked at so far, and their lines that matter, the weakest first.
-pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, faults: Option<Faults>, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>> }
+pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, faults: Option<Faults>, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>>, macros: Vec<(Vec<u8>, Vec<Word>)> = [] }
 
 /// The files a line of an attributes file is for, and what it says about them. `rank`: which file it is in, where the one closest to a path wins.
 priv struct Line { files: Rules, rank: u64, says: Vec<Word> }
@@ -69,7 +69,7 @@ pub fn check_missing_attributes(index: Index) needs { std.os.Libc, StatSys } fai
 /// Raises [[Pass]] when an attributes file isn't there or git has something to say about it.
 pub fn check_quiet(path: str) needs { std.os.Libc } fails { Pass } {
     let .Some(data) = read_small(path, 1048576)? else { fail Pass {} }
-    if complained_of(data) { fail Pass {} }
+    if complained_of(data, !path.contains("/")) { fail Pass {} }
 }
 
 /// Reads what there is about `names`. Raises [[Pass]] when something about one of them matters that only the original understands. The current folder is
@@ -169,11 +169,9 @@ priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) need
     if found.is_none() { if a.left.lookup(path) is .Some(kept) { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_bytes(kept); found = .Some(b) } }
     let .Some(data) = found else { return }
     check_lines(data)?
-    if complained_of(data) { fail Pass {} }
-    let any: bool = for word in a.words { if std.bytes.find(data, 0, data.len(), word) < data.len() { break true } } else { false }
+    if complained_of(data, base.is_empty()) { fail Pass {} }
+    let any: bool = !a.macros.is_empty() || for word in a.words { if std.bytes.find(data, 0, data.len(), word) < data.len() { break true } } else { false }
     if !any { return }
-    // `[attr]` gives a name to several attributes at once.
-    if std.bytes.find(data, 0, data.len(), "[attr]") < data.len() || std.bytes.find_byte(data, 0, data.len(), '\r') < data.len() { fail Pass {} }
     let at: u64 = if starts(data, b"\xef\xbb\xbf") { 3 } else { 0 }
     while at < data.len() {
         let end: u64 = std.bytes.find_byte(data, at, data.len(), '\n')
@@ -186,13 +184,16 @@ priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) need
         let i: u64 = skip_gap(line, to)
         while i < line.len {
             let stop: u64 = word_end(line, i)
-            if a.weigh(line[i..stop])? is .Some(w) { says.push(w) }
+            let named: bool = false
+            for (name, words) in a.macros { if std.bytes.eq(name, line[i..stop]) { named = true; for w in words { says.push(w) } } }
+            if !named { if a.weigh(line[i..stop])? is .Some(w) { says.push(w) } }
             i = skip_gap(line, stop)
         }
+        // `[attr]` gives a name to several attributes at once.
+        if starts(line[from..], b"[attr]") { let name: Vec<u8> = line[from + 6..to].to_vec(); a.macros.retain { m => m.0 != name }; a.macros.push((name, says)); continue }
         if says.is_empty() { continue }
-        let pattern: [u8] = line[from..to]
-        // Quoted patterns, and ones that git refuses.
-        if line.len > 2000 || pattern[0] == '"' || pattern[0] == '!' { fail Pass {} }
+        if line.len > 2000 || line[from] == '!' { fail Pass {} }
+        let pattern: Vec<u8> = if line[from] == '"' { unquoted(line[from..to]) ?? { fail Pass {} } } else { line[from..to].to_vec() }
         // Behind all that are weaker or as strong.
         let n: u64 = a.lines.len()
         while n > 0 && a.lines[n - 1].rank > rank { n -= 1 }
@@ -202,7 +203,7 @@ priv fn Attributes.read(mut a: Attributes, path: str, base: str, rank: u64) need
 
 /// Whether git could have something to say about a line, whatever the attribute is: a name it doesn't allow, a pattern that starts with
 /// `!`, or a line it finds too long. It says so on every command that reads the file.
-priv fn complained_of(d: [u8]) -> bool {
+priv fn complained_of(d: [u8], top: bool) -> bool {
     let at: u64 = if starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
@@ -211,7 +212,8 @@ priv fn complained_of(d: [u8]) -> bool {
         if line.len > 2000 { return true }
         let from: u64 = skip_gap(line, 0)
         if from == line.len || line[from] == '#' { continue }
-        if line[from] == '!' || line[from] == '"' || line[from] == '[' { return true }
+        if line[from] == '!' || starts(line[from..], b"[attr]") && !top { return true }
+        if line[from] == '"' { if unquoted(line[from..word_end(line, from)]).is_none() { return true } }
         let i: u64 = skip_gap(line, word_end(line, from))
         while i < line.len {
             let stop: u64 = word_end(line, i)
@@ -264,13 +266,15 @@ priv fn Attributes.weigh(a: Attributes, word: [u8]) -> Option<Word> fails { Pass
 
 priv fn skip_gap(d: [u8], from: u64) -> u64 {
     let at: u64 = from
-    while at < d.len && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+    while at < d.len && (d[at] == ' ' || d[at] == '\t' || d[at] == '\r') { at += 1 }
     at
 }
 
 priv fn word_end(d: [u8], from: u64) -> u64 {
     let at: u64 = from
-    while at < d.len && d[at] != ' ' && d[at] != '\t' { at += 1 }
+    // A pattern between quotes can have spaces.
+    if at < d.len && d[at] == '"' { at += 1; while at < d.len && d[at] != '"' { at += if d[at] == '\\' { 2 } else { 1 } }; at = std.num.min(at, d.len) }
+    while at < d.len && d[at] != ' ' && d[at] != '\t' && d[at] != '\r' { at += 1 }
     at
 }
 

@@ -54,11 +54,12 @@ pub fn Start.enter(s: Start) needs { ReadSys } fails { Pass } {
 /// Adds the settings of `GIT_CONFIG_COUNT` and then those of `-c`. Later ones win.
 pub fn Start.apply(s: Start, mut c: Config) needs { std.os.Libc, StatSys, ReadSys, std.sys.Env } fails { Pass } {
     if std.os.env_bytes("GIT_CONFIG_COUNT") is .Some(raw) && raw.len() > 0 {
-        let count: u64 = try { std.num.parse_u64(text(raw)?)? } catch { _ => fail Pass {} }
-        if count > 1000 { fail Pass {} }
+        let digits: str = text(raw)?
+        if digits.starts_with("-") || digits.len() > 9 { bad_settings("too many entries in GIT_CONFIG_COUNT"); fail Pass {} }
+        let count: u64 = std.num.parse_u64(digits) catch { _ => { bad_settings("bogus count in GIT_CONFIG_COUNT"); fail Pass {} } }
         for i in 0..count {
-            let .Some(name) = std.os.env_bytes("GIT_CONFIG_KEY_$i") else { fail Pass {} }
-            let .Some(value) = std.os.env_bytes("GIT_CONFIG_VALUE_$i") else { fail Pass {} }
+            let .Some(name) = std.os.env_bytes("GIT_CONFIG_KEY_$i") else { bad_settings("missing config key GIT_CONFIG_KEY_$i"); fail Pass {} }
+            let .Some(value) = std.os.env_bytes("GIT_CONFIG_VALUE_$i") else { bad_settings("missing config value GIT_CONFIG_VALUE_$i"); fail Pass {} }
             c.add_command(text(name)?, .Some(text(value)?))?
         }
     }
@@ -68,14 +69,24 @@ pub fn Start.apply(s: Start, mut c: Config) needs { std.os.Libc, StatSys, ReadSy
     }
 }
 
+/// Ends the program where the command line or the environment has a setting that is none.
+priv fn bad_settings(what: str) needs { std.os.Libc, ReadSys } { die("error: $what\nfatal: unable to parse command-line config\n") }
+
 /// Adds one setting as if it were a file of its own. Without a value it means true.
 pub fn Config.add_command(mut c: Config, name: str, value: Option<str>) needs { std.os.Libc, StatSys, ReadSys, std.sys.Env } fails { Pass } {
     let d: [u8] = name
     let first: u64 = std.bytes.find_byte(d, 0, d.len, '.')
     let last: u64 = d.len
     while last > 0 && d[last - 1] != '.' { last -= 1 }
-    // Git words its complaints about other names itself.
-    if first == 0 || first >= d.len || last == d.len { fail Pass {} }
+    if d.len == 0 { bad_settings("empty config key"); fail Pass {} }
+    if last < 2 { bad_settings("key does not contain a section: $name"); fail Pass {} }
+    if last == d.len { bad_settings("key does not contain variable name: $name"); fail Pass {} }
+    for i in 0..d.len {
+        let b: u8 = d[i]
+        let letter: bool = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if i < first || i >= last { if !(letter || b == '-' && i != last || b >= '0' && b <= '9' && i != last || b == '.' && i == first) { bad_settings("invalid key: $name"); fail Pass {} } }
+        else if b == '\n' { bad_settings("invalid key (newline): $name"); fail Pass {} }
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte('[')
     out.push_bytes(d[0..first])

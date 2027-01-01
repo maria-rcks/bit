@@ -1,0 +1,263 @@
+/// Compression for binary files in patches, byte for byte as zlib does it at its fastest level, so that a patch is the same as git's.
+namespace lib
+
+priv const LENGTHS: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const DISTANCES: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+/// The order in which the lengths of the codes for the lengths of codes stand.
+priv const SHOWN: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+/// How far back a match can lie, and after how many steps a block ends.
+priv const FARTHEST: u64 = 32506
+priv const STEPS: u64 = 16383
+priv const UNSEEN: u32 = 0xFFFF_FFFF
+
+priv fn more_length(i: u64) -> u64 { if i < 8 || i == 28 { 0 } else { i / 4 - 1 } }
+priv fn more_distance(i: u64) -> u64 { if i < 4 { 0 } else { i / 2 - 1 } }
+priv fn length_code(n: u32) -> u64 { let i: u64 = 28; while LENGTHS[i] > n { i -= 1 }; i }
+priv fn distance_code(n: u32) -> u64 { let i: u64 = 29; while DISTANCES[i] > n { i -= 1 }; i }
+
+/// One step: a byte, or with a length as much of what came `what` bytes before.
+@derive(Copy)
+priv struct Taken { length: u32, what: u32 }
+
+priv fn hash_at(d: [u8], i: u64) -> u64 { (d[i].to_u64() << 10 ^ d[i + 1].to_u64() << 5 ^ d[i + 2].to_u64()) & 32767 }
+
+/// Where the cutting of the data into steps has got to, the last place of each start, and for each of the last places the one before with the same start.
+priv struct Cutter { at: u64, heads: Vec<u32>, before: Vec<u32> }
+
+/// The steps of the next block. Only the last four places with the same start are tried, and 8 equal bytes are good enough.
+priv fn Cutter.block(mut c: Cutter, d: [u8]) -> Vec<Taken> {
+    let out: Vec<Taken> = []
+    while c.at < d.len && out.len() < STEPS {
+        let at: u64 = c.at
+        let left: u64 = d.len - at
+        let (most, from): (u64, u64) = (0, 0)
+        if left >= 3 {
+            let h: u64 = hash_at(d, at)
+            let near: u32 = c.heads[h]
+            c.before[at & 32767] = near
+            c.heads[h] = at.to_u32()
+            let tries: u64 = 0
+            // The very first place counts as none.
+            while tries < 4 && near != UNSEEN && near != 0 && at - near.to_u64() <= FARTHEST {
+                let same: u64 = std.num.min(std.bytes.common_prefix_len(d[near.to_u64()..], d[at..]), 258)
+                if same > most { most = same; from = near.to_u64(); if same >= std.num.min(8, left) { break } }
+                near = c.before[near.to_u64() & 32767]
+                tries += 1
+            }
+        }
+        if most < 3 { out.push(Taken { length: 0, what: d[at].to_u32() }); c.at += 1; continue }
+        out.push(Taken { length: most.to_u32(), what: (at - from).to_u32() })
+        if most <= 4 && left - most >= 3 { for i in at + 1..at + most { let h: u64 = hash_at(d, i); c.before[i & 32767] = c.heads[h]; c.heads[h] = i.to_u32() } }
+        c.at += most
+    }
+    out
+}
+
+/// Lengths of codes, and the last sign that has one.
+priv struct Code { lengths: Vec<u64>, last: u64 }
+
+priv fn lighter(weight: Vec<u64>, depth: Vec<u64>, a: u64, b: u64) -> bool { weight[a] < weight[b] || weight[a] == weight[b] && depth[a] <= depth[b] }
+
+priv fn sink(mut heap: Vec<u64>, size: u64, weight: Vec<u64>, depth: Vec<u64>, from: u64) {
+    let k: u64 = from
+    let v: u64 = heap[k]
+    let j: u64 = k * 2
+    while j <= size {
+        if j < size && lighter(weight, depth, heap[j + 1], heap[j]) { j += 1 }
+        if lighter(weight, depth, v, heap[j]) { break }
+        heap[k] = heap[j]
+        k = j
+        j *= 2
+    }
+    heap[k] = v
+}
+
+/// The best lengths for signs that occur this often, none longer than `most`.
+priv fn code_for(often: Vec<u64>, most: u64) -> Code {
+    let n: u64 = often.len()
+    let weight: Vec<u64> = often.clone()
+    for _ in 0..n + 1 { weight.push(0) }
+    let depth: Vec<u64> = Vec.filled(2 * n + 1, 0u64)
+    let above: Vec<u64> = Vec.filled(2 * n + 1, 0u64)
+    let heap: Vec<u64> = [0]
+    let last: u64 = 0
+    for i in 0..n { if often[i] > 0 { heap.push(i); last = i } }
+    // Two codes at least, which then stand for the next of the first signs.
+    let free: u64 = if heap.len() == 1 { 0 } else { last + 1 }
+    while heap.len() < 3 {
+        let extra: u64 = 0
+        if free < 3 { extra = free; last = free; free += 1 }
+        weight[extra] = 1
+        heap.push(extra)
+    }
+    let size: u64 = heap.len() - 1
+    let k: u64 = size / 2
+    while k >= 1 { sink(mut heap, size, weight, depth, k); k -= 1 }
+    let order: Vec<u64> = []
+    let node: u64 = n
+    loop {
+        let a: u64 = heap[1]
+        heap[1] = heap[size]
+        size -= 1
+        sink(mut heap, size, weight, depth, 1)
+        let b: u64 = heap[1]
+        order.push(a)
+        order.push(b)
+        weight[node] = weight[a] + weight[b]
+        depth[node] = std.num.max(depth[a], depth[b]) + 1
+        above[a] = node
+        above[b] = node
+        heap[1] = node
+        node += 1
+        sink(mut heap, size, weight, depth, 1)
+        if size < 2 { break }
+    }
+    let lengths: Vec<u64> = Vec.filled(2 * n + 1, 0u64)
+    let count: Vec<u64> = Vec.filled(17, 0u64)
+    let over: u64 = 0
+    let leaves: Vec<u64> = []
+    order.reverse()
+    for x in order {
+        let l: u64 = lengths[above[x]] + 1
+        if l > most { l = most; over += 1 }
+        lengths[x] = l
+        if x < n { count[l] += 1; leaves.push(x) }
+    }
+    if over > 0 {
+        loop {
+            let b: u64 = most - 1
+            while count[b] == 0 { b -= 1 }
+            count[b] -= 1
+            count[b + 1] += 2
+            count[most] -= 1
+            if over <= 2 { break }
+            over -= 2
+        }
+        // The rarest get the longest.
+        let i: u64 = leaves.len()
+        let b: u64 = most
+        while b > 0 { for _ in 0..count[b] { i -= 1; lengths[leaves[i]] = b }; b -= 1 }
+    }
+    lengths.truncate(n)
+    Code { lengths, last }
+}
+
+/// The codes themselves, the other way round, as they are written.
+priv fn signs_of(lengths: Vec<u64>) -> Vec<u64> {
+    let count: Vec<u64> = Vec.filled(17, 0u64)
+    for l in lengths { if l > 0 { count[l] += 1 } }
+    let next: Vec<u64> = Vec.filled(17, 0u64)
+    for b in 1..17 { next[b] = (next[b - 1] + count[b - 1]) * 2 }
+    let out: Vec<u64> = []
+    for l in lengths {
+        let (v, back): (u64, u64) = (next[l], 0)
+        if l > 0 { next[l] += 1; for _ in 0..l { back = back << 1 | v & 1; v = v >> 1 } }
+        out.push(back)
+    }
+    out
+}
+
+/// Lengths in short form: each a sign with a number behind it and the bits that takes.
+priv fn in_short(c: Code, mut out: Vec<(u64, u64, u64)>) {
+    let (before, seen): (u64, u64) = (99, 0)
+    let (most, least): (u64, u64) = if c.lengths[0] == 0 { (138, 3) } else { (7, 4) }
+    for i in 0..c.last + 1 {
+        let now: u64 = c.lengths[i]
+        let next: u64 = if i == c.last { 99 } else { c.lengths[i + 1] }
+        seen += 1
+        if seen < most && now == next { continue }
+        if seen < least { for _ in 0..seen { out.push((now, 0, 0)) } }
+        else if now != 0 {
+            if now != before { out.push((now, 0, 0)); seen -= 1 }
+            out.push((16, seen - 3, 2))
+        } else if seen <= 10 { out.push((17, seen - 3, 3)) } else { out.push((18, seen - 11, 7)) }
+        seen = 0
+        before = now
+        most = if next == 0 { 138 } else if now == next { 6 } else { 7 }
+        least = if next == 0 || now == next { 3 } else { 4 }
+    }
+}
+
+priv struct Bits { out: Vec<u8>, held: u64, count: u64 }
+
+priv fn Bits.put(mut b: Bits, v: u64, n: u64) {
+    b.held = b.held | v << b.count
+    b.count += n
+    while b.count >= 8 { b.out.push((b.held & 255).to_u8()); b.held = b.held >> 8; b.count -= 8 }
+}
+
+priv fn Bits.close(mut b: Bits) { if b.count > 0 { b.out.push((b.held & 255).to_u8()); b.held = 0; b.count = 0 } }
+
+/// Packs `d` with its checksum.
+pub fn packed_fast(d: [u8]) -> Vec<u8> {
+    let cutter: Cutter = Cutter { at: 0, heads: Vec.filled(32768, UNSEEN), before: Vec.filled(32768, UNSEEN) }
+    let b: Bits = Bits { out: [0x78, 0x01], held: 0, count: 0 }
+    let usual: Vec<u64> = [if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } for i in 0..288u64]
+    let start: u64 = 0
+    loop {
+        // A block that ends with the last step still has an empty one behind it.
+        let steps: Vec<Taken> = cutter.block(d)
+        let last: u64 = if steps.len() < STEPS { 1 } else { 0 }
+        let often: Vec<u64> = Vec.filled(286, 0u64)
+        let far: Vec<u64> = Vec.filled(30, 0u64)
+        let stop: u64 = start
+        for t in steps {
+            if t.length == 0 { often[t.what.to_u64()] += 1; stop += 1 } else { often[257 + length_code(t.length)] += 1; far[distance_code(t.what)] += 1; stop += t.length.to_u64() }
+        }
+        often[256] = 1
+        let (a, z): (Code, Code) = (code_for(often, 15), code_for(far, 15))
+        let short: Vec<(u64, u64, u64)> = []
+        in_short(a, mut short)
+        in_short(z, mut short)
+        let kinds: Vec<u64> = Vec.filled(19, 0u64)
+        for s in short { kinds[s.0] += 1 }
+        let c: Code = code_for(kinds, 7)
+        let k: u64 = 18
+        while k >= 3 && c.lengths[SHOWN[k]] == 0 { k -= 1 }
+        // What it takes with codes of its own, and with the usual ones.
+        let (own, same): (u64, u64) = (3 * (k + 1) + 14, 0)
+        for i in 0..286 { let x: u64 = if i > 256 { more_length(i - 257) } else { 0 }; own += often[i] * (a.lengths[i] + x); same += often[i] * (usual[i] + x) }
+        for i in 0..30 { own += far[i] * (z.lengths[i] + more_distance(i)); same += far[i] * (5 + more_distance(i)) }
+        for i in 0..19 { own += kinds[i] * (c.lengths[i] + (if i == 16 { 2 } else if i == 17 { 3 } else if i == 18 { 7 } else { 0 })) }
+        let (own_bytes, same_bytes): (u64, u64) = ((own + 10) / 8, (same + 10) / 8)
+        let n: u64 = stop - start
+        if n + 4 <= std.num.min(own_bytes, same_bytes) {
+            b.put(last, 3)
+            b.close()
+            b.put(n, 16)
+            b.put(n ^ 65535, 16)
+            b.out.push_bytes(d[start..stop])
+        } else {
+            let plain: bool = same_bytes <= own_bytes
+            b.put(last | (if plain { 2u64 } else { 4 }), 3)
+            let fives: Vec<u64> = Vec.filled(30, 5u64)
+            if !plain {
+                b.put(a.last - 256, 5)
+                b.put(z.last, 5)
+                b.put(k - 3, 4)
+                for i in 0..k + 1 { b.put(c.lengths[SHOWN[i]], 3) }
+                let signs: Vec<u64> = signs_of(c.lengths)
+                for (sign, more, bits) in short { b.put(signs[sign], c.lengths[sign]); b.put(more, bits) }
+            }
+            let (la, lz): (Vec<u64>, Vec<u64>) = (if plain { usual.clone() } else { a.lengths.clone() }, if plain { fives } else { z.lengths.clone() })
+            let (sa, sz): (Vec<u64>, Vec<u64>) = (signs_of(la), signs_of(lz))
+            for t in steps {
+                if t.length == 0 { b.put(sa[t.what.to_u64()], la[t.what.to_u64()]); continue }
+                let i: u64 = length_code(t.length)
+                b.put(sa[257 + i], la[257 + i])
+                b.put((t.length - LENGTHS[i]).to_u64(), more_length(i))
+                let j: u64 = distance_code(t.what)
+                b.put(sz[j], lz[j])
+                b.put((t.what - DISTANCES[j]).to_u64(), more_distance(j))
+            }
+            b.put(sa[256], la[256])
+        }
+        start = stop
+        if last == 1 { break }
+    }
+    b.close()
+    let (low, high): (u64, u64) = (1, 0)
+    for x in d { low = (low + x.to_u64()) % 65521; high = (high + low) % 65521 }
+    for v in [high >> 8, high & 255, low >> 8, low & 255] { b.out.push(v.to_u8()) }
+    b.out
+}

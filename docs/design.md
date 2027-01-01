@@ -36,14 +36,14 @@ One program. It answers a command itself or hands the whole call to the git that
 | Command | Answered | Handed over |
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`, `--color-moved`, `--ws-error-highlight`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
-| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--pickaxe-regex`, `--pickaxe-all`, `--find-object` of a file, `--diff-filter`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `--objects`, `--stdin` and `--glob` for `rev-list`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--filter`, `--disk-usage`, `--graph` with `-m` or `-z`, `--cc` with a search in changes |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with files, folders, pipes and `-`, also where there is no repository, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`, `--color-moved`, `--ws-error-highlight`; files in conflict, with `--ours`, `--theirs` and `--base` | `--patience`, `--histogram`, `--dirstat`. Binary patches have git's deltas and zlib's packing; where a file repeats itself a lot, the place a piece is copied from can be another one |
+| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--pickaxe-regex`, `--pickaxe-all`, `--find-object` of a file, `--diff-filter`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `--objects`, `--stdin` and `--glob` for `rev-list`, `-L` for lines, patterns and functions; `--check` and `--exit-code` | `--boundary`, `--full-history`, `--filter`, `--disk-usage`, `--graph` with `-z`, `--cc` with a search in changes |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
 | `branch`, `tag`, `for-each-ref` | lists with `--format`, `--sort`, `--contains`, `--merged`, `--points-at`, `-v`, `-n` | `%(trailers)`, `%(raw)`, `%(describe)`, columns |
 | `config` | every command and option, also the older ones: all scopes, `--type`, `--show-origin`, changes under git's own lock | `edit`, `--get-urlmatch`, sections like `[a.b]` |
-| `ls-files` | every list and option, with `--format`, `--error-unmatch`, `-x` and `--directory` | `--with-tree`, `--eol`, `-X`, paths that are left out next to others |
+| `ls-files` | every list and option, with `--format`, `--error-unmatch`, `-x`, `--eol` and `--directory` | `--with-tree`, `-X`, paths that are left out next to others |
 | `ls-tree`, `cat-file` | every option but these; `--batch`, `--batch-check` and `--batch-command` answer line by line | `cat-file --textconv`, `--filters`, `--follow-symlinks` |
 | `diff-tree`, `diff-index`, `diff-files` | two trees or a commit, `-r`, `-t`, `--root`, with the options for changes below | `--stdin`, merges, files in conflict |
 | `describe`, `name-rev` | every option but these | `describe` of a file, `name-rev --stdin` |
@@ -71,7 +71,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 
 | Command | Answered |
 |---|---|
-| `add` | every form but `-p`, `-e`, `--renormalize`, `--refresh` and submodules, from any folder |
+| `add` | every form but `-p`, `-e`, `--refresh` and submodules, from any folder |
 | `commit` | what is staged, `-a`, or some paths (`-i`, `-o`); a message from `-m`, `-F`, `-C`, `-c`, `--fixup`, `--squash` or an editor, with `-s`, `--trailer`, `--cleanup` and `-v`; `--amend`, `--author`, `--date`, `--reset-author`, `--dry-run`; hooks; commits that end a merge, a pick or a revert. No signing, `-p` or templates |
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |
 | `checkout -- PATHS`, `restore` | from the index or a tree, `--staged`, `--worktree`, `--ours`, `--theirs`. No patterns, `-m` or `-p` |

@@ -58,7 +58,7 @@ pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { st
         }
         else if !q.shape.take(a)? { fail lib.Pass {} }
     }
-    if q.seek.looks() && (q.outside || q.joined || q.shape.check || q.shape.within.is_some() || q.shape.back || q.shape.style.blank != .Counts) { fail lib.Pass {} }
+    if q.seek.looks() && (q.outside || q.joined || q.shape.within.is_some() || q.shape.back || q.shape.style.blank != .Counts) { fail lib.Pass {} }
     q.shape.finish(true)?
     q
 }
@@ -69,7 +69,10 @@ priv struct Sides { revs: Vec<lib.Named>, specs: Vec<lib.Spec>, files: Vec<str>,
 pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     q.seek.prepare()?
     if q.outside { return outside(mut q, start)? }
-    let repo: lib.Repo = lib.open_anywhere(start)?
+    let repo: lib.Repo = try { lib.open_anywhere(start)? } catch {
+        // Two files can be compared anywhere.
+        lib.Pass {} => if q.words.len() + q.paths.len() == 2 && lib.edge_of_search()?.is_some() { return outside(mut q, start, false)? } else { fail lib.Pass {} },
+    }
     repo.config.plain("disk short")?
     repo.config.plain_disk()?
     q.shape.style.paint.settle(repo.config, "diff")?
@@ -176,16 +179,17 @@ priv fn put_pair(q: DiffQuery, mut store: lib.Store, c: lib.Changes, mut out: st
     if out.len() > 0 { lib.write_out(out)? } else { 0 }
 }
 
-/// `git diff --no-index A B`. Ends with 1 when they differ.
-priv fn outside(mut q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+/// `git diff --no-index A B`, for two files or two folders. Ends with 1 when they differ.
+priv fn outside(mut q: DiffQuery, start: lib.Start, asked: bool = true) -> u8 needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let both: Vec<str> = q.words.clone()
     for p in q.paths { both.push(p.clone()) }
-    if both.len() != 2 || q.cached || q.parted || q.shape.raw || q.shape.check || both[0] == "-" || both[1] == "-" { fail lib.Pass {} }
-    start.enter()?
+    if both.len() != 2 && asked { let _ = lib.complain("usage: git diff --no-index [<options>] <path> <path>\n"); lib.ReadSys.leave(129) }
+    if both.len() != 2 || q.cached || q.parted { fail lib.Pass {} }
     // A repository around it only has a say in colours and in how long names of objects are.
     let repo: Option<lib.Repo> = try { .Some(lib.open_repo_with(start)?) } catch { lib.Pass {} => .None }
     let config: lib.Config = if repo is .Some(r) { r.config } else { lib.user_config("")? }
     q.shape.style.paint.settle(config, "diff")?
+    q.shape.sound()
     q.shape.habits(config)?
     q.shape.signed("1/", "2/")
     if q.shape.within is .Some(folder) { if folder.is_empty() && (if repo is .Some(r) { r.prefix.is_empty() } else { true }) { q.shape.within = .None } else { fail lib.Pass {} } }
@@ -194,31 +198,90 @@ priv fn outside(mut q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Env, s
     store.wanted = short
     let done: Option<u8> = try {
         let c: lib.Changes = lib.Changes.new()
-        let sides: Vec<lib.Version> = []
-        for p in both {
-            let f: lib.Facts = lib.look(p)
-            if p == "/dev/null" { sides.push(lib.NOTHING); continue }
-            if f.kind is .Missing { let _ = lib.complain("error: Could not access '${if repo is .Some(r) && !p.starts_with("/") { r.prefix } else { "" }}$p'\n"); lib.ReadSys.leave(1); fail lib.Pass {} }
-            if !(f.kind is .File) || !lib.is_plain(p) { fail lib.Pass {} }
-            let st: std.sys.CStat = std.sys.zero_stat()
-            if lib.StatSys.stat(lib.c_path(p), mut st) != 0 { fail lib.Pass {} }
-            let .Some(data) = lib.read_small(p, 268435456)? else { fail lib.Pass {} }
-            sides.push(lib.Version { mode: if std.sys.stat_mode(st) & 0o100 != 0 { 0x81ED } else { 0x81A4 }, id: lib.hash_blob(data), on_disk: true })
-        }
-        if sides[0].id != sides[1].id || sides[0].mode != sides[1].mode {
-            c.add_pair(if sides[0].mode == 0 { both[1] } else { both[0] }, if sides[1].mode == 0 { both[0] } else { both[1] }, sides[0], sides[1])
-        }
+        c.outside = true
+        let shown: str = if repo is .Some(r) { r.prefix.clone() } else { "" }
+        let (a, b): (End, End) = (end_of(both[0], shown, mut c)?, end_of(both[1], shown, mut c)?)
+        // A folder beside a file stands for the file of that name in it.
+        if a.folder && !b.folder && b.mode != 0 { a = end_of(under(both[0], last_part(both[1])), shown, mut c)? }
+        else if b.folder && !a.folder && a.mode != 0 { b = end_of(under(both[1], last_part(both[0])), shown, mut c)? }
+        pair_up(a, b, mut c)?
         if q.shape.back { c.turn() }
+        if q.shape.renames { lib.find_renames(mut store, mut c, false, Map.new(), q.shape.alike)? }
+        c.only(q.shape.filter)
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         let code: u8 = put_pair(q, mut store, c, mut out)?
-        .Some(if code != 0 { code } else if c.list.len() > 0 && (out.len() > 0 || q.shape.quiet) { 1 } else { 0 })
+        q.shape.code = true
+        q.shape.summary = false
+        .Some(if code != 0 { code } else { (if q.shape.check && out.len() > 0 { 2u8 } else { 0 }) + (if q.shape.found(mut store, c, false)? { 1 } else { 0 }) })
     } catch { lib.Pass {} => .None }
     if done is .Some(code) { lib.ReadSys.leave(code.to_i32()) }
     lib.close_store(move store)
     fail lib.Pass {}
 }
 
+/// One side of a comparison outside a repository. `mode` is 0 where nothing is, which `/dev/null` stands for. `piped`: it can only be read once.
+priv struct End { path: str, mode: u32, folder: bool, piped: bool }
+
+priv fn under(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+priv fn last_part(p: str) -> str { let at: u64 = p.len(); while at > 0 && p.byte(at - 1) != '/' { at -= 1 }; p[at..].clone() }
+
+/// Looks at one. What isn't a file is read at once, and kept under its name.
+priv fn end_of(p: str, prefix: str, mut c: lib.Changes) -> End needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if p == "/dev/null" { return End { path: p.clone(), mode: 0, folder: false, piped: false } }
+    if p == "-" { c.turned.insert(std.bytes.of_str(p), std.bytes.Bytes.into_vec(lib.read_small("/dev/stdin", 1 << 30)? ?? std.bytes.Bytes.new())); return End { path: p.clone(), mode: 0x81A4, folder: false, piped: true } }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(p, mut st) != 0 { let _ = lib.complain("error: Could not access '${if p.starts_with("/") { "" } else { prefix }}$p'\n"); lib.ReadSys.leave(1) }
+    let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+    if kind == 0o120000u32 {
+        // One that leads to a pipe stands for it.
+        let there: std.sys.CStat = std.sys.zero_stat()
+        if lib.StatSys.stat(lib.c_path(p), mut there) == 0 && std.sys.stat_mode(there).to_u32() & 0o170000u32 == 0o010000u32 { kind = 0o010000u32 } else {
+            let to: std.bytes.Bytes = bit.sys.read_link(std.bytes.of_str(p)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+            c.turned.insert(std.bytes.of_str(p), std.bytes.Bytes.into_vec(move to))
+            return End { path: p.clone(), mode: 0xA000, folder: false, piped: false }
+        }
+    }
+    if kind == 0o040000u32 { return End { path: p.clone(), mode: 0x4000, folder: true, piped: false } }
+    if kind == 0o010000u32 {
+        c.turned.insert(std.bytes.of_str(p), std.bytes.Bytes.into_vec(lib.read_small(p, 1 << 30)? ?? std.bytes.Bytes.new()))
+        return End { path: p.clone(), mode: 0x81A4, folder: false, piped: true }
+    }
+    if kind != 0o100000u32 { fail lib.Pass {} }
+    End { path: p.clone(), mode: if std.sys.stat_mode(st).to_u32() & 0o100 != 0 { 0x81ED } else { 0x81A4 }, folder: false, piped: false }
+}
+
+/// Adds what differs between two files, or in two folders.
+priv fn pair_up(a: End, b: End, mut c: lib.Changes) needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let none: End = End { path: "/dev/null", mode: 0, folder: false, piped: false }
+    if a.folder || b.folder {
+        if !a.folder && a.mode != 0 { pair_up(a, none, mut c)?; pair_up(none, b, mut c)?; return }
+        if !b.folder && b.mode != 0 { pair_up(none, b, mut c)?; pair_up(a, none, mut c)?; return }
+        let (left, right): (Vec<str>, Vec<str>) = (if a.folder { listed(a.path)? } else { [] }, if b.folder { listed(b.path)? } else { [] })
+        let (i, k): (u64, u64) = (0, 0)
+        while i < left.len() || k < right.len() {
+            let way: std.Ordering = if i == left.len() { .Greater } else if k == right.len() { .Less } else { std.bytes.cmp(std.bytes.of_str(left[i]), std.bytes.of_str(right[k])) }
+            let one: End = if way != .Greater { i += 1; end_of(under(a.path, left[i - 1]), "", mut c)? } else { End { path: "/dev/null", mode: 0, folder: false, piped: false } }
+            let two: End = if way != .Less { k += 1; end_of(under(b.path, right[k - 1]), "", mut c)? } else { End { path: "/dev/null", mode: 0, folder: false, piped: false } }
+            pair_up(one, two, mut c)?
+        }
+        return
+    }
+    if a.mode == 0 && b.mode == 0 { return }
+    if a.mode != 0 && b.mode != 0 && a.mode == b.mode && c.disk(std.bytes.of_str(a.path))? == c.disk(std.bytes.of_str(b.path))? { return }
+    let old: lib.Version = if a.mode == 0 { lib.NOTHING } else { lib.Version { mode: a.mode, id: lib.NO_ID, on_disk: true, piped: a.piped } }
+    let new: lib.Version = if b.mode == 0 { lib.NOTHING } else { lib.Version { mode: b.mode, id: lib.NO_ID, on_disk: true, piped: b.piped } }
+    c.add_pair(if a.mode == 0 { b.path } else { a.path }, if b.mode == 0 { a.path } else { b.path }, old, new)
+}
+
+priv fn listed(folder: str) -> Vec<str> needs { std.os.Libc } fails { lib.Pass } {
+    let out: Vec<str> = [e.name.clone() for e in lib.inside(folder)? if e.name != "." && e.name != ".."]
+    out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) }
+    out
+}
+
 priv fn compare(mut q: DiffQuery, repo: lib.Repo, sides: Sides, index: lib.Index, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store) -> u8 needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    q.shape.sound()
     let revs: Vec<lib.Named> = sides.revs.clone()
     let specs: Vec<lib.Spec> = sides.specs.clone()
     if q.joined && (revs.len() > 0 || q.cached) { fail lib.Pass {} }
@@ -279,7 +342,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         let code: u8 = put_pair(q, mut store, c, mut out)?
         if code != 0 { return code }
-        return if q.shape.check { if out.len() > 0 { 2 } else { 0 } } else if c.list.len() > 0 && (q.shape.quiet || q.shape.code) { 1 } else { 0 }
+        return (if q.shape.check && out.len() > 0 { 2u8 } else { 0 }) + (if q.shape.found(mut store, c, false)? { 1 } else { 0 })
     }
     if revs.len() == 0 && !q.cached {
         lib.compare_disk(repo, index, specs, mut c)?
@@ -375,6 +438,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     if q.shape.within is .Some(folder) { let to: str = near(repo, folder); if !to.is_empty() { try { lib.ReadSys.chdir(lib.c_path(to))? } catch { std.os.Errno { .. } => fail lib.Pass {} } } }
     let none: lib.Cooked = lib.Cooked.none()
     q.shape.put(mut store, c, mut out, mut none, 0)?
+    let found: bool = q.shape.found(mut store, c, false)?
     if c.said.len() > 0 && !q.shape.quiet {
         let (shown, rest): (Set<Vec<u8>>, Set<Vec<u8>>) = (Set.new(), Set.new())
         let counts: bool = q.shape.numbers || q.shape.stat || q.shape.short
@@ -399,8 +463,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     let code: u8 = if out.len() > 0 { lib.write_out(out)? } else { 0 }
     if c.stale { bit.renew.quietly(repo) }
     if code != 0 { return code }
-    if q.shape.check { return if out.len() > 0 { 2 } else { 0 } }
-    if (c.list.len() > 0 || clashes.len() > 0 && out.len() > 0) && (q.shape.quiet || q.shape.code) { 1 } else { 0 }
+    (if q.shape.check && out.len() > 0 && !q.shape.quiet { 2u8 } else { 0 }) + (if found || clashes.len() > 0 && out.len() > 0 && (q.shape.quiet || q.shape.code) { 1 } else { 0 })
 }
 
 /// The folder of `--relative`, from the top: the current one unless another is named.
@@ -410,7 +473,7 @@ priv fn near(repo: lib.Repo, folder: str) -> str {
     out
 }
 
-priv fn head_tree(repo: lib.Repo, mut store: lib.Store) -> lib.Oid needs { std.os.Libc } fails { lib.Pass } {
+priv fn head_tree(repo: lib.Repo, mut store: lib.Store) -> lib.Oid needs { lib.ReadSys, std.os.Libc } fails { lib.Pass } {
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     let r: Result<lib.Oid, lib.Pass> = try { lib.peel_to_tree(mut store, lib.resolve(repo, packed, mut store, "HEAD")?)? }
     lib.unmap(move packed)

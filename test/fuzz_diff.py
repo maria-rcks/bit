@@ -95,6 +95,8 @@ def command(r):
     if r.random() < .1: a.insert(1, r.choice(["-M90%", "-M5", "-M80%", "-M100%", "--find-renames=30%", "-M99", "-M05", "-M3%"]))
     if r.random() < .06: a[1:1] = r.choice([["-Gx"], ["-G", "= [0-9]+"], ["-Sfoo"], ["-S", "  "], ["-G", "^$"], ["-Snote"], ["-G", "plain|line"]])
     if r.random() < .08: a[1:1] = r.choice([["-W"], ["--function-context", "-U1"], ["--inter-hunk-context=2"], ["-W", "-U0"], ["--inter-hunk-context=5", "-U1"], ["-a"], ["--text"]])
+    # What tells by the exit code, and lists that exclude each other.
+    if r.random() < float(os.environ.get("CODES", .06)): a[1:1] = r.sample(["--check", "--exit-code", "--check", "--exit-code", "--quiet", "-s", "-w", "-b", "--ignore-blank-lines", "--stat", "--raw", "-p", "--name-only", "--summary", "--abbrev", "-a", "--binary"], r.choice([1, 2, 2, 3]))
     if r.random() < .3: a += ["--"] + [r.choice(NAMES + ["d0", "d1/", "*.c", "very", "nope", ":!d2", "d*/sub"]) for _ in range(r.choice([1, 1, 2]))]
     if r.random() < .06: a += [r.choice(NAMES[:6])] * ("--" not in a) + ["--stat"]
     return a

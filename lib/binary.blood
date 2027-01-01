@@ -6,12 +6,97 @@ priv const SIGNS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
 /// What turns `old` into `new`, and then the way back.
 pub fn put_binary(old: [u8], new: [u8], mut out: std.bytes.Bytes) {
     out.push_str("GIT binary patch\n")
-    for side in [new, old] {
-        out.push_str("literal ${side.len}\n")
+    for (from, side) in [(old, new), (new, old)] {
         // Nothing at all has several packed forms. This is zlib's.
-        if side.len == 0 { put_lines(b"\x78\x01\x03\x00\x00\x00\x00\x01", mut out) } else { put_lines(std.compress.deflate.deflate_zlib_level(side, 1), mut out) }
+        let whole: Vec<u8> = if side.len == 0 { b"\x78\x01\x03\x00\x00\x00\x00\x01".to_vec() } else { packed_fast(side) }
+        let delta: Vec<u8> = if side.len == 0 || from.len == 0 { [] } else { delta_of(from, side) }
+        let short: Vec<u8> = if delta.is_empty() { [] } else { packed_fast(delta) }
+        if !short.is_empty() && delta.len() <= whole.len() && short.len() < whole.len() {
+            out.push_str("delta ${delta.len()}\n")
+            put_lines(short, mut out)
+        } else {
+            out.push_str("literal ${side.len}\n")
+            put_lines(whole, mut out)
+        }
         out.push_byte('\n')
     }
+}
+
+priv const BLOCK: u64 = 16
+
+/// What turns `old` into `new`, in the same steps as git's: blocks of 16 bytes of the old file are looked for at the last 16 bytes up to each place, and
+/// count when at least 4 bytes from there on are the same.
+priv fn delta_of(old: [u8], new: [u8]) -> Vec<u8> {
+    let blocks: u64 = if old.len <= BLOCK || old.len >= 0xFFFF_FFFF { 0 } else { (old.len - 1) / BLOCK }
+    let size: u64 = 16
+    while size < blocks { size *= 2 }
+    let heads: Vec<u32> = Vec.filled(size, 0u32)
+    let next: Vec<u32> = Vec.filled(blocks + 1, 0u32)
+    // From the end, so that the first one comes first. Of equal ones in a row the first stands for all. Numbers begin at 1.
+    let n: u64 = blocks
+    while n > 0 {
+        let at: u64 = (n - 1) * BLOCK + 1
+        if !(n > 1 && std.bytes.eq(old[at - BLOCK..at], old[at..at + BLOCK])) {
+            let slot: u64 = mixed(old, at) & (size - 1)
+            next[n] = heads[slot]
+            heads[slot] = n.to_u32()
+        }
+        n -= 1
+    }
+    let out: Vec<u8> = []
+    for s in [old.len, new.len] { let left: u64 = s; while left >= 128 { out.push((left & 127 | 128).to_u8()); left = left >> 7 }; out.push(left.to_u8()) }
+    let (at, kept): (u64, u64) = (BLOCK, 0)
+    let (most, from): (u64, u64) = (0, 0)
+    while at < new.len {
+        // What is left of a long match goes on, unless it is short and there is a longer one.
+        if most < 4096 {
+            let k: u64 = heads[mixed(new, at - (BLOCK - 1)) & (size - 1)].to_u64()
+            let tries: u64 = 0
+            while k != 0 && tries < 64 {
+                let b: u64 = (k - 1) * BLOCK + 1
+                if std.bytes.eq(old[b..b + BLOCK], new[at - (BLOCK - 1)..at + 1]) {
+                    let same: u64 = std.bytes.common_prefix_len(old[b + (BLOCK - 1)..], new[at..])
+                    if same > most { most = same; from = b + (BLOCK - 1) }
+                    tries += 1
+                }
+                k = next[k].to_u64()
+            }
+        }
+        if most < 4 { at += 1; most = 0; continue }
+        // What was already written out, 127 bytes at a time, isn't taken back.
+        let fixed: u64 = kept + (at - kept) / 127 * 127
+        while at > fixed && from > 0 && old[from - 1] == new[at - 1] { at -= 1; from -= 1; most += 1 }
+        put_added(new[kept..at], mut out)
+        let n: u64 = std.num.min(most, 65536)
+        put_copied(from, n, mut out)
+        from += n
+        at += n
+        most -= n
+        kept = at
+    }
+    put_added(new[std.num.min(kept, new.len)..], mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn mixed(d: [u8], at: u64) -> u64 {
+    let h: u64 = std.bytes.load_u64_le(d, at) * 0x9E37_79B9_7F4A_7C15 ^ std.bytes.load_u64_le(d, at + 8) * 0xC2B2_AE3D_27D4_EB4F
+    h ^ h >> 29
+}
+
+priv fn put_added(d: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < d.len { let n: u64 = std.num.min(127, d.len - at); out.push(n.to_u8()); out.push_bytes(d[at..at + n]); at += n }
+}
+
+/// A step that copies: a byte that says which of the others follow, those of the place and of the length that aren't 0.
+priv fn put_copied(from: u64, n: u64, mut out: Vec<u8>) {
+    let head: u64 = out.len()
+    out.push(0)
+    let says: u8 = 128
+    for i in 0..4u64 { let b: u8 = (from >> i * 8 & 255).to_u8(); if b != 0 { out.push(b); says = says | (1u64 << i).to_u8() } }
+    if n != 65536 { for i in 0..2u64 { let b: u8 = (n >> i * 8 & 255).to_u8(); if b != 0 { out.push(b); says = says | (16u64 << i).to_u8() } } }
+    out[head] = says
 }
 
 /// Up to 52 bytes a line, after a letter that says how many.
