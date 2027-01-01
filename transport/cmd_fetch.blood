@@ -494,7 +494,11 @@ fn fetch(mut j: Job, program: str, first: transport.reach.Place, mut s: transpor
     // The notes too, so that a full disk is met before a ref has moved.
     if j.q.note { j.list(rows); j.note()? }
     changed = true
-    for n in stale { j.drop(n, summary) }
+    // All of them go, or none.
+    let stuck: str = if stale.is_empty() { "" } else { held(j.repo, stale) }
+    if !stuck.is_empty() { std.sys.Stdio.eprintln("error: could not delete references: $stuck") }
+    let unpruned: bool = !stuck.is_empty()
+    for n in stale { if !j.drop(n, summary, stuck.is_empty()) { unpruned = true } }
     // git takes it for a failure when there is nothing to fetch with a limit on history.
     let bad: bool = j.store(rows, plan) || (deep && rows.is_empty())
     // What came may have tags of its own: those are here now, or are asked for by themselves.
@@ -519,7 +523,7 @@ fn fetch(mut j: Job, program: str, first: transport.reach.Place, mut s: transpor
         }
         if !trouble.is_empty() { std.sys.Stdio.eprintln("error: cannot fetch the tags that follow: $trouble"); bad = true }
     }
-    if bad { 1 } else { 0 }
+    if bad || unpruned { 1 } else { 0 }
 }
 
 fn Job.note(j: Job) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -861,16 +865,33 @@ fn reason(repo: lib.Repo, name: str, old: Option<lib.Oid>) -> Option<(str, bool)
     if now is .Some(id) { if id == was { .None } else { .Some(("is at ${id.hex()} but expected ${was.hex()}", false)) } } else { .Some(("unable to resolve reference '$name'", false)) }
 }
 
+/// Why some of these refs can't be deleted now, in git's words: somebody holds a lock, and doesn't let go for a tenth of a second.
+pub fn held(repo: lib.Repo, names: Vec<str>) -> str needs { std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys } {
+    for n in 0..6 {
+        let why: str = ""
+        for name in names {
+            let path: str = "${repo.common}/$name"
+            if lib.named("$path.lock") { why = "cannot lock ref '$name': ${bit.lock.Error.text(bit.lock.Error.Held { path })}"; break }
+        }
+        let all: str = "${repo.common}/packed-refs"
+        if why.is_empty() && lib.named("$all.lock") { why = bit.lock.Error.text(bit.lock.Error.Held { path: all }) }
+        if why.is_empty() || n == 5 { return why }
+        std.time.sleep(std.time.millis(20))
+    }
+    ""
+}
+
 /// Deletes a ref whose origin is gone.
-fn Job.drop(mut j: Job, name: str, wide: u64) needs { Sys } {
-    if !j.change(name, .None, .None, "prune") { return }
+fn Job.drop(mut j: Job, name: str, wide: u64, free: bool) -> bool needs { Sys } {
+    if free && !j.change(name, .None, .None, "prune") { return false }
     j.say("-", "[deleted]", wide, "(none)", name, "")
-    if j.q.quiet { return }
+    if j.q.quiet { return true }
     for n in j.ours.names {
         if !n.ends_with("/HEAD") { continue }
         let to: Option<std.bytes.Bytes> = lib.read_small("${j.repo.common}/$n", 8192) catch { lib.Pass {} => .None }
         if to is .Some(d) { if std.bytes.eq(d, std.bytes.of_str("ref: $name\n")) { std.sys.Stdio.eprintln("   ($n has become dangling)") } }
     }
+    true
 }
 
 /// What happens to one of our refs, found out before the first is changed.

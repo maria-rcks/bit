@@ -73,6 +73,8 @@ struct Ask {
     /// `-m`: local changes that are in the way are merged with the new files, and conflicts are marked in the style of `--conflict`.
     joins: bool = false
     style: str = ""
+    /// `--ignore-other-worktrees`.
+    shares: bool = false
     /// Local changes in the way are told by [[MEETS]] and nothing else.
     tries: bool = false
     /// What the files had, which counts as staged while they move.
@@ -166,6 +168,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
         else if word == "--detach" && !restore { q.detach = true }
         else if (word == "--no-track" || word == "--track" || word == "--track=direct" || word == "--track=inherit") && !restore { q.track = if word == "--no-track" { "no" } else if word == "--track=inherit" { "inherit" } else { "direct" } }
         else if word == "--guess" && !restore { q.guess = true }
+        else if (word == "--ignore-other-worktrees" || word == "--no-ignore-other-worktrees") && !restore { q.shares = !word.starts_with("--no") }
         else if word == "--merge" { q.joins = true }
         else if word == "--discard-changes" && switch && (for w in args { if (w.to_str() ?? "") == "-m" || (w.to_str() ?? "") == "--merge" { break true } } else { false }) { std.sys.Stdio.eprintln("fatal: '--discard-changes' cannot be used with '--merge'"); fail Quit { status: 128 } }
         else if (word == "--conflict" || word.starts_with("--conflict=")) {
@@ -628,7 +631,7 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             let name: [u8] = from.path(e)
             if !lib.covers(specs, name) { continue }
             // An equal entry stays, with what it knows about its file.
-            if ix.at(name) is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id { continue } }
+            if ix.at(name) is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id && (ix.entries[i].ext & bit.index.INTENT_TO_ADD) == 0 { continue } }
             // From a tree git also changes what is left out, in ways of its own.
             if ix.at(name) is .Some(i) { if bit.sparse.skips(ix.entries[i]) { fail lib.Pass {} } } else if rules is .Some(r) { if !r.takes(name) { fail lib.Pass {} } }
             puts.push(bit.index.Put { path: name.to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() })
@@ -1010,7 +1013,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
         // Without a branch `switch` refuses.
         if to.branch is .None && q.command is .Switch && !(to.name == "HEAD") { fail lib.Pass {} }
         if to.branch is .Some(b) {
-            if !(branch == .Some(b.clone())) && in_use(repo, b)? {
+            if !q.shares && !(branch == .Some(b.clone())) && in_use(repo, b)? {
                 let at: str = used_at(repo, b)?
                 std.sys.Stdio.eprintln("fatal: '$b' is already used by worktree at '$at'")
                 fail Quit { status: 128 }
@@ -1216,7 +1219,10 @@ priv fn check_new(q: Ask, repo: lib.Repo, packed: std.ReadMap, name: str) needs 
     let there: bool = lib.read_ref(repo, packed, "refs/heads/$name")?.is_some()
     if there && !q.reset { std.sys.Stdio.eprintln("fatal: a branch named '$name' already exists"); fail Quit { status: 128 } }
     // Another worktree can be on a branch that has no commit, or none any more.
-    if in_use(repo, name)? { fail lib.Pass {} }
+    if !q.shares && in_use(repo, name)? {
+        std.sys.Stdio.eprintln("fatal: '$name' is already used by worktree at '${used_at(repo, name)?}'")
+        fail Quit { status: 128 }
+    }
     // `a` and `a/b` can't both be branches. Better to know before files move.
     if !there {
         if lib.list_refs(repo, packed, "refs/heads/$name/")?.list.len() > 0 { fail lib.Pass {} }
@@ -1777,6 +1783,7 @@ priv fn join_work(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store
     needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
     let .Some(from) = old.tree else { fail lib.Pass {} }
+    if repo.config.find("merge", .None, "renormalize").is_some() { fail lib.Pass {} }
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
     let (was, next): (bit.index.Index, bit.index.Index) = (bit.index.Index.new(.Sha1), bit.index.Index.new(.Sha1))
     read_whole(mut was, mut store, from, ix)?

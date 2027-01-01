@@ -655,7 +655,7 @@ fn base(path: str, id: str, mode: str) -> Option<Base> {
 }
 
 /// What the patch was made from, as far as it says.
-fn bases(d: [u8]) -> Vec<Base> fails { lib.Pass } {
+fn bases(d: [u8], strip: u64, under: str) -> Vec<Base> fails { lib.Pass } {
     let out: Vec<Base> = []
     let (path, id, mode, next_name): (str, str, str, str) = ("", "", "", "")
     let at: u64 = 0
@@ -671,7 +671,7 @@ fn bases(d: [u8]) -> Vec<Base> fails { lib.Pass } {
             let half: u64 = rest.len() / 2
             if rest.len() % 2 == 1 && rest.byte(half) == ' ' {
                 let (one, two): (str, str) = (named(rest[0..half].clone())?, named(rest[half + 1..].clone())?)
-                if one.starts_with("a/") && two.starts_with("b/") && one[2..] == two[2..] { next_name = one[2..].clone() }
+                if cut(one, strip) is .Some(x) { if cut(two, strip) is .Some(y) { if x == y { next_name = "$under$x" } } }
             }
         }
         else if lib.starts(l, b"index ") {
@@ -683,12 +683,19 @@ fn bases(d: [u8]) -> Vec<Base> fails { lib.Pass } {
         else if mode == "160000" && lib.starts(l, b"-Subproject commit ") && l.len >= 59 { id = lib.text(l[19..59])?.clone() }
         else if lib.starts(l, b"old mode ") { mode = lib.text(l[9..])?.trim().clone() }
         else if lib.starts(l, b"deleted file mode ") { mode = lib.text(l[18..])?.trim().clone() }
-        else if lib.starts(l, b"rename from ") { path = named(lib.text(l[12..])?)? }
-        else if lib.starts(l, b"copy from ") { path = named(lib.text(l[10..])?)? }
-        else if lib.starts(l, b"--- ") && path.is_empty() && !id.is_empty() { let n: str = named(lib.text(l[4..])?.split("\t")[0].clone())?; if n.starts_with("a/") { path = n[2..].clone() } }
+        else if lib.starts(l, b"rename from ") { path = "$under${cut(named(lib.text(l[12..])?)?, if strip > 0 { strip - 1 } else { 0 }) ?? ""}" }
+        else if lib.starts(l, b"copy from ") { path = "$under${cut(named(lib.text(l[10..])?)?, if strip > 0 { strip - 1 } else { 0 }) ?? ""}" }
+        else if lib.starts(l, b"--- ") && path.is_empty() && !id.is_empty() { let n: str = named(lib.text(l[4..])?.split("\t")[0].clone())?; if n != "/dev/null" { if cut(n, strip) is .Some(x) { path = "$under$x" } } }
     }
     if base(if path.is_empty() { next_name } else { path }, id, mode) is .Some(b) { out.push(b) }
     out
+}
+
+/// A name without its first folders, or nothing when it doesn't have that many.
+fn cut(name: str, folders: u64) -> Option<str> {
+    let at: u64 = 0
+    for _i in 0..folders { at = std.bytes.find_byte(name, at, name.len(), '/') + 1; if at > name.len() { return .None } }
+    .Some(name[at..].clone())
 }
 
 /// A name that may stand in quotes, letter by letter.
@@ -713,7 +720,12 @@ fn merge(repo: lib.Repo, d: Desk, quiet: bool) -> bool needs { Sys } fails { lib
     let index: str = "${d.dir}/patch-merge-index"
     let first: Option<lib.Oid> = bit.write.pick.head_if_any(repo)?
     let add: Vec<str> = ["update-index", "--add"]
-    let list: Vec<Base> = bases(patch)?
+    let (strip, under): (u64, str) = (1, "")
+    for w in words_in(d.get("apply-opt")?) {
+        if w.starts_with("-p") { strip = std.num.parse_u64(w[2..]) catch { _ => fail lib.Pass {} } }
+        else if w.starts_with("--directory=") { under = w[12..].clone(); while under.ends_with("/") { under = under[0..under.len() - 1].clone() }; if !under.is_empty() { under.push("/") } }
+    }
+    let list: Vec<Base> = bases(patch, strip, under)?
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
     let h: lib.History = lib.open_history(repo)
