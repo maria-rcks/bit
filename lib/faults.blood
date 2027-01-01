@@ -1,0 +1,93 @@
+/// What is wrong with the white space of a line, by `core.whitespace` and the `whitespace` attribute.
+namespace lib
+
+/// Which faults count. `tail`: spaces at the end. `ends`: empty lines at the end of the file. `mixed`: a space before a tab. `spaces`: as many spaces in
+/// front as a tab is wide. `tabs`: a tab in front. `cr`: a carriage return at the end is none.
+@derive(Copy, Eq)
+pub struct Faults { pub tail: bool = true, pub ends: bool = true, pub mixed: bool = true, pub spaces: bool = false, pub tabs: bool = false, pub cr: bool = false, pub width: u64 = 8 }
+
+/// Reads a list as the setting has it. Raises [[Pass]] for one that git has something to say about.
+pub fn Faults.read(words: str) -> Faults fails { Pass } {
+    let f: Faults = Faults {}
+    for raw in words.split(",") {
+        let w: str = raw.clone()
+        while w.starts_with(" ") { w = w[1..].clone() }
+        let on: bool = !w.starts_with("-")
+        if !on { w = w[1..].clone() }
+        match w {
+            "trailing-space" => { f.tail = on; f.ends = on },
+            "blank-at-eol" => { f.tail = on },
+            "blank-at-eof" => { f.ends = on },
+            "space-before-tab" => { f.mixed = on },
+            "indent-with-non-tab" => { f.spaces = on },
+            "tab-in-indent" => { f.tabs = on },
+            "cr-at-eol" => { f.cr = on },
+            // Git takes the start of a name for it, and words it doesn't know for nothing.
+            _ => {
+                if w.starts_with("tabwidth=") { f.width = std.num.parse_u64(w[9..].clone()) catch { _ => fail Pass {} }; if f.width == 0 || f.width > 62 { fail Pass {} } }
+                else { for one in ["trailing-space", "blank-at-eol", "blank-at-eof", "space-before-tab", "indent-with-non-tab", "tab-in-indent", "cr-at-eol"] { if one.starts_with(w) { fail Pass {} } } }
+            },
+        }
+    }
+    if f.tabs && f.spaces { fail Pass {} }
+    f
+}
+
+pub fn Faults.of(c: Config) -> Faults fails { Pass } { if c.text("core", .None, "whitespace")? is .Some(raw) { Faults.read(text(raw)?)? } else { Faults {} } }
+
+/// The attribute alone asks for all of them, and `-whitespace` for none.
+pub fn Faults.all(f: Faults) -> Faults { Faults { spaces: true, width: f.width } }
+pub fn Faults.none(f: Faults) -> Faults { Faults { tail: false, ends: false, mixed: false, width: f.width } }
+
+/// A part of a line: up to where it goes, and whether it is a fault.
+@derive(Copy)
+priv struct SpacePart { to: u64, wrong: bool }
+
+/// What is wrong with one line: its parts in front and where the spaces at its end begin.
+pub struct LineFaults { front: Vec<SpacePart>, pub tail: u64, pub end: u64, pub mixed: bool, pub spaces: bool, pub tabs: bool }
+
+/// A line without its end.
+pub fn Faults.look(f: Faults, line: [u8]) -> LineFaults {
+    let end: u64 = if f.cr && line.len > 0 && line[line.len - 1] == '\r' { line.len - 1 } else { line.len }
+    let tail: u64 = end
+    if f.tail { while tail > 0 && is_gap(line[tail - 1]) { tail -= 1 } }
+    let out: LineFaults = LineFaults { front: [], tail, end, mixed: false, spaces: false, tabs: false }
+    let (at, done): (u64, u64) = (0, 0)
+    while at < tail && (line[at] == ' ' || line[at] == '\t') {
+        if line[at] == ' ' { at += 1; continue }
+        if f.mixed && done < at { out.mixed = true; out.front.push(SpacePart { to: at, wrong: true }); out.front.push(SpacePart { to: at + 1, wrong: false }) }
+        else if f.tabs { out.tabs = true; out.front.push(SpacePart { to: at + 1, wrong: true }) }
+        else { out.front.push(SpacePart { to: at + 1, wrong: false }) }
+        at += 1
+        done = at
+    }
+    if f.spaces && at - done >= f.width { out.spaces = true; out.front.push(SpacePart { to: at, wrong: true }) }
+    out
+}
+
+pub fn LineFaults.any(f: LineFaults) -> bool { f.tail < f.end || f.mixed || f.spaces || f.tabs }
+
+/// What `--check` and `apply` call it.
+pub fn LineFaults.words(f: LineFaults) -> str {
+    let out: str = ""
+    for (wrong, what) in [(f.tail < f.end, "trailing whitespace"), (f.mixed, "space before tab in indent"), (f.spaces, "indent with spaces"), (f.tabs, "tab in indent")] {
+        if wrong { out = if out.is_empty() { what.clone() } else { "$out, $what" } }
+    }
+    out
+}
+
+/// Writes a line with its faults marked and the rest in the colour `hue`.
+pub fn LineFaults.put(f: LineFaults, line: [u8], hue: str, p: Paint, mut out: std.bytes.Bytes) {
+    let bad: str = p.start("diff.whitespace")
+    let at: u64 = 0
+    for s in f.front {
+        if s.wrong { out.push_str(bad) }
+        out.push_bytes(line[at..s.to])
+        if s.wrong { out.push_str("\x1b[m") }
+        at = s.to
+    }
+    if f.tail > at { out.push_str(hue); out.push_bytes(line[at..f.tail]); out.push_str("\x1b[m") }
+    at = std.num.max(at, f.tail)
+    if at < f.end { out.push_str(bad); out.push_bytes(line[at..f.end]); out.push_str("\x1b[m") }
+    out.push_bytes(line[f.end..])
+}

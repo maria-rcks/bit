@@ -78,6 +78,7 @@ def make(r, d):
         if r.random() < .7: open(p, "wb").write(old)
         if r.random() < .5: open(p, "wb").write(old.replace(b" ", b"  "))
     fuzz_log.tuned(r, g)
+    if r.random() < .25: g("config", *r.choice([["core.whitespace", r.choice(["-blank-at-eol", "trailing-space", "-trailing-space", "indent-with-non-tab", "tab-in-indent", "cr-at-eol", "indent-with-non-tab,tabwidth=3", "-space-before-tab,cr-at-eol", "-blank-at-eof"])], ["diff.wsErrorHighlight", "all"], ["diff.colorMoved", "zebra"], ["diff.colorMovedWS", "ignore-all-space"]]))
     fuzz_log.spoken(r, d, {**ENV, "HOME": d}, NAMES, .3)
     if r.random() < .3: open(d + "/new.txt", "w").write("a\nb\n"); g("add", "new.txt")
 def command(r):
@@ -87,6 +88,9 @@ def command(r):
         ["--exit-code", r.choice(["--summary", "--stat", "--shortstat", "--numstat", "--raw", "--name-only", "--name-status"])], ["--exit-code", "--summary", r.choice(["-p", "--stat", "--diff-filter=A"])], ["--quiet", r.choice(["--summary", "--diff-filter=D", "--no-renames"])], ["--abbrev=12"], ["--no-prefix"], ["--no-renames"], ["-M"], ["--stat=60"], ["--name-status", "--diff-filter=" + r.choice(["A", "D", "M", "R", "U", "T", "AMR", "d", "ad"])], ["--name-only", "--diff-filter=ACMR"], ["--diff-filter=M", "--stat"]])
     # Word by word, with what stands between spaces or with a rule for what a word is.
     if r.random() < float(os.environ.get("WORDS", .1)): a[1:1] = r.choice([["--word-diff"], ["--word-diff"], ["--word-diff=porcelain"], ["--word-diff=color"], ["--color-words"], ["--word-diff", "--color"], ["--word-diff=porcelain", "--color"], ["--color-words", "--no-color"], ["--word-diff=none"]]) + r.choice([[], [], [], ["-p"], ["--word-diff-regex=" + r.choice([".", "[a-z]+", "[A-Za-z0-9_]+|[^[:space:]]", "[[:alnum:]]+", "a|ab|b", "[^ ]*", "x*", "^ *[a-z]+", "[0-9]+|[a-z]+[(]?", "\\w+"])], ["-w"], ["-U0"], ["-W"]])
+    if r.random() < .05: a[1:1] = ["--color=always", "--ws-error-highlight=" + r.choice(["all", "old", "new", "context", "none", "default", "old,context"])]
+    # Lines that went to another place, with and without their spaces.
+    if r.random() < float(os.environ.get("MOVED", .08)): a[1:1] = ["--color=always"] + r.choice([["--color-moved"], ["--color-moved=" + r.choice(["plain", "blocks", "zebra", "dimmed-zebra", "default", "no"])], ["--color-moved", "--no-color-moved"], ["-c"][:0]]) + r.choice([[], [], ["--color-moved-ws=" + r.choice(["no", "ignore-space-at-eol", "ignore-space-change", "ignore-all-space", "allow-indentation-change", "ignore-space-change,ignore-all-space"])]])
     if r.random() < .1: a.insert(1, r.choice(["-M90%", "-M5", "-M80%", "-M100%", "--find-renames=30%", "-M99", "-M05", "-M3%"]))
     if r.random() < .06: a[1:1] = r.choice([["-Gx"], ["-G", "= [0-9]+"], ["-Sfoo"], ["-S", "  "], ["-G", "^$"], ["-Snote"], ["-G", "plain|line"]])
     if r.random() < .08: a[1:1] = r.choice([["-W"], ["--function-context", "-U1"], ["--inter-hunk-context=2"], ["-W", "-U0"], ["--inter-hunk-context=5", "-U1"], ["-a"], ["--text"]])

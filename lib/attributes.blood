@@ -2,7 +2,7 @@
 namespace lib
 
 /// The attributes files looked at so far, and their lines that matter, the weakest first.
-pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>> }
+pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, faults: Option<Faults>, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>> }
 
 /// The files a line of an attributes file is for, and what it says about them. `rank`: which file it is in, where the one closest to a path wins.
 priv struct Line { files: Rules, rank: u64, says: Vec<Word> }
@@ -27,7 +27,7 @@ pub fn Attributes.new(repo: Repo, faults: bool = true, disk: bool = true) -> Att
 }
 
 /// Keys of attributes that only the original can follow.
-priv const CONVERSIONS: [u8; 4] = ['f', 'i', 'e', 'w']
+priv const CONVERSIONS: [u8; 3] = ['f', 'i', 'e']
 
 priv const CONVERTING: [str; 3] = ["filter", "ident", "encoding"]
 
@@ -40,7 +40,7 @@ pub fn Attributes.of_complaints(repo: Repo) -> Attributes needs { std.sys.Env } 
 
 priv fn Attributes.about(repo: Repo, move words: Vec<str>) -> Attributes needs { std.sys.Env } {
     let compares: bool = words.contains("diff")
-    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, own: if compares { own_drivers(repo.config) } else { [] }, filters: filters_in(repo.config), wide: if compares { reads_utf8() } else { .None }, lines: [], sparse: sparse_one(repo), left: Map.new() }
+    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, own: if compares { own_drivers(repo.config) } else { [] }, filters: filters_in(repo.config), wide: if compares { reads_utf8() } else { .None }, faults: try { .Some(Faults.of(repo.config)?) } catch { Pass {} => .None }, lines: [], sparse: sparse_one(repo), left: Map.new() }
 }
 
 /// The filters that are set up. One that isn't does nothing.
@@ -117,6 +117,12 @@ priv fn Attributes.word(a: Attributes, name: [u8], key: u8) -> Option<Word> {
 
 /// What the attributes say about comparing a file. Only after [[Attributes.look]].
 pub fn Attributes.kind(a: Attributes, name: [u8]) -> Treatment {
+    let out: Treatment = a.comparing(name)
+    if a.words.contains("whitespace") { if a.word(name, 'w') is .Some(w) { out.faults = w.kind.faults } }
+    out
+}
+
+priv fn Attributes.comparing(a: Attributes, name: [u8]) -> Treatment {
     // `binary` stands for `-diff` where it is said, unless something after it takes it back.
     let settled: bool = false
     let k: u64 = a.lines.len()
@@ -247,7 +253,10 @@ priv fn Attributes.weigh(a: Attributes, word: [u8]) -> Option<Word> fails { Pass
         'd' => { w.kind = if sign == '-' { Treatment { sort: 'b' } } else if sign == '!' { Treatment {} } else if bare { Treatment { sort: 't' } } else { kind_named(value, a.own) } },
         'b' => { if !signed && !bare { fail Pass {} } },
         'f' | 'e' | 'i' => { if converting(word, a.filters) is .Some((_, counts)) { w.counts = counts } },
-        'w' => { w.counts = sign != '!' },
+        'w' => {
+            let usual: Faults = a.faults ?? { fail Pass {} }
+            if sign == '-' { w.kind.faults = .Some(usual.none()) } else if sign != '!' { w.kind.faults = .Some(if bare { usual.all() } else { Faults.read(text(value)?)? }) }
+        },
         _ => {},
     }
     .Some(w)

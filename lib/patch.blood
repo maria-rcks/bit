@@ -31,6 +31,10 @@ pub struct PatchStyle {
     pub most_name: u64 = 0
     pub most_files: u64 = 0
     pub paint: Paint = Paint.new()
+    pub moving: Moving = Moving {}
+    /// Which white space is wrong, and on which lines that shows: 1 for new ones, 2 for old ones and 4 for the others.
+    pub faults: Faults = Faults {}
+    pub watch: u8 = 1
     /// `--minimal`: the smallest difference, however long it takes to find.
     pub minimal: bool = false
     /// Whether indentation decides where a change begins that fits in several places.
@@ -65,8 +69,8 @@ pub enum Blank { Counts, Ignored, AmountIgnored, EndIgnored }
 /// The two contents of one change and what they say.
 priv struct Pair { old: Vec<u8>, new: Vec<u8>, bad: bool }
 
-/// What one change adds to the output: its text for a patch, or its counts.
-priv struct Piece { text: std.bytes.Bytes, added: u64, removed: u64, binary: bool, bad: bool, eof: u64 = 0xFFFFFFFF }
+/// What one change adds to the output: its text for a patch, or its counts. With `ends` it still has to get its colours, see [[painted]].
+priv struct Piece { text: std.bytes.Bytes, added: u64, removed: u64, binary: bool, bad: bool, ends: Option<(u64, (u64, u64), Faults)> = .None }
 
 priv struct Source { places: Vec<Place>, old: Vec<u64>, new: Vec<u64>, links: Vec<u64>, bases: Vec<(u64, Vec<u8>)> }
 
@@ -241,6 +245,12 @@ pub fn put_cooked(mut store: Store, c: Changes, style: PatchStyle, mut out: std.
         for some in move made { for piece in move some { pieces.push(move piece) } }
     }
     for piece in pieces { if piece.bad { fail Pass {} } }
+    // Lines can move from one file to another, so all of them are looked at together.
+    if style.format == .Patch && style.paint.on && style.moving.how != 'n' {
+        let marks: Vec<Vec<u8>> = moved_lines([p.text.clone() for p in pieces if p.ends.is_some()], style.moving)
+        marks.reverse()
+        for p in mut pieces { if p.ends.is_some() { p.paint(marks.pop() ?? [], style) } }
+    }
     match style.format {
         .Patch => {
             for i in 0..pieces.len() { if c.list[i].clash { out.push_str("* Unmerged path "); out.push_bytes(c.name(i)); out.push_byte('\n'); continue }; put_header(mut store, c, i, pieces[i], digits[i], style, mut out)? }
@@ -470,7 +480,7 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
         if same || not_text(b, e.kind, style) { return piece }
         let cut: u64 = if style.context == 0 { equal_end(a, b) } else { 0 }
         let diff: Diff = room.diff(a[0..a.len - cut], b[0..b.len - cut], false, false)
-        put_faults(diff, c.name(i), a, b, style, mut piece.text)
+        put_faults(diff, c.name(i), a, b, style, e.kind.faults ?? style.faults, mut piece.text)
         room.take_back(move diff)
         return piece
     }
@@ -511,7 +521,10 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
             }
             if rule.is_none() { rule = style.usual.clone() }
             piece.text = worded(piece.text, style.words, rule, style.paint) ?? { piece.bad = true; return piece }
-        } else if style.paint.on { piece.text = painted(piece.text, eof_blank(a, b), blank_tail(a), style.paint) }
+        } else if style.paint.on {
+            piece.ends = .Some((eof_blank(a, b), blank_tail(a), e.kind.faults ?? style.faults))
+            if style.moving.how == 'n' { piece.paint([], style) }
+        }
     }
     if style.no_empty { let n: (u64, u64) = diff.counts(idle, style.context, style.between); piece.added = n.0; piece.removed = n.1 } else { for change in diff.changes {
         piece.added += change.new_count
@@ -521,8 +534,15 @@ priv fn make_piece(c: Changes, i: u64, pair: Pair, style: PatchStyle, mut room: 
     piece
 }
 
+/// Puts the colours in. `marks`: see [[moved_lines]].
+priv fn Piece.paint(mut p: Piece, marks: Vec<u8>, style: PatchStyle) {
+    let .Some((eof, was, faults)) = p.ends else { return }
+    p.text = painted(p.text, eof, was, style.paint, faults, style.watch, marks)
+    p.ends = .None
+}
+
 /// What git takes for white space here: no form feed and no vertical tab.
-priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
 
 /// Where the empty lines at the end of `b` begin, when it has more of them than `a`: the number of the first, or nowhere.
 priv fn eof_blank(a: [u8], b: [u8]) -> u64 {
@@ -549,16 +569,6 @@ priv fn blank_tail(d: [u8]) -> (u64, u64) {
     (n, lines)
 }
 
-/// What is wrong with the spaces of a line: spaces at its end from `tail` on, and a space before a tab at its start.
-priv fn faults_of(line: [u8]) -> (u64, bool) {
-    let tail: u64 = line.len
-    while tail > 0 && is_gap(line[tail - 1]) { tail -= 1 }
-    let mixed: bool = false
-    let space: bool = false
-    for b in line[0..tail] { if b == '\t' { if space { mixed = true } } else if b == ' ' { space = true } else { break } }
-    (tail, mixed)
-}
-
 /// Whether a line is one of those a merge leaves in a file with conflicts.
 priv fn is_marker(line: [u8]) -> bool {
     if line.len < 7 || !(line[0] == '<' || line[0] == '>' || line[0] == '=' || line[0] == '|') { return false }
@@ -567,7 +577,7 @@ priv fn is_marker(line: [u8]) -> bool {
 }
 
 /// `--check`: what is wrong with the new lines.
-priv fn put_faults(diff: Diff, name: [u8], a: [u8], b: [u8], style: PatchStyle, mut out: std.bytes.Bytes) {
+priv fn put_faults(diff: Diff, name: [u8], a: [u8], b: [u8], style: PatchStyle, faults: Faults, mut out: std.bytes.Bytes) {
     // Where each line begins.
     let at: u64 = 0
     let line: u64 = 0
@@ -583,64 +593,60 @@ priv fn put_faults(diff: Diff, name: [u8], a: [u8], b: [u8], style: PatchStyle, 
             line += 1
             let where_: str = ":$line: "
             if is_marker(text) { out.push_bytes(shown); out.push_str("${where_}leftover conflict marker\n") }
-            let (tail, mixed): (u64, bool) = faults_of(text)
-            if tail == text.len && !mixed { continue }
+            let found: LineFaults = faults.look(text)
+            if !found.any() { continue }
             out.push_bytes(shown)
-            out.push_str(where_)
-            if tail < text.len { out.push_str("trailing whitespace") }
-            if mixed { out.push_str(if tail < text.len { ", space before tab in indent" } else { "space before tab in indent" }) }
-            out.push_str(".\n")
-            if style.paint.on { put_added(text, false, style.paint, mut out) } else { out.push_byte('+'); out.push_bytes(text) }
+            out.push_str("$where_${found.words()}.\n")
+            if style.paint.on { put_faulty('+', text, found, "diff.new", style.paint, mut out) } else { out.push_byte('+'); out.push_bytes(text) }
             out.push_byte('\n')
             let _ = k
         }
     }
-    if eof != std.u64.MAX { out.push_bytes(shown); out.push_str(":$eof: new blank line at EOF.\n") }
+    if eof != std.u64.MAX && faults.ends { out.push_bytes(shown); out.push_str(":$eof: new blank line at EOF.\n") }
 }
 
-/// A new line with its faults marked.
-priv fn put_added(line: [u8], empty_end: bool, p: Paint, mut out: std.bytes.Bytes) {
-    if empty_end {
-        let end: u64 = if line.len > 0 && line[line.len - 1] == '\r' { line.len - 1 } else { line.len }
-        out.push_str(p.start("diff.whitespace"))
-        out.push_byte('+')
-        out.push_bytes(line[0..end])
-        out.push_str("\x1b[m")
-        if end < line.len { out.push_byte('\r') }
-        return
-    }
-    p.put("diff.new", "+", mut out)
-    let (tail, mixed): (u64, bool) = faults_of(line)
-    let at: u64 = 0
-    if mixed || tail > 0 {
-        // Spaces before a tab are marked, other tabs and spaces before the first letter get no colour once there is a tab.
-        let last: u64 = 0
-        for k in 0..tail { if line[k] == '\t' { last = k + 1 } else if line[k] != ' ' { break } }
-        while at < last {
-            let from: u64 = at
-            while at < last && line[at] == ' ' { at += 1 }
-            if at > from { out.push_str(p.start("diff.whitespace")); out.push_bytes(line[from..at]); out.push_str("\x1b[m") }
-            while at < last && line[at] == '\t' { out.push_byte('\t'); at += 1 }
-        }
-    }
-    if tail > at { p.put("diff.new", line[at..tail], mut out) }
-    if tail < line.len { out.push_str(p.start("diff.whitespace")); out.push_bytes(line[std.num.max(tail, at)..]); out.push_str("\x1b[m") }
+/// A line in one colour. A carriage return at the end stays outside of it.
+priv fn put_plain(text: [u8], hue: str, p: Paint, mut out: std.bytes.Bytes) {
+    let end: u64 = if text.len > 0 && text[text.len - 1] == '\r' { text.len - 1 } else { text.len }
+    p.put(hue, text[0..end], mut out)
+    if end < text.len { out.push_byte('\r') }
+}
+
+/// A line with its faults marked.
+priv fn put_faulty(sign: u8, line: [u8], found: LineFaults, hue: str, p: Paint, mut out: std.bytes.Bytes) {
+    out.push_str(p.start(hue))
+    out.push_byte(sign)
+    out.push_str("\x1b[m")
+    found.put(line, p.start(hue), p, mut out)
+}
+
+/// A new line at the end of the file with nothing in it.
+priv fn put_empty_end(line: [u8], p: Paint, mut out: std.bytes.Bytes) {
+    let end: u64 = if line.len > 0 && line[line.len - 1] == '\r' { line.len - 1 } else { line.len }
+    out.push_str(p.start("diff.whitespace"))
+    out.push_byte('+')
+    out.push_bytes(line[0..end])
+    out.push_str("\x1b[m")
+    if end < line.len { out.push_byte('\r') }
 }
 
 /// The hunks of one file in colours. `eof` is the number of the first of the new empty lines at its end, and `was` tells of those
 /// the old file had: a new one counts only where the old ones began, or after that.
-priv fn painted(d: [u8], eof: u64, was: (u64, u64), p: Paint) -> std.bytes.Bytes {
+priv fn painted(d: [u8], eof: u64, was: (u64, u64), p: Paint, faults: Faults, watch: u8, marks: Vec<u8> = []) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len * 3 / 2)
     let at: u64 = 0
     let line: u64 = 0
     // The next line of the old file, and where its empty end begins.
     let old: u64 = 0
     let begin: u64 = was.1 - was.0 + 1
+    let n: u64 = 0
     while at < d.len {
         let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
         let text: [u8] = d[at..end]
         at = end + 1
         let sign: u8 = if text.len > 0 { text[0] } else { ' ' }
+        let mark: u8 = if marks.is_empty() { 0 } else { marks[n] }
+        n += 1
         if sign == '@' {
             put_place_line(text, p, mut out)
             let plus: u64 = std.bytes.find_byte(text, 0, text.len, '+') + 1
@@ -653,14 +659,15 @@ priv fn painted(d: [u8], eof: u64, was: (u64, u64), p: Paint) -> std.bytes.Bytes
         else if sign == '+' {
             // The line above the empty ones counts too, which only shows when git has missed it for being the first.
             let empty: bool = for b in text[1..] { if !is_gap(b) { break false } } else { true }
-            put_added(text[1..], empty && line + 1 >= eof && old >= begin, p, mut out)
             line += 1
+            let hue: str = hue_of('+', mark)
+            if watch & 1 == 0 { put_plain(text, hue, p, mut out) }
+            else if faults.ends && empty && line >= eof && old >= begin { put_empty_end(text[1..], p, mut out) }
+            else { put_faulty('+', text[1..], faults.look(text[1..]), hue, p, mut out) }
         }
         else {
-            // A carriage return at the end stays outside of the colour.
-            let end: u64 = if text.len > 0 && text[text.len - 1] == '\r' { text.len - 1 } else { text.len }
-            p.put(if sign == '-' { "diff.old" } else { "diff.context" }, text[0..end], mut out)
-            if end < text.len { out.push_byte('\r') }
+            let hue: str = if sign == '-' { hue_of('-', mark) } else { "diff.context" }
+            if text.len > 0 && (sign == '-' && watch & 2 != 0 || sign == ' ' && watch & 4 != 0) { put_faulty(sign, text[1..], faults.look(text[1..]), hue, p, mut out) } else { put_plain(text, hue, p, mut out) }
             if sign == ' ' { line += 1 }
             if sign != '\\' { old += 1 }
         }

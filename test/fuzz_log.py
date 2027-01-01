@@ -165,7 +165,7 @@ def spoken(r, d, e, names, often=.15):
     """Now and then attributes files that say what a file is for a diff, in several places that outdo each other, and drivers of the user."""
     if r.random() > float(os.environ.get("ATTRS", often)): return
     top = os.path.join(d, subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=d, env=e, capture_output=True, text=True).stdout.strip()); folders = sorted({os.path.dirname(n) for n in names if "/" in n})
-    say = lambda: r.choice(["diff=" + r.choice(LANGUAGES)] * 6 + ["diff=mine", "diff=mine", "diff=theirs", "diff=nobody", "diff", "-diff", "-diff", "!diff", "binary", "binary", "-binary", "!binary", "text", "-text", "filter=none", "-filter", "-ident", "linguist-generated", "merge=union", "working-tree-encoding=UTF-8", "export-ignore", "whitespace=-trailing-space"])
+    say = lambda: r.choice(["diff=" + r.choice(LANGUAGES)] * 6 + ["diff=mine", "diff=mine", "diff=theirs", "diff=nobody", "diff", "-diff", "-diff", "!diff", "binary", "binary", "-binary", "!binary", "text", "-text", "filter=none", "-filter", "-ident", "linguist-generated", "merge=union", "working-tree-encoding=UTF-8", "export-ignore", "whitespace=-trailing-space", "whitespace", "-whitespace", "whitespace=tab-in-indent,tabwidth=4", "!whitespace"])
     where = lambda at: r.choice(["*", "*.c", "*.txt", "f1*", "d0", "/d1/**", "sub/*", r.choice(names).replace(" ", "?").replace('"', "?"), os.path.basename(r.choice(names)).replace(" ", "?").replace('"', "?")])
     for f in r.sample([d + "/.gitattributes"] * 3 + [f"{d}/{x}/.gitattributes" for x in folders] + [top + "/info/attributes"], r.choice([1, 1, 2, 3])):
         if not os.path.isdir(os.path.dirname(f)):

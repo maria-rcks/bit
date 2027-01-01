@@ -1,0 +1,163 @@
+/// `--color-moved`: which lines of a patch only went to another place.
+namespace lib
+
+/// How moved lines are shown. `how`: `n` not at all, `p` each by itself, `b` in blocks, `z` in blocks that differ from the one before, `d` with what is of less
+/// interest dimmed too. `spaces`: which white space counts when lines are compared, `n` all of it, `e` not at the end, `c` not how much, `a` none,
+/// and `i` all but how far a block is indented.
+@derive(Copy)
+pub struct Moving { pub how: u8 = 'n', pub spaces: u8 = 'n' }
+
+/// What a line is shown as: [[MOVED]] with any of the other two.
+const MOVED: u8 = 1
+const OTHER: u8 = 2
+const DIM: u8 = 4
+
+/// Letters and digits that a block needs to count.
+priv const LEAST_LETTERS: u64 = 20
+
+/// A line of a patch. `key` is the same for lines that count as equal, `left` how far it is indented, and `blank` whether it has nothing but that.
+@derive(Copy)
+priv struct Shifted { sign: u8, key: u64, letters: u64, left: i64, blank: bool }
+
+
+/// Where the text of a line begins. Characters that lead nowhere are skipped only in front of everything.
+priv fn indent(d: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < d.len && d[n] >= 11 && d[n] <= 13 { n += 1 }
+    while n < d.len && (d[n] == ' ' || d[n] == '\t' || d[n] == '\r') { n += 1 }
+    n
+}
+
+/// A line as it is compared.
+priv fn bare_line(d: [u8], spaces: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (from, to): (u64, u64) = (0, d.len)
+    if spaces != 'n' { while to > 0 && is_gap(d[to - 1]) { to -= 1 } }
+    if spaces == 'i' { to = d.len; from = indent(d) }
+    let k: u64 = from
+    while k < to {
+        if (spaces == 'a' || spaces == 'c') && is_gap(d[k]) {
+            while k < to && is_gap(d[k]) { k += 1 }
+            if spaces == 'c' { out.push(' ') }
+            continue
+        }
+        out.push(d[k])
+        k += 1
+    }
+    out
+}
+
+/// The marks for all lines of some patches without colours, in the order they are shown.
+fn moved_lines(texts: Vec<std.bytes.Bytes>, m: Moving) -> Vec<Vec<u8>> {
+    let lines: Vec<Shifted> = []
+    let keys: Map<Vec<u8>, u64> = Map.new()
+    let (gone, come): (Map<u64, Vec<u64>>, Map<u64, Vec<u64>>) = (Map.new(), Map.new())
+    for t in texts {
+        // No block goes on in the next file.
+        lines.push(Shifted { sign: ' ', key: 0, letters: 0, left: 0, blank: false })
+        let at: u64 = 0
+        while at < t.len() {
+            let end: u64 = std.bytes.find_byte(t, at, t.len(), '\n')
+            let sign: u8 = if end > at { t.byte(at) } else { ' ' }
+            let one: Shifted = Shifted { sign, key: 0, letters: 0, left: 0, blank: false }
+            if sign == '-' || sign == '+' {
+                let d: [u8] = t.view_range(at + 1, end)
+                for b in d { if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { one.letters += 1 } }
+                let text: u64 = indent(d)
+                for b in d[0..text] { one.left += if b == '\t' { 8 - one.left % 8 } else if b == ' ' { 1 } else { 0 } }
+                one.blank = text == d.len
+                let key: Vec<u8> = bare_line(d, m.spaces)
+                one.key = keys.lookup(key) ?? keys.len() + 1
+                if one.key > keys.len() { keys.insert(move key, one.key) }
+                let at_: u64 = lines.len()
+                if sign == '-' { let all: Vec<u64> = gone.remove(one.key) ?? []; all.push(at_); gone.insert(one.key, move all) } else { let all: Vec<u64> = come.remove(one.key) ?? []; all.push(at_); come.insert(one.key, move all) }
+            }
+            lines.push(one)
+            at = end + 1
+        }
+    }
+    let marks: Vec<u8> = Vec.filled(lines.len(), 0u8)
+    mark_moved(lines, gone, come, m, mut marks)
+    if m.how == 'd' { dim(mut marks) }
+    let out: Vec<Vec<u8>> = []
+    let k: u64 = 0
+    for t in texts { k += 1; let n: u64 = std.bytes.count_byte(t, '\n'); out.push(marks.view_of()[k..k + n].to_vec()); k += n }
+    out
+}
+
+/// Where on the other side the next line of a block would be, and how much further in the block is there.
+@derive(Copy)
+priv struct Twin { at: u64, shift: i64, sure: bool }
+
+priv fn mark_moved(lines: Vec<Shifted>, gone: Map<u64, Vec<u64>>, come: Map<u64, Vec<u64>>, m: Moving, mut marks: Vec<u8>) {
+    let none: Vec<u64> = []
+    let twins: Vec<Twin> = []
+    // The block so far: where it began, and whether it is shown as the other kind.
+    let (begin, other): (u64, bool) = (0, false)
+    let n: u64 = 0
+    while n < lines.len() {
+        let l: Shifted = lines[n]
+        let same: Vec<u64> = if l.sign == '+' { gone.lookup(l.key) ?? none.clone() } else if l.sign == '-' { come.lookup(l.key) ?? none.clone() } else { none.clone() }
+        if m.how == 'p' { if same.len() > 0 { marks[n] = MOVED }; n += 1; continue }
+        let open: bool = twins.len() > 0
+        let on: bool = open && lines[n - 1].sign == l.sign
+        if on {
+            twins = [Twin { at: t.at + 1, shift: if t.sure || l.blank { t.shift } else { lines[t.at].left - l.left }, sure: t.sure || !l.blank } for t in twins if goes_on(lines, t, l, m)]
+            if twins.len() > 0 { marks[n] = MOVED | (if other && m.how != 'b' { OTHER } else { 0 }); n += 1; continue }
+        }
+        // A block that is too small is none. Another one can begin at its second line.
+        let whole: bool = !open || enough(lines, begin, n)
+        if !whole {
+            for k in begin..n { marks[k] = 0 }
+            twins = []
+            other = false
+            if n - begin > 1 { n = begin + 1; begin = n; let _ = begin_block(lines, n, gone, come, m, mut twins); if twins.len() > 0 { marks[n] = MOVED }; n += 1; continue }
+        }
+        twins = []
+        let _ = begin_block(lines, n, gone, come, m, mut twins)
+        other = if twins.len() > 0 && open && whole && on { !other } else { false }
+        begin = n
+        if twins.len() > 0 { marks[n] = MOVED | (if other && m.how != 'b' { OTHER } else { 0 }) }
+        n += 1
+    }
+    if twins.len() > 0 && !enough(lines, begin, n) { for k in begin..n { marks[k] = 0 } }
+}
+
+priv fn goes_on(lines: Vec<Shifted>, t: Twin, l: Shifted, m: Moving) -> bool {
+    if t.at >= lines.len() || lines[t.at].sign != lines[t.at - 1].sign { return false }
+    let o: Shifted = lines[t.at]
+    if m.spaces == 'i' && l.blank && o.blank { return true }
+    o.key == l.key && (m.spaces != 'i' || !t.sure || o.left - l.left == t.shift)
+}
+
+priv fn begin_block(lines: Vec<Shifted>, n: u64, gone: Map<u64, Vec<u64>>, come: Map<u64, Vec<u64>>, m: Moving, mut twins: Vec<Twin>) -> bool {
+    let l: Shifted = lines[n]
+    if l.sign != '+' && l.sign != '-' { return false }
+    if (if l.sign == '+' { gone } else { come }).get_view(l.key) is .Some(all) { for at in all { twins.push(Twin { at: at + 1, shift: lines[at].left - l.left, sure: !l.blank }) } }
+    let _ = m
+    true
+}
+
+priv fn enough(lines: Vec<Shifted>, from: u64, to: u64) -> bool {
+    let sum: u64 = 0
+    for k in from..to { sum += lines[k].letters; if sum >= LEAST_LETTERS { return true } }
+    false
+}
+
+/// Inside of a block nothing is of interest, only where it meets another one.
+priv fn dim(mut marks: Vec<u8>) {
+    let seen: Vec<u8> = marks.clone()
+    for n in 0..seen.len() {
+        if seen[n] & MOVED == 0 { continue }
+        let meets: bool = false
+        for k in [n - 1, n + 1] { if k < seen.len() && seen[k] & MOVED != 0 && seen[k] != seen[n] { meets = true } }
+        if !meets { marks[n] = marks[n] | DIM }
+    }
+}
+
+/// The name of the colour for a line.
+fn hue_of(sign: u8, mark: u8) -> str {
+    let side: str = if sign == '-' { "diff.old" } else { "diff.new" }
+    if mark & MOVED == 0 { return side }
+    "${side}moved${if mark & OTHER != 0 { "alternative" } else { "" }}${if mark & DIM != 0 { "dimmed" } else { "" }}"
+}

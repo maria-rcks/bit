@@ -78,6 +78,12 @@ pub fn Shape.take(mut s: Shape, a: str) -> bool fails { lib.Pass } {
     else if a.eq("--name-status") { s.status = true }
     else if a.eq("-s") || a.eq("--no-patch") { s.none = true }
     else if a.eq("--check") { s.check = true }
+    else if a == "--color-moved" { s.style.moving.how = 'z' }
+    else if a == "--no-color-moved" { s.style.moving.how = 'n' }
+    else if a.starts_with("--color-moved=") { s.style.moving.how = moving(a[14..].clone()) ?? { fail lib.Pass {} } }
+    else if a.starts_with("--ws-error-highlight=") { s.style.watch = watched_lines(a[21..].clone()) ?? { fail lib.Pass {} } }
+    else if a == "--no-color-moved-ws" { s.style.moving.spaces = 'n' }
+    else if a.starts_with("--color-moved-ws=") { s.style.moving.spaces = moving_spaces(a[17..].clone()) ?? { fail lib.Pass {} } }
     else if a.eq("-R") { s.back = true }
     else if a.eq("--relative") { s.within = .Some("") }
     else if a.starts_with("--relative=") { s.within = .Some(a[11..].clone()) }
@@ -178,6 +184,29 @@ pub fn Shape.finish(mut s: Shape, usual: bool) needs { std.sys.Env } fails { lib
     }
 }
 
+/// What `--ws-error-highlight` takes, see `PatchStyle.watch`.
+priv fn watched_lines(words: str) -> Option<u8> {
+    let out: u8 = 0
+    for w in words.split(",") { out = match w { "" => out, "none" => 0, "default" => 1, "all" => 7, "new" => out | 1, "old" => out | 2, "context" => out | 4, _ => return .None } }
+    .Some(out)
+}
+
+/// What `--color-moved` takes.
+priv fn moving(how: str) -> Option<u8> {
+    match how { "no" | "false" | "off" | "0" => .Some('n'), "default" | "zebra" | "true" | "yes" | "on" | "1" => .Some('z'), "plain" => .Some('p'), "blocks" => .Some('b'), "dimmed-zebra" | "dimmed_zebra" => .Some('d'), _ => .None }
+}
+
+/// What `--color-moved-ws` takes. Of several the strongest counts.
+priv fn moving_spaces(words: str) -> Option<u8> {
+    let out: u8 = 'n'
+    for w in words.split(",") {
+        let one: u8 = match w.trim() { "no" => 'n', "ignore-space-at-eol" => 'e', "ignore-space-change" => 'c', "ignore-all-space" => 'a', "allow-indentation-change" => 'i', _ => return .None }
+        if (one == 'i' && out != 'n') || (out == 'i' && one != 'n' && one != 'i') { return .None }
+        if one == 'n' || one == 'i' || one == 'a' || one == 'c' && out != 'a' || one == 'e' && out == 'n' { out = one }
+    }
+    .Some(out)
+}
+
 /// What `--word-diff-regex` takes for a word.
 fn word_rule(typed: str) -> lib.WordRule needs { std.sys.Env } fails { lib.Pass } {
     let p: Pattern = translate(typed, .Extended, false, false)?
@@ -232,15 +261,23 @@ pub fn Shape.habits(mut s: Shape, c: lib.Config) needs { std.sys.Env } fails { l
     if s.stat && !s.letter { if c.text("diff", .None, "statgraphwidth")? is .Some(raw) { s.style.most_signs = number(lib.text(raw)?.clone())? } }
     // Colours of their own, which nobody sees without colours.
     if on && s.patch {
-        if c.text("diff", .None, "colormoved")? is .Some(raw) { let how: str = lib.text(lib.lower(raw))?.clone(); if how != "no" && how != "false" { fail lib.Pass {} } }
-        if c.find("diff", .None, "wserrorhighlight").is_some() { fail lib.Pass {} }
+        let given: str = "${s.given} "
+        if !given.contains(" --color-moved ") && !given.contains(" --no-color-moved ") && c.find("diff", .None, "colormoved") is .Some(set) { s.style.moving.how = if c.value(set) is .Some(raw) { moving(lib.text(raw)?.clone()) ?? { fail lib.Pass {} } } else { 'z' } }
+        if !s.told("--color-moved-ws --no-color-moved-ws") { if c.text("diff", .None, "colormovedws")? is .Some(raw) { s.style.moving.spaces = moving_spaces(lib.text(raw)?.clone()) ?? { fail lib.Pass {} } } }
     }
-    if (on && s.patch || s.check) && c.find("core", .None, "whitespace").is_some() { fail lib.Pass {} }
+    s.colours(c)?
     for key in ["external", "orderfile"] { if c.text("diff", .None, key)? is .Some(raw) { if raw.len() > 0 { fail lib.Pass {} } } }
 }
 
 /// Where `diff` compares something else than two commits, the names in its patch can say so.
 pub fn Shape.signed(mut s: Shape, old: str, new: str) { if s.signs { s.style.before = if s.back { new.clone() } else { old.clone() }; s.style.after = if s.back { old.clone() } else { new.clone() } } }
+
+/// Which white space is shown as wrong.
+pub fn Shape.colours(mut s: Shape, c: lib.Config) fails { lib.Pass } {
+    if !(s.style.paint.on && s.patch || s.check) { return }
+    if !s.told("--ws-error-highlight") { if c.text("diff", .None, "wserrorhighlight")? is .Some(raw) { s.style.watch = watched_lines(lib.text(raw)?.clone()) ?? { fail lib.Pass {} } } }
+    s.style.faults = lib.Faults.of(c)?
+}
 
 /// The settings that count for the plumbing too.
 pub fn Shape.basics(mut s: Shape, c: lib.Config) needs { std.sys.Env } fails { lib.Pass } {
