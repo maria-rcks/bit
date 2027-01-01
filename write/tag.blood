@@ -8,11 +8,15 @@ struct Stop { text: str, status: u8 }
 fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
 
 struct Ask {
+    /// `--create-reflog`.
+    log: bool = false
     /// `no`, or `yes` and maybe a key, where it is said.
     sign: Option<str> = .None
     delete: bool = false
     force: bool = false
     annotate: bool = false
+    /// `-a` itself, which goes before `tag.forceSignAnnotated`.
+    plain: bool = false
     edit: bool = false
     message: Option<std.bytes.Bytes> = .None
     file: str = ""
@@ -50,7 +54,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
         // git refuses to start with values here that it can't read.
         let _ = repo.config.flag("core", .None, "quotepath", true)?
         // The settings want one signed: every new one, or those that are annotated anyway.
-        if q.sign.is_none() && !q.delete && (repo.config.flag("tag", .None, "gpgsign", false)? || q.annotate && repo.config.flag("tag", .None, "forcesignannotated", false)?) { q.sign = .Some("yes"); q.annotate = true }
+        if q.sign.is_none() && !q.delete && (repo.config.flag("tag", .None, "gpgsign", false)? || q.annotate && !q.plain && repo.config.flag("tag", .None, "forcesignannotated", false)?) { q.sign = .Some("yes"); q.annotate = true }
         for key in ["commentchar", "commentstring"] { if q.annotate && repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
         let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
         let store: lib.Store = lib.open_store(repo.common, repo.swaps()) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
@@ -83,7 +87,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
         }
         if a.starts_with("--") {
             match a {
-                "--delete" => { q.delete = true }, "--force" => { q.force = true }, "--annotate" => { q.annotate = true }, "--edit" => { q.edit = true }, "--no-sign" => { q.sign = .Some("no") },
+                "--delete" => { q.delete = true }, "--force" => { q.force = true }, "--create-reflog" => { q.log = true }, "--no-create-reflog" => { q.log = false }, "--annotate" => { q.annotate = true; q.plain = true }, "--edit" => { q.edit = true }, "--no-sign" => { q.sign = .Some("no") },
                 "--sign" => { q.sign = .Some("yes"); q.annotate = true }, "--local-user" => { q.sign = .Some("yes${lib.text(value ?? std.bytes.Bytes.new())?}"); q.annotate = true },
                 "--message" => { say(mut q, value ?? std.bytes.Bytes.new())? },
                 "--file" => { q.file = lib.text(value ?? std.bytes.Bytes.new())?; q.annotate = true },
@@ -98,7 +102,7 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             let c: u8 = a.byte(i)
             i += 1
             match c {
-                'd' => { q.delete = true }, 'f' => { q.force = true }, 'a' => { q.annotate = true }, 'e' => { q.edit = true }, 's' => { q.sign = .Some("yes"); q.annotate = true },
+                'd' => { q.delete = true }, 'f' => { q.force = true }, 'a' => { q.annotate = true; q.plain = true }, 'e' => { q.edit = true }, 's' => { q.sign = .Some("yes"); q.annotate = true },
                 'm' | 'F' | 'u' => {
                     let v: std.bytes.Bytes = std.bytes.Bytes.new()
                     if i < a.len() { v.push_str(a[i..]) } else { if k >= args.len() { fail lib.Pass {} }; v.push_bytes(args[k]); k += 1 }
@@ -154,6 +158,27 @@ fn delete(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> 
     if bad { 1 } else { 0 }
 }
 
+/// What a tag's reflog says, which is there only for who asks for it.
+fn noted(mut store: lib.Store, id: lib.Oid, kind: lib.Type, start: str) -> Vec<u8> needs { Sys } fails { lib.Pass } {
+    let n: u64 = store.unique_length(id, store.usual_length(lib.is_alone())?)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { out.push_bytes(v) } else { out.push_str("tag: tagging ${id.hex()[0..n]}") }
+    out.push_str(" (")
+    match kind {
+        .Commit => {
+            let c: lib.Commit = lib.read_commit(mut store, id)?
+            let title: [u8] = bit.messages.body_of(lib.message_of(c))
+            out.push_bytes(title[0..std.bytes.find_byte(title, 0, title.len, '\n')])
+            out.push_str(", ")
+            let p: lib.Person = lib.person(lib.header_line(c, "committer ") ?? b"")?
+            lib.put_iso(p.time, p.zone, 's', mut out)?
+        },
+        .Tree => { out.push_str("tree object") }, .Blob => { out.push_str("blob object") }, .Tag => { out.push_str("other tag object") },
+    }
+    out.push_str(")")
+    std.bytes.of_str(lib.text(out)?)
+}
+
 fn make(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     let name: str = q.words[0].clone()
     let start: str = if q.words.len() > 1 { q.words[1].clone() } else { "HEAD" }
@@ -165,16 +190,15 @@ fn make(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8
     if !is_name(name) { fail fatal("'$name' is not a valid tag name.") }
     let full: str = "refs/tags/$name"
     if bit.refs.symbolic("${repo.common}/$full")? || bit.refs.linked("${repo.common}/$full") { fail lib.Pass {} }
-    // Its words in a reflog, which tags don't have by default, are git's.
-    if lib.named("${repo.common}/logs/$full") { fail lib.Pass {} }
-    if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) { if v.len() == 6 { fail lib.Pass {} } }
     let old: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
     if old.is_some() && !q.force { fail fatal("tag '$name' already exists") }
     let short: str = if old is .Some(was) { was.hex()[0..store.unique_length(was, bit.write.commit.abbrev(repo)? ?? store.usual_length(lib.is_alone())?)?].clone() } else { "" }
     // It has to be there.
     let kind: lib.Type = lib.read_object(mut store, id)?.kind
     let new: lib.Oid = if q.annotate { annotated(q, repo, mut store, id, kind, name, start, who, old)? } else { id }
-    let c: bit.refs.Change = bit.refs.Change { name: full, new: .Some(new), old: .Some(old ?? bit.refs.ZERO), itself: true }
+    let always: bool = if repo.config.text("core", .None, "logallrefupdates")? is .Some(v) { std.bytes.eq(lib.lower(v), b"always") } else { false }
+    let words: Vec<u8> = if q.log || always || lib.named("${repo.common}/logs/$full") { noted(mut store, id, kind, start)? } else { [] }
+    let c: bit.refs.Change = bit.refs.Change { name: full, start_log: q.log, message: words, new: .Some(new), old: .Some(old ?? bit.refs.ZERO), itself: true }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     try { bit.refs.apply(repo, mut keeper, c, who)? } catch {
         bit.refs.Broken { text } => { left_behind(q, repo, mut store, new); fail fatal(text) },
@@ -230,7 +254,7 @@ fn annotated(q: Ask, repo: lib.Repo, mut store: lib.Store, id: lib.Oid, kind: li
     body.push_bytes(text)
     if q.sign is .Some(wish) { if wish != "no" {
         let sig: Vec<u8> = bit.signed.sign(repo.config, body, wish[3..].clone(), who) catch { bit.signed.Failed { text } => {
-            if !edits { let _ = try bit.sys.write_file("${repo.git_dir}/TAG_EDITMSG", text_of(body)) }
+            if !edits && !q.trailers.is_empty() { let _ = try bit.sys.write_file("${repo.git_dir}/TAG_EDITMSG", text_of(body)) }
             fail Stop { text: if text.starts_with("fatal") { text } else { "$text\nerror: unable to sign the tag\nThe tag message has been left in ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/TAG_EDITMSG" }, status: 128 }
         } }
         body.push_bytes(sig)

@@ -2,7 +2,8 @@
 namespace read
 
 /// A ref that can lend its name. `rank`: 2 for a tag with an object of its own, 1 for another tag, 0 for the rest.
-priv struct Label { name: str, rank: u64, date: u64 }
+/// `said` is what the tag calls itself, when its ref has another name.
+priv struct Label { name: str, rank: u64, date: u64, said: str = "" }
 
 priv struct DescribeAsk {
     rank: u64 = 2, contains: bool = false, abbrev: Option<u64> = .None, most: u64 = 10, long: bool = false, always: bool = false, straight: bool = false
@@ -10,7 +11,7 @@ priv struct DescribeAsk {
 }
 
 /// Marks of the walk: the commit has been queued, and from bit 6 on, which candidates lead to it.
-priv struct Try { name: str, rank: u64, depth: u64, order: u64, bit: u64 }
+priv struct Try { name: str, said: str, rank: u64, depth: u64, order: u64, bit: u64 }
 
 fn describe(repo: lib.Repo, words: Vec<str>) -> u8 needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, Small } fails { lib.Pass } {
     let q: DescribeAsk = DescribeAsk {}
@@ -122,8 +123,7 @@ priv fn labels_of(q: DescribeAsk, repo: lib.Repo, packed: std.ReadMap, mut store
             let o: lib.Object = lib.read_object(mut store, id)?
             let name: str = lib.text(lib.header_of(o.data, b"tag ") ?? { fail lib.Pass {} })?.clone()
             l.date = if lib.header_of(o.data, b"tagger ") is .Some(line) { lib.person(line)?.time } else { 0 }
-            // One that was renamed is shown by its old name, with a warning.
-            if tag && name != full[10..] { fail lib.Pass {} }
+            if tag && name != full[10..] { l.said = if q.rank == 0 { "tags/$name" } else { name } }
         }
         if out.get_view(to) is .Some(was) { if !(was.rank < l.rank || (was.rank == 2 && l.rank == 2 && was.date < l.date)) { continue } }
         out.insert(to, l)
@@ -131,11 +131,11 @@ priv fn labels_of(q: DescribeAsk, repo: lib.Repo, packed: std.ReadMap, mut store
     out
 }
 
-priv fn nearest(q: DescribeAsk, repo: lib.Repo, labels: Map<lib.Oid, Label>, mut store: lib.Store, mut h: lib.History, top: lib.Oid) -> Result<str, str> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+priv fn nearest(q: DescribeAsk, repo: lib.Repo, labels: Map<lib.Oid, Label>, mut store: lib.Store, mut h: lib.History, top: lib.Oid) -> Result<str, str> needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let _ = repo
     let short: u64 = 0
     if q.abbrev != .Some(0) { short = store.unique_length(top, if q.abbrev is .Some(n) { n } else { store.usual_length()? })? }
-    if labels.get_view(top) is .Some(l) { if l.rank >= q.rank || q.rank == 0 { return .Ok("${l.name}${if q.long { "-0-g${top.hex()[0..short]}" } else { "" }}") } }
+    if labels.get_view(top) is .Some(l) { if l.rank >= q.rank || q.rank == 0 { return .Ok("${told(l.name, l.said)}${if q.long || !l.said.is_empty() { "-0-g${top.hex()[0..if short == 0 { 40 } else { short }]}" } else { "" }}") } }
     if q.most == 0 { return .Err("fatal: no tag exactly matches '${top.hex()}'") }
     let marks: Map<u64, u64> = Map.new()
     let queue: Vec<u64> = [h.load(mut store, top)?]
@@ -150,7 +150,7 @@ priv fn nearest(q: DescribeAsk, repo: lib.Repo, labels: Map<lib.Oid, Label>, mut
         let own: u64 = marks.lookup(i) ?? 1
         if labels.get_view(h.commits[i].id) is .Some(l) {
             if l.rank < q.rank { plain += 1 } else if found.len() < q.most {
-                let t: Try = Try { name: l.name.clone(), rank: l.rank, depth: seen - 1, order: found.len(), bit: 1u64 << (found.len() + 6) }
+                let t: Try = Try { name: l.name.clone(), said: l.said.clone(), rank: l.rank, depth: seen - 1, order: found.len(), bit: 1u64 << (found.len() + 6) }
                 own |= t.bit
                 marks.insert(i, own)
                 found.push(t)
@@ -167,7 +167,7 @@ priv fn nearest(q: DescribeAsk, repo: lib.Repo, labels: Map<lib.Oid, Label>, mut
         return .Err("fatal: No tags can describe '${top.hex()}'.\nTry --always, or create some tags.")
     }
     found.sort_by { a, b => if a.depth != b.depth { std.Ord.cmp(a.depth, b.depth) } else { std.Ord.cmp(a.order, b.order) } }
-    let best: Try = Try { name: found[0].name.clone(), rank: found[0].rank, depth: found[0].depth, order: found[0].order, bit: found[0].bit }
+    let best: Try = Try { name: found[0].name.clone(), said: found[0].said.clone(), rank: found[0].rank, depth: found[0].depth, order: found[0].order, bit: found[0].bit }
     if stopped is .Some(i) { insert_by_date(mut queue, h, i); seen -= 1 }
     // What is left counts too, as long as the best one doesn't lead to all of it.
     while !queue.is_empty() {
@@ -177,7 +177,15 @@ priv fn nearest(q: DescribeAsk, repo: lib.Repo, labels: Map<lib.Oid, Label>, mut
         if own & best.bit != 0 { if for n in queue { if (marks.lookup(n) ?? 1) & best.bit == 0 { break false } } else { true } { break } } else { best.depth += 1 }
         follow_up(q, i, own, mut marks, mut queue, mut store, mut h)?
     }
-    .Ok(if q.abbrev == .Some(0) || (best.depth == 0 && !q.long) { best.name.clone() } else { "${best.name}-${best.depth}-g${top.hex()[0..short]}" })
+    if best.said.is_empty() && (q.abbrev == .Some(0) || (best.depth == 0 && !q.long)) { return .Ok(best.name) }
+    .Ok("${told(best.name, best.said)}-${best.depth}-g${top.hex()[0..if short == 0 { 40 } else { short }]}")
+}
+
+/// A tag that was renamed is shown by its old name, with a warning.
+priv fn told(name: str, said: str) -> str needs { std.sys.Stdio } {
+    if said.is_empty() { return name.clone() }
+    std.sys.Stdio.eprintln("warning: tag '$name' is externally known as '${if name.starts_with("tags/") && said.starts_with("tags/") { said[5..] } else { said[..] }}'")
+    said.clone()
 }
 
 /// Queues the parents of a commit, which get its marks.
