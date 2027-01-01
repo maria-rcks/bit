@@ -13,6 +13,28 @@ pub fn sync_of(c: lib.Config) -> Sync fails { lib.Pass } {
     Sync { loose: parts & 1 != 0, index: parts & 16 != 0, refs: parts & 32 != 0 }
 }
 
+/// `core.sharedRepository` for a command that writes nothing but the repository's own files: they get the rights it asks for, whatever the umask of the user
+/// takes away. Raises `Pass` for a value that isn't told in the documentation.
+pub fn share(c: lib.Config) needs { bit.sys.ProcSys } fails { lib.Pass } {
+    let .Some(raw) = c.text("core", .None, "sharedrepository")? else { return }
+    let word: str = lib.text(lib.lower(raw))?.clone()
+    let (rights, sets): (u32, bool) = match word {
+        "umask" | "false" | "no" | "off" | "0" | "" => return,
+        "group" | "true" | "yes" | "on" | "1" => (0o660u32, false),
+        "all" | "world" | "everybody" | "2" => (0o664u32, false),
+        _ => {
+            let n: u32 = 0
+            for b in std.bytes.of_str(word) { if b < '0' || b > '7' || n > 0o777u32 { fail lib.Pass {} }; n = n * 8 + (b - '0').to_u32() }
+            if n & 0o600u32 != 0o600u32 || n & 0o111u32 != 0 || n > 0o777u32 { fail lib.Pass {} }
+            (n, true)
+        },
+    }
+    // Whoever may read a file may go into its folder.
+    let open: u32 = rights | (rights & 0o444u32) >> 2
+    let old: u32 = bit.sys.ProcSys.umask(0o777u32)
+    let _ = bit.sys.ProcSys.umask(if sets { 0o777u32 & ~open } else { old & ~open })
+}
+
 /// Raises `Pass` when a yes-or-no key isn't what git takes when it is missing.
 priv fn usual(c: lib.Config, section: str, key: str, unset: bool) fails { lib.Pass } {
     if c.find(section, .None, key).is_some() { if c.flag(section, .None, key, unset)? != unset { fail lib.Pass {} } }
