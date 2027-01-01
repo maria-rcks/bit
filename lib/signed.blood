@@ -1,0 +1,336 @@
+/// Signatures of commits and tags, by gitformat-signature(5). The work is done by the programs people have for it: `gpg`, `gpgsm` or
+/// `ssh-keygen`, as `gpg.format` and its like say.
+namespace bit.signed
+
+pub bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+pub struct Failed { pub text: str }
+
+/// What became of a check. `result` is git's letter for it, and `trust` a number from 0 for undefined to 4 for ultimate.
+pub struct Check {
+    pub result: u8 = 'N', pub signer: str = "", pub key: str = "", pub print: str = "", pub primary: str = "", pub trust: u8 = 0
+    /// What the program said, and its lines for other programs.
+    pub words: str = "", pub raw: str = ""
+}
+
+const TRUST: [str; 5] = ["undefined", "never", "marginal", "fully", "ultimate"]
+const STARTS: [str; 4] = ["-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----", "-----BEGIN SSH SIGNATURE-----"]
+
+/// A commit without its signature, and the signature. Nothing where there is none.
+pub fn of_commit(d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (body, sig): (Vec<u8>, Vec<u8>) = ([], [])
+    let at: u64 = 0
+    let within: u8 = 0
+    while at < d.len && d[at] != '\n' {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        let l: [u8] = d[at..end]
+        if within != 0 && l[0] == ' ' { if within == 1 { sig.push_bytes(l[1..]) } }
+        else if lib.starts(l, b"gpgsig ") { within = 1; sig.push_bytes(l[7..]) }
+        else if lib.starts(l, b"gpgsig-sha256 ") { within = 2 }
+        else { within = 0; body.push_bytes(l) }
+        at = end
+    }
+    if sig.is_empty() { return .None }
+    body.push_bytes(d[at..])
+    .Some((body, sig))
+}
+
+/// The same for a tag, which has it at its end.
+pub fn of_tag(d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (at, found): (u64, Option<u64>) = (0, .None)
+    while at < d.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        for s in STARTS { if lib.starts(d[at..end], std.bytes.of_str(s)) { found = .Some(at) } }
+        at = end
+    }
+    let .Some(cut) = found else { return .None }
+    .Some((d[0..cut].to_vec(), d[cut..].to_vec()))
+}
+
+/// Puts a signature into a commit, behind everything else in front of its message.
+pub fn attach(body: [u8], sig: [u8]) -> std.bytes.Bytes {
+    let cut: u64 = std.num.min(std.bytes.find(body, 0, body.len, "\n\n") + 1, body.len)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(body[0..cut])
+    out.push_str("gpgsig")
+    let at: u64 = 0
+    while at < sig.len {
+        let end: u64 = std.num.min(std.bytes.find_byte(sig, at, sig.len, '\n') + 1, sig.len)
+        out.push_byte(' ')
+        out.push_bytes(sig[at..end])
+        at = end
+    }
+    if sig.len == 0 || sig[sig.len - 1] != '\n' { out.push_byte('\n') }
+    out.push_bytes(body[cut..])
+    out
+}
+
+/// A word that the shell takes as it is.
+fn held(w: str) -> str { "'${w.replace("'", "'\\''")}'" }
+
+struct Said { code: i32, out: str, err: str }
+
+fn run(words: Vec<str>, input: [u8]) -> Said needs { Sys } fails { Failed } {
+    // Both of its outputs go to files: nobody has to read one while the other fills up.
+    let (o, e): (str, str) = (place("out")?, place("err")?)
+    try {
+        let quoted: str = ""
+        for w in words { quoted.push("${held(w)} ") }
+        let child = std.sys.spawn_io(std.sys.Command { program: "/bin/sh", args: ["-c", "$quoted >${held(o)} 2>${held(e)}"], cwd: "", env: .None, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        let _ = try child.write_all(input)
+        std.sys.IoChild.close_stdin(mut child)
+        let status = std.sys.IoChild.close_exit(move child)?
+        let said: Said = Said { code: if status is .Code { code } { code.to_i32() } else { 128 }, out: taken(o), err: taken(e) }
+        if said.code == 127 { said.err = "cannot run ${words[0]}: No such file or directory\n" }
+        said
+    } catch { std.sys.IoError { .. } => { let _ = taken(o); let _ = taken(e); fail Failed { text: "cannot run ${words[0]}" } } }
+}
+
+/// What a file has, which is gone then.
+fn taken(path: str) -> str needs { std.os.Libc } {
+    let d: std.bytes.Bytes = (lib.read_small(path, 16_777_216) catch { lib.Pass {} => .None }) ?? std.bytes.Bytes.new()
+    std.os.unlink_bytes_quiet(path)
+    std.text.from_utf8_lossy(d).clone()
+}
+
+/// A new file that only the user can read.
+fn place(what: str, data: [u8] = b"") -> str needs { Sys } fails { Failed } {
+    let dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    for n in 0..1000u64 {
+        let path: str = "$dir/.git_sign_${what}_${bit.sys.pid()}_${std.perf.now_ns() % 1_000_000_007}_$n"
+        let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600u32) catch { std.os.Errno { code } => if code == std.os.EEXIST { continue } else { break } }
+        let r: Result<(), std.os.Errno> = try std.os.write_all(fd, data)
+        std.os.close_quiet(move fd)
+        if r is .Ok(_) { return path }
+        break
+    }
+    fail Failed { text: "could not create temporary file" }
+}
+
+fn told(c: lib.Config, sub: Option<str>, key: str) -> str { if (c.text("gpg", sub, key) catch { lib.Pass {} => .None }) is .Some(v) { std.text.from_utf8_lossy(v).clone() } else { "" } }
+
+/// A path of the settings, as a file.
+fn at_home(path: str) -> str needs { std.sys.Env } { if path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${path[1..]}" } else { path.clone() } }
+
+fn form_of(c: lib.Config) -> str fails { Failed } {
+    let f: str = told(c, .None, "format")
+    if f.is_empty() { return "openpgp" }
+    if f != "openpgp" && f != "x509" && f != "ssh" { fail Failed { text: "invalid value for 'gpg.format': '$f'" } }
+    f
+}
+
+fn program(c: lib.Config, form: str) -> str needs { std.sys.Env } {
+    let p: str = told(c, .Some(form.clone()), "program")
+    if p.is_empty() && form == "openpgp" { p = told(c, .None, "program") }
+    if p.is_empty() { p = match form { "openpgp" => "gpg", "x509" => "gpgsm", _ => "ssh-keygen" } }
+    at_home(p)
+}
+
+/// Signs something with the key of that name, or with the one of the settings. `who` is the committer, for where neither says one.
+pub fn sign(c: lib.Config, data: [u8], key: str, who: [u8]) -> Vec<u8> needs { Sys } fails { Failed } {
+    let form: str = form_of(c)?
+    let name: str = key.clone()
+    if name.is_empty() { if (c.text("user", .None, "signingkey") catch { lib.Pass {} => .None }) is .Some(v) { name = std.text.from_utf8_lossy(v).clone() } }
+    let p: str = program(c, form)
+    if form != "ssh" {
+        if name.is_empty() { let end: u64 = std.bytes.find_byte(who, 0, who.len, '>'); name = std.text.from_utf8_lossy(who[0..std.num.min(end + 1, who.len)]).clone() }
+        let s: Said = run([p, "--status-fd=2", "-bsau", name], data)?
+        let fine: bool = s.code == 0 && ("\n${s.err}").contains("\n[GNUPG:] SIG_CREATED ")
+        if !fine { fail Failed { text: "error: gpg failed to sign the data:\n${if s.err.is_empty() { "(no gpg output)" } else { s.err }}" } }
+        return std.bytes.of_str(s.out.replace("\r\n", "\n"))
+    }
+    if name.is_empty() {
+        let ask: str = told(c, .Some("ssh"), "defaultkeycommand")
+        if ask.is_empty() { fail Failed { text: "fatal: either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured" } }
+        let s: Said = run(["/bin/sh", "-c", ask], b"")?
+        for l in s.out.split("\n") { if l.starts_with("key::") || l.starts_with("ssh-") { name = l.clone(); break } }
+        if s.code != 0 || name.is_empty() { fail Failed { text: "fatal: failed to get the default ssh key: ${s.err.trim()}" } }
+    }
+    let literal: bool = name.starts_with("key::") || name.starts_with("ssh-")
+    let file: str = if literal { place("key", std.bytes.of_str("${if name.starts_with("key::") { name[5..].clone() } else { name.clone() }}\n"))? } else { at_home(name) }
+    let buffer: str = place("buffer", data)?
+    let words: Vec<str> = [p, "-Y", "sign", "-n", "git", "-f", file.clone()]
+    if literal { words.push("-U") }
+    words.push(buffer.clone())
+    let r: Result<Said, Failed> = try run(words, b"")
+    if literal { std.os.unlink_bytes_quiet(file) }
+    std.os.unlink_bytes_quiet(buffer)
+    let sig: str = taken("$buffer.sig")
+    let s: Said = r?
+    if s.code != 0 { fail Failed { text: if s.err.contains("usage:") { "error: ssh-keygen -Y sign is needed for ssh signing (available in openssh version 8.2p1+)\n" } else { "error: ${s.err.replace("\r", "?")}" } } }
+    if sig.is_empty() { fail Failed { text: "error: failed reading ssh signing data buffer" } }
+    std.bytes.of_str(sig.replace("\r\n", "\n"))
+}
+
+/// Checks a signature. `when`: the time on what was signed.
+pub fn check(c: lib.Config, data: [u8], sig: [u8], when: i64) -> Check needs { Sys } fails { Failed } {
+    let file: str = place("vtag", sig)?
+    let r: Result<Check, Failed> = try { if lib.starts(sig, b"-----BEGIN SSH SIGNATURE-----") { by_ssh(c, data, file, when)? } else { by_gpg(c, data, file, lib.starts(sig, b"-----BEGIN SIGNED MESSAGE-----"))? } }
+    std.os.unlink_bytes_quiet(file)
+    r?
+}
+
+fn by_gpg(c: lib.Config, data: [u8], file: str, x509: bool) -> Check needs { Sys } fails { Failed } {
+    let words: Vec<str> = [program(c, if x509 { "x509" } else { "openpgp" })]
+    if !x509 { words.push("--keyid-format=long") }
+    for w in ["--status-fd=1", "--verify", file.clone(), "-"] { words.push(w.clone()) }
+    let s: Said = run(words, data)?
+    let k: Check = Check { result: 'E', words: s.err.clone(), raw: s.out.clone() }
+    let several: bool = false
+    for l in s.out.split("\n") {
+        if !l.starts_with("[GNUPG:] ") { continue }
+        let rest: str = l[9..].clone()
+        let w: Vec<str> = rest.split(" ")
+        let letter: u8 = match w[0] { "GOODSIG" => 'G', "BADSIG" => 'B', "EXPSIG" => 'X', "EXPKEYSIG" => 'Y', "REVKEYSIG" => 'R', "ERRSIG" => 'E', _ => 0 }
+        if letter != 0 {
+            // Two of them can't both be the one that counts.
+            if several { k = Check { result: 'E', words: s.err.clone(), raw: s.out.clone() }; break }
+            several = true
+            k.result = letter
+            if w.len() > 1 { k.key = w[1].clone() }
+            if letter != 'E' && w.len() > 2 { k.signer = rest[w[0].len() + w[1].len() + 2..].clone() }
+        }
+        if w[0] == "VALIDSIG" && w.len() > 1 { k.print = w[1].clone(); if w.len() > 10 { k.primary = w[10].clone() } }
+        if w[0].starts_with("TRUST_") { for n in 0..5u64 { if TRUST[n] == w[0][6..].lower() { k.trust = n.to_u8() } } }
+    }
+    k
+}
+
+fn by_ssh(c: lib.Config, data: [u8], file: str, when: i64) -> Check needs { Sys } fails { Failed } {
+    let allowed: str = told(c, .Some("ssh"), "allowedsignersfile")
+    if allowed.is_empty() { fail Failed { text: "error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification" } }
+    allowed = at_home(allowed)
+    let p: str = program(c, "ssh")
+    let at: std.bytes.Bytes = std.bytes.Bytes.new()
+    at.push_str("-Overify-time=")
+    let clock: Vec<str> = if when > 0 && (try lib.put_pattern(when.to_u64(), bit.dates.here(when) ?? 0, "%Y%m%d%H%M%S", mut at)).is_ok() { [std.text.from_utf8_lossy(at).clone()] } else { [] }
+    let words: Vec<str> = [p.clone(), "-Y", "find-principals", "-f", allowed.clone(), "-s", file.clone()]
+    for t in clock { words.push(t.clone()) }
+    let who: Said = run(words, b"")?
+    if who.code != 0 && who.err.contains("usage:") { fail Failed { text: "error: ssh-keygen -Y find-principals/verify is needed for ssh signature verification (available in openssh version 8.2p1+)" } }
+    let s: Said = Said { code: 1, out: "", err: "" }
+    let known: bool = who.code == 0 && !who.out.is_empty()
+    if !known {
+        words = [p.clone(), "-Y", "check-novalidate", "-n", "git", "-s", file.clone()]
+        for t in clock { words.push(t.clone()) }
+        s = run(words, data)?
+        // The key is nobody's, so this is no success either way.
+        s.code = 1
+    } else {
+        let revoked: str = told(c, .Some("ssh"), "revocationfile")
+        for line in who.out.split("\n") {
+            let one: str = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+            if one.is_empty() { continue }
+            words = [p.clone(), "-Y", "verify", "-n", "git", "-f", allowed.clone(), "-I", one, "-s", file.clone()]
+            for t in clock { words.push(t.clone()) }
+            if !revoked.is_empty() { words.push("-r"); words.push(at_home(revoked)) }
+            s = run(words, data)?
+            if s.code == 0 && s.out.starts_with("Good") { break }
+        }
+    }
+    let text: str = "${s.out}${s.err}"
+    if !known { text.push(who.err) }
+    text = text.replace("\r\n", "\n")
+    let k: Check = Check { result: 'B', words: text.clone(), raw: text }
+    let first: str = s.out.split("\n")[0].clone()
+    let (named, bare): (str, str) = ("Good \"git\" signature for ", "Good \"git\" signature with ")
+    let rest: str = ""
+    if first.starts_with(named) {
+        // The name may have ` with ` in it, the rest doesn't.
+        let cut: u64 = first.len()
+        while cut > named.len() && !first[cut..].starts_with(" with ") { cut -= 1 }
+        k.signer = first[named.len()..cut].clone()
+        rest = first[cut..].clone()
+        k.result = 'G'
+        k.trust = 3
+    } else if first.starts_with(bare) { rest = first[bare.len()..].clone(); k.result = 'G' }
+    let key: u64 = std.bytes.find(rest, 0, rest.len(), "key ")
+    if key < rest.len() { k.print = rest[key + 4..].trim().clone(); k.key = k.print.clone() } else if k.result == 'G' { k.result = 'B' }
+    if s.code != 0 && known { k.result = 'B' }
+    k
+}
+
+/// The letter for `%G?`: a good one by a key that nobody vouches for has its own.
+pub fn Check.letter(k: Check) -> u8 { if k.result == 'G' && k.trust < 2 { 'U' } else { k.result } }
+
+/// Whether it is good enough, by `gpg.minTrustLevel`.
+pub fn Check.holds(k: Check, c: lib.Config) -> bool {
+    let least: str = told(c, .None, "mintrustlevel").lower()
+    let n: u8 = 0
+    for i in 0..5u64 { if TRUST[i] == least { n = i.to_u8() } }
+    k.result == 'G' && k.trust >= n && !(k.trust == 0 && k.raw.starts_with("Good \"git\" signature with "))
+}
+
+/// Replaces the parts of a format that are about the signature. What they become is no part of the format any more.
+pub fn Check.fill(k: Check, format: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < format.len() {
+        if format.byte(at) == '%' && at + 1 < format.len() && format.byte(at + 1) != 'G' { out.push(format[at..at + 2]); at += 2; continue }
+        if format.byte(at) != '%' || at + 2 >= format.len() { let next: u64 = at + 1; while next < format.len() && format.byte(next) != '%' { next += 1 }; out.push(format[at..next]); at = next; continue }
+        let text: Option<str> = match format.byte(at + 2) {
+            'G' => .Some(k.words.clone()), 'S' => .Some(k.signer.clone()), 'K' => .Some(k.key.clone()), 'F' => .Some(k.print.clone()), 'P' => .Some(k.primary.clone()), 'T' => .Some(TRUST[k.trust.to_u64()].clone()),
+            '?' => .Some(std.text.from_utf8_lossy([k.letter()]).clone()), _ => .None,
+        }
+        if text is .Some(t) { out.push(t.replace("%", "%%")); at += 3 } else { out.push(format[at..at + 2]); at += 2 }
+    }
+    out
+}
+
+/// [[check]] for a whole commit or tag. Nothing where it has no signature.
+pub fn of(c: lib.Config, d: [u8], tag: bool) -> Option<Check> needs { Sys } fails { Failed } {
+    let parts: Option<(Vec<u8>, Vec<u8>)> = if tag { of_tag(d) } else { of_commit(d) }
+    let .Some((data, sig)) = parts else { return .None }
+    let when: i64 = 0
+    if lib.header_of(d, std.bytes.of_str(if tag { "tagger " } else { "committer " })) is .Some(line) {
+        let from: u64 = std.num.min(std.bytes.find_byte(line, 0, line.len, '>') + 2, line.len)
+        let end: u64 = std.bytes.find_byte(line, from, line.len, ' ')
+        when = (std.num.parse_u64(std.text.from_utf8_lossy(line[from..end])) catch { _ => 0 }).to_i64()
+    }
+    .Some(check(c, data, sig, when)?)
+}
+
+/// Takes the options that are about signing out of a call, and answers what they want: nothing said, `no`, or `yes` and maybe a key.
+pub fn take(args: Vec<std.bytes.Bytes>) -> (Vec<std.bytes.Bytes>, Option<str>) {
+    let out: Vec<std.bytes.Bytes> = []
+    let wish: Option<str> = .None
+    let (split, value): (bool, bool) = (false, false)
+    for a in args {
+        let w: str = std.text.from_utf8_lossy(a).clone()
+        // The word behind one of these belongs to it.
+        let held: bool = value
+        value = !split && !held && (for o in ["-m", "-F", "-C", "-c", "-t", "-X", "-p", "--message", "--file", "--author", "--date", "--template", "--onto", "--exec", "-x", "--strategy-option"] { if w == o { break true } } else { false })
+        if w == "--" { split = true }
+        if split || held || !(w.starts_with("-S") || w == "--gpg-sign" || w.starts_with("--gpg-sign=") || w == "--no-gpg-sign") { out.push(a.clone()); continue }
+        wish = .Some(if w == "--no-gpg-sign" { "no" } else if w.starts_with("-S") { "yes${w[2..]}" } else if w.len() > 11 { "yes${w[11..]}" } else { "yes" })
+    }
+    (out, wish)
+}
+
+/// Puts such a wish in the place of the settings.
+pub fn choose(mut c: lib.Config, wish: Option<str>) needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let .Some(w) = wish else { return }
+    c.add_command("commit.gpgsign", .Some(if w == "no" { "false" } else { "true" }))?
+    if w.starts_with("yes") && w.len() > 3 { c.add_command("user.signingkey", .Some(w[3..].clone()))? }
+}
+
+/// A commit as it is stored: signed where the settings or the call want that.
+pub fn commit(c: lib.Config, body: std.bytes.Bytes, who: [u8]) -> std.bytes.Bytes needs { Sys } fails { Failed } {
+    if !(c.flag("commit", .None, "gpgsign", false) catch { lib.Pass {} => false }) { return body.clone() }
+    let sig: Vec<u8> = sign(c, body, "", who) catch { Failed { text } => fail Failed { text: if text.starts_with("fatal") { text } else { "$text\nfatal: failed to write commit object" } } }
+    attach(body, sig)
+}
+
+/// Lets a `commit` that this command starts know of the wish too, the way settings of `-c` are handed on.
+pub fn pass_on(wish: Option<str>) needs { std.sys.Env, lib.ReadSys } {
+    let .Some(w) = wish else { return }
+    let n: u64 = (std.num.parse_u64(if std.os.env_bytes("GIT_CONFIG_COUNT") is .Some(v) { std.text.from_utf8_lossy(v).clone() } else { "0" }) catch { _ => 0 })
+    let all: Vec<(str, str)> = [("commit.gpgsign", if w == "no" { "false" } else { "true" })]
+    if w.starts_with("yes") && w.len() > 3 { all.push(("user.signingkey", w[3..].clone())) }
+    for (key, value) in all {
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_KEY_$n"), lib.c_path(key), 1)
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_VALUE_$n"), lib.c_path(value), 1)
+        n += 1
+    }
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_COUNT"), lib.c_path("$n"), 1)
+}

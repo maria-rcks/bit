@@ -1,0 +1,67 @@
+/// `git verify-commit`, `git verify-tag` and `git tag -v`.
+namespace bit.write.verify
+
+pub bundle Sys = { bit.signed.Sys, std.sys.Stdio, std.tasks.Tasks }
+
+const COMMITS: str = "usage: git verify-commit [-v | --verbose] [--raw] <commit>...\n\n    -v, --[no-]verbose    print commit contents\n    --[no-]raw            print raw gpg status output\n"
+const TAGS: str = "usage: git verify-tag [-v | --verbose] [--format=<format>] [--raw] <tag>...\n\n    -v, --[no-]verbose    print tag contents\n    --[no-]raw            print raw gpg status output\n    --[no-]format <format>\n                          format to use for the output\n"
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } { try { .Done { status: answer(args)? } } catch { lib.Pass {} => .Original } }
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass } {
+    let tags: bool = std.bytes.eq(args[0], b"verify-tag")
+    let (loud, raw, split): (bool, bool, bool) = (false, false, false)
+    let format: str = ""
+    let names: Vec<str> = []
+    let k: u64 = 1
+    while k < args.len() {
+        let w: str = lib.text(args[k])?.clone()
+        k += 1
+        if split || !w.starts_with("-") { names.push(w); continue }
+        match w {
+            "--" => { split = true }, "-v" | "--verbose" => { loud = true }, "--no-verbose" => { loud = false }, "--raw" => { raw = true }, "--no-raw" => { raw = false },
+            _ => {
+                if tags && w.starts_with("--format=") { format = w[9..].clone(); continue }
+                if tags && w == "--format" && k < args.len() { format = lib.text(args[k])?.clone(); k += 1; continue }
+                std.sys.Stdio.eprintln("error: unknown ${if w.starts_with("--") { "option `${w[2..]}'" } else { "switch `${w[1..2]}'" }}\n${if tags { TAGS } else { COMMITS }}")
+                return 129
+            },
+        }
+    }
+    if names.is_empty() { std.sys.Stdio.eprintln(if tags { TAGS } else { COMMITS }); return 129 }
+    each(names, tags, false, loud, raw, format)?
+}
+
+/// `tag -v`: these are names of tags and nothing else.
+pub fn tags(names: Vec<str>, format: str) -> u8 needs { Sys } fails { lib.Pass } { each(names, true, true, true, false, format)? }
+
+fn each(names: Vec<str>, tags: bool, strict: bool, loud: bool, raw: bool, format: str) -> u8 needs { Sys } fails { lib.Pass } {
+    let repo: lib.Repo = bit.env.open_bare()?
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs") catch { lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } } ?? std.ReadMap.empty()
+    let bad: bool = false
+    let r: Result<(), lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        for name in names {
+            let id: Option<lib.Oid> = if strict { lib.read_ref(repo, packed, "refs/tags/$name")? } else { try { .Some(lib.name_rev(repo, packed, mut store, mut h, name)?.id) } catch { _ => .None } }
+            let .Some(one) = id else { std.sys.Stdio.eprintln("error: ${if tags { "tag" } else { "commit" }} '$name' not found."); bad = true; continue }
+            let o: lib.Object = lib.read_object(mut store, one)?
+            let kind: str = match o.kind { .Commit => "commit", .Tree => "tree", .Blob => "blob", .Tag => "tag" }
+            if kind != (if tags { "tag" } else { "commit" }) { std.sys.Stdio.eprintln("error: $name: cannot verify a non-${if tags { "tag" } else { "commit" }} object of type $kind."); bad = true; continue }
+            let parts: Option<(Vec<u8>, Vec<u8>)> = if tags { bit.signed.of_tag(o.data) } else { bit.signed.of_commit(o.data) }
+            if loud && format.is_empty() { if parts is .Some((text, _)) { let _ = bit.sys.say(text) } else if tags { let _ = bit.sys.say(o.data) } }
+            let found: Option<bit.signed.Check> = bit.signed.of(repo.config, o.data, tags) catch { bit.signed.Failed { text } => { std.sys.Stdio.eprintln(text); bad = true; continue } }
+            let .Some(c) = found else { if tags { std.sys.Stdio.eprintln("error: no signature found") }; bad = true; continue }
+            if format.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(if raw { c.raw } else { c.words }) }
+            if !c.holds(repo.config) { bad = true; continue }
+            if !format.is_empty() {
+                let full: str = if name.starts_with("refs/") { name.clone() } else { "refs/tags/$name" }
+                let _ = bit.sys.say("${bit.modules.answer(".", ["for-each-ref", "--format=$format", full])? ?? ""}\n")
+            }
+        }
+    }
+    lib.unmap(move packed)
+    lib.close_store(move store)
+    r?
+    if bad { 1 } else { 0 }
+}

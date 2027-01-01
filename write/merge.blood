@@ -9,6 +9,8 @@ bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, 
 enum Forward { May, Has, Never }
 
 struct Ask {
+    /// `--verify-signatures`, where it is said.
+    checks: Option<bool> = .None
     /// `--rerere-autoupdate` and its opposite.
     again: Option<bool> = .None
     quiet: bool = false
@@ -45,10 +47,26 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     .Original
 }
 
+/// Stops a merge of a commit that nobody has signed, or nobody we trust.
+fn vouch(repo: lib.Repo, id: lib.Oid, quiet: bool) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let read: Result<(lib.Commit, str), lib.Pass> = try { let c: lib.Commit = lib.read_commit(mut store, id)?; let n: u64 = store.unique_length(id, store.usual_length(lib.is_alone())?)?; (c, id.hex()[0..n].clone()) }
+    lib.close_store(move store)
+    let (c, short) = read?
+    let k: bit.signed.Check = bit.signed.of(repo.config, c.text, false) catch { bit.signed.Failed { text } => { std.sys.Stdio.eprintln(text); .Some(bit.signed.Check { result: 'B' }) } } ?? bit.signed.Check {}
+    let who: str = if k.signer.is_empty() { "(null)" } else { k.signer.clone() }
+    if k.result == 'B' { fail fatal("Commit $short has a bad GPG signature allegedly by $who.") }
+    if k.result == 'N' { fail fatal("Commit $short does not have a GPG signature.") }
+    if !k.holds(repo.config) { fail fatal("Commit $short has an untrusted GPG signature, allegedly by $who.") }
+    if !quiet { let _ = bit.sys.say("Commit $short has a good GPG signature by $who\n") }
+}
+
 fn fatal(text: str) -> bit.write.pick.Stop { bit.write.pick.Stop { text: "fatal: $text", status: 128 } }
 
-fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let (args, wish): (Vec<std.bytes.Bytes>, Option<str>) = bit.signed.take(all)
     let repo: lib.Repo = bit.env.open_shared()?
+    bit.signed.choose(mut repo.config, wish)?
     if args.len() == 2 { for (word, doing) in [("--abort", "to abort"), ("--continue", "in progress"), ("--quit", "")] {
         if !std.bytes.eq(args[1], std.bytes.of_str(word)) { continue }
         if !doing.is_empty() && !lib.named("${repo.git_dir}/MERGE_HEAD") { fail fatal("There is no merge $doing (MERGE_HEAD missing).") }
@@ -96,6 +114,7 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.
     lib.close_store(move store)
     let found: Vec<lib.Oid> = bases?
     let done: bool = found.len() == 1 && found[0] == to.commit
+    if !done && (q.checks ?? repo.config.flag("merge", .None, "verifysignatures", false)?) { vouch(repo, to.commit, q.quiet)? }
     let ahead: bool = found.len() == 1 && found[0] == was && q.way != "ours"
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     if (found.is_empty() && !q.strangers) || (!done && !ahead && q.ff == .Has) {
@@ -165,7 +184,7 @@ fn put_away(repo: lib.Repo, mut store: lib.Store, was: lib.Oid, kept: Option<lib
 /// The settings that say what a merge does unless the call says otherwise.
 fn settings(repo: lib.Repo, mut q: Ask) needs { lib.ReadSys, std.os.Libc } fails { lib.Pass, bit.write.pick.Stop } {
     let c: lib.Config = repo.config
-    for key in ["verifysignatures", "suppressdest", "renormalize", "defaulttoupstream"] { if c.find("merge", .None, key).is_some() { fail lib.Pass {} } }
+    for key in ["suppressdest", "renormalize", "defaulttoupstream"] { if c.find("merge", .None, key).is_some() { fail lib.Pass {} } }
     if c.text("merge", .None, "ff")? is .Some(v) { q.ff = if std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "only") { .Has } else if c.flag("merge", .None, "ff", true)? { .May } else { .Never } }
     q.stat = c.flag("merge", .None, "stat", true)?
     q.stash = c.flag("merge", .None, "autostash", false)?
@@ -215,12 +234,13 @@ fn parse(args: Vec<str>, mut q: Ask, prefix: str) needs { std.os.Libc } fails { 
             // Quiet, it has no list of files either.
             "-q" | "--quiet" => { q.quiet = true; q.stat = false },
             "--rerere-autoupdate" => { q.again = .Some(true) }, "--no-rerere-autoupdate" => { q.again = .Some(false) },
-            "-v" | "--verbose" | "--no-gpg-sign" | "--no-verify-signatures" | "--no-progress" | "--overwrite-ignore" => {},
+            "-v" | "--verbose" | "--no-gpg-sign" | "--no-progress" | "--overwrite-ignore" => {},
             "-n" | "--no-stat" | "--no-summary" => { q.stat = false }, "--stat" | "--summary" => { q.stat = true },
             "--ff-only" => { q.ff = .Has }, "--ff" => { q.ff = .May }, "--no-ff" => { q.ff = .Never },
             "--no-commit" => { q.stop = true }, "--commit" => { q.stop = false },
             "--squash" => { q.squash = true }, "--no-squash" => { q.squash = false },
             "-e" | "--edit" => { q.edit = .Some(true) }, "--no-edit" => { q.edit = .Some(false) },
+            "--verify-signatures" => { q.checks = .Some(true) }, "--no-verify-signatures" => { q.checks = .Some(false) },
             "--signoff" => { q.sign_off = true }, "--no-signoff" => { q.sign_off = false },
             "--verify" => { q.verify = true }, "--no-verify" => { q.verify = false },
             "--allow-unrelated-histories" => { q.strangers = true }, "--no-allow-unrelated-histories" => { q.strangers = false },
@@ -516,7 +536,7 @@ fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, was: lib.Oid, to: S
     if edits { bit.write.edit.check(repo.config)? }
     // Despite its name this chooses how everything is merged.
     if repo.config.text("pull", .None, "twohead")? is .Some(v) { if !std.bytes.eq(v, b"ort") { fail lib.Pass {} } }
-    if repo.config.flag("commit", .None, "gpgsign", false)? || repo.config.find("diff", .None, "algorithm").is_some() { fail lib.Pass {} }
+    if repo.config.find("diff", .None, "algorithm").is_some() { fail lib.Pass {} }
     if bit.env.has_hook(repo, "reference-transaction")? { fail lib.Pass {} }
     if bit.refs.blocked(repo, branch, .None).is_some() || !bit.lock.is_free("${repo.git_dir}/ORIG_HEAD") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
     let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
@@ -667,6 +687,7 @@ fn settle(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, merged: bit.ort.M
     }
     let body: std.bytes.Bytes = bit.commits.body(tree, [was, to.commit], author, who, words)
     if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
+    body = bit.signed.commit(repo.config, body, who) catch { bit.signed.Failed { text } => { std.sys.Stdio.eprintln(text); return 128 } }
     let made: git.Oid = w.put_shared(mut store, .Commit, body) catch { _ => { std.sys.Stdio.eprintln("fatal: failed to write commit object"); return 128 } }
     let id: lib.Oid = bit.trees.short(made)?
     let by: str = "Merge made by the '${q.way}' strategy."

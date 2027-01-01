@@ -14,6 +14,8 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     let kind: git.ObjectKind = .Blob
     let i: u64 = 1
     let split: bool = false
+    // `--literally`: whatever it is.
+    let loose: bool = for a in args { if std.bytes.eq(a, b"--literally") { break true } } else { false }
     while i < args.len() {
         let a: str = args[i].to_str() catch { _ => return .Original }
         i += 1
@@ -23,12 +25,14 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
             "--stdin" => { if from_stdin { return .Original }; from_stdin = true },
             "--stdin-paths" => { listed = true },
             "--no-filters" => { raw = true },
-            "--literally" => {},
+            "--literally" => { loose = true },
             "--" => { split = true },
             "-t" => {
                 if i >= args.len() { return .Original }
-                // Trees, commits and tags are checked for well-formedness first; not done here.
-                if !std.bytes.eq(args[i], b"blob") { return .Original }
+                match args[i].to_str() ?? "" {
+                    "blob" => { kind = .Blob }, "commit" => { kind = .Commit }, "tree" => { kind = .Tree }, "tag" => { kind = .Tag },
+                    _ => { if loose { return .Original }; std.sys.Stdio.eprintln("fatal: invalid object type \"${std.text.from_utf8_lossy(args[i])}\""); return .Done { status: 128 } },
+                }
                 i += 1
             },
             _ => { if a.starts_with("--path=") { place_as = .Some(a[7..].clone()) } else { return .Original } },
@@ -55,8 +59,8 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     let done: Vec<(git.ObjectKind, Vec<u8>)> = []
     if !listed && !from_stdin {
         for f in files {
-            let got: Result<(Vec<u8>, str), lib.Pass> = try content_of(repo, f, place_as ?? f, raw)
-            match got { .Err(_) => return .Original, .Ok((d, why)) => if why.is_empty() { done.push((.Blob, d)) } else { let _ = put(done, store, sync, dir, shown); std.sys.Stdio.eprintln(why); return .Done { status: 128 } } }
+            let got: Result<(Vec<u8>, str), lib.Pass> = if kind == .Blob { try content_of(repo, f, place_as ?? f, raw) } else { whole(f, kind, loose) }
+            match got { .Err(_) => return .Original, .Ok((d, why)) => if why.is_empty() { done.push((kind, d)) } else { let _ = put(done, store, sync, dir, shown); std.sys.Stdio.eprintln(why); return .Done { status: 128 } } }
         }
         return .Done { status: put(done, store, sync, dir, shown) }
     }
@@ -76,6 +80,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
             return .Done { status: 128 }
         },
     }
+    if kind != .Blob { let why: str = faulty(kind, content, loose); if !why.is_empty() { std.sys.Stdio.eprintln(why); return .Done { status: 128 } }; if !files.is_empty() { return .Original } }
     if !store && files.is_empty() { return say(bit.objects.name_of(fmt, kind, content)) }
     if !files.is_empty() {
         let all: Vec<(git.ObjectKind, Vec<u8>)> = [(kind, content.view_of().to_vec())]
@@ -156,4 +161,21 @@ priv fn say(id: git.Oid) -> bit.Outcome needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("${id.to_hex()}\n")?; bit.Outcome.Done { status: 0 } } catch {
         std.sys.IoError { .. } => bit.Outcome.Done { status: 128 },
     }
+}
+
+/// A file that is no content of a file: its bytes count as they are.
+fn whole(path: str, kind: git.ObjectKind, loose: bool) -> Result<(Vec<u8>, str), lib.Pass> needs { std.os.Libc } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.os.read_file_bytes(path, mut d) catch { std.os.Errno { code } => return .Ok(([], "fatal: could not open '$path' for reading: ${std.sys.io_of(code, "").kind.message()}")) }
+    .Ok((d.view_of().to_vec(), faulty(kind, d, loose)))
+}
+
+/// Why something is no such object, in git's words, or nothing.
+fn faulty(kind: git.ObjectKind, d: [u8], loose: bool) -> str {
+    if loose { return "" }
+    let special: Vec<(u8, u64)> = []
+    let all: Vec<transport.rules.Fault> = match kind { .Commit => transport.rules.commit(d), .Tag => transport.rules.tag(d), .Tree => transport.rules.tree(d, true, mut special), _ => [] }
+    let out: str = ""
+    for f in all { if (if transport.rules.number_of(f.id) is .Some(n) { transport.rules.levels(true)[n] == 'e' } else { false }) { out.push("error: object fails fsck: ${f.id}: ${f.text}\n"); if f.id == "badTree" { out = "error: ${if d.len < 24 || d.len > 0 { "too-short tree object" } else { "" }}\n$out" }; break } }
+    if out.is_empty() { "" } else { "${out}fatal: refusing to create malformed object" }
 }

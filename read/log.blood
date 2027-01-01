@@ -5,6 +5,8 @@ namespace read
 pub enum LogKind { Log, Show, RevList }
 
 pub struct LogQuery {
+    /// `--show-signature`, where it is said.
+    signs: Option<bool> = .None
     kind: LogKind
     layout: lib.Layout
     format: Vec<u8>
@@ -200,6 +202,8 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a == "--no-notes" { q.noted = false; q.notes = []; q.told = true }
         else if a == "--notes" || a == "--show-notes" { q.noted = true; q.told = true }
         else if a.starts_with("--notes=") || a.starts_with("--show-notes=") { let v: str = a[std.bytes.find_byte(a, 0, a.len(), '=') + 1..].clone(); if !q.told { q.noted = false }; q.notes.push(v); q.told = true }
+        else if a == "--show-signature" { q.signs = .Some(true) }
+        else if a == "--no-show-signature" { q.signs = .Some(false) }
         else if a.eq("--no-show-signature") || a.eq("--no-mailmap") && false { }
         else if a.eq("--no-walk") || a.eq("--no-walk=sorted") { q.no_walk = true; q.unsorted = false }
         else if a.eq("--no-walk=unsorted") { q.no_walk = true; q.unsorted = true }
@@ -288,7 +292,8 @@ priv fn LogQuery.habits(mut q: LogQuery, c: lib.Config) fails { lib.Pass } {
     }
     if !q.dated { if c.text("log", .None, "date")? is .Some(raw) { q.dates = lib.parse_dates(lib.text(raw)?.clone(), mut q.pattern)? } }
     if !q.sized && c.flag("log", .None, "abbrevcommit", false)? { q.short_ids = true; q.sized = true }
-    if c.flag("log", .None, "showsignature", false)? || !c.flag("log", .None, "mailmap", true)? || !c.flag("log", .None, "showroot", true)? && q.shape.any() { fail lib.Pass {} }
+    if q.signs.is_none() && q.kind != .RevList { q.signs = .Some(c.flag("log", .None, "showsignature", false)?) }
+    if !c.flag("log", .None, "mailmap", true)? || !c.flag("log", .None, "showroot", true)? && q.shape.any() { fail lib.Pass {} }
     if q.paths.len() == 1 && c.flag("log", .None, "follow", false)? { fail lib.Pass {} }
     if q.merge_diffs == 'm' && c.find("log", .None, "diffmerges").is_some() { fail lib.Pass {} }
 }
@@ -1117,7 +1122,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             }
             if q.layout == .Custom {
                 if q.format.is_empty() { continue }
-                lib.put_custom(mut store, c, with_mark(q.format, mark_char(q, i, sides)), look, .None, mut out)?
+                lib.put_custom(mut store, c, with_mark(if asks_signature(q.format) { signed_format(q.format, signature_of(repo, c)?) } else { q.format.clone() }, mark_char(q, i, sides)), look, .None, mut out)?
             } else { lib.put_commit(mut store, c, q.layout, look, mut out)? }
             out.push_byte('\n')
         }
@@ -1515,8 +1520,10 @@ priv fn put_aside(a: Aside, q: LogQuery, look: lib.Look, first: bool, mut out: s
 }
 
 /// What stands before a commit's changes. `from` names the parent it is compared with.
-priv fn put_head(q: LogQuery, repo: lib.Repo, c: lib.Commit, from: Option<lib.Oid>, mark: str, letter: u8, look: lib.Look, mut store: lib.Store, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { lib.Pass } {
-    if q.layout == .Custom { lib.put_custom(mut store, c, with_mark(q.format, letter), look, .None, mut out)?; return }
+priv fn put_head(q: LogQuery, repo: lib.Repo, c: lib.Commit, from: Option<lib.Oid>, mark: str, letter: u8, look: lib.Look, mut store: lib.Store, mut out: std.bytes.Bytes) needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { lib.Pass } {
+    let seen: Option<bit.signed.Check> = if q.signs == .Some(true) || asks_signature(q.format) { signature_of(repo, c)? } else { .None }
+    if q.signs == .Some(true) && q.layout == .Custom { if q.drawn { fail lib.Pass {} }; if seen is .Some(k) { out.push_str(k.words) } }
+    if q.layout == .Custom { lib.put_custom(mut store, c, with_mark(signed_format(q.format, seen), letter), look, .None, mut out)?; return }
     let hex: str = c.id.hex()
     let length: u64 = if q.short_ids { store.short_length(c.id)? } else { 40 }
     let line: str = "${if q.layout == .Oneline { "" } else { "commit " }}${if mark.is_empty() { "" } else { "$mark " }}${hex[0..length]}"
@@ -1524,7 +1531,24 @@ priv fn put_head(q: LogQuery, repo: lib.Repo, c: lib.Commit, from: Option<lib.Oi
     q.paint.put("diff.commit", line, mut out)
     if q.decorate != 0 && look.marks is .Some(marks) { marks.put(c.id, " (", ")", q.paint, mut out) }
     out.push_byte(if q.layout == .Oneline { ' ' } else { '\n' })
+    if q.signs == .Some(true) { if q.drawn { fail lib.Pass {} }; if seen is .Some(k) { out.push_str(k.words) } }
     lib.put_commit(mut store, c, q.layout, look, mut out)?
+}
+
+/// Whether a format has something of a signature in it.
+priv fn asks_signature(format: Vec<u8>) -> bool {
+    let k: u64 = 0
+    while k + 1 < format.len() { if format[k] != '%' { k += 1; continue }; if format[k + 1] == 'G' { return true }; k += 2 }
+    false
+}
+
+priv fn signature_of(repo: lib.Repo, c: lib.Commit) -> Option<bit.signed.Check> needs { std.sys.Stdio, bit.signed.Sys } fails { lib.Pass } {
+    bit.signed.of(repo.config, c.text, false) catch { bit.signed.Failed { text } => { std.sys.Stdio.eprintln(text); .Some(bit.signed.Check { result: 'B' }) } }
+}
+
+priv fn signed_format(format: Vec<u8>, seen: Option<bit.signed.Check>) -> Vec<u8> {
+    if !asks_signature(format) { return format.clone() }
+    std.bytes.of_str((if seen is .Some(k) { k.clone() } else { bit.signed.Check {} }).fill(std.text.from_utf8_lossy(format)))
 }
 
 /// `git cherry`: what `HEAD` or another head has that isn't upstream, oldest first.

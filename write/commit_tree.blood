@@ -2,7 +2,7 @@
 namespace bit.write.commit_tree
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+    needs { std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
 {
     try { answer(args)? } catch { lib.Pass {} => .Original }
 }
@@ -13,9 +13,10 @@ priv fn add(mut message: std.bytes.Bytes, part: [u8], close: bool) {
     if close && message.len() > 0 && message.byte(message.len() - 1) != '\n' { message.push_byte('\n') }
 }
 
-priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+priv fn answer(all: Vec<std.bytes.Bytes>) -> bit.Outcome
+    needs { std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
 {
+    let (args, wish): (Vec<std.bytes.Bytes>, Option<str>) = bit.signed.take(all)
     let tree: str = ""
     let parents: Vec<str> = []
     let message: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -46,13 +47,13 @@ priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     let author: std.bytes.Bytes = bit.ident.identity(repo.config, "author")?
     let committer: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
-    let got: Result<bit.Outcome, lib.Pass> = try make(repo, mut store, tree, parents, sync, author, committer, mut message)
+    let got: Result<bit.Outcome, lib.Pass> = try make(repo, mut store, tree, parents, sync, author, committer, mut message, wish)
     lib.close_store(move store)
     match move got { .Ok(o) => o, .Err(_) => fail lib.Pass {} }
 }
 
-priv fn make(repo: lib.Repo, mut store: lib.Store, tree: str, parents: Vec<str>, sync: bool, author: [u8], committer: [u8], mut message: std.bytes.Bytes) -> bit.Outcome
-    needs { bit.sys.ProcSys, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
+priv fn make(repo: lib.Repo, mut store: lib.Store, tree: str, parents: Vec<str>, sync: bool, author: [u8], committer: [u8], mut message: std.bytes.Bytes, wish: Option<str>) -> bit.Outcome
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, bit.sys.ProcSys, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass }
 {
     let peel: bool = tree.ends_with("^{tree}")
     let top: lib.Oid = bit.names.one(repo, mut store, if peel { tree[0..tree.len() - 7].clone() } else { tree.clone() })?
@@ -85,6 +86,12 @@ priv fn make(repo: lib.Repo, mut store: lib.Store, tree: str, parents: Vec<str>,
     }
     let body: std.bytes.Bytes = bit.commits.body(top, ids, author, committer, message)
     if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
+    // The settings have no say here.
+    if wish is .Some(how) { if how != "no" {
+        let c: lib.Config = repo.config.clone()
+        bit.signed.choose(mut c, wish)?
+        body = bit.signed.commit(c, body, committer) catch { bit.signed.Failed { text } => { std.sys.Stdio.eprintln(text); return .Done { status: 128 } } }
+    } }
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = sync
     let id: git.Oid = w.put_shared(mut store, .Commit, body) catch {

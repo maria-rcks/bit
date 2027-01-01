@@ -1,0 +1,396 @@
+/// `git difftool`, which shows changes with a program of the user's choice, and `git request-pull`, which words a mail about them.
+/// Both are made of other commands.
+namespace bit.write.outside
+
+pub bundle Sys = { bit.modules.Sys, std.sys.Fs, std.sys.Stdio }
+
+struct Stop { text: str, status: u8 = 128 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text" } }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let words: Vec<str> = []
+    for a in args { words.push(lib.text(a) catch { lib.Pass {} => return .Original }) }
+    try { .Done { status: if words[0] == "difftool" { show(words)? } else { ask(words)? } } } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => .Original,
+    }
+}
+
+/// What one of our own commands says here, or nothing when it fails.
+fn say(words: Vec<str>) -> Option<str> needs { Sys } fails { lib.Pass } { bit.modules.answer(".", words)? }
+
+// `request-pull`
+
+const ASKS: str = "usage: git request-pull [options] start url [end]\n\n    -p                    show patch text as well\n"
+const LINE: str = "----------------------------------------------------------------"
+
+fn ask(words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (patch, rest): (bool, Vec<str>) = (false, [])
+    for k in 1..words.len() {
+        let w: str = words[k].clone()
+        if rest.is_empty() && w.starts_with("-") { if w == "-p" { patch = true } else if w != "--" { fail Stop { text: ASKS, status: if w == "-h" { 0 } else { 129 } } }; continue }
+        rest.push(w)
+    }
+    if rest.len() < 2 || rest.len() > 3 || rest[0].is_empty() || rest[1].is_empty() { let _ = bit.sys.say("$ASKS\n"); return 1 }
+    let (start, url): (str, str) = (rest[0].clone(), rest[1].clone())
+    let end: str = if rest.len() > 2 { rest[2].clone() } else { "" }
+    let whole: str = end.clone()
+    // What it is here, and what it is called over there.
+    let colon: u64 = std.bytes.find_byte(end, 0, end.len(), ':')
+    let (here, there): (str, str) = (end[0..colon].clone(), if colon < whole.len() { whole[colon + 1..].clone() } else { whole.clone() })
+    if here.is_empty() { here = "HEAD" }
+    let head: str = say(["symbolic-ref", "-q", here.clone()])? ?? ""
+    if head.is_empty() { let found: str = say(["show-ref", "--heads", "--tags", here.clone()])? ?? ""; let first: str = found.split("\n")[0].clone(); if first.len() > 41 { head = first[41..].clone() } }
+    if head.is_empty() { head = say(["rev-parse", "--quiet", "--verify", here.clone()])? ?? "" }
+    if head.is_empty() { fail Stop { text: "fatal: Not a valid revision: $here", status: 1 } }
+    let .Some(tip) = say(["rev-parse", "--verify", "--quiet", "$head^0"])? else { fail Stop { text: "fatal: Ambiguous revision: $here", status: 1 } }
+    let .Some(base) = say(["rev-parse", "--verify", "--quiet", "$start^0"])? else { fail Stop { text: "fatal: Not a valid revision: $start", status: 1 } }
+    let .Some(common) = say(["merge-base", base, tip.clone()])? else { fail Stop { text: "fatal: No commits in common between $start and $head", status: 1 } }
+    // A ref over there of that name that has the commit.
+    let listed: str = said_aloud(["ls-remote", url.clone()])?
+    let (found, same): (str, str) = ("", "")
+    for l in listed.split("\n") {
+        if l.len() < 42 { continue }
+        let (id, name): (str, str) = (l[0..40].clone(), l[41..].clone())
+        let bare: str = if name.ends_with("^{}") { name[0..name.len() - 3].clone() } else { name.clone() }
+        if id != tip && id != (say(["rev-parse", "--quiet", "--verify", head.clone()])? ?? "") { continue }
+        let wanted: str = if there.is_empty() { "HEAD" } else { there.clone() }
+        if bare == wanted || bare.ends_with("/$wanted") { found = bare } else if same.is_empty() && bare != "HEAD" { same = bare }
+    }
+    let pretty: str = there.clone()
+    if found.starts_with("refs/tags/") && !there.starts_with("refs/") { pretty = found[5..].clone() }
+    let address: str = say(["ls-remote", "--get-url", url.clone()])? ?? url.clone()
+    let out: str = say(["show", "-s", "--format=The following changes since commit %H:%n%n  %s (%ci)%n%nare available in the Git repository at:", common.clone()])? ?? ""
+    out.push("\n\n  $address $pretty\n\n")
+    out.push(say(["show", "-s", "--format=for you to fetch changes up to %H:%n%n  %s (%ci)%n%n$LINE", tip.clone()])? ?? "")
+    out.push("\n")
+    if head.starts_with("refs/tags/") && say(["cat-file", "-t", head.clone()])? == .Some("tag") {
+        let d: str = say(["cat-file", "tag", head.clone()])? ?? ""
+        let text: str = d[std.num.min(std.bytes.find(d, 0, d.len(), "\n\n") + 2, d.len())..].clone()
+        for l in text.split("\n") { if l.starts_with("-----BEGIN PGP ") || l.starts_with("-----BEGIN SSH ") || l.starts_with("-----BEGIN SIGNED ") { break }; out.push("$l\n") }
+        out.push("\n$LINE\n")
+    }
+    if head.starts_with("refs/heads/") {
+        if say(["config", "branch.${head[11..]}.description"])? is .Some(t) { if !t.is_empty() { out.push("(from the branch description for ${head[11..]} local branch)\n\n${t.trim_end()}\n$LINE\n") } }
+    }
+    let _ = bit.sys.say(out)
+    let _ = bit.modules.inside(".", ["shortlog", "^$common", tip.clone()])?
+    let more: Vec<str> = ["diff", "-M", "--stat", "--summary"]
+    if patch { more.push("-p") }
+    more.push("$common..$tip")
+    let _ = bit.modules.inside(".", more)?
+    if found.is_empty() {
+        std.sys.Stdio.eprintln("warn: No match for commit $tip found at $url\nwarn: Are you sure you pushed '${if there.is_empty() { "HEAD" } else { there }}' there?")
+        return 1
+    }
+    0
+}
+
+/// [[say]] where what goes wrong may be seen.
+fn said_aloud(words: Vec<str>) -> str needs { Sys } fails { lib.Pass } {
+    let file: str = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bit-said-${bit.sys.pid()}-${std.perf.now_ns()}"
+    let me: str = std.sys.Process.self_path() catch { _ => fail lib.Pass {} }
+    let all: Vec<str> = ["/bin/sh", "-c", "exec \"$$@\" >\"$$0\"", file.clone(), me]
+    for w in words { all.push(w.clone()) }
+    let _ = bit.modules.run(".", all, [])?
+    let d: std.bytes.Bytes = (lib.read_small(file, 1 << 28) catch { lib.Pass {} => .None }) ?? std.bytes.Bytes.new()
+    std.os.unlink_bytes_quiet(file)
+    std.text.from_utf8_lossy(d).clone()
+}
+
+// `difftool`
+
+/// The programs that are known: the name, what it is called, its words with `L` and `R` for the two files, and what is said about it.
+const TOOLS: [(str, str, str, str); 25] = [
+    ("araxis", "compare", "-wait -2 L R", "Use Araxis Merge"), ("bc", "bcompare", "L R", "Use Beyond Compare"), ("bc3", "bcompare", "L R", "Use Beyond Compare"), ("bc4", "bcompare", "L R", "Use Beyond Compare"),
+    ("codecompare", "CodeCompare", "L R", "Use Code Compare"), ("deltawalker", "DeltaWalker", "L R", "Use DeltaWalker"), ("diffmerge", "diffmerge", "L R", "Use DiffMerge"), ("diffuse", "diffuse", "L R", "Use Diffuse"),
+    ("ecmerge", "ecmerge", "--default --mode=diff2 L R", "Use ECMerge"), ("emerge", "emacs", "-f emerge-files-command L R", "Use Emacs' Emerge"), ("examdiff", "ExamDiff", "L R -nh", "Use ExamDiff Pro"),
+    ("guiffy", "guiffy", "L R", "Use Guiffy's Diff Tool"), ("gvimdiff", "gvim", "-R -f -d -c wincmd_l -c cd_$$GIT_PREFIX L R", "Use gVim"), ("kdiff3", "kdiff3", "L R", "Use KDiff3"), ("kompare", "kompare", "L R", "Use Kompare"),
+    ("meld", "meld", "L R", "Use Meld"), ("nvimdiff", "nvim", "-R -d -c wincmd_l L R", "Use Neovim"), ("opendiff", "opendiff", "L R", "Use FileMerge"), ("p4merge", "p4merge", "L R", "Use HelixCore P4Merge"),
+    ("smerge", "smerge", "mergetool L R", "Use Sublime Merge"), ("tkdiff", "tkdiff", "L R", "Use TkDiff"), ("vimdiff", "vim", "-R -f -d -c wincmd_l L R", "Use Vim"), ("vscode", "code", "--wait --diff L R", "Use Visual Studio Code"),
+    ("winmerge", "WinMergeU", "-u -e L R", "Use WinMerge"), ("xxdiff", "xxdiff", "L R", "Use xxdiff"),
+]
+
+/// These run in a terminal. All others want a window.
+fn in_terminal(name: str) -> bool { name == "emerge" || name == "vimdiff" || name == "nvimdiff" }
+
+struct Ways { tool: str = "", command: str = "", asks: Option<bool> = .None, gui: bool = false, folders: bool = false, links: bool = true, trust: Option<bool> = .None }
+
+/// One changed file: its names, and each side as an object, a file of the working tree, or nothing.
+struct Pair { old: str, new: str, from: str, to: str, from_mode: str, to_mode: str }
+
+const NONE: str = "0000000000000000000000000000000000000000"
+
+fn show(words: Vec<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ways = Ways {}
+    let rest: Vec<str> = []
+    let (split, help): (bool, bool) = (false, false)
+    let k: u64 = 1
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if split { rest.push(w); continue }
+        let value: Option<str> = .None
+        for name in ["--tool", "--extcmd"] { if w.starts_with("$name=") { value = .Some(w[name.len() + 1..].clone()); w = name.clone() } }
+        if (w.starts_with("-x") || w.starts_with("-t")) && w.len() > 2 { value = .Some(w[2..].clone()); w = w[0..2].clone() }
+        if value.is_none() && (w == "--tool" || w == "--extcmd" || w == "-x" || w == "-t") { if k >= words.len() { fail Stop { text: "error: ${if w.len() == 2 { "switch `${w[1..]}'" } else { "option `${w[2..]}'" }} requires a value", status: 129 } }; value = .Some(words[k].clone()); k += 1 }
+        match w {
+            "--" => { split = true; rest.push(w) },
+            "-g" | "--gui" => { q.gui = true }, "--no-gui" => { q.gui = false }, "-d" | "--dir-diff" => { q.folders = true }, "--no-dir-diff" => { q.folders = false },
+            "-y" | "--no-prompt" => { q.asks = .Some(false) }, "--prompt" => { q.asks = .Some(true) }, "--symlinks" => { q.links = true }, "--no-symlinks" => { q.links = false },
+            "-t" | "--tool" => { q.tool = value ?? "" }, "-x" | "--extcmd" => { q.command = value ?? "" }, "--tool-help" => { help = true },
+            "--trust-exit-code" => { q.trust = .Some(true) }, "--no-trust-exit-code" => { q.trust = .Some(false) },
+            "--no-index" => fail lib.Pass {},
+            _ => rest.push(w),
+        }
+    }
+    let repo: lib.Repo = bit.env.open_shared()?
+    let c: lib.Config = repo.config
+    if help { explain(c)?; return 0 }
+    if q.command.is_empty() && q.tool.is_empty() {
+        for (section, key) in [("diff", if q.gui { "guitool" } else { "tool" }), ("merge", if q.gui { "guitool" } else { "tool" }), ("diff", "tool"), ("merge", "tool")] { if q.tool.is_empty() { if c.text(section, .None, key)? is .Some(v) { q.tool = lib.text(v)?.clone() } } }
+    }
+    let asks: bool = q.asks ?? (if c.find("difftool", .None, "prompt").is_some() { c.flag("difftool", .None, "prompt", true)? } else { c.flag("mergetool", .None, "prompt", true)? })
+    let trust: bool = q.trust ?? c.flag("difftool", .None, "trustexitcode", false)?
+    let pairs: Vec<Pair> = changes(rest)?
+    if pairs.is_empty() { return 0 }
+    // Files are seen from the top from here on.
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let temp: Vec<str> = []
+    if q.folders { temp.push(fresh("git-difftool.")?) }
+    let held: Set<str> = if q.folders { Set.new() } else { as_staged(rest, pairs)? }
+    let r: Result<u8, Stop> = try { .Ok(if q.folders { all_at_once(q, c, pairs, temp[0].clone())? } else { one_by_one(q, c, repo.prefix, pairs, held, mut temp, asks, trust)? }) } catch { Stop { text, status } => .Err(Stop { text, status }), lib.Pass {} => .Err(Stop { text: "fatal: difftool could not go on" }) }
+    for t in temp { let _ = bit.files.clear_away(t, 0) }
+    r?
+}
+
+/// Six letters that nobody is likely to have taken.
+fn letters(seed: u64) -> str {
+    let set: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let (n, out): (u64, str) = (seed, "")
+    for _ in 0..6 { let k: u64 = n % set.len(); out.push(set[k..k + 1]); n = n / set.len() }
+    out
+}
+
+/// A new folder that only the user can enter.
+fn fresh(name: str) -> str needs { Sys } fails { Stop } {
+    let dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    for n in 0..100u64 { let path: str = "$dir/$name${letters(std.perf.now_ns() ^ bit.sys.pid().to_u64() * 0x9E37_79B9 + n * 7919)}"; if (try std.os.mkdir_bytes(path, 0o700u32)).is_ok() { return path } }
+    fail fatal("could not create '$dir/$name'")
+}
+
+fn changes(rest: Vec<str>) -> Vec<Pair> needs { Sys } fails { lib.Pass, Stop } {
+    let words: Vec<str> = ["diff", "--raw", "--no-abbrev", "-z"]
+    for r in rest { words.push(r.clone()) }
+    let file: str = said_aloud(words)?
+    let out: Vec<Pair> = []
+    let f: Vec<str> = file.split("\0")
+    let k: u64 = 0
+    while k < f.len() {
+        if !f[k].starts_with(":") { k += 1; continue }
+        let front: str = f[k][1..].clone()
+        let h: Vec<str> = front.split(" ")
+        let moved: bool = h.len() > 4 && (h[4].starts_with("R") || h[4].starts_with("C"))
+        if k + (if moved { 2u64 } else { 1 }) >= f.len() || h.len() < 5 { break }
+        let (old, new): (str, str) = (f[k + 1].clone(), f[k + (if moved { 2u64 } else { 1 })].clone())
+        k += if moved { 3 } else { 2 }
+        if h[4].starts_with("U") || h[0] == "160000" || h[1] == "160000" { continue }
+        out.push(Pair { old, new, from: h[2].clone(), to: h[3].clone(), from_mode: h[0].clone(), to_mode: h[1].clone() })
+    }
+    if out.is_empty() {
+        // An empty answer can also be a mistake, which has been told by then.
+        words[1] = "--quiet"
+        let code: u8 = bit.modules.inside(".", words, true)?
+        if code > 1 { fail Stop { text: "", status: code } }
+    }
+    out
+}
+
+/// A side of a change as a file: where it is in the working tree, or a copy of the object.
+fn side(mode: str, id: str, name: str, held: Set<str>, mut temp: Vec<str>) -> str needs { Sys } fails { lib.Pass, Stop } {
+    if mode == "000000" { return "/dev/null" }
+    if id == NONE || held.contains(name) { return name.clone() }
+    let cut: u64 = name.len()
+    while cut > 0 && name.byte(cut - 1) != '/' { cut -= 1 }
+    let dir: str = fresh("git-blob-")?
+    temp.push(dir.clone())
+    let path: str = "$dir/${name[cut..]}"
+    put_object(mode, id, name, path)?
+    path
+}
+
+fn put_object(mode: str, id: str, name: str, path: str) needs { Sys } fails { lib.Pass, Stop } {
+    let d: Vec<u8> = bit.modules.answer_whole(".", if mode == "120000" { ["cat-file", "blob", id.clone()] } else { ["cat-file", "--filters", "--path=$name", id.clone()] })?
+    try {
+        let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, if mode == "100755" { 0o777u32 } else { 0o666u32 })?
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, d)
+        std.os.close(move fd)?
+        wrote?
+    } catch { std.os.Errno { .. } => fail fatal("unable to write temp-file") }
+}
+
+fn one_by_one(q: Ways, c: lib.Config, prefix: str, pairs: Vec<Pair>, held: Set<str>, mut temp: Vec<str>, asks: bool, trust: bool) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    for n in 0..pairs.len() {
+        let p: Pair = pairs[n]
+        let local: str = side(p.from_mode, p.from, p.old, Set.new(), mut temp)?
+        let remote: str = side(p.to_mode, p.to, p.new, held, mut temp)?
+        let name: str = p.old.clone()
+        let way: Ways = q.clone()
+        if q.command.is_empty() && q.tool.is_empty() { way.tool = guess(c)? }
+        if asks {
+            let _ = bit.sys.say("\nViewing (${n + 1}/${pairs.len()}): '$name'\nLaunch '${if q.command.is_empty() { q.tool } else { q.command }}' [Y/n]? ")
+            let .Some(a) = line() else { continue }
+            if a.starts_with("n") || a.starts_with("N") { continue }
+        }
+        let code: u8 = start(way, c, prefix, local, remote, name, n + 1, pairs.len())?
+        if code >= 126 || code != 0 && trust { fail fatal("external diff died, stopping at $name") }
+    }
+    0
+}
+
+/// A line of the input. Nothing at its end.
+fn line() -> Option<str> needs { std.os.Libc } {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+    loop {
+        let n: i64 = std.os.Libc.read(0, mut one.slice_mut(0, 1)) catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { return if all.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(all).clone()) } }
+        if one.byte(0) == '\n' { return .Some(std.text.from_utf8_lossy(all).clone()) }
+        all.push_byte(one.byte(0))
+    }
+}
+
+/// The first of those that are there, for somebody who has set none. Nothing when there is none at all.
+fn guess(c: lib.Config) -> str needs { Sys } fails { lib.Pass } {
+    let list: Vec<str> = candidates()
+    std.sys.Stdio.eprintln("\nThis message is displayed because 'diff.tool' is not configured.\nSee 'git difftool --tool-help' or 'git help config' for more details.\n'git difftool' will now attempt to use one of the following tools:\n${words_of(list)}")
+    for one in list { if present(program(c, one)?) { return one.clone() } }
+    std.sys.Stdio.eprintln("No known diff tool is available.")
+    ""
+}
+
+/// Changed files that are in the working tree just as they were staged: those need no copy. Between two commits nobody looks.
+fn as_staged(rest: Vec<str>, pairs: Vec<Pair>) -> Set<str> needs { Sys } fails { lib.Pass } {
+    let out: Set<str> = Set.new()
+    let words: Vec<str> = ["rev-parse", "--revs-only"]
+    for r in rest { if !r.starts_with("-") { words.push(r.clone()) } }
+    if words.len() > 2 && (say(words)? ?? "").contains("\n") { return out }
+    // Beside the working tree all of them are there.
+    if !rest.contains("--cached") && !rest.contains("--staged") { for p in pairs { let _ = out.insert(p.new.clone()) }; return out }
+    let staged: Map<str, str> = Map.new()
+    for l in (say(["ls-files", "-s", "-z"])? ?? "").split("\0") { let tab: u64 = std.bytes.find_byte(l, 0, l.len(), '\t'); if tab < l.len() && tab > 47 { staged.insert(l[tab + 1..].clone(), l[7..47].clone()) } }
+    let dirty: Vec<str> = (say(["diff-files", "--name-only", "-z"])? ?? "").split("\0")
+    for p in pairs { if p.to != NONE && staged.lookup(p.new) == .Some(p.to.clone()) && !dirty.contains(p.new) { let _ = out.insert(p.new.clone()) } }
+    out
+}
+
+/// Runs the program with two files, or folders. 127 where there is none, which has been said.
+fn start(q: Ways, c: lib.Config, prefix: str, local: str, remote: str, name: str, n: u64, of: u64) -> u8 needs { Sys } fails { lib.Pass } {
+    let env: Vec<(str, str)> = [("LOCAL", local.clone()), ("REMOTE", remote.clone()), ("MERGED", name.clone()), ("BASE", name.clone()), ("GIT_PREFIX", prefix.clone())]
+    if n > 0 { env.push(("GIT_DIFF_PATH_COUNTER", "$n")); env.push(("GIT_DIFF_PATH_TOTAL", "$of")) }
+    if !q.command.is_empty() { return bit.modules.run(".", ["/bin/sh", "-c", "${q.command} \"$$LOCAL\" \"$$REMOTE\""], env)? }
+    let tool: str = q.tool.clone()
+    if tool.is_empty() { return 1 }
+    for section in ["difftool", "mergetool"] { if c.text(section, .Some(tool.clone()), "cmd")? is .Some(v) { return bit.modules.run(".", ["/bin/sh", "-c", lib.text(v)?.clone()], env)? } }
+    for (known, _, args, _) in TOOLS {
+        if known != tool { continue }
+        let p: str = program(c, tool)?
+        if !present(p) { std.sys.Stdio.eprintln("The diff tool $tool is not available as '$p'"); return 127 }
+        let all: Vec<str> = [p]
+        for a in args.split(" ") { if a == "L" { all.push(local.clone()) } else if a == "R" { all.push(remote.clone()) } else if a == "wincmd_l" { all.push("wincmd l") } else if a.starts_with("cd_") { all.push("cd ${if prefix.is_empty() { "." } else { prefix }}") } else { all.push(a.clone()) } }
+        return bit.modules.run(".", all, env)?
+    }
+    std.sys.Stdio.eprintln("Unknown merge tool $tool")
+    127
+}
+
+fn words_of(list: Vec<str>) -> str { let out: str = ""; for l in list { if !out.is_empty() { out.push(" ") }; out.push(l) }; out }
+
+/// What is tried where nothing is set.
+fn candidates() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["kompare"]
+    if std.sys.Env.var("DISPLAY") is .Some(d) { if !d.is_empty() { out = ["opendiff", "kdiff3", "tkdiff", "xxdiff", "meld", "kompare", "gvimdiff", "diffuse", "diffmerge", "ecmerge", "p4merge", "araxis", "bc", "codecompare", "smerge"] } }
+    let editor: str = std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? ""
+    if editor.contains("nvim") { for e in ["nvimdiff", "vimdiff", "emerge"] { out.push(e.clone()) } } else if editor.contains("vim") { for e in ["vimdiff", "nvimdiff", "emerge"] { out.push(e.clone()) } } else { for e in ["emerge", "vimdiff", "nvimdiff"] { out.push(e.clone()) } }
+    out
+}
+
+fn program(c: lib.Config, tool: str) -> str fails { lib.Pass } {
+    for section in ["difftool", "mergetool"] { if c.text(section, .Some(tool.clone()), "path")? is .Some(v) { return lib.text(v)?.clone() } }
+    for (known, usual, _, _) in TOOLS { if known == tool { return usual.clone() } }
+    tool.clone()
+}
+
+fn present(p: str) -> bool needs { std.sys.Env, lib.StatSys } {
+    if p.contains("/") { return lib.StatSys.access(lib.c_path(p), 1) == 0 }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if lib.StatSys.access(lib.c_path("$dir/$p"), 1) == 0 { return true } }
+    false
+}
+
+fn explain(c: lib.Config) needs { Sys } fails { lib.Pass } {
+    let out: str = "'git difftool --tool=<tool>' may be set to one of the following:\n"
+    let (here, away): (str, str) = ("", "")
+    let windows: bool = false
+    for (name, _, _, about) in TOOLS {
+        let wide: str = name.clone()
+        while wide.len() < 15 { wide.push(" ") }
+        let row: str = "\t\t$wide  $about${if in_terminal(name) { "" } else { " (requires a graphical session)" }}\n"
+        if !in_terminal(name) { windows = true }
+        if present(program(c, name)?) { here.push(row) } else { away.push(row) }
+    }
+    let own: Vec<str> = []
+    for s in c.settings {
+        if !s.has_sub || !std.bytes.eq(lib.lower(c.key(s)), b"cmd") { continue }
+        let section: std.bytes.Bytes = lib.lower(c.section(s))
+        if !std.bytes.eq(section, b"difftool") && !std.bytes.eq(section, b"mergetool") { continue }
+        own.push("\t\t${lib.text(c.sub(s))?}.cmd ${lib.text(c.value(s) ?? std.bytes.Bytes.new())?}\n")
+    }
+    own.sort()
+    out.push(here)
+    if !own.is_empty() { out.push("${if here.is_empty() { "" } else { "\n" }}\tuser-defined:\n"); for o in own { out.push(o) } }
+    if here.is_empty() && own.is_empty() { out = "No suitable tool for 'git difftool --tool=<tool>' found.\n" }
+    if !away.is_empty() { out.push("\nThe following tools are valid, but not currently available:\n$away") }
+    if windows { out.push("\nSome of the tools listed above only work in a windowed\nenvironment. If run in a terminal-only session, they will fail.\n") }
+    let _ = bit.sys.say(out)
+}
+
+fn bytes_in(path: str) -> Vec<u8> needs { std.os.Libc } fails { lib.Pass } { let d: std.bytes.Bytes = lib.read_small(path, 1 << 30)? ?? std.bytes.Bytes.new(); d.view_of().to_vec() }
+
+/// `-d`: both sides as folders. What is changed in a copy of a file comes back to it.
+fn all_at_once(q: Ways, c: lib.Config, pairs: Vec<Pair>, temp: str) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let (left, right): (str, str) = ("$temp/left/", "$temp/right/")
+    let copies: Vec<(str, str, Vec<u8>)> = []
+    let here: str = lib.cwd()?
+    try {
+        std.sys.Fs.make_dir_all(left)?
+        std.sys.Fs.make_dir_all(right)?
+        for p in pairs {
+            for (dir, mode, id, name) in [(left.clone(), p.from_mode.clone(), p.from.clone(), p.old.clone()), (right.clone(), p.to_mode.clone(), p.to.clone(), p.new.clone())] {
+                if mode == "000000" { continue }
+                let to: str = "$dir$name"
+                std.sys.Fs.make_dir_all(std.path.parent(to) catch { _ => dir.clone() })?
+                if id != NONE { put_object(mode, id, name, to)?; continue }
+                if q.links && mode != "120000" { std.os.symlink("$here/$name", to) catch { std.os.Errno { code } => fail fatal("could not symlink '$here/$name' to '$to': ${std.sys.io_of(code, "").kind.message()}") }; continue }
+                let d: Vec<u8> = if mode == "120000" { lib.link_on_disk(std.bytes.of_str(name)) ?? [] } else { bytes_in(name)? }
+                bit.sys.write_file(to, d) catch { std.os.Errno { .. } => fail fatal("could not copy '$name'") }
+                if mode != "120000" { copies.push((name.clone(), to.clone(), d.clone())) }
+            }
+        }
+    } catch { std.sys.IoError { path, kind } => fail fatal("could not create '$path': ${kind.message()}"), lib.Pass {} => fail lib.Pass {}, Stop { text, status } => fail Stop { text, status } }
+    let code: u8 = 0
+    if !q.command.is_empty() {
+        // Here it is the name of a program and nothing more.
+        if !present(q.command) { std.sys.Stdio.eprintln("error: cannot run ${q.command}: No such file or directory\nwarning: failed: -1"); return 1 }
+        code = bit.modules.run(".", [q.command.clone(), left.clone(), right.clone()], [])?
+    } else { let way: Ways = q.clone(); if way.tool.is_empty() { way.tool = guess(c)? }; code = start(way, c, "", left, right, "", 0, 0)? }
+    for k in 0..copies.len() {
+        let (name, copy, was): (str, str, Vec<u8>) = (copies[k].0.clone(), copies[k].1.clone(), copies[k].2.clone())
+        let now: Vec<u8> = bytes_in(copy)?
+        if now == was { continue }
+        let there: Vec<u8> = bytes_in(name)?
+        if there != was && there != now { std.sys.Stdio.eprintln("warning: both files modified: '$here/$name' and '$copy'.\nwarning: working tree file has been left.\nwarning: "); let kept: str = "$here/$name.difftool"; let _ = try bit.sys.write_file(kept, now); std.sys.Stdio.eprintln("warning: the other one is in '$kept'."); code = 1; continue }
+        bit.sys.write_file(name, now) catch { std.os.Errno { .. } => { std.sys.Stdio.eprintln("error: could not copy back '$name'"); code = 1 } }
+    }
+    code
+}

@@ -11,6 +11,8 @@ fn error(text: str, status: u8 = 1) -> bit.write.pick.Stop { bit.write.pick.Stop
 fn fatal(text: str) -> bit.write.pick.Stop { bit.write.pick.Stop { text: "fatal: $text", status: 128 } }
 
 struct Ask {
+    /// What the call says about signing, as git keeps it.
+    sign: str = ""
     act: str = ""
     onto: str = ""
     typing: bool = false
@@ -87,10 +89,16 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, bit.write.pick.Sto
 
 priv const USAGE: str = "usage: git rebase [-i] [options] [--exec <cmd>] [--onto <newbase> | --keep-base] [<upstream> [<branch>]]\n   or: git rebase [-i] [options] [--exec <cmd>] [--onto <newbase>] --root [<branch>]\n   or: git rebase --continue | --abort | --skip | --edit-todo"
 
-fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let (args, wish): (Vec<std.bytes.Bytes>, Option<str>) = bit.signed.take(all)
     let q: Ask = parse(args)?
     if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
     let repo: lib.Repo = bit.env.open_shared()?
+    // One that goes on signs as it did when it began.
+    if !q.act.is_empty() { if lib.read_small("${repo.git_dir}/rebase-merge/gpg_sign_opt", 65536)? is .Some(d) { let t: str = lib.text(d)?.trim().clone(); wish = if t.starts_with("-S") { .Some("yes${t[2..]}") } else if t == "--no-gpg-sign" { .Some("no") } else { .None } } }
+    if wish is .Some(w) { q.sign = if w == "no" { "--no-gpg-sign" } else { "-S${w[3..]}" } }
+    bit.signed.choose(mut repo.config, wish)?
+    bit.signed.pass_on(wish)
     bit.write.pick.check(repo)?
     for key in ["backend", "updaterefs", "forkpoint", "stat", "rebasemerges"] { if repo.config.find("rebase", .None, key).is_some() { fail lib.Pass {} } }
     // How the list looks matters to those who see it.
@@ -215,7 +223,7 @@ fn read_list(repo: lib.Repo, text: str, begun: bool) -> (Vec<Item>, str) needs {
 fn open(q: Ask, repo: lib.Repo, dir: str) -> State needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let s: State = State { q: q.clone(), repo: repo.clone(), dir: dir.clone(), branch: "", onto: lib.NO_ID, orig: lib.NO_ID, todo: [], done: [] }
     if !lib.named("$dir/interactive") { fail lib.Pass {} }
-    for odd in ["signoff", "gpg_sign_opt", "cdate_is_adate", "ignore_date", "refs-to-delete", "update-refs", "allow_rerere_autoupdate", "reschedule-failed-exec"] { if lib.named("$dir/$odd") { fail lib.Pass {} } }
+    for odd in ["signoff", "cdate_is_adate", "ignore_date", "refs-to-delete", "update-refs", "allow_rerere_autoupdate", "reschedule-failed-exec"] { if lib.named("$dir/$odd") { fail lib.Pass {} } }
     s.branch = (s.get("head-name")? ?? { fail lib.Pass {} }).trim().clone()
     s.onto = lib.Oid.from_hex((s.get("onto")? ?? "").trim()) ?? { fail lib.Pass {} }
     s.orig = lib.Oid.from_hex((s.get("orig-head")? ?? "").trim()) ?? { fail lib.Pass {} }
@@ -655,6 +663,7 @@ fn write_state(s: State) needs { Sys } fails { bit.write.pick.Stop } {
     if s.drops { s.put("drop_redundant_commits", "")? }
     if s.keeps { s.put("keep_redundant_commits", "")? }
     if s.q.quiet { s.put("quiet", "")? }
+    if !s.q.sign.is_empty() { s.put("gpg_sign_opt", "${s.q.sign}\n")? }
     if s.q.favor != .None { s.put("strategy", "ort\n")?; s.put("strategy_opts", "\"${if s.q.favor == .Ours { "ours" } else { "theirs" }}\"\n")? }
     if !s.stash.is_empty() { s.put("autostash", "${s.stash}\n")? }
     if !lib.named("${s.dir}/git-rebase-todo") || !s.todo.is_empty() { s.save()? }

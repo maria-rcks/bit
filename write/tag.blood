@@ -8,6 +8,8 @@ struct Stop { text: str, status: u8 }
 fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
 
 struct Ask {
+    /// `no`, or `yes` and maybe a key, where it is said.
+    sign: Option<str> = .None
     delete: bool = false
     force: bool = false
     annotate: bool = false
@@ -25,7 +27,8 @@ pub fn changes(args: Vec<std.bytes.Bytes>, from: u64) -> bool {
     for k in from..args.len() {
         let a: str = args[k].to_str() ?? ""
         if !a.starts_with("-") || a == "-" { named = true; continue }
-        for one in ["-l", "--list", "-i", "--ignore-case", "-v", "--verify"] { if a == one { return false } }
+        if a == "-v" || a == "--verify" { return true }
+        for one in ["-l", "--list", "-i", "--ignore-case"] { if a == one { return false } }
         for one in ["-n", "--contains", "--no-contains", "--with", "--without", "--merged", "--no-merged", "--points-at", "--sort", "--format", "--column", "--no-column", "--color"] { if a.starts_with(one) { return false } }
         if a == "--" { continue }
         acts = true
@@ -36,12 +39,18 @@ pub fn changes(args: Vec<std.bytes.Bytes>, from: u64) -> bool {
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     try {
+        if for k in 1..args.len() { if std.bytes.eq(args[k], b"-v") || std.bytes.eq(args[k], b"--verify") { break true } } else { false } {
+            let (names, format): (Vec<str>, str) = ([], "")
+            for k in 1..args.len() { let w: str = lib.text(args[k])?.clone(); if w == "-v" || w == "--verify" { continue }; if w.starts_with("--format=") { format = w[9..].clone() } else if w.starts_with("-") { fail lib.Pass {} } else { names.push(w) } }
+            return .Done { status: bit.write.verify.tags(names, format)? }
+        }
         let q: Ask = parse(args)?
         let repo: lib.Repo = bit.env.open_bare()?
         bit.commits.check(repo)?
         // git refuses to start with values here that it can't read.
         let _ = repo.config.flag("core", .None, "quotepath", true)?
-        if repo.config.flag("tag", .None, "gpgsign", false)? || (q.annotate && repo.config.flag("tag", .None, "forcesignannotated", false)?) { fail lib.Pass {} }
+        // The settings want one signed: every new one, or those that are annotated anyway.
+        if q.sign.is_none() && !q.delete && (repo.config.flag("tag", .None, "gpgsign", false)? || q.annotate && repo.config.flag("tag", .None, "forcesignannotated", false)?) { q.sign = .Some("yes"); q.annotate = true }
         for key in ["commentchar", "commentstring"] { if q.annotate && repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
         let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
         let store: lib.Store = lib.open_store(repo.common, repo.swaps()) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
@@ -68,13 +77,14 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
         if split || !a.starts_with("-") || a == "-" { q.words.push(a); continue }
         if a == "--" { split = true; continue }
         let value: Option<std.bytes.Bytes> = .None
-        for name in ["--message", "--file", "--cleanup", "--trailer"] {
+        for name in ["--message", "--file", "--cleanup", "--trailer", "--local-user"] {
             if a == name { if k >= args.len() { fail lib.Pass {} }; value = .Some(args[k].clone()); k += 1; break }
             if a.starts_with("$name=") { let v: std.bytes.Bytes = std.bytes.Bytes.new(); v.push_bytes(args[k - 1].view_range(name.len() + 1, args[k - 1].len())); value = .Some(v); a = name.clone(); break }
         }
         if a.starts_with("--") {
             match a {
-                "--delete" => { q.delete = true }, "--force" => { q.force = true }, "--annotate" => { q.annotate = true }, "--edit" => { q.edit = true }, "--no-sign" => {},
+                "--delete" => { q.delete = true }, "--force" => { q.force = true }, "--annotate" => { q.annotate = true }, "--edit" => { q.edit = true }, "--no-sign" => { q.sign = .Some("no") },
+                "--sign" => { q.sign = .Some("yes"); q.annotate = true }, "--local-user" => { q.sign = .Some("yes${lib.text(value ?? std.bytes.Bytes.new())?}"); q.annotate = true },
                 "--message" => { say(mut q, value ?? std.bytes.Bytes.new())? },
                 "--file" => { q.file = lib.text(value ?? std.bytes.Bytes.new())?; q.annotate = true },
                 "--cleanup" => { q.cleanup = lib.text(value ?? std.bytes.Bytes.new())? },
@@ -88,11 +98,11 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             let c: u8 = a.byte(i)
             i += 1
             match c {
-                'd' => { q.delete = true }, 'f' => { q.force = true }, 'a' => { q.annotate = true }, 'e' => { q.edit = true },
-                'm' | 'F' => {
+                'd' => { q.delete = true }, 'f' => { q.force = true }, 'a' => { q.annotate = true }, 'e' => { q.edit = true }, 's' => { q.sign = .Some("yes"); q.annotate = true },
+                'm' | 'F' | 'u' => {
                     let v: std.bytes.Bytes = std.bytes.Bytes.new()
                     if i < a.len() { v.push_str(a[i..]) } else { if k >= args.len() { fail lib.Pass {} }; v.push_bytes(args[k]); k += 1 }
-                    if c == 'm' { say(mut q, v)? } else { q.file = lib.text(v)?; q.annotate = true }
+                    if c == 'm' { say(mut q, v)? } else if c == 'u' { q.sign = .Some("yes${lib.text(v)?}"); q.annotate = true } else { q.file = lib.text(v)?; q.annotate = true }
                     i = a.len()
                 },
                 _ => fail lib.Pass {},
@@ -184,6 +194,9 @@ fn left_behind(q: Ask, repo: lib.Repo, mut store: lib.Store, id: lib.Oid) needs 
     std.sys.Stdio.eprintln("The tag message has been left in ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/TAG_EDITMSG")
 }
 
+/// The message alone.
+fn text_of(body: [u8]) -> Vec<u8> { body[std.num.min(std.bytes.find(body, 0, body.len, b"\n\n") + 2, body.len)..].to_vec() }
+
 /// Stores the tag's own object.
 fn annotated(q: Ask, repo: lib.Repo, mut store: lib.Store, id: lib.Oid, kind: lib.Type, name: str, start: str, who: [u8], old: Option<lib.Oid>) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
     let word: str = match kind { .Commit => "commit", .Tree => "tree", .Blob => "blob", .Tag => "tag" }
@@ -215,6 +228,13 @@ fn annotated(q: Ask, repo: lib.Repo, mut store: lib.Store, id: lib.Oid, kind: li
     body.push_bytes(who)
     body.push_str("\n\n")
     body.push_bytes(text)
+    if q.sign is .Some(wish) { if wish != "no" {
+        let sig: Vec<u8> = bit.signed.sign(repo.config, body, wish[3..].clone(), who) catch { bit.signed.Failed { text } => {
+            if !edits { let _ = try bit.sys.write_file("${repo.git_dir}/TAG_EDITMSG", text_of(body)) }
+            fail Stop { text: if text.starts_with("fatal") { text } else { "$text\nerror: unable to sign the tag\nThe tag message has been left in ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/TAG_EDITMSG" }, status: 128 }
+        } }
+        body.push_bytes(sig)
+    } }
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = bit.settings.sync_of(repo.config)?.loose
     let made: lib.Oid = bit.trees.short(w.put_shared(mut store, .Tag, body) catch { _ => fail fatal("unable to write tag file") })?

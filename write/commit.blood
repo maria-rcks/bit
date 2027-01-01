@@ -7,6 +7,8 @@
 namespace bit.write.commit
 
 struct Ask {
+    /// `-S` among other letters.
+    signs: Option<str> = .None
     quiet: bool = false
     all: bool = false
     no_verify: bool = false
@@ -130,7 +132,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
                 let c: u8 = a.byte(i)
                 i += 1
                 match c {
-                    'q' => { q.quiet = true }, 'a' => { q.all = true }, 'n' => { q.no_verify = true }, 's' => { q.sign_off = true }, 'e' => { q.edit = .Some(true) }, 'v' => { q.verbose = true }, 'i' => { q.include = true }, 'o' => { only = true },
+                    'q' => { q.quiet = true }, 'a' => { q.all = true }, 'n' => { q.no_verify = true }, 's' => { q.sign_off = true }, 'e' => { q.edit = .Some(true) }, 'v' => { q.verbose = true }, 'S' => { q.signs = .Some("yes${std.text.from_utf8_lossy(a.view_range(i, a.len()))}"); i = a.len() }, 'i' => { q.include = true }, 'o' => { only = true },
                     'm' | 'F' | 'C' | 'c' => {
                         let value: std.bytes.Bytes = std.bytes.Bytes.new()
                         if i < a.len() { value.push_bytes(a.view_range(i, a.len())) } else {
@@ -219,8 +221,10 @@ priv fn take(mut q: Ask, letter: u8, value: [u8]) fails { lib.Pass } {
 priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys } fails { lib.Pass, Stop }
 {
-    let q: Ask = parse(args)?
+    let (rest, wish): (Vec<std.bytes.Bytes>, Option<str>) = bit.signed.take(args)
+    let q: Ask = parse(rest)?
     let repo: lib.Repo = bit.env.open_shared()?
+    bit.signed.choose(mut repo.config, if q.signs.is_some() { q.signs.clone() } else { wish })?
     let sync: bit.settings.Sync = check(repo, q)?
     if !q.verbose { if repo.config.text("commit", .None, "verbose")? is .Some(v) { q.verbose = !std.bytes.eq(v, b"0") && (std.bytes.eq(v, b"1") || std.bytes.eq(v, b"2") || repo.config.flag("commit", .None, "verbose", false)?) } }
     if q.cleanup.is_empty() { if repo.config.text("commit", .None, "cleanup")? is .Some(v) { q.cleanup = lib.text(v)?.clone(); if q.cleanup == "scissors" { fail lib.Pass {} } } }
@@ -293,7 +297,6 @@ priv fn check(repo: lib.Repo, q: Ask) -> bit.settings.Sync needs { std.sys.Env, 
     bit.commits.check(repo)?
     bit.env.plain_index(repo, true)?
     bit.settings.files(repo.config)?
-    if repo.config.flag("commit", .None, "gpgsign", false)? { fail lib.Pass {} }
     // How lines are counted and names shown in the summary.
     for s in repo.config.settings {
         if s.has_sub || s.idle || !std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "diff") { continue }
@@ -724,6 +727,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     if q.joins is .Some(other) { parents.push(other) }
     let body: std.bytes.Bytes = bit.commits.body(s.tree, parents, author, committer, message)
     if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
+    body = bit.signed.commit(repo.config, body, committer) catch { bit.signed.Failed { text } => fail Stop { text, status: 128 } }
     let made: git.Oid = w.put_shared(mut store, .Commit, body) catch { _ => fail lib.Pass {} }
     let id: lib.Oid = bit.trees.short(made)?
     let action: str = match std.os.env_bytes("GIT_REFLOG_ACTION") {
