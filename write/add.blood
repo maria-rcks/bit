@@ -8,7 +8,7 @@ bundle Sys = { std.sys.Stdio, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, Sys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     try { .Done { status: answer(args)? } } catch {
-        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        Stop { text, status } => { lib.report(text); .Done { status } },
         lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
     }
 }
@@ -81,11 +81,9 @@ priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process, Sys } 
     let repo: lib.Repo = bit.env.open_shared()?
     if std.sys.Env.var("GIT_ADVICE").is_some() { fail lib.Pass {} }
     if q.typed.is_empty() && !bare {
-        std.sys.Stdio.eprintln("Nothing specified, nothing added.${hint(repo, "addEmptyPathspec", "Maybe you wanted to say 'git add .'?")?}")
+        lib.report("Nothing specified, nothing added.${hint(repo, "addEmptyPathspec", "Maybe you wanted to say 'git add .'?")?}")
         return 0
     }
-    // Without any other path git speaks of one that nobody typed.
-    if q.tracked && q.typed.len() > 0 && for t in q.typed { if !t.starts_with(":!") && !t.starts_with(":^") && !t.starts_with(":(") { break false } } else { true } { fail lib.Pass {} }
     if q.mode != 0 && (q.dry || q.wordy || q.typed.is_empty()) { fail lib.Pass {} }
     bit.env.plain_index(repo, true)?
     bit.settings.objects(repo.config)?
@@ -124,7 +122,7 @@ priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process, Sys } 
             if !refused.is_empty() {
                 let list: str = ""
                 for r in refused { list.push("${lib.text(r)?}\n") }
-                std.sys.Stdio.eprintln("The following paths are ignored by one of your .gitignore files:\n${list[0..list.len() - 1]}${hint(repo, "addIgnoredFile", "Use -f if you really want to add them.")?}")
+                lib.report("The following paths are ignored by one of your .gitignore files:\n${list[0..list.len() - 1]}${hint(repo, "addIgnoredFile", "Use -f if you really want to add them.")?}")
             }
             advise(repo, beyond)?
             if !said.is_empty() { let _ = bit.sys.say(said) }
@@ -138,7 +136,7 @@ pub fn advise(repo: lib.Repo, names: Vec<str>) needs { std.sys.Stdio } fails { l
     if names.is_empty() { return }
     let list: str = ""
     for n in names { list.push("$n\n") }
-    std.sys.Stdio.eprintln("The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:\n${list[0..list.len() - 1]}${hint(repo, "updateSparsePath", "If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.")?}")
+    lib.report("The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:\n${list[0..list.len() - 1]}${hint(repo, "updateSparsePath", "If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.")?}")
 }
 
 /// A path without wildcards that isn't left out.
@@ -183,14 +181,15 @@ priv fn work(repo: lib.Repo, path: str, asked: Ask, sync: bool) -> Made needs { 
     let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
     bit.sparse.settle(repo, mut ix)?
     // Adding a file in conflict settles it.
-    let torn: Vec<Vec<u8>> = if q.afresh { [] } else { ix.settle(specs)? }
+    let near: Vec<lib.Spec> = lib.meeting(specs) { n => ix.has(n) }
+    let torn: Vec<Vec<u8>> = if q.afresh { [] } else { ix.settle(near)? }
     if torn.len() > 0 && (q.dry || q.wordy || q.intent || q.mode != 0 || q.stays || rules.is_some()) { fail lib.Pass {} }
     // A name that is a file on one side and a folder on the other: naming one of them settles only that one.
     if !q.all { for i in 1..torn.len() { if torn[i].len() > torn[i - 1].len() && torn[i][torn[i - 1].len()] == '/' && lib.starts(torn[i], torn[i - 1]) { fail lib.Pass {} } } }
     let within: Option<bit.sparse.Rules> = if q.beyond { .None } else { rules.clone() }
     let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
     let items: Vec<Item> = []
-    if !q.afresh { scan_tracked(mut ix, specs, mut gone, mut items, within, rules.is_some())?; settle_modules(repo, ix, mut items)? } else {
+    if !q.afresh { scan_tracked(mut ix, near, mut gone, mut items, within, rules.is_some())?; settle_modules(repo, ix, mut items)? } else {
         for e in ix.entries {
             let name: [u8] = ix.path(e)
             if !lib.covers(specs, name) || (rules.is_some() && bit.sparse.skips(e)) || (e.flags & 0x3000) != 0 || (e.mode & 0o170000u32) == 0o160000u32 { continue }
@@ -330,10 +329,10 @@ priv fn embedded(repo: lib.Repo, paths: Vec<str>) -> Option<str> needs { Sys, st
     if !repo.config.flag("advice", .None, "addembeddedrepo", true)? { return .None }
     let first: bool = true
     for p in paths {
-        std.sys.Stdio.eprintln("warning: adding embedded git repository: $p")
+        lib.report("warning: adding embedded git repository: $p")
         if !first { continue }
         first = false
-        std.sys.Stdio.eprintln("hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> $p\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached $p\nhint:\nhint: See \"git help submodule\" for more information.${repo.config.way_off("addEmbeddedRepo")}")
+        lib.report("hint: You've added another git repository inside your current repository.\nhint: Clones of the outer repository will not contain the contents of\nhint: the embedded repository and will not know how to obtain it.\nhint: If you meant to add a submodule, use:\nhint:\nhint: \tgit submodule add <url> $p\nhint:\nhint: If you added this path by mistake, you can remove it from the\nhint: index with:\nhint:\nhint: \tgit rm --cached $p\nhint:\nhint: See \"git help submodule\" for more information.${repo.config.way_off("addEmbeddedRepo")}")
     }
     .None
 }
@@ -362,7 +361,8 @@ priv fn is_same(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, i: Item
 priv fn every_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>) -> Vec<Vec<u8>> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     lib.check_left_out(index)?
     let all: Vec<Vec<u8>> = lib.plan_hunt_by(repo, index, true, b"", false, [], false)?.go(index.rows, index.bytes())?
-    [n.clone() for n in all if lib.covers(specs, n)]
+    let near: Vec<lib.Spec> = lib.meeting(specs) { n => all.contains(std.slice.to_vec(n)) }
+    [n.clone() for n in all if lib.covers(near, n)]
 }
 
 /// Whether a path leads into another repository.
@@ -555,7 +555,11 @@ priv fn find_new(repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut ref
     let once: Vec<Vec<u8>> = []
     for r in refused { if !once.contains(r) { once.push(r.clone()) } }
     refused = once
-    if mixed { return [n.clone() for n in lib.untracked(repo, index, true)? if lib.covers(specs, n)] }
+    if mixed {
+        let all: Vec<Vec<u8>> = lib.untracked(repo, index, true)?
+        let near: Vec<lib.Spec> = lib.meeting(specs) { n => all.contains(std.slice.to_vec(n)) }
+        return [n.clone() for n in all if lib.covers(near, n)]
+    }
     // Several folders come in one order.
     out.sort_by { a, b => std.bytes.cmp(a, b) }
     out

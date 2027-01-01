@@ -165,7 +165,7 @@ priv fn Stream.put(q: Stream, mut store: lib.Store, id: lib.Oid, content: bool, 
 priv fn everything(repo: lib.Repo, q: Stream) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
     if q.rest { fail lib.Pass {} }
     let ids: Vec<lib.Oid> = all_objects(repo)?
-    if bit.settings.partial(repo.config)? { std.sys.Stdio.eprintln("warning: This repository uses promisor remotes. Some objects may not be loaded.") }
+    if bit.settings.partial(repo.config)? { lib.report("warning: This repository uses promisor remotes. Some objects may not be loaded.") }
     let store: lib.Store = lib.open_store_of(repo)?
     let status: u8 = 0
     let r: Result<(), lib.Pass> = try {
@@ -341,7 +341,12 @@ fn ls_tree(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
     let paths: Vec<str> = []
-    for p in plain.view_of()[1..] { if p.len() == 0 || p.starts_with("/") || p.starts_with(":") { fail lib.Pass {} }; paths.push(p.clone()) }
+    for p in plain.view_of()[1..] { let name: str = if p.starts_with(":(literal)") { p[10..].clone() } else { p.clone() }
+        for sign in [":!", ":^", ":(exclude)"] { if name.starts_with(sign) { tell("fatal: $name: pathspec magic not supported by this command: 'exclude' (mnemonic: '!')"); return 128 } }
+        if name.starts_with(":(glob)") { tell("fatal: $name: pathspec magic not supported by this command: 'glob'"); return 128 }
+        if name.len() == 0 || name.starts_with("/") || name.starts_with(":") && name != ":/" { fail lib.Pass {} }
+        paths.push(name)
+    }
     let store: lib.Store = lib.open_store_of(repo)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let said: str = ""
@@ -355,13 +360,16 @@ fn ls_tree(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small }
                 let tree: lib.Object = lib.tree_of(mut store, top)?
                 let wanted: Vec<str> = []
                 let whole: bool = style.whole_tree || repo.prefix.len() == 0
-                for p in paths {
+                let all: bool = false
+                for typed in paths {
+                    if typed == ":/" || whole && (typed == "." || typed == "./") { all = true; continue }
+                    let p: str = if whole && typed.starts_with("./") { typed[2..].clone() } else { typed.clone() }
                     if whole && (p.starts_with(".") || p.contains("//") || p.contains("/.")) { fail lib.Pass {} }
                     let full: str = if whole { p.clone() } else { lib.text(repo.path(p)?)? }
                     if full.len() == 0 { fail lib.Pass {} }
                     wanted.push(full)
                 }
-                if !whole && wanted.len() == 0 { wanted.push(repo.prefix.clone()) }
+                if all { wanted = [] } else if !whole && wanted.len() == 0 { wanted.push(repo.prefix.clone()) }
                 if style.digits == 0 { style.digits = store.usual_length()? }
                 put_tree(mut store, tree.data, b"", if style.whole_tree || style.whole_names { "" } else { repo.prefix.clone() }, style, wanted, mut out, format)?
             }

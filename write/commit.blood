@@ -75,7 +75,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
 {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let kept: Option<str> = .None
-    let r: Result<bit.Outcome, lib.Pass> = try { .Ok(answer(args, mut kept)?) } catch { Stop { text, status, last } => { std.sys.Stdio.eprintln(text); if !last.is_empty() { let _ = bit.sys.say(last) }; .Ok(.Done { status }) }, lib.Pass {} => .Err(lib.Pass {}) }
+    let r: Result<bit.Outcome, lib.Pass> = try { .Ok(answer(args, mut kept)?) } catch { Stop { text, status, last } => { lib.report(text); if !last.is_empty() { let _ = bit.sys.say(last) }; .Ok(.Done { status }) }, lib.Pass {} => .Err(lib.Pass {}) }
     if r is .Ok(o) { return o }
     lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
     let .Some(saved) = kept else { return if nameless() { .Done { status: 128 } } else { .Original } }
@@ -106,7 +106,7 @@ priv fn nameless() -> bool needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std
         missing
     } catch { lib.Pass {} => .None }
     let .Some(role) = who else { return false }
-    std.sys.Stdio.eprintln("${if role == "author" { "Author" } else { "Committer" }} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set the identity only in this repository.\n\nfatal: no name and email address given")
+    lib.report("${if role == "author" { "Author" } else { "Committer" }} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set the identity only in this repository.\n\nfatal: no name and email address given")
     true
 }
 
@@ -244,7 +244,7 @@ priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>) -> bit.Outcome
         text = .Some(move data)
     } }
     let specs: Vec<lib.Spec> = []
-    for p in q.paths { let s: lib.Spec = repo.spec(p)?; if s.exclude { fail lib.Pass {} }; specs.push(s) }
+    for p in q.paths { specs.push(repo.spec(p)?) }
     if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
     // Git asks for the author first, where that is another commit's only the committer counts.
     if q.author.is_empty() && !q.amend && q.reuse.is_empty() && q.picked.is_none() { let _ = bit.ident.identity(repo.config, "author")? }
@@ -397,7 +397,7 @@ priv fn commit(asked: Ask, repo: lib.Repo, sync: bit.settings.Sync, specs: Vec<l
                 .Ok(.Ok(id)) => {
                     let saved: Result<(), bit.lock.Error> = try keeper.commit(move l, sync.index)
                     if saved is .Err(_) {
-                        std.sys.Stdio.eprintln("fatal: repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover.")
+                        lib.report("fatal: repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover.")
                         return .Done { status: 128 }
                     }
                     finish(q, repo, base, .Ok(id), s, author, committer)
@@ -435,6 +435,7 @@ priv fn stage(q: Ask, repo: lib.Repo, base: Base, path: str, specs: Vec<lib.Spec
         for e in from.entries { if lib.covers(specs, from.path(e)) && ix.at(from.path(e)).is_none() { puts.push(bit.index.Put { path: from.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() }) } }
         if !puts.is_empty() { if !ix.merge(Vec.filled(ix.entries.len(), false), puts) { fail lib.Pass {} } }
     }
+    let specs: Vec<lib.Spec> = lib.meeting(specs) { n => ix.has(n) }
     if q.all || specs.len() > 0 {
         let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
         let items: Vec<bit.write.add.Item> = []
@@ -540,13 +541,13 @@ priv fn record(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     let ran: bool = false
     let out: Option<Result<lib.Oid, u8>> = .None
     try { out = .Some(settle(q, repo, mut keeper, base, mut s, at, sync, author, committer, mut text, mut store, mut w, mut kept, mut ran)?) } catch {
-        Stop { text, status, .. } => { std.sys.Stdio.eprintln(text); out = .Some(.Err(status)) },
+        Stop { text, status, .. } => { lib.report(text); out = .Some(.Err(status)) },
         lib.Pass {} => {},
     }
     if out is .Some(r) { return r }
     // Hooks run once, so there is no way back to the original any more.
     if !ran { fail lib.Pass {} }
-    std.sys.Stdio.eprintln("fatal: the commit couldn't be finished after its hooks ran")
+    lib.report("fatal: the commit couldn't be finished after its hooks ran")
     .Err(128)
 }
 
@@ -685,8 +686,8 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     if !changes && !q.empty {
         // git has written the message down by now. Then it says what `status` says, and ends with 1.
         let said: std.bytes.Bytes = told_loud ?? bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?, q.all)?
-        if q.amend { std.sys.Stdio.eprintln(ALL_GONE) }
-        if q.picked.is_some() { std.sys.Stdio.eprintln("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'") }
+        if q.amend { lib.report(ALL_GONE) }
+        if q.picked.is_some() { lib.report("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'") }
         if !bit.sys.say(if q.amend { unchanged(said) } else { said }) { return .Err(128) }
         return .Err(1)
     }
@@ -729,7 +730,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     if base.commit is .Some(c) { if q.amend { for p in c.parents { parents.push(p) } } else { parents.push(c.id) } }
     if q.joins is .Some(other) { parents.push(other) }
     let body: std.bytes.Bytes = bit.commits.body(s.tree, parents, author, committer, message)
-    if bit.commits.repair(mut body) { std.sys.Stdio.eprintln(bit.commits.WARNING) }
+    if bit.commits.repair(mut body) { lib.report(bit.commits.WARNING) }
     body = bit.signed.commit(repo.config, body, committer) catch { bit.signed.Failed { text } => fail Stop { text, status: 128 } }
     let made: git.Oid = w.put_shared(mut store, .Commit, body) catch { _ => fail lib.Pass {} }
     let id: lib.Oid = bit.trees.short(made)?
@@ -743,7 +744,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     note.push_bytes(first)
     let c: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(base.head ?? bit.refs.ZERO), message: note.into_vec() }
     try { bit.refs.apply(repo, mut keeper, c, committer)?; let open: Option<Vec<u8>> = if bit.rerere.wanted(repo)? { bit.rerere.after(repo); if lib.read_small("${repo.git_dir}/MERGE_RR", 1 << 26)? is .Some(d) { .Some(d.into_vec()) } else { .Some([]) } } else { .None }; bit.write.checkout.forget_all(repo); if open is .Some(d) { let _ = try bit.sys.write_file("${repo.git_dir}/MERGE_RR", d.clone()) }; .Ok(id) } catch {
-        bit.refs.Broken { text } => { std.sys.Stdio.eprintln("fatal: $text"); .Err(128) },
+        bit.refs.Broken { text } => { lib.report("fatal: $text"); .Err(128) },
         lib.Pass {} => if ran { fail Stop { text: "fatal: ${bit.refs.trouble(repo, c)}", status: 128 } } else { fail lib.Pass {} },
     }
 }

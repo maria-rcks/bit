@@ -41,7 +41,7 @@ struct State { q: Ask, repo: lib.Repo, dir: str, branch: str, onto: lib.Oid, ori
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     try { .Done { status: answer(args)? } } catch {
-        bit.write.pick.Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        bit.write.pick.Stop { text, status } => { if !text.is_empty() { lib.report(text) }; .Done { status } },
         lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
     }
 }
@@ -306,7 +306,7 @@ fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } 
     if q.fork == .Some(true) && !q.words.is_empty() {
         if perhaps(["rev-parse", "--symbolic-full-name", named.clone()]).trim().is_empty() { fail fatal("No such ref: '$named'") }
         let id: str = perhaps(["rev-parse", named.clone()]).trim().clone()
-        if id != upstream.hex() { std.sys.Stdio.eprintln("error: object $id is a tag, not a commit") }
+        if id != upstream.hex() { lib.report("error: object $id is a tag, not a commit") }
     }
     // Work that isn't committed.
     let stashes: bool = q.stash ?? c.flag("rebase", .None, "autostash", false)?
@@ -503,7 +503,7 @@ fn make_list(mut s: State, list: Vec<(lib.Oid, Vec<lib.Oid>)>, upstream: lib.Oid
             if empty && !s.q.keep_empty { continue }
             if !empty && full && files.contains(touched(mut store, id)?) && known.lookup(patch_of(s.repo, mut store, id)?).is_some() {
                 let least: u64 = bit.write.commit.abbrev(s.repo)? ?? store.usual_length(lib.is_alone())?
-                if !s.q.quiet { std.sys.Stdio.eprintln("warning: skipped previously applied commit ${id.hex()[0..store.unique_length(id, least)?]}") }
+                if !s.q.quiet { lib.report("warning: skipped previously applied commit ${id.hex()[0..store.unique_length(id, least)?]}") }
                 skipped = true
                 continue
             }
@@ -512,7 +512,7 @@ fn make_list(mut s: State, list: Vec<(lib.Oid, Vec<lib.Oid>)>, upstream: lib.Oid
     }
     lib.close_store(move store)
     r?
-    if skipped && s.repo.config.flag("advice", .None, "skippedcherrypicks", true)? { std.sys.Stdio.eprintln("hint: use --reapply-cherry-picks to include skipped commits${s.repo.config.way_off("skippedCherryPicks")}") }
+    if skipped && s.repo.config.flag("advice", .None, "skippedcherrypicks", true)? { lib.report("hint: use --reapply-cherry-picks to include skipped commits${s.repo.config.way_off("skippedCherryPicks")}") }
     if s.q.squash ?? (s.q.typing && s.repo.config.flag("rebase", .None, "autosquash", false)?) { s.todo = squashed(s.todo) }
     if !s.q.runs.is_empty() {
         let out: Vec<Item> = []
@@ -641,7 +641,7 @@ fn edited(s: State) -> Vec<Item> needs { Sys } fails { lib.Pass, bit.write.pick.
         if !gone.is_empty() {
             let text: str = "Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n${gone}To avoid this message, use \"drop\" to explicitly remove a commit.\n\nUse 'git config rebase.missingCommitsCheck' to change the level of warnings.\nThe possible behaviours are: ignore, warn, error.\n\n"
             if level == "error" { fail wrong(text) }
-            std.sys.Stdio.eprintln(text[0..text.len() - 1])
+            lib.report(text[0..text.len() - 1])
         }
     }
     list
@@ -720,7 +720,7 @@ fn work(mut s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop 
         for file in ["REBASE_HEAD", "AUTO_MERGE"] { std.os.unlink_bytes_quiet("${s.repo.git_dir}/$file") }
         match i.what {
             "noop" | "drop" => {},
-            "break" => { std.sys.Stdio.eprintln("Stopped at ${s.at()?}"); return 0 },
+            "break" => { lib.report("Stopped at ${s.at()?}"); return 0 },
             "exec" => { let r: u8 = s.execute(i.rest)?; if r != 0 { return 1 }; s.heed()? },
             _ => {
                 let end: u8 = step(mut s, i) catch { lib.Pass {} => {
@@ -746,7 +746,7 @@ fn State.at(s: State) -> str needs { Sys } fails { lib.Pass } {
 }
 
 fn State.execute(s: State, command: str) -> u8 needs { Sys } fails { lib.Pass } {
-    if !s.q.quiet { std.sys.Stdio.eprintln("Executing: $command") }
+    if !s.q.quiet { lib.report("Executing: $command") }
     let c: std.sys.Command = std.sys.command("/bin/sh")
     std.sys.arg(mut c, "-c")
     std.sys.arg(mut c, command)
@@ -756,8 +756,8 @@ fn State.execute(s: State, command: str) -> u8 needs { Sys } fails { lib.Pass } 
     let ok: bool = try { let r: std.sys.Output = std.sys.Process.run_status(c)?; r.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
     let dirty: bool = !untidy(s.repo, false)?.is_empty()
     if ok && !dirty { return 0 }
-    if ok { std.sys.Stdio.eprintln("warning: execution succeeded: $command\nbut left changes to the index and/or the working tree.\nCommit or stash your changes, and then run\n\n  git rebase --continue\n\n") }
-    else { std.sys.Stdio.eprintln("warning: execution failed: $command\n${if dirty { "and made changes to the index and/or the working tree.\n" } else { "" }}You can fix the problem, and then run\n\n  git rebase --continue\n\n") }
+    if ok { lib.report("warning: execution succeeded: $command\nbut left changes to the index and/or the working tree.\nCommit or stash your changes, and then run\n\n  git rebase --continue\n\n") }
+    else { lib.report("warning: execution failed: $command\n${if dirty { "and made changes to the index and/or the working tree.\n" } else { "" }}You can fix the problem, and then run\n\n  git rebase --continue\n\n") }
     1
 }
 
@@ -820,8 +820,8 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
         if left.len() > 0 && left[left.len() - 1] != '\n' { left.push('\n') }
         if !joins(i) { bit.write.merge.list_clashes(m, mut left) }
         bit.sys.write_file(file, left) catch { std.os.Errno { .. } => fail error("could not write '$file'", 128) }
-        std.sys.Stdio.eprintln("error: could not apply $short... $title")
-        if repo.config.flag("advice", .None, "mergeconflict", true)? { std.sys.Stdio.eprintln("hint: Resolve all conflicts manually, mark them as resolved with\nhint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nhint: You can instead skip this commit: run \"git rebase --skip\".\nhint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".${repo.config.way_off("mergeConflict")}") }
+        lib.report("error: could not apply $short... $title")
+        if repo.config.flag("advice", .None, "mergeconflict", true)? { lib.report("hint: Resolve all conflicts manually, mark them as resolved with\nhint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nhint: You can instead skip this commit: run \"git rebase --skip\".\nhint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".${repo.config.way_off("mergeConflict")}") }
         if joins(i) { s.put("amend", "${head.hex()}\n")? }
         if joins(i) && last && !lib.named("${s.dir}/message-fixup") { let _ = try bit.sys.write_file("${repo.git_dir}/SQUASH_MSG", text.view_of().to_vec()) }
         bit.rerere.after(repo)
@@ -829,9 +829,9 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
     }
     let same: bool = m.tree == now.tree
     if same && !joins(i) && ch.old != ch.new && !s.keeps {
-        if s.drops { std.sys.Stdio.eprintln("dropping ${id.hex()} $title -- patch contents already upstream"); std.os.unlink_bytes_quiet("${repo.git_dir}/AUTO_MERGE"); s.renamed(id)?; return GOES_ON }
+        if s.drops { lib.report("dropping ${id.hex()} $title -- patch contents already upstream"); std.os.unlink_bytes_quiet("${repo.git_dir}/AUTO_MERGE"); s.renamed(id)?; return GOES_ON }
         bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail error("could not write '$file'", 128) }
-        std.sys.Stdio.eprintln("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'")
+        lib.report("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'")
         bit.sys.write_file("${repo.git_dir}/CHERRY_PICK_HEAD", std.bytes.of_str("${id.hex()}\n")) catch { std.os.Errno { .. } => fail error("could not write 'CHERRY_PICK_HEAD'", 128) }
         bit.sys.write_file("${repo.git_dir}/COMMIT_EDITMSG", text.view_of().to_vec()) catch { std.os.Errno { .. } => {} }
         let _ = try std.sys.Stdio.write_err_bytes(bit.write.edit.status(repo, .None, "", [], false)?)
@@ -844,7 +844,7 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
             // Nothing is left of the commit it joins, and only somebody can say whether that is meant.
             bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail error("could not write '$file'", 128) }
             if i.what == "squash" { let _ = bit.write.pick.commit_as(action, ["commit", "--amend", "-n", "-F", file.clone()])? } else {
-                std.sys.Stdio.eprintln(bit.write.commit.ALL_GONE)
+                lib.report(bit.write.commit.ALL_GONE)
                 let _ = try std.sys.Stdio.write_err_bytes(bit.write.commit.unchanged(bit.write.edit.status(repo, .None, if now.parents.is_empty() { "none" } else { now.parents[0].hex() }, [], false)?))
             }
             s.put("amend", "${head.hex()}\n")?
@@ -878,7 +878,7 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
 /// Files in the way: the step goes back on the list.
 fn State.put_back(mut s: State, i: Item) -> u8 needs { Sys } fails { bit.write.pick.Stop } {
     s.undo(i)?
-    std.sys.Stdio.eprintln("hint: Could not execute the todo command\nhint:\nhint:     ${i.line()}\nhint:\nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint:\nhint:     git rebase --edit-todo\nhint:     git rebase --continue")
+    lib.report("hint: Could not execute the todo command\nhint:\nhint:     ${i.line()}\nhint:\nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint:\nhint:     git rebase --edit-todo\nhint:     git rebase --continue")
     1
 }
 
@@ -941,9 +941,9 @@ fn State.join(s: State, i: Item, now: lib.Commit, c: lib.Commit) -> std.bytes.By
 /// Stops for somebody to go on by hand, with all that takes in the files. `broken`: it didn't work out.
 fn State.halt(s: State, i: Item, c: lib.Commit, short: str, title: str, broken: bool) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     s.leave(c, broken)?
-    if broken { std.sys.Stdio.eprintln("Could not apply $short... ${if i.rest.is_empty() { title } else { i.rest }}"); return 1 }
+    if broken { lib.report("Could not apply $short... ${if i.rest.is_empty() { title } else { i.rest }}"); return 1 }
     s.put("amend", "${bit.write.pick.head_of(s.repo)?.hex()}\n")?
-    std.sys.Stdio.eprintln("Stopped at $short...  ${i.rest}\n$AMEND")
+    lib.report("Stopped at $short...  ${i.rest}\n$AMEND")
     0
 }
 
@@ -977,7 +977,7 @@ fn State.top_patch(s: State, c: lib.Commit) -> str needs { Sys } {
 fn State.unsaid(s: State, c: lib.Commit) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     s.leave(c, false)?
     s.put("amend", "${bit.write.pick.head_of(s.repo)?.hex()}\n")?
-    std.sys.Stdio.eprintln(AMEND)
+    lib.report(AMEND)
     1
 }
 
@@ -1001,7 +1001,7 @@ fn finish(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } 
     if !s.stash.is_empty() { keep_stash(s, false)? }
     close(s)
     std.os.unlink_bytes_quiet("${s.repo.git_dir}/CHERRY_PICK_HEAD")
-    if !s.q.quiet { std.sys.Stdio.eprintln("Successfully rebased and updated ${if s.branch.starts_with("refs/heads/") { s.branch.clone() } else { "detached HEAD" }}.") }
+    if !s.q.quiet { lib.report("Successfully rebased and updated ${if s.branch.starts_with("refs/heads/") { s.branch.clone() } else { "detached HEAD" }}.") }
     bit.write.commit.maintain(s.repo, s.q.quiet)
     0
 }
@@ -1075,7 +1075,7 @@ fn go_on(asked: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop
         if !amends && lib.named("${s.dir}/amend") { fail error("\nYou have uncommitted changes in your working tree. Please, commit them\nfirst and then run 'git rebase --continue' again.") }
         let file: str = "${s.dir}/message"
         let (author, odd): (Vec<(str, str)>, Vec<str>) = read_author(s)?
-        if !odd.is_empty() && (amends || joined || lib.named(file)) { for o in odd { std.sys.Stdio.eprintln("error: $o") }; std.sys.Stdio.eprintln("error: $STAGED"); fail error("could not commit staged changes.") }
+        if !odd.is_empty() && (amends || joined || lib.named(file)) { for o in odd { lib.report("error: $o") }; lib.report("error: $STAGED"); fail error("could not commit staged changes.") }
         let words: Vec<str> = ["commit", "-n", "--allow-empty", "--cleanup=strip"]
         if joined {
             words.push("--amend")

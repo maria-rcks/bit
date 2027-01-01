@@ -14,11 +14,11 @@ pub fn Files.name(files: Files, i: u64) -> [u8] from { files } {
 /// A path as typed after `--`: a file, a folder, or a pattern of `*` and `?`.
 ///
 /// `way` says how a pattern matches: `*` for stars that pass slashes, `w` for brackets and backslashes too, and `g` for
-/// `:(glob)`, where a star stays between two slashes.
-pub struct Spec { pub text: Vec<u8>, pub fixed: u64, pub folder: bool, pub exclude: bool, pub way: u8 = '*' }
+/// `:(glob)`, where a star stays between two slashes. `met`: see [[meeting]].
+pub struct Spec { pub text: Vec<u8>, pub fixed: u64, pub folder: bool, pub exclude: bool, pub way: u8 = '*', pub met: bool = false }
 
-/// Reads a path typed in the top folder `root`.
-pub fn spec_of(root: str, typed: [u8]) -> Spec fails { Pass } {
+/// Reads a path typed in the top folder `root`. The first `plain` bytes, the folder somebody is in, are never a pattern.
+pub fn spec_of(root: str, typed: [u8], plain: u64 = 0) -> Spec fails { Pass } {
     let r: [u8] = root
     let exclude: bool = typed.len > 2 && typed[0] == ':' && (typed[1] == '!' || typed[1] == '^')
     let typed: [u8] = if exclude { typed[2..] } else { typed }
@@ -35,7 +35,7 @@ pub fn spec_of(root: str, typed: [u8]) -> Spec fails { Pass } {
     if std.bytes.find(d, 0, d.len, b"//") < d.len || std.bytes.find(d, 0, d.len, b"/.") < d.len && has_dot_part(d) { fail Pass {} }
     let fixed: u64 = d.len
     let way: u8 = '*'
-    for i in 0..d.len {
+    for i in plain..d.len {
         if (d[i] == '*' || d[i] == '?' || d[i] == '[' || d[i] == '\\') && fixed == d.len { fixed = i }
         if d[i] == '[' || d[i] == '\\' { way = 'w' }
     }
@@ -59,6 +59,14 @@ priv fn has_dot_part(d: [u8]) -> bool {
     false
 }
 
+/// The paths for a command that goes through its files in order and, as git does there, stops to take a path for a pattern once it has met
+/// the file of that very name: `app/[id]/page.tsx` isn't `app/i/page.tsx` as well. Lists such as those of `diff` and `log` don't do this.
+pub fn meeting(specs: Vec<Spec>, there: |[u8]| -> bool) -> Vec<Spec> {
+    let out: Vec<Spec> = []
+    for s in specs { let one: Spec = s.clone(); one.met = s.fixed < s.text.len() && there(s.text.view_of()); out.push(one) }
+    out
+}
+
 /// Whether `path` is covered: by some spec, or by all when every one excludes, and by no exclusion.
 pub fn covers(specs: Vec<Spec>, path: [u8]) -> bool {
     let wanted: bool = false
@@ -80,8 +88,11 @@ pub fn Spec.covers(spec: Spec, path: [u8]) -> bool {
     if path.len >= s.len && std.bytes.eq(path[0..s.len], s) {
         if path.len == s.len { if !spec.folder { return true } } else if path[s.len] == '/' { return true }
     }
-    if spec.fixed >= s.len { return false }
-    if spec.way == '*' { wild(s, path) } else { wildmatch(s, path, spec.way == 'g', false) }
+    if spec.fixed >= s.len || spec.met && !(std.bytes.cmp(path, s) is .Less) { return false }
+    // As far as it is no pattern it has to be the same, whatever letters are in it.
+    let n: u64 = spec.fixed
+    if path.len < n || !std.bytes.eq(path[0..n], s[0..n]) { return false }
+    if spec.way == '*' { wild(s[n..], path[n..]) } else { wildmatch(s[n..], path[n..], spec.way == 'g', false) }
 }
 
 /// Whether anything below the folder `path` could be covered.

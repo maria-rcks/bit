@@ -38,7 +38,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, S
         lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
         .Done { status: if moves { move_files(q, repo)? } else { remove(q, repo)? } }
     } catch {
-        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        Stop { text, status } => { lib.report(text); .Done { status } },
         lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
     }
 }
@@ -100,7 +100,7 @@ fn listed(names: Vec<str>, one: str, many: str, hint: str) -> str {
 fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     if q.words.is_empty() { fail fatal("No pathspec was given. Which files should I remove?") }
     let specs: Vec<lib.Spec> = []
-    for w in q.words { let s: lib.Spec = repo.spec(w)?; if s.exclude { fail lib.Pass {} }; specs.push(s) }
+    for w in q.words { specs.push(repo.spec(w)?) }
     let path: str = bit.env.index_of(repo)?
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail fatal(e.text()) }
@@ -113,13 +113,18 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
     let plan: Result<bit.index.Index, lib.Pass> = try {
         let ix: bit.index.Index = open(repo, path)?
         for e in ix.entries { if bit.modules.is_one(e.mode) { for s in mut specs { if s.folder && std.bytes.eq(s.text, ix.path(e)) { s.folder = false } } } }
+        specs = lib.meeting(specs) { n => ix.has(n) }
         let hit: Vec<bool> = [lib.covers(specs, ix.path(e)) for e in ix.entries]
         if !q.beyond { if bit.sparse.of(repo)? is .Some(r) { for i in 0..hit.len() { if hit[i] && (bit.sparse.skips(ix.entries[i]) || !r.takes(ix.path(ix.entries[i]))) { hit[i] = false } } } }
+        // With nothing but exceptions all of it is meant.
+        if !q.deep && !(for s in specs { if !s.exclude { break true } } else { false }) { said = "fatal: not removing '.' recursively without -r" }
         for k in 0..specs.len() {
+            if specs[k].exclude { continue }
+            if !said.is_empty() { break }
             let one: Vec<lib.Spec> = [specs[k].clone()]
             let (any, whole): (bool, bool) = (false, false)
             let out: bool = false
-            for i in 0..ix.entries.len() { let e: bit.index.Entry = ix.entries[i]; if lib.covers(one, ix.path(e)) { if !hit[i] { out = true; continue }; any = true; if std.bytes.eq(ix.path(e), specs[k].text) || specs[k].fixed < specs[k].text.len() { whole = true } } }
+            for i in 0..ix.entries.len() { let e: bit.index.Entry = ix.entries[i]; if lib.covers(one, ix.path(e)) { if !hit[i] { out = true; continue }; any = true; if std.bytes.eq(ix.path(e), specs[k].text) || specs[k].fixed < specs[k].text.len() && !lib.starts(ix.path(e), specs[k].text) { whole = true } } }
             let shown: str = std.text.from_utf8_lossy(q.words[k]).clone()
             if !any && out { if !q.lenient { unmet.push(shown) }; continue }
             if !any { if q.lenient { continue }; said = "fatal: pathspec '$shown' did not match any files"; break }
@@ -159,13 +164,13 @@ fn remove(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails { l
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             if !q.quiet { for g in told { out.push_str("rm '"); out.push_bytes(g); out.push_str("'\n") } }
             if q.dry { keeper.abandon(move l); let _ = bit.sys.say(out); return status }
-            for n in links { if lib.look(n).kind is .Dir { if bit.files.clear_away(n, 0) is .Some(why) { std.sys.Stdio.eprintln("error: could not remove '$n': $why") } } }
+            for n in links { if lib.look(n).kind is .Dir { if bit.files.clear_away(n, 0) is .Some(why) { lib.report("error: could not remove '$n': $why") } } }
             let bad: Vec<str> = if q.cached { [] } else { bit.files.remove(gone) }
             let _ = bit.sys.say(out)
             // As long as nothing is gone, nothing has happened.
             if bad.len() == gone.len() { keeper.abandon(move l); fail Stop { text: bad[0].replace("warning: unable to unlink ", "fatal: git rm: ").clone(), status: 128 } }
-            for b in bad { std.sys.Stdio.eprintln(b) }
-            if !links.is_empty() { if (try bit.write.submodule.follow(repo, mut ix, [(n.clone(), "") for n in links], false)).is_err() { std.sys.Stdio.eprintln("error: could not update .gitmodules") } }
+            for b in bad { lib.report(b) }
+            if !links.is_empty() { if (try bit.write.submodule.follow(repo, mut ix, [(n.clone(), "") for n in links], false)).is_err() { lib.report("error: could not update .gitmodules") } }
             save(repo, keeper, move l, mut ix)?
             status
         },
@@ -290,7 +295,7 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
                     if ix.entries[i].stage() != 0 { "conflicted" } else {
                         step.entries.push((i, std.bytes.of_str(goal)))
                         if std.os.lstat_code(goal, mut st) == 0 {
-                            if !q.force { "destination exists" } else if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { "Cannot overwrite" } else { if q.loud { std.sys.Stdio.eprintln("warning: overwriting '$goal'") }; "" }
+                            if !q.force { "destination exists" } else if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { "Cannot overwrite" } else { if q.loud { lib.report("warning: overwriting '$goal'") }; "" }
                         } else if taken.contains(goal) { "multiple sources for the same target" }
                         else if slash && !into { "destination directory does not exist" } else { "" }
                     }
@@ -377,7 +382,7 @@ fn move_files(q: Ask, repo: lib.Repo) -> u8 needs { std.sys.Process, Sys } fails
             if !out.is_empty() { let _ = bit.sys.say(out) }
             if !links.is_empty() {
                 for (_, new, home) in links { if !home.is_empty() { let _ = try bit.write.submodule.tie(repo.root, new, home) } }
-                if (try bit.write.submodule.follow(repo, mut ix, [(old.clone(), new.clone()) for (old, new, _) in links], false)).is_err() { std.sys.Stdio.eprintln("error: could not update .gitmodules") }
+                if (try bit.write.submodule.follow(repo, mut ix, [(old.clone(), new.clone()) for (old, new, _) in links], false)).is_err() { lib.report("error: could not update .gitmodules") }
             }
             save(repo, keeper, move l, mut ix)?
             0

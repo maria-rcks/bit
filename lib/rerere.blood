@@ -127,7 +127,7 @@ pub fn run(repo: lib.Repo, staged: Option<bool> = .None) needs { Sys } fails { l
     for p in both {
         if for c in all { if c.path == p { break true } } else { false } { continue }
         let .Some(d) = file(repo, p)? else { continue }
-        let .Some(now) = plain(d) else { std.sys.Stdio.eprintln("error: could not parse conflict hunks in '$p'"); continue }
+        let .Some(now) = plain(d) else { lib.report("error: could not parse conflict hunks in '$p'"); continue }
         if now.count > 0 { all.push(Case { id: now.id.clone(), slot: NEW, path: p.clone() }) }
     }
     all.sort_by { a, b => std.Ord.cmp(a.path, b.path) }
@@ -138,10 +138,10 @@ pub fn run(repo: lib.Repo, staged: Option<bool> = .None) needs { Sys } fails { l
             // Without marks it has been settled.
             if now is .Some(p) && p.count == 0 {
                 let _ = try bit.sys.write_file(place(repo, c, "postimage"), p.text.clone())
-                std.sys.Stdio.eprintln("Recorded resolution for '${c.path}'.")
+                lib.report("Recorded resolution for '${c.path}'.")
             } else {
                 // One that is still open is noted again.
-                if now is .Some(p) { let _ = try bit.sys.write_file(place(repo, c, "preimage"), p.text.clone()); std.sys.Stdio.eprintln("Recorded preimage for '${c.path}'") }
+                if now is .Some(p) { let _ = try bit.sys.write_file(place(repo, c, "preimage"), p.text.clone()); lib.report("Recorded preimage for '${c.path}'") }
                 left.push(c.clone())
             }
             continue
@@ -156,10 +156,10 @@ pub fn run(repo: lib.Repo, staged: Option<bool> = .None) needs { Sys } fails { l
                 let _ = try bit.sys.write_file(place(repo, Case { slot, ..c.clone() }, "thisimage"), p.text.clone())
                 let (text, clashes): (Vec<u8>, u64) = lib.merge_lines(a, p.text, b, way(false))
                 if clashes > 0 { continue }
-                bit.sys.write_file("${repo.root}/${c.path}", text) catch { std.os.Errno { .. } => { std.sys.Stdio.eprintln("error: could not write '${c.path}'"); continue } }
+                bit.sys.write_file("${repo.root}/${c.path}", text) catch { std.os.Errno { .. } => { lib.report("error: could not write '${c.path}'"); continue } }
                 // So that a clean-up sees that it is of use.
                 let _ = try std.sys.Fs.set_times(place(repo, Case { slot, ..c.clone() }, "postimage"), .Now, .Now)
-                if stages { done.push(c.path.clone()) } else { std.sys.Stdio.eprintln("Resolved '${c.path}' using previous resolution.") }
+                if stages { done.push(c.path.clone()) } else { lib.report("Resolved '${c.path}' using previous resolution.") }
                 settled = true
                 break
             }
@@ -169,15 +169,15 @@ pub fn run(repo: lib.Repo, staged: Option<bool> = .None) needs { Sys } fails { l
         while for k in known { if k.0 == slot { break true } } else { false } { slot += 1 }
         let mine: Case = Case { slot, ..c.clone() }
         let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all("${repo.common}/rr-cache/${c.id}")?; std.sys.Fs.write(place(repo, mine, "preimage"), p.text)? }
-        if wrote.is_err() { std.sys.Stdio.eprintln("error: could not write '${place(repo, mine, "preimage")}'"); continue }
-        std.sys.Stdio.eprintln("Recorded preimage for '${c.path}'")
+        if wrote.is_err() { lib.report("error: could not write '${place(repo, mine, "preimage")}'"); continue }
+        lib.report("Recorded preimage for '${c.path}'")
         left.push(mine)
     }
     if !done.is_empty() {
         let words: Vec<str> = ["add", "--"]
         for p in done { words.push(":(top,literal)$p") }
         let _ = bit.write.edit.ask(repo, .None, "", words)?
-        for p in done { std.sys.Stdio.eprintln("Staged '$p' using previous resolution.") }
+        for p in done { lib.report("Staged '$p' using previous resolution.") }
     }
     keep(repo, left)
 }
@@ -208,7 +208,7 @@ pub fn command(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys, std.sys.C
         if words.is_empty() { run(repo, staged)?; return .Done { status: 0 } }
         let what: str = words[0].clone()
         if words.len() > 1 && what != "forget" || for w in ["clear", "forget", "diff", "status", "remaining", "gc"] { if what == w { break false } } else { true } {
-            std.sys.Stdio.eprintln("usage: git rerere [clear | forget <pathspec>... | diff | status | remaining | gc]")
+            lib.report("usage: git rerere [clear | forget <pathspec>... | diff | status | remaining | gc]")
             return .Done { status: 129 }
         }
         if !wanted(repo)? { return .Done { status: 0 } }
@@ -240,7 +240,7 @@ pub fn command(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys, std.sys.C
 
 /// Takes back how the conflict in some files was settled. It is made again from the sides in the index.
 fn forget(repo: lib.Repo, words: Vec<str>) -> u8 needs { Sys, bit.lock.LockSys } fails { lib.Pass } {
-    if words.len() == 1 { std.sys.Stdio.eprintln("warning: 'git rerere forget' without paths is deprecated") }
+    if words.len() == 1 { lib.report("warning: 'git rerere forget' without paths is deprecated") }
     let specs: Vec<lib.Spec> = []
     for w in words.view_of()[1..] { specs.push(repo.spec(w)?) }
     let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
@@ -254,20 +254,20 @@ fn forget(repo: lib.Repo, words: Vec<str>) -> u8 needs { Sys, bit.lock.LockSys }
             for e in ix.entries { if e.stage() != 0 && std.bytes.eq(ix.path(e), std.bytes.of_str(p)) { sides[e.stage().to_u64() - 1] = lib.read_object(mut store, bit.trees.short(e.id)?)?.data.clone() } }
             let (text, _): (Vec<u8>, u64) = lib.merge_lines(sides[0], sides[1], sides[2], way(true))
             let .Some(now) = plain(text) else { continue }
-            if now.count == 0 { std.sys.Stdio.eprintln("error: could not parse conflict hunks in '$p'"); continue }
+            if now.count == 0 { lib.report("error: could not parse conflict hunks in '$p'"); continue }
             let found: bool = false
             for (slot, pre, post) in slots(repo, now.id) {
                 if !pre || !post { continue }
                 let c: Case = Case { id: now.id.clone(), slot, path: p.clone() }
                 std.os.unlink_bytes_quiet(place(repo, c, "postimage"))
                 let _ = try bit.sys.write_file(place(repo, c, "preimage"), now.text.clone())
-                std.sys.Stdio.eprintln("Updated preimage for '$p'\nForgot resolution for '$p'")
+                lib.report("Updated preimage for '$p'\nForgot resolution for '$p'")
                 all.retain { x => x.path != p }
                 all.push(c)
                 found = true
                 break
             }
-            if !found { std.sys.Stdio.eprintln("error: no remembered resolution for '$p'") }
+            if !found { lib.report("error: no remembered resolution for '$p'") }
         }
     }
     lib.close_store(move store)

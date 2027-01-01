@@ -31,7 +31,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
                 if i >= args.len() { return .Original }
                 match args[i].to_str() ?? "" {
                     "blob" => { kind = .Blob }, "commit" => { kind = .Commit }, "tree" => { kind = .Tree }, "tag" => { kind = .Tag },
-                    _ => { if loose { return .Original }; std.sys.Stdio.eprintln("fatal: invalid object type \"${std.text.from_utf8_lossy(args[i])}\""); return .Done { status: 128 } },
+                    _ => { if loose { return .Original }; lib.report("fatal: invalid object type \"${std.text.from_utf8_lossy(args[i])}\""); return .Done { status: 128 } },
                 }
                 i += 1
             },
@@ -60,7 +60,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     if !listed && !from_stdin {
         for f in files {
             let got: Result<(Vec<u8>, str), lib.Pass> = if kind == .Blob { try content_of(repo, f, place_as ?? f, raw) } else { whole(f, kind, loose) }
-            match got { .Err(_) => return .Original, .Ok((d, why)) => if why.is_empty() { done.push((kind, d)) } else { let _ = put(done, store, sync, dir, shown); std.sys.Stdio.eprintln(why); return .Done { status: 128 } } }
+            match got { .Err(_) => return .Original, .Ok((d, why)) => if why.is_empty() { done.push((kind, d)) } else { let _ = put(done, store, sync, dir, shown); lib.report(why); return .Done { status: 128 } } }
         }
         return .Done { status: put(done, store, sync, dir, shown) }
     }
@@ -68,7 +68,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
         let input: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => return .Done { status: 128 } }
         for line in (input.to_str() ?? "").lines() {
             let got: Result<(Vec<u8>, str), lib.Pass> = try content_of(repo, line, line, raw)
-            let status: u8 = match got { .Err(_) => { std.sys.Stdio.eprintln("fatal: the rules for '$line' are beyond this git"); 128 }, .Ok((d, why)) => if why.is_empty() { put([(.Blob, d)], store, sync, dir, shown) } else { std.sys.Stdio.eprintln(why); 128 } }
+            let status: u8 = match got { .Err(_) => { lib.report("fatal: the rules for '$line' are beyond this git"); 128 }, .Ok((d, why)) => if why.is_empty() { put([(.Blob, d)], store, sync, dir, shown) } else { lib.report(why); 128 } }
             if status != 0 { return .Done { status } }
         }
         return .Done { status: 0 }
@@ -76,11 +76,11 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
 
     let content: std.bytes.Bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("error: read error while indexing <stdin>: ${kind.message()}\nfatal: Unable to add stdin to database")
+            lib.report("error: read error while indexing <stdin>: ${kind.message()}\nfatal: Unable to add stdin to database")
             return .Done { status: 128 }
         },
     }
-    if kind != .Blob { let why: str = faulty(kind, content, loose); if !why.is_empty() { std.sys.Stdio.eprintln(why); return .Done { status: 128 } }; if !files.is_empty() { return .Original } }
+    if kind != .Blob { let why: str = faulty(kind, content, loose); if !why.is_empty() { lib.report(why); return .Done { status: 128 } }; if !files.is_empty() { return .Original } }
     if !store && files.is_empty() { return say(bit.objects.name_of(fmt, kind, content)) }
     if !files.is_empty() {
         let all: Vec<(git.ObjectKind, Vec<u8>)> = [(kind, content.view_of().to_vec())]
@@ -90,19 +90,19 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
             match got { .Err(_) => { bad = "fatal: the rules for '$f' are beyond this git"; break }, .Ok((d, why)) => if why.is_empty() { all.push((.Blob, d)) } else { bad = why; break } }
         }
         let status: u8 = put(all, store, sync, dir, shown)
-        if !bad.is_empty() { std.sys.Stdio.eprintln(bad); return .Done { status: 128 } }
+        if !bad.is_empty() { lib.report(bad); return .Done { status: 128 } }
         return .Done { status }
     }
     let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
     w.sync = sync
-    let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { std.sys.Stdio.eprintln("fatal: unable to read the object store"); return .Done { status: 128 } } }
+    let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { lib.report("fatal: unable to read the object store"); return .Done { status: 128 } } }
     let made: Result<git.Oid, bit.objects.WriteError> = try w.put_shared(mut objects, kind, content)
     lib.close_store(move objects)
     match made {
         .Ok(id) => say(id),
         .Err(e) => {
             // git prints its missing path as `(null)` here.
-            std.sys.Stdio.eprintln("error: ${e.text(shown)}\nfatal: Unable to add (null) to database")
+            lib.report("error: ${e.text(shown)}\nfatal: Unable to add (null) to database")
             .Done { status: 128 }
         },
     }
@@ -147,10 +147,10 @@ priv fn put(all: Vec<(git.ObjectKind, Vec<u8>)>, store: bool, sync: bool, dir: s
     for k in 0..all.len() {
         let id: git.Oid = bit.objects.name_of(.Sha1, all[k].0, all[k].1)
         if store {
-            let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { std.sys.Stdio.eprintln("fatal: unable to read the object store"); return 128 } }
+            let objects: lib.Store = lib.open_store(dir[0..dir.len() - 8].clone()) catch { lib.Pass {} => { lib.report("fatal: unable to read the object store"); return 128 } }
             let made: Result<git.Oid, bit.objects.WriteError> = try w.put_shared(mut objects, all[k].0, all[k].1)
             lib.close_store(move objects)
-            if made is .Err(e) { std.sys.Stdio.eprintln("error: ${e.text(shown)}\nfatal: Unable to add it to the database"); return 128 }
+            if made is .Err(e) { lib.report("error: ${e.text(shown)}\nfatal: Unable to add it to the database"); return 128 }
         }
         std.sys.Stdio.write_out("${id.to_hex()}\n") catch { std.sys.IoError { .. } => return 128 }
     }

@@ -87,7 +87,7 @@ struct Job { new: Vec<u8>, mode: u32, drops: bool, data: Vec<u8>, sides: Vec<Vec
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, Sys, transport.sys.DetachSys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
-    let q: Ask = parse_words(args) catch { lib.Pass {} => return .Original, Stop { text, status } => { std.sys.Stdio.eprintln(text); return .Done { status } } }
+    let q: Ask = parse_words(args) catch { lib.Pass {} => return .Original, Stop { text, status } => { lib.report(text); return .Done { status } } }
     let texts: Vec<std.bytes.Bytes> = []
     let piped: Option<u64> = .None
     let names: Vec<str> = if q.files.is_empty() { ["-"] } else { q.files.clone() }
@@ -99,20 +99,20 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, S
             patch = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => return .Done { status: 128 } }
         } else {
             let shown: str = if name.starts_with("/") { name.clone() } else { "${try_prefix()}$name" }
-            std.os.read_file_bytes(name, mut patch) catch { std.os.Errno { code } => { if !q.quiet { std.sys.Stdio.eprintln(if code == std.os.EISDIR { "error: failed to read patch: Is a directory" } else { "error: can't open patch '$shown': ${std.sys.io_of(code, "").kind.message()}" }) }; return .Done { status: 128 } } }
+            std.os.read_file_bytes(name, mut patch) catch { std.os.Errno { code } => { if !q.quiet { lib.report(if code == std.os.EISDIR { "error: failed to read patch: Is a directory" } else { "error: can't open patch '$shown': ${std.sys.io_of(code, "").kind.message()}" }) }; return .Done { status: 128 } } }
         }
         texts.push(move patch)
     }
     let said: std.bytes.Bytes = std.bytes.Bytes.new()
     let r: Option<u8> = try { .Some(answer(q, texts, names, mut said)?) } catch {
-        Stop { text, status } => { if q.quiet { return .Done { status } }; let _ = std.sys.Stdio.write_err_bytes(said) catch { std.sys.IoError { .. } => {} }; if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Some(status) },
+        Stop { text, status } => { if q.quiet { return .Done { status } }; let _ = std.sys.Stdio.write_err_bytes(said) catch { std.sys.IoError { .. } => {} }; if !text.is_empty() { lib.report(text) }; .Some(status) },
         lib.Pass {} => .None,
     }
     if r is .Some(status) { return .Done { status } }
     lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }
     // Standard input has been read, so the original gets it again.
     if piped is .Some(k) && !hand_back(texts[k]) {
-        std.sys.Stdio.eprintln("fatal: could not pass the patch on")
+        lib.report("fatal: could not pass the patch on")
         return .Done { status: 128 }
     }
     .Original
@@ -330,7 +330,7 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
             let done: bool = if update(r, mut after, jobs, ids, q.cached) { if torn { clash(r, mut after, jobs, sync.loose) } else { true } } else { false }
             if done { done = (try l.write(after.to_bytes())).is_ok() }
             if !done { keeper.abandon(move l) } else { done = (try keeper.commit(move l, sync.index)).is_ok() }
-            if !done { std.sys.Stdio.eprintln("error: Unable to write new index file"); return 1 }
+            if !done { lib.report("error: Unable to write new index file"); return 1 }
             if torn { for j in jobs { if j.sides.len() > 0 { said.push_str("U ${std.text.from_utf8_lossy(j.new)}\n") } }; return 1 }
             0
         },
@@ -1326,7 +1326,7 @@ priv fn place(old: [u8], d: [u8], image: Vec<Piece>, before: Vec<Piece>, h: Hunk
 /// The commit in the one line that stands for a submodule.
 priv fn commit_in(d: Vec<u8>) -> git.Oid needs { std.sys.Stdio } fails { lib.Pass } {
     let t: str = lib.text(d)?.trim_end().clone()
-    if !t.starts_with("Subproject commit ") || t.len() != 58 { std.sys.Stdio.eprintln("fatal: corrupt patch for submodule"); fail lib.Pass {} }
+    if !t.starts_with("Subproject commit ") || t.len() != 58 { lib.report("fatal: corrupt patch for submodule"); fail lib.Pass {} }
     git.Oid.from_sha1((lib.Oid.from_hex(t[18..].clone()) ?? { fail lib.Pass {} }).raw)
 }
 
@@ -1349,8 +1349,8 @@ priv fn write_files(jobs: Vec<Job>, ends: Vec<bit.outgoing.Rule>, prefix: str) -
     for k in 0..jobs.len() {
         let j: Job = jobs[k]
         if j.drops { gone.push(j.new.clone()); continue }
-        if bit.files.make_way(j.new) is .Err(text) { std.sys.Stdio.eprintln(text); return 1 }
-        if bit.modules.is_one(j.mode) { if bit.files.make_module(j.new) is .Err(text) { std.sys.Stdio.eprintln(text); return 1 }; continue }
+        if bit.files.make_way(j.new) is .Err(text) { lib.report(text); return 1 }
+        if bit.modules.is_one(j.mode) { if bit.files.make_module(j.new) is .Err(text) { lib.report(text); return 1 }; continue }
         let body: Vec<u8> = j.data.clone()
         if k < ends.len() { if j.dressed is .Some(d) { body = d.clone() } else if bit.outgoing.dress(body, ends[k], bit.trees.short(git.Oid.hash_object(.Sha1, .Blob, body)) catch { _ => lib.NO_ID }) is .Some(turned) { body = turned } }
         let side: Vec<u8> = j.new.clone()
@@ -1369,16 +1369,16 @@ priv fn write_files(jobs: Vec<Job>, ends: Vec<bit.outgoing.Rule>, prefix: str) -
         }
         if r is .Err(e) {
             std.os.unlink_bytes_quiet(side)
-            std.sys.Stdio.eprintln("error: unable to write file '${std.text.from_utf8_lossy(j.new)}' mode ${if j.mode == 0o100755u32 { "100755" } else { "100644" }}: ${std.sys.io_of(e.code, "").kind.message()}")
+            lib.report("error: unable to write file '${std.text.from_utf8_lossy(j.new)}' mode ${if j.mode == 0o100755u32 { "100755" } else { "100644" }}: ${std.sys.io_of(e.code, "").kind.message()}")
             return 1
         }
         if j.rejects.len() > 0 {
             let beside: Vec<u8> = j.new.clone()
             beside.push_str(".rej")
-            bit.sys.write_file(std.text.from_utf8_lossy(beside), j.rejects) catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("error: cannot open ${std.text.from_utf8_lossy(beside)}: ${std.sys.io_of(code, "").kind.message()}"); return 1 } }
+            bit.sys.write_file(std.text.from_utf8_lossy(beside), j.rejects) catch { std.os.Errno { code } => { lib.report("error: cannot open ${std.text.from_utf8_lossy(beside)}: ${std.sys.io_of(code, "").kind.message()}"); return 1 } }
         }
     }
-    for text in bit.files.remove(gone) { std.sys.Stdio.eprintln(text) }
+    for text in bit.files.remove(gone) { lib.report(text) }
     0
 }
 
