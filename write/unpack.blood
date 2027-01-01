@@ -1,0 +1,219 @@
+/// `git read-tree` where it merges: one, two or three trees with the index, and with `-u` the files as well. The rules are those of the
+/// tables in git-read-tree(1).
+namespace bit.write.unpack
+
+pub bundle Sys = { bit.filters.Sys, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+pub struct Ask {
+    pub trees: Vec<str> = [], pub merge: bool = false, pub reset: bool = false, pub files: bool = false, pub blind: bool = false, pub dry: bool = false, pub aggressive: bool = false, pub empty: bool = false
+    /// `--prefix`, where it is given.
+    pub under: Option<str> = .None
+    /// `--index-output`: where the new index goes.
+    pub output: str = ""
+}
+
+pub struct Stop { pub text: str }
+
+/// What an index or a tree has at a path. Mode 0 is nothing.
+@derive(Copy, Eq)
+struct Blob { mode: u32, id: git.Oid }
+
+/// What becomes of a path.
+enum Fate { Keep, Take { v: Blob }, Drop, Torn { sides: [Blob; 3] }, Refused { why: str } }
+
+fn nothing() -> Blob { Blob { mode: 0, id: git.Oid.zero(.Sha1) } }
+
+fn at(ix: bit.index.Index, path: [u8]) -> Blob { if ix.at(path) is .Some(k) { Blob { mode: ix.entries[k].mode, id: ix.entries[k].id } } else { nothing() } }
+
+const OVER: str = "would be overwritten by merge. Cannot merge."
+
+/// One tree: the index becomes it.
+fn one(now: Blob, to: Blob) -> Fate { if to.mode == 0 { .Drop } else if now == to { .Keep } else { .Take { v: to } } }
+
+/// Two trees: from the old to the new one, with what is staged taken along.
+fn two(now: Blob, old: Blob, new: Blob) -> Fate {
+    if now.mode == 0 {
+        if new.mode == 0 { return .Drop }
+        if old.mode == 0 { return .Take { v: new } }
+        // Its deletion is staged.
+        return if old == new { .Drop } else { .Refused { why: OVER } }
+    }
+    if old == new || now == new { return .Keep }
+    if now == old { return if new.mode == 0 { .Drop } else { .Take { v: new } } }
+    .Refused { why: OVER }
+}
+
+/// Three trees: what both have from the one they come from. Where both changed it all of them stay, for somebody to sort out.
+fn three(now: Blob, base: Blob, ours: Blob, theirs: Blob, aggressive: bool) -> Fate {
+    let (kept, same): (bool, bool) = (ours == base, theirs == base)
+    // Only they changed it, or added it.
+    if theirs.mode != 0 && kept && !same { return if now.mode != 0 && now != theirs && now != ours { .Refused { why: OVER } } else if now == theirs { .Keep } else { .Take { v: theirs } } }
+    if now.mode != 0 && now != ours { return .Refused { why: OVER } }
+    let stays: Fate = if now.mode != 0 { .Keep } else { .Take { v: ours } }
+    if ours.mode != 0 && (ours == theirs || same && !kept) { return stays }
+    if ours.mode == 0 && theirs.mode == 0 && (aggressive || base.mode == 0) { return .Drop }
+    if aggressive && (ours.mode == 0 && same || theirs.mode == 0 && kept) { return .Drop }
+    .Torn { sides: [base, ours, theirs] }
+}
+
+pub fn run(repo: lib.Repo, q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if !repo.root.is_empty() { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
+    let path: str = bit.env.index_of(repo)?
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { e => fail Stop { text: "fatal: ${e.text()}" } }
+    let made: Result<Option<bit.index.Index>, Stop> = try { .Ok(work(repo, q, path)?) } catch { Stop { text } => .Err(Stop { text }), lib.Pass {} => { keeper.abandon(move l); fail lib.Pass {} } }
+    match move made {
+        .Err(s) => { keeper.abandon(move l); fail s },
+        .Ok(.None) => { keeper.abandon(move l); 0 },
+        .Ok(.Some(ix)) => {
+            // What was resolved no longer counts.
+            ix.extras = []
+            if !q.output.is_empty() {
+                keeper.abandon(move l)
+                bit.sys.write_file(q.output, ix.to_bytes().view_of().to_vec()) catch { std.os.Errno { .. } => fail Stop { text: "fatal: unable to write new index file" } }
+                return 0
+            }
+            let wrote: Result<(), bit.lock.Error> = try l.write(ix.to_bytes())
+            if wrote is .Err(_) { keeper.abandon(move l); fail Stop { text: "fatal: unable to write new index file" } }
+            keeper.commit(move l, bit.settings.sync_of(repo.config)?.index) catch { _ => fail Stop { text: "fatal: unable to write new index file" } }
+            0
+        },
+    }
+}
+
+/// The new index, or nothing for a trial. Files change only once nothing can be refused any more.
+fn work(repo: lib.Repo, q: Ask, path: str) -> Option<bit.index.Index> needs { Sys } fails { lib.Pass, Stop } {
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
+    for e in ix.entries { if (e.flags & 0x8000) != 0 || (e.ext & bit.index.SKIP_WORKTREE) != 0 { fail lib.Pass {} } }
+    let torn: bool = for e in ix.entries { if e.stage() != 0 { break true } } else { false }
+    if torn && q.merge { fail Stop { text: "fatal: You need to resolve your current index first" } }
+    if torn { let gone: Vec<bool> = [e.stage() != 0 for e in ix.entries]; if !ix.merge(gone, []) { fail lib.Pass {} } }
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let r: Result<Option<bit.index.Index>, Stop> = try { .Ok(unpack(repo, q, mut ix, mut store)?) } catch { Stop { text } => .Err(Stop { text }), lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } }
+    lib.close_store(move store)
+    r?
+}
+
+fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store) -> Option<bit.index.Index> needs { Sys } fails { lib.Pass, Stop } {
+    let trees: Vec<bit.index.Index> = []
+    for w in q.trees {
+        let id: lib.Oid = tree_named(repo, mut store, w)?
+        let t: bit.index.Index = bit.index.Index.new(.Sha1)
+        bit.trees.read(mut t, mut store, id)?
+        if q.under is .Some(p) { t = moved(t, p)? }
+        trees.push(t)
+    }
+    // Without `-m` trees only lie over each other, and with a prefix beside what is there.
+    if !q.merge && !q.reset {
+        let alone: bool = q.under.is_none() && trees.len() == 1
+        let next: bit.index.Index = if q.under.is_some() { ix.clone() } else if alone { trees[0].clone() } else { bit.index.Index.new(.Sha1) }
+        for t in trees {
+            if alone { break }
+            let puts: Vec<bit.index.Put> = [bit.index.Put { path: t.path(e).to_vec(), mode: e.mode, id: e.id, st: std.sys.zero_stat() } for e in t.entries]
+            if q.under.is_some() { for p in puts { if next.at(p.path).is_some() { fail Stop { text: "error: Entry '${std.text.from_utf8_lossy(p.path)}' overlaps with '${std.text.from_utf8_lossy(p.path)}'.  Cannot bind." } } } }
+            let gone: Vec<bool> = [t.at(next.path(e)).is_some() for e in next.entries]
+            if !next.merge(gone, puts) { fail lib.Pass {} }
+        }
+        if q.dry { return .None }
+        if q.under.is_none() && !alone { if !next.inherit(ix) { fail lib.Pass {} } }
+        sure(repo, mut next)?
+        if q.files { return .Some(written(repo, mut store, ix, move next, [])?) }
+        return .Some(next)
+    }
+    if trees.is_empty() { fail Stop { text: "fatal: you must specify at least one tree to merge" } }
+    if trees.len() > 3 { fail lib.Pass {} }
+    if !q.blind && !repo.root.is_empty() { let _ = ix.refresh(repo)? } else { ix.fresh = Vec.filled(ix.entries.len(), true) }
+    let names: Set<Vec<u8>> = Set.new()
+    for e in ix.entries { let _ = names.insert(ix.path(e).to_vec()) }
+    for t in trees { for e in t.entries { let _ = names.insert(t.path(e).to_vec()) } }
+    let all: Vec<Vec<u8>> = [n.clone() for n in names.items_view()]
+    all.sort_by { a, b => std.bytes.cmp(a, b) }
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let puts: Vec<bit.index.Put> = []
+    let clashes: Vec<bit.index.Clash> = []
+    let again: Vec<Vec<u8>> = []
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for name in all {
+        let now: Blob = at(ix, name)
+        let fate: Fate = match trees.len() { 1 => one(now, at(trees[0], name)), 2 => two(now, at(trees[0], name), at(trees[1], name)), _ => three(now, at(trees[0], name), at(trees[1], name), at(trees[2], name), q.aggressive) }
+        let k: Option<u64> = ix.at(name)
+        let shown: str = std.text.from_utf8_lossy(name).clone()
+        match fate {
+            .Refused { why } => fail Stop { text: "error: Entry '$shown' $why" },
+            .Keep => { if q.reset && q.files && trees.len() == 1 { if k is .Some(i) { if !ix.fresh[i] { again.push(name.clone()) } } } },
+            _ => {
+                // What is changed on disk would be lost, and so would a file that nobody knows.
+                if k is .Some(i) { if !q.reset && !ix.fresh[i] && std.os.lstat_bytes_code(name, mut st) == 0 { fail Stop { text: "error: Entry '$shown' not uptodate. Cannot merge." } }; gone[i] = true }
+                else if q.files && !q.reset && fate is .Take { .. } && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 && !lib.ignored(repo, name, false)? { fail Stop { text: "error: Untracked working tree file '$shown' would be overwritten by merge." } }
+                // The old tree had it, and by the rules it goes: but this one was made since.
+                if fate is .Drop && k.is_none() && q.files && !q.reset && (trees.len() == 2 && at(trees[1], name).mode == 0 || trees.len() == 3 && at(trees[1], name).mode != 0) && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 && !lib.ignored(repo, name, false)? { fail Stop { text: "error: Untracked working tree file '$shown' would be removed by merge." } }
+                if fate is .Take { v } { puts.push(bit.index.Put { path: name.clone(), mode: v.mode, id: v.id, st: std.sys.zero_stat() }) }
+                if fate is .Torn { sides } {
+                    let side: Vec<Option<(u32, git.Oid)>> = []
+                    for s in sides { side.push(if s.mode == 0 { .None } else { .Some((s.mode, s.id)) }) }
+                    clashes.push(bit.index.Clash { path: name.clone(), old: side[0], ours: side[1], theirs: side[2] })
+                }
+            },
+        }
+    }
+    if q.dry { return .None }
+    let next: bit.index.Index = ix.clone()
+    if !next.merge(gone, puts) { fail lib.Pass {} }
+    // It is that tree now, folder by folder.
+    if trees.len() == 1 { next.tree = trees[0].tree.clone() }
+    sure(repo, mut next)?
+    let kept: Set<Vec<u8>> = Set.new()
+    for c in clashes { let _ = kept.insert(c.path.clone()) }
+    if q.files { next = written(repo, mut store, ix, move next, again, kept)? }
+    next.clash(clashes)
+    .Some(next)
+}
+
+/// A file that changed within the second the old index was written in must not pass for unchanged in a newer one.
+fn sure(repo: lib.Repo, mut ix: bit.index.Index) needs { Sys } fails { lib.Pass } {
+    if repo.root.is_empty() { return }
+    let racy: bit.index.Racy = ix.smudge_racy(repo.root, [])
+    bit.write.add.unconverted(repo, mut ix, racy)?
+}
+
+fn tree_named(repo: lib.Repo, mut store: lib.Store, word: str) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    let h: lib.History = lib.open_history(repo)
+    let id: lib.Oid = try { lib.name_rev(repo, packed, mut store, mut h, word)?.id } catch { lib.NoName { .. } => fail Stop { text: "fatal: Not a valid object name $word" }, _ => ? }
+    lib.peel_to_tree(mut store, id) catch { lib.Pass {} => fail Stop { text: "fatal: failed to unpack tree object $word" } }
+}
+
+/// A tree with a folder in front of all its names.
+fn moved(t: bit.index.Index, under: str) -> bit.index.Index fails { lib.Pass, Stop } {
+    let dir: str = if under.is_empty() || under.ends_with("/") { under.clone() } else { "$under/" }
+    if dir.starts_with("/") { fail Stop { text: "fatal: prefix cannot start with '/'" } }
+    let out: bit.index.Index = bit.index.Index.new(.Sha1)
+    let puts: Vec<bit.index.Put> = []
+    for e in t.entries { let p: Vec<u8> = std.slice.to_vec(std.bytes.of_str(dir)); p.push_bytes(t.path(e)); puts.push(bit.index.Put { path: p, mode: e.mode, id: e.id, st: std.sys.zero_stat() }) }
+    if !out.merge([], puts) { fail lib.Pass {} }
+    out
+}
+
+/// Brings the files from one index to another, and notes how they are then. `again`: also those, though they stay the same.
+fn written(repo: lib.Repo, mut store: lib.Store, was: bit.index.Index, move next: bit.index.Index, again: Vec<Vec<u8>>, kept: Set<Vec<u8>> = Set.new()) -> bit.index.Index needs { Sys } fails { lib.Pass } {
+    let gone: Vec<Vec<u8>> = [was.path(e).to_vec() for e in was.entries if next.at(was.path(e)).is_none() && !kept.contains(was.path(e).to_vec())]
+    let writes: Vec<bit.files.Write> = []
+    for e in next.entries {
+        let p: [u8] = next.path(e)
+        let same: bool = if was.at(p) is .Some(k) { was.entries[k].mode == e.mode && was.entries[k].id == e.id } else { false }
+        if !same || again.contains(p.to_vec()) { writes.push(bit.files.Write { path: p.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? }) }
+    }
+    bit.files.open_to(gone)?
+    bit.files.open_to([w.path.clone() for w in writes])?
+    let going: bit.outgoing.Going = bit.outgoing.restoring(repo, next, [w.path.clone() for w in writes])?
+    bit.files.prepare(repo, mut store, mut writes, going)?
+    let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
+    for text in bit.files.remove(gone, b"") { std.sys.Stdio.eprintln(text) }
+    let w: bit.files.Written = bit.files.write(store, writes, places)
+    for k in 0..writes.len() { if next.at(writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { next.entries[i].note(w.facts[k]) } } }
+    for text in w.errors { std.sys.Stdio.eprintln(text) }
+    next
+}

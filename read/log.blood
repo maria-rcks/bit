@@ -5,6 +5,8 @@ namespace read
 pub enum LogKind { Log, Show, RevList }
 
 pub struct LogQuery {
+    /// `--ancestry-path`.
+    between: bool = false
     /// `--show-signature`, where it is said.
     signs: Option<bool> = .None
     kind: LogKind
@@ -159,6 +161,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         }
         else if a.eq("--no-follow") && kind == .Log { q.follow = false }
         else if a.eq("--topo-order") { q.order = 't' }
+        else if a == "--ancestry-path" { q.between = true }
         else if a.eq("--date-order") { q.order = 'd' }
         else if a.eq("--author-date-order") { q.order = 'a' }
         else if a.eq("--graph") && kind == .Log { q.drawn = true }
@@ -1046,6 +1049,31 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 passed.push(some)
             }
             thinned = false
+        } else if q.between {
+            // All that is left, and of it what comes from a commit that was left out by name.
+            if walk.specs.len() > 0 || q.seek.any() || q.shape.filter.len() > 0 || q.drawn || q.objects || q.first_parent || q.left_right { fail lib.Pass {} }
+            let (most, skip, merges, roots): (u64, u64, Option<bool>, bool) = (q.most, q.skip, q.merges, q.roots)
+            q.most = std.u64.MAX
+            q.skip = 0
+            q.merges = .None
+            q.roots = false
+            let all: Vec<u64> = pick(q, repo, ready, mut store, mut history, mut walk, mut attributes)?
+            let on: Set<u64> = Set.new()
+            let from: Set<lib.Oid> = Set.new()
+            for e in walk.named().1 { let _ = from.insert(history.commits[e].id) }
+            if from.len() == 0 { lib.die("fatal: --ancestry-path given but there are no bottom commits\n") }
+            let more: bool = true
+            while more {
+                more = false
+                for n in 0..all.len() {
+                    let i: u64 = all[all.len() - 1 - n]
+                    if on.contains(i) { continue }
+                    for p in history.commits[i].parents { if from.contains(p) || (if history.index.lookup(p) is .Some(k) { on.contains(k) } else { false }) { let _ = on.insert(i); more = true; break } }
+                }
+            }
+            picked = [i for i in all if on.contains(i) && (if merges is .Some(only) { (history.commits[i].parents.len() > 1) == only } else { true }) && (!roots || history.commits[i].parents.is_empty())]
+            let end: u64 = if most > picked.len() { picked.len() } else { std.num.min(picked.len(), skip + most) }
+            picked = [picked[k] for k in std.num.min(skip, end)..end]
         } else if q.objects {
             let (tips, ends): (Vec<u64>, Vec<u64>) = walk.named()
             // With a commit graph git makes the order as it goes, and only knows of what was named.

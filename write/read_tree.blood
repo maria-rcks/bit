@@ -3,9 +3,12 @@
 namespace bit.write.read_tree
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
-    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys }
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys }
 {
-    try { answer(args)?; .Done { status: 0 } } catch { lib.Pass {} => .Original }
+    // Everything but the plainest forms, which are faster, goes another way.
+    let plain: bool = args.len() == 2 || args.len() == 3 && std.bytes.eq(args[1], b"--reset")
+    if plain && !(args[1].len() > 0 && args[1].byte(0) == '-' && args.len() == 2 && !std.bytes.eq(args[1], b"--empty")) { let done: bit.Outcome = try { answer(args)?; .Done { status: 0 } } catch { lib.Pass {} => .Original }; if done is .Done { .. } { return done } }
+    merging(args)
 }
 
 /// Any failure before the final rename leaves the old index alone, so the original can run instead.
@@ -54,4 +57,40 @@ priv fn keep_facts(repo: lib.Repo, path: str, mut ix: bit.index.Index) needs { b
     if !ix.inherit(old) { fail lib.Pass {} }
     let racy: bit.index.Racy = ix.smudge_racy(repo.root, [])
     bit.write.add.unconverted(repo, mut ix, racy)?
+}
+
+priv const USAGE: str = "usage: git read-tree [(-m [--trivial] [--aggressive] | --reset | --prefix=<prefix>)\n                      [-u | -i]] [--index-output=<file>] [--no-sparse-checkout]\n                     (--empty | <tree-ish1> [<tree-ish2> [<tree-ish3>]])\n"
+
+/// The forms that merge, and those that change files.
+fn merging(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { bit.write.unpack.Sys } {
+    let q: bit.write.unpack.Ask = bit.write.unpack.Ask {}
+    let wrong: str = ""
+    try {
+        let k: u64 = 1
+        while k < args.len() {
+            let w: str = lib.text(args[k])?.clone()
+            k += 1
+            match w {
+                "-m" => { q.merge = true }, "--reset" => { q.reset = true }, "-u" => { q.files = true }, "-i" => { q.blind = true }, "-n" | "--dry-run" => { q.dry = true }, "-v" | "-q" | "--quiet" | "--no-recurse-submodules" => {},
+                "--aggressive" => { q.aggressive = true }, "--empty" => { q.empty = true },
+                _ => {
+                    if w.starts_with("--prefix=") { q.under = .Some(w[9..].clone()) } else if w.starts_with("--index-output=") { q.output = w[15..].clone() } else if w.starts_with("-") { fail lib.Pass {} } else { q.trees.push(w) }
+                },
+            }
+        }
+        let ways: u64 = (if q.merge { 1u64 } else { 0 }) + (if q.reset { 1 } else { 0 }) + (if q.under.is_some() { 1 } else { 0 })
+        if ways > 1 { wrong = "fatal: Which one? -m, --reset, or --prefix?" }
+        else if ways == 0 && q.files { wrong = "fatal: -u is meaningless without -m, --reset, or --prefix" }
+        else if ways == 0 && q.blind { wrong = "fatal: -i is meaningless without -m, --reset, or --prefix" }
+        else if q.files && q.blind { wrong = "fatal: -u and -i at the same time makes no sense" }
+        else if q.empty && !q.trees.is_empty() { wrong = "fatal: passing trees as arguments contradicts --empty" }
+        if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return .Done { status: 128 } }
+        if q.trees.is_empty() && ways == 0 && !q.empty { std.sys.Stdio.eprintln("warning: read-tree: emptying the index with no arguments is deprecated; use --empty") }
+        let repo: lib.Repo = if q.files { bit.env.open_shared()? } else { bit.env.open_bare()? }
+        bit.env.plain_index(repo, true)?
+        .Done { status: bit.write.unpack.run(repo, q)? }
+    } catch {
+        bit.write.unpack.Stop { text } => { std.sys.Stdio.eprintln(text); .Done { status: 128 } },
+        lib.Pass {} => .Original,
+    }
 }
