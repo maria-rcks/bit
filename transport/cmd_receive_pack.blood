@@ -27,9 +27,7 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
         // Hooks run from another folder than ours.
         let repo: lib.Repo = lib.open_git_dir(if dir.starts_with("/") { dir } else { "${lib.cwd()?}/$dir" })?
         for s in repo.config.settings { for k in ODD { if repo.config.names(s, "receive", .None, k) || repo.config.names(s, "transfer", .None, k) { fail lib.Pass {} } } }
-        // Its programs look at objects that aren't in their place yet.
-        if bit.env.has_hook(repo, "pre-receive")? || bit.env.has_hook(repo, "proc-receive")? || bit.env.has_hook(repo, "reference-transaction")? || bit.env.has_hook(repo, "push-to-checkout")? { fail lib.Pass {} }
-        if std.bytes.eq(lib.lower(repo.config.text("receive", .None, "denycurrentbranch")? ?? std.bytes.Bytes.new()), b"updateinstead") { fail lib.Pass {} }
+        if bit.env.has_hook(repo, "proc-receive")? || bit.env.has_hook(repo, "reference-transaction")? { fail lib.Pass {} }
         let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
         .Done { status: serve(repo, who) }
     } catch { lib.Pass {} => .Original }
@@ -95,9 +93,31 @@ fn talk(repo: lib.Repo, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pa
     transport.sys.hold_signals()
     let brings: bool = for c in all { if c.new != lib.NO_ID { break true } } else { false }
     let unfit: str = ""
-    if brings { unfit = try { take(repo, mut i, all, here, cut)?; "" } catch { Unfit { why } => why, lib.Pass {} => "this repository has something bit can't serve", transport.lines.Bad { why } => why } }
+    // What comes waits in a folder of its own until the hook has let it in.
+    let gate: bool = bit.env.has_hook(repo, "pre-receive")?
+    let home: str = "${repo.common}/objects"
+    let hold: str = if gate && brings { "$home/tmp_objdir-incoming-${bit.sys.pid()}${std.perf.now_ns() % 1000000}" } else { "" }
+    if brings { unfit = try { take(repo, mut i, all, here, cut, hold)?; "" } catch { Unfit { why } => why, lib.Pass {} => "this repository has something bit can't serve", transport.lines.Bad { why } => why } }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
-    if unfit.is_empty() { change(repo, mut keeper, mut all, atomic, bands, who)? } else { for k in 0..all.len() { all[k].bad = "unpacker error" } }
+    let options: Vec<str> = ["GIT_PUSH_OPTION_COUNT"]
+    let _ = lib.ReadSys.setenv(lib.c_path(options[0]), lib.c_path("${said.len()}"), 1)
+    for k in 0..said.len() { options.push("GIT_PUSH_OPTION_$k"); let _ = lib.ReadSys.setenv(lib.c_path(options[k + 1]), lib.c_path(said[k]), 1) }
+    let no: str = ""
+    if gate && unfit.is_empty() {
+        let list: str = ""
+        for c in all { list.push("${c.old.hex()} ${c.new.hex()} ${c.name}\n") }
+        let envs: [(str, str); 3] = [("GIT_QUARANTINE_PATH", hold.clone()), ("GIT_OBJECT_DIRECTORY", hold.clone()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", home.clone())]
+        if !hold.is_empty() { for (key, value) in envs { let _ = lib.ReadSys.setenv(lib.c_path(key), lib.c_path(value), 1) } }
+        if hook(repo, "pre-receive", [], list, bands) != 0 { no = "pre-receive hook declined" }
+        if !hold.is_empty() { for (key, _) in envs { let _ = bit.sys.ProcSys.unsetenv(lib.c_path(key)) } }
+    }
+    for o in options { let _ = bit.sys.ProcSys.unsetenv(lib.c_path(o)) }
+    if !hold.is_empty() {
+        if unfit.is_empty() && no.is_empty() { bring_in(hold, home) catch { std.sys.IoError { .. } => { unfit = "unable to migrate objects to permanent storage" } } }
+        throw_away(hold)
+    }
+    if !no.is_empty() { for k in 0..all.len() { all[k].bad = no.clone() } }
+    else if unfit.is_empty() { change(repo, mut keeper, mut all, atomic, bands, who)? } else { for k in 0..all.len() { all[k].bad = "unpacker error" } }
 
     if report {
         let inner: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -111,12 +131,13 @@ fn talk(repo: lib.Repo, who: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pa
     transport.sys.release_signals()
     let moved: str = ""
     let names: Vec<str> = []
-    for c in all { if c.bad.is_empty() { moved.push("${c.old.hex()} ${c.new.hex()} ${c.name}\n"); names.push(c.name.clone()) } }
+    // A ref that wasn't there hasn't changed.
+    for c in all { if c.bad.is_empty() && !(c.old == lib.NO_ID && c.new == lib.NO_ID) { moved.push("${c.old.hex()} ${c.new.hex()} ${c.name}\n"); names.push(c.name.clone()) } }
     if !names.is_empty() {
         let _ = lib.ReadSys.setenv(lib.c_path("GIT_PUSH_OPTION_COUNT"), lib.c_path("${said.len()}"), 1)
         for k in 0..said.len() { let _ = lib.ReadSys.setenv(lib.c_path("GIT_PUSH_OPTION_$k"), lib.c_path(said[k]), 1) }
         let _ = hook(repo, "post-receive", [], moved, bands)
-        let _ = bit.sys.ProcSys.unsetenv(lib.c_path("GIT_PUSH_OPTION_COUNT"))
+        for o in options { let _ = bit.sys.ProcSys.unsetenv(lib.c_path(o)) }
         let _ = hook(repo, "post-update", names, "", bands)
         if repo.config.flag("receive", .None, "autogc", true)? && (try lib.ReadSys.chdir(lib.c_path(repo.git_dir))) is .Ok(_) { bit.write.commit.maintain(repo, true) }
         if repo.config.flag("receive", .None, "updateserverinfo", false)? { tell("error: bit can't update the info of a server\n", bands) }
@@ -162,9 +183,30 @@ fn hook(repo: lib.Repo, name: str, args: Vec<str>, input: str, bands: bool) -> u
     status
 }
 
+/// Moves what waited in `hold` to where objects are. The index of a pack comes last: with it the pack is there for others.
+fn bring_in(hold: str, home: str) needs { Sys } fails { std.sys.IoError } {
+    for d in std.sys.Fs.list(hold)? {
+        let files: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("$hold/${d.name}")?]
+        if files.is_empty() { continue }
+        std.sys.Fs.make_dir_all("$home/${d.name}")?
+        for last in [false, true] { for f in files { if f.ends_with(".idx") == last { std.sys.Fs.rename("$hold/${d.name}/$f", "$home/${d.name}/$f")? } } }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$home/${d.name}"))?
+    }
+}
+
+/// Takes the folder away, with what is still in it.
+fn throw_away(hold: str) needs { Sys } {
+    for d in lib.inside(hold) catch { lib.Pass {} => return } {
+        for e in lib.inside("$hold/${d.name}") catch { lib.Pass {} => continue } { std.os.unlink_bytes_quiet("$hold/${d.name}/${e.name}") }
+        let _ = try std.os.rmdir_bytes("$hold/${d.name}")
+    }
+    let _ = try std.os.rmdir_bytes(hold)
+}
+
 /// Reads the pack, and stores it once nothing is missing.
-fn take(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: Vec<(str, lib.Oid)>, cut: bool) needs { Sys } fails { Unfit, lib.Pass, transport.lines.Bad } {
-    let dir: str = "${repo.common}/objects/pack"
+fn take(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: Vec<(str, lib.Oid)>, cut: bool, hold: str) needs { Sys } fails { Unfit, lib.Pass, transport.lines.Bad } {
+    let home: str = if hold.is_empty() { "${repo.common}/objects" } else { hold.clone() }
+    let dir: str = "$home/pack"
     let temp: str = "$dir/tmp_pack_${bit.sys.pid()}"
     let ends: transport.receive.Names = transport.receive.Names.new()
     if lib.read_small("${repo.common}/shallow", 16_777_216)? is .Some(d) { for l in lib.text(d)?.lines() { ends.put(l) } }
@@ -174,7 +216,7 @@ fn take(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: V
     }
     let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => {} }; fail lib.Pass {} } }
     let kept: bool = false
-    let r: Result<(), Unfit> = try { keep(repo, mut i, all, here, cut, fd, temp, dir, move ends, mut store, mut kept)?; .Ok(()) } catch {
+    let r: Result<(), Unfit> = try { keep(repo, mut i, all, here, cut, fd, temp, home, move ends, mut store, mut kept)?; .Ok(()) } catch {
         Unfit { why } => .Err(Unfit { why }),
         lib.Pass {} => .Err(Unfit { why: "missing necessary objects" }),
         transport.lines.Bad { why } => .Err(Unfit { why }),
@@ -188,7 +230,7 @@ fn take(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: V
     r?
 }
 
-fn keep(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: Vec<(str, lib.Oid)>, cut: bool, fd: std.os.Fd, temp: str, dir: str, move ends: transport.receive.Names, mut store: lib.Store, mut kept: bool)
+fn keep(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: Vec<(str, lib.Oid)>, cut: bool, fd: std.os.Fd, temp: str, home: str, move ends: transport.receive.Names, mut store: lib.Store, mut kept: bool)
     needs { Sys } fails { Unfit, lib.Pass, transport.lines.Bad, transport.receive.Bad, transport.land.Lost, std.sys.IoError }
 {
     let r: transport.receive.Receiver = transport.receive.Receiver.new(transport.receive.Rules { ends: move ends, lazy: false })
@@ -225,7 +267,8 @@ fn keep(repo: lib.Repo, mut i: transport.lines.Input, all: Vec<Command>, here: V
     if r.count == 0 { return }
     let limit: u64 = 100
     for section in ["transfer", "receive"] { if repo.config.text(section, .None, "unpacklimit")? is .Some(n) { limit = std.num.parse_u64(lib.text(n)?) catch { _ => fail Unfit { why: "an odd unpackLimit" } } } }
-    if limit > 0 && r.count < limit { transport.land.scatter(temp, "${repo.common}/objects", r.count, r, mut store)?; return }
+    if limit > 0 && r.count < limit { transport.land.scatter(temp, home, r.count, r, mut store)?; return }
+    let dir: str = "$home/pack"
     let sum: Vec<u8> = transport.land.write_index(temp, dir, mut r)?
     kept = true
     transport.land.place(temp, dir, sum, .None)?
@@ -238,6 +281,7 @@ const LAST_BRANCH: str = "error: By default, deleting the current branch is deni
 fn manner(c: lib.Config, key: str) -> str fails { lib.Pass } {
     let .Some(v) = c.text("receive", .None, key)? else { return "" }
     let word: str = std.text.from_utf8_lossy(lib.lower(v).view_of()).clone()
+    if word == "updateinstead" { return word }
     if word == "refuse" || word == "warn" || word == "ignore" { return word }
     if c.flag("receive", .None, key, false)? { "refuse" } else { "ignore" }
 }
@@ -279,12 +323,13 @@ fn refusal(repo: lib.Repo, c: Command, bands: bool, mut store: lib.Store, mut h:
     if !name.starts_with("refs/") || !lib.plain_name(name) || !name[5..].contains("/") { tell("error: refusing to update funny ref '$name' remotely\n", bands); return "funny refname" }
     let gone: bool = c.new == lib.NO_ID
     let bare: bool = repo.root.is_empty() && repo.config.flag("core", .None, "bare", false)?
+    let instead: bool = false
     if name.starts_with("refs/heads/") {
         let b: str = name[11..].clone()
         let current: bool = lib.current_branch(repo)? == .Some(b.clone())
         if (!bare && (current || bit.write.checkout.rebased_at(repo, b, true)?.is_some())) || checked_out(repo, b, bare)? {
             let how: str = manner(repo.config, "denycurrentbranch")?
-            if how == "warn" { tell("warning: updating the current branch\n", bands) }
+            if how == "updateinstead" { instead = true } else if how == "warn" { tell("warning: updating the current branch\n", bands) }
             else if how != "ignore" {
                 tell("error: refusing to update checked out branch: $name\n${if how.is_empty() { CHECKED_OUT } else { "" }}", bands)
                 return "branch is currently checked out"
@@ -307,11 +352,54 @@ fn refusal(repo: lib.Repo, c: Command, bands: bool, mut store: lib.Store, mut h:
         if !straight { tell("error: denying non-fast-forward $name (you should pull first)\n", bands); return "non-fast-forward" }
     }
     if hook(repo, "update", [name.clone(), c.old.hex(), c.new.hex()], "", bands) != 0 { tell("error: hook declined to update $name\n", bands); return "hook declined" }
+    if instead && !gone { return renew_files(repo, name[11..].clone(), c, bands)? }
     if !gone && name.starts_with("refs/heads/") && !(lib.read_object(mut store, c.new)?.kind is .Commit) {
         tell("error: cannot update ref '$name': trying to write non-commit object ${c.new.hex()} to branch '$name'\n", bands)
         return "failed to update ref"
     }
     ""
+}
+
+/// Brings the files of the worktree that has the branch to the new commit, if nobody has changed them. Answers why not.
+fn renew_files(repo: lib.Repo, branch: str, c: Command, bands: bool) -> str needs { Sys } fails { lib.Pass } {
+    let (root, dir): (str, str) = (repo.root.clone(), repo.git_dir.clone())
+    if lib.current_branch(repo)? == .Some(branch.clone()) {
+        if root.is_empty() { root = if repo.config.text("core", .None, "worktree")? is .Some(w) { lib.text(w)?.clone() } else { std.path.normalize("$dir/..") } }
+        if !root.starts_with("/") { root = std.path.normalize("$dir/$root") }
+    } else {
+        for e in lib.inside("${repo.common}/worktrees")? {
+            let at: str = "${repo.common}/worktrees/${e.name}"
+            let head: std.bytes.Bytes = lib.read_small("$at/HEAD", 8192)? ?? { continue }
+            if !std.bytes.eq(head, std.bytes.of_str("ref: refs/heads/$branch\n")) { continue }
+            let link: str = lib.text(lib.read_small("$at/gitdir", 65536)? ?? { continue })?.trim().clone()
+            root = if link.ends_with("/.git") { link[0..link.len() - 5].clone() } else { link }
+            dir = at
+        }
+        if dir == repo.git_dir { return "branch is currently checked out" }
+    }
+    if bit.hooks.find(repo, "push-to-checkout")? is .Some(path) { return if child(["/bin/sh", "-c", "exec \"$$0\" \"$$@\" 1>&2", path, c.new.hex()], dir, root, dir) { "" } else { "push-to-checkout hook declined" } }
+    let me: str = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    let _ = child([me.clone(), "update-index", "-q", "--ignore-submodules", "--refresh"], root, root, dir)
+    if !child([me.clone(), "diff-files", "--quiet", "--ignore-submodules", "--"], root, root, dir) { return "Working directory has unstaged changes" }
+    let was: str = if c.old == lib.NO_ID { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { "HEAD" }
+    if !child([me.clone(), "diff-index", "--quiet", "--cached", "--ignore-submodules", was.clone(), "--"], root, root, dir) { return "Working directory has staged changes" }
+    let words: Vec<str> = [me, "read-tree", "-u", "-m"]
+    if was == "HEAD" { words.push(was) }
+    words.push(c.new.hex())
+    if child(words, root, root, dir) { "" } else { "Could not update working tree to new HEAD" }
+}
+
+/// Runs a program on the files at `root`. Its standard output would end up among what we tell the client.
+fn child(words: Vec<str>, cwd: str, root: str, dir: str) -> bool needs { Sys } {
+    let c: std.sys.RawCommand = std.sys.RawCommand.new(bit.sys.words(words))
+    c.cwd = cwd.clone()
+    try {
+        let e: std.sys.EnvMap = std.sys.Env.snapshot()
+        e = e.set("GIT_DIR", dir)?
+        c.env = .Some(e.set("GIT_WORK_TREE", root)?)
+        let x: std.sys.Exit = std.sys.run_raw_inherit(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        x is .Code(0)
+    } catch { _ => false }
 }
 
 /// Whether a worktree has the branch. The repository's own `HEAD` counts only where there are files beside it.
@@ -334,6 +422,6 @@ fn move_ref(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut c: Command, bands: 
         if !why.contains(".lock'") { break }
         std.time.sleep(std.time.millis(20))
     }
-    tell("error: ${if gone { "could not delete reference ${c.name}: " } else { "" }}$why\n", bands)
-    c.bad = if gone { "failed to delete" } else { "failed to update ref" }
+    tell("error: $why\n", bands)
+    c.bad = "failed to update ref"
 }

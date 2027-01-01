@@ -40,6 +40,7 @@ struct Ask {
     /// `-X find-renames` and `-X diff-algorithm`, as [[bit.ort.Names]] has them.
     least: u64 = 0
     lines: u8 = 'h'
+    told_lines: bool = false
     /// With several branches: what `MERGE_HEAD` gets, and the parents of the new commit, when `HEAD` isn't simply the first of two.
     heads: Vec<lib.Oid> = []
     stems: Vec<lib.Oid> = []
@@ -101,6 +102,11 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.w
     if q.squash && q.ff == .Never { fail fatal("options '--squash' and '--no-ff.' cannot be used together") }
     if q.squash && q.commits { fail fatal("options '--squash' and '--commit.' cannot be used together") }
     if q.way == "ours" { q.ff = .Never }
+    // The older strategy goes by the setting for `diff`, where `ort` has its own way to compare lines.
+    if q.way == "recursive" && !q.told_lines {
+        q.lines = 'm'
+        if repo.config.text("diff", .None, "algorithm")? is .Some(v) { match lib.text(v)?.lower() { "histogram" => { q.lines = 'h' }, "minimal" => { q.lines = 's' }, "patience" => fail lib.Pass {}, _ => {} } }
+    }
     // Scripts set it so that nobody is asked.
     if q.edit.is_none() && q.message.is_none() { if std.os.env_bytes("GIT_MERGE_AUTOEDIT") is .Some(v) {
         q.edit = .Some(lib.yes_or_no(v) ?? { fail fatal("Bad value '${lib.text(v)?}' in environment 'GIT_MERGE_AUTOEDIT'") })
@@ -241,7 +247,7 @@ fn parse(args: Vec<str>, mut q: Ask, prefix: str) needs { std.os.Libc } fails { 
             match name {
                 "--message" => { add(mut q, std.bytes.of_str(v)) },
                 "--file" => { if v == "-" { fail lib.Pass {} }; add(mut q, (lib.read_small(v, 1 << 26)? ?? { fail bit.write.pick.Stop { text: "error: could not read file '$prefix$v'", status: 129 } }).view_of()) },
-                "--strategy-option" => { match v { "ours" => { q.favor = .Ours }, "theirs" => { q.favor = .Theirs }, "histogram" | "diff-algorithm=histogram" => { q.lines = 'h' }, "diff-algorithm=myers" | "diff-algorithm=default" => { q.lines = 'm' }, "diff-algorithm=minimal" => { q.lines = 's' },
+                "--strategy-option" => { match v { "ours" => { q.favor = .Ours }, "theirs" => { q.favor = .Theirs }, "histogram" | "diff-algorithm=histogram" => { q.told_lines = true; q.lines = 'h' }, "diff-algorithm=myers" | "diff-algorithm=default" => { q.told_lines = true; q.lines = 'm' }, "diff-algorithm=minimal" => { q.told_lines = true; q.lines = 's' },
                     // git 2.47 takes it and looks for renames all the same.
                     "no-renames" | "no-renormalize" => {}, "find-renames" => { q.least = 0 }, _ => {
                     if v.starts_with("find-renames=") || v.starts_with("rename-threshold=") { q.least = alike(v[std.bytes.find_byte(v, 0, v.len(), '=') + 1..].clone()) ?? { fail fatal("unknown strategy option: -X$v") }; continue }
@@ -296,7 +302,7 @@ fn upstream(repo: lib.Repo) -> str needs { std.os.Libc, lib.StatSys, lib.ReadSys
 }
 
 /// Leaves out sides that our commit or another side has already, and those named twice.
-fn apart(repo: lib.Repo, was: lib.Oid, sides: Vec<Side>) -> Vec<Side> needs { std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+fn apart(repo: lib.Repo, was: lib.Oid, sides: Vec<Side>) -> Vec<Side> needs { lib.StatSys, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let r: Result<Vec<Side>, lib.Pass> = try {
         let h: lib.History = lib.open_history(repo)
@@ -319,12 +325,14 @@ fn side(repo: lib.Repo, typed: str) -> Side needs { std.sys.Process, std.sys.Std
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let found: Option<(lib.Oid, lib.Oid, Vec<u8>)> = .None
     let (wrong, loose): (bool, bool) = (false, false)
+    let missing: str = ""
+    let tagged: bool = false
     let r: Result<(), lib.Pass> = try {
         let id: Option<lib.Oid> = if word == "FETCH_HEAD" { .Some(fetched(repo)?) } else {
             if !word.starts_with("@") && bit.names.doubtful(repo, word)? { fail lib.Pass {} }
             let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
             let h: lib.History = lib.open_history(repo)
-            let n: Result<Option<lib.Oid>, lib.Pass> = try { .Ok(.Some(lib.name_rev(repo, packed, mut store, mut h, word)?.id)) } catch { lib.NoName { .. } => .Ok(.None), lib.Pass {} => .Err(lib.Pass {}) }
+            let n: Result<Option<lib.Oid>, lib.Pass> = try { .Ok(.Some(lib.name_rev(repo, packed, mut store, mut h, word)?.id)) } catch { lib.NoName { said } => { missing = said.clone(); .Ok(.None) }, lib.Pass {} => .Err(lib.Pass {}) }
             lib.unmap(move packed)
             n?
         }
@@ -332,6 +340,7 @@ fn side(repo: lib.Repo, typed: str) -> Side needs { std.sys.Process, std.sys.Std
             let o: lib.Object = lib.read_object(mut store, at)?
             let body: Vec<u8> = []
             if o.kind is .Tag {
+                tagged = true
                 let d: [u8] = o.data.view_of()
                 for sign in ["-----BEGIN PGP", "-----BEGIN SSH", "-----BEGIN SIGNED"] { if std.bytes.find(d, 0, d.len, sign) < d.len { fail lib.Pass {} } }
                 let from: u64 = std.bytes.find(d, 0, d.len, "\n\n") + 2
@@ -352,8 +361,11 @@ fn side(repo: lib.Repo, typed: str) -> Side needs { std.sys.Process, std.sys.Std
     lib.close_store(move store)
     r?
     if wrong { fail none }
+    for start in ["HEAD does not point", "no upstream", "no such branch"] { if missing.starts_with(start) { fail fatal(missing) } }
     let .Some((id, commit, body)) = found else { fail none }
     let (title, short): (str, str) = called(repo, word)?
+    // A tag is one by any name.
+    if tagged && title.starts_with("commit '") { title = "tag ${title[7..]}"; short = title.clone() }
     Side { word, id, commit, title, short, body, loose }
 }
 
@@ -363,11 +375,7 @@ fn called(repo: lib.Repo, word: str) -> (str, str) needs { std.sys.Process, std.
         let name: str = fetched_name(repo)?
         return (name.clone(), if name.starts_with("branch ") { name[7..].clone() } else { name })
     }
-    let name: str = word.clone()
-    if word.starts_with("@{-") && word.ends_with("}") && !word[3..word.len() - 1].contains("}") {
-        name = lib.earlier_branch(repo, word[3..word.len() - 1].clone())? ?? ""
-        if name.is_empty() || name == "HEAD" { return ("commit '$word'", "commit '$word'") }
-    }
+    let name: str = spelled(repo, word)?
     // `NAME~2` and `NAME^` are an early part of a branch, `NAME~0` is all of it.
     let base: str = name.clone()
     let early: bool = false
@@ -378,13 +386,34 @@ fn called(repo: lib.Repo, word: str) -> (str, str) needs { std.sys.Process, std.
             let _ = kind
             let full: str = "$before$base"
             if !full.starts_with("refs/") || !lib.plain_name(full) || !there(repo, full)? { continue }
+            // Only a branch by its short name has early parts.
+            if early && before != "refs/heads/" { break }
             if full.starts_with("refs/heads/") { return if early { ("branch '$base' (early part)", "'$base' (early part)") } else { ("branch '$base'", base) } }
             if base == name && full.starts_with("refs/tags/") { return ("tag '$name'", "tag '$name'") }
             if base == name && full.starts_with("refs/remotes/") { return ("remote-tracking branch '$name'", name) }
             break
         }
+        if base == name && there(repo, "refs/remotes/$base/HEAD")? { return ("remote-tracking branch '$name'", name) }
     }
-    ("commit '$word'", "commit '$word'")
+    ("commit '$name'", "commit '$name'")
+}
+
+/// A name with the branch in it that `@{-1}` or `@{u}` at its start stand for.
+fn spelled(repo: lib.Repo, word: str) -> str needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let at: u64 = std.bytes.find(word, 0, word.len(), "@{")
+    let end: u64 = std.bytes.find_byte(word, at, word.len(), '}')
+    if end >= word.len() { return word.clone() }
+    let (inside, rest): (str, str) = (word[at + 2..end].lower(), word[end + 1..].clone())
+    if at == 0 && inside.starts_with("-") {
+        let b: str = lib.earlier_branch(repo, inside[1..].clone())? ?? { return word.clone() }
+        return if b.is_empty() || b == "HEAD" { word.clone() } else { "$b$rest" }
+    }
+    if inside != "u" && inside != "upstream" { return word.clone() }
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let full: Option<str> = try { .Some(lib.upstream_name(repo, packed, word[0..at].clone())?) } catch { _ => .None }
+    lib.unmap(move packed)
+    for before in ["refs/heads/", "refs/remotes/", "refs/"] { if full is .Some(f) { if f.starts_with(before) { return "${f[before.len()..]}$rest" } } }
+    word.clone()
 }
 
 /// The message before anybody edits it: a title or what was typed, the words of a tag, and the list of commits.

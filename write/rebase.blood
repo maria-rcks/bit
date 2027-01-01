@@ -297,7 +297,7 @@ fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } 
     // What to stand on.
     let named: str = ""
     if q.words.is_empty() {
-        let .Some(b) = here else { fail error("") }
+        let .Some(b) = here else { let _ = bit.sys.say("You are not currently on a branch.\nPlease specify which branch you want to rebase against.\nSee git-rebase(1) for details.\n\n    git rebase '<branch>'\n\n"); fail bit.write.pick.Stop { text: "", status: 1 } }
         let up: Option<str> = lib.upstream_of(repo, b) catch { lib.Pass {} => fail lib.Pass {} }
         let .Some(full) = up else {
             if c.find("branch", .Some(b.clone()), "merge").is_some() { fail lib.Pass {} }
@@ -366,7 +366,7 @@ fn first_of(repo: lib.Repo) -> lib.Oid needs { Sys } fails { lib.Pass, bit.write
     r?
 }
 
-fn commit_of(repo: lib.Repo, packed: std.ReadMap, word: str) -> Option<lib.Oid> needs { lib.ReadSys, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
+fn commit_of(repo: lib.Repo, packed: std.ReadMap, word: str) -> Option<lib.Oid> needs { lib.StatSys, lib.ReadSys, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let r: Result<Option<lib.Oid>, lib.Pass> = try {
         let h: lib.History = lib.open_history(repo)
@@ -750,6 +750,8 @@ fn State.keep_list(s: State, upstream: lib.Oid) needs { Sys } fails { lib.Pass, 
 /// Opens the editor on the list and reads what comes back.
 fn let_edit(mut s: State, upstream: lib.Oid) -> Vec<Item> needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     s.put("git-rebase-todo", "${s.shown()?}${s.notes(upstream)?}")?
+    // Whoever ends us while the editor is open can go on from here, or give up.
+    write_notes(s)?
     edited(s)?
 }
 
@@ -791,6 +793,12 @@ fn edit_todo(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop
 }
 
 fn write_state(s: State) needs { Sys } fails { bit.write.pick.Stop } {
+    write_notes(s)?
+    if !lib.named("${s.dir}/git-rebase-todo") || !s.todo.is_empty() { s.save()? }
+}
+
+/// All but the list itself.
+fn write_notes(s: State) needs { Sys } fails { bit.write.pick.Stop } {
     s.put("head-name", "${s.branch}\n")?
     s.put("onto", "${s.onto.hex()}\n")?
     s.put("orig-head", "${s.orig.hex()}\n")?
@@ -804,7 +812,6 @@ fn write_state(s: State) needs { Sys } fails { bit.write.pick.Stop } {
     if !s.q.sign.is_empty() { s.put("gpg_sign_opt", "${s.q.sign}\n")? }
     if s.q.favor != .None { s.put("strategy", "ort\n")?; s.put("strategy_opts", "\"${if s.q.favor == .Ours { "ours" } else { "theirs" }}\"\n")? }
     if !s.stash.is_empty() { s.put("autostash", "${s.stash}\n")? }
-    if !lib.named("${s.dir}/git-rebase-todo") || !s.todo.is_empty() { s.save()? }
 }
 
 /// Files and index from one commit to another. 0, or what was refused has been said.
@@ -1277,6 +1284,10 @@ fn abort(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     bit.write.checkout.forget_all(s.repo)
     std.os.unlink_bytes_quiet("${s.repo.git_dir}/REBASE_HEAD")
+    // Ended before it began, `HEAD` never left the branch. git notes that it came back all the same.
+    if s.branch.starts_with("refs/heads/") && lib.current_branch(s.repo)? == .Some(s.branch[11..].clone()) {
+        let _: Option<()> = try bit.refs.apply(s.repo, mut keeper, bit.refs.Change { name: "HEAD", new: .Some(s.orig), message: std.bytes.of_str("${verb()} (abort): returning to ${s.branch}") }, who)
+    }
     leave_at(s, mut keeper, "${verb()} (abort): returning to ${if s.branch.starts_with("refs/heads/") { s.branch.clone() } else { s.orig.hex().clone() }}", who)?
     if !s.stash.is_empty() { keep_stash(s, false)? }
     close(s)

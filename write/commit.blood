@@ -45,6 +45,9 @@ struct Ask {
     /// `strip`, `whitespace` or `verbatim`.
     cleanup: str = ""
     verbose: bool = false
+    /// `-v -v`: what isn't staged too.
+    twice: bool = false
+    terse: bool = false
     /// `--dry-run` and the like, with what `status` is asked for.
     dry: bool = false
     look: Vec<str> = []
@@ -145,7 +148,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
                 let c: u8 = a.byte(i)
                 i += 1
                 match c {
-                    'q' => { q.quiet = true }, 'a' => { q.all = true }, 'p' => { q.patch = true }, 'n' => { q.no_verify = true }, 's' => { q.sign_off = true }, 'e' => { q.edit = .Some(true) }, 'v' => { q.verbose = true }, 'S' => { q.signs = .Some("yes${std.text.from_utf8_lossy(a.view_range(i, a.len()))}"); i = a.len() }, 'i' => { q.include = true }, 'o' => { only = true },
+                    'q' => { q.quiet = true }, 'a' => { q.all = true }, 'p' => { q.patch = true }, 'n' => { q.no_verify = true }, 's' => { q.sign_off = true }, 'e' => { q.edit = .Some(true) }, 'v' => { q.twice = q.verbose; q.verbose = true }, 'S' => { q.signs = .Some("yes${std.text.from_utf8_lossy(a.view_range(i, a.len()))}"); i = a.len() }, 'i' => { q.include = true }, 'o' => { only = true },
                     'm' | 'F' | 'C' | 'c' => {
                         let value: std.bytes.Bytes = std.bytes.Bytes.new()
                         if i < a.len() { value.push_bytes(a.view_range(i, a.len())) } else {
@@ -182,8 +185,8 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             "--include" => { q.include = true },
             "--signoff" => { q.sign_off = true },
             "--no-signoff" => { q.sign_off = false },
-            "--verbose" => { q.verbose = true },
-            "--no-verbose" => { q.verbose = false },
+            "--verbose" => { q.twice = q.verbose; q.verbose = true },
+            "--no-verbose" => { q.verbose = false; q.twice = false; q.terse = true },
             "--reset-author" => { q.reset_author = true },
             "--no-gpg-sign" | "--status" => {},
             "--dry-run" => { q.dry = true },
@@ -242,7 +245,10 @@ priv fn answer(args: Vec<std.bytes.Bytes>, mut kept: Option<str>, mut was: Optio
     let repo: lib.Repo = bit.env.open_shared()?
     bit.signed.choose(mut repo.config, if q.signs.is_some() { q.signs.clone() } else { wish })?
     let sync: bit.settings.Sync = check(repo, q)?
-    if !q.verbose { if repo.config.text("commit", .None, "verbose")? is .Some(v) { q.verbose = !std.bytes.eq(v, b"0") && (std.bytes.eq(v, b"1") || std.bytes.eq(v, b"2") || repo.config.flag("commit", .None, "verbose", false)?) } }
+    if !q.verbose && !q.terse { if repo.config.text("commit", .None, "verbose")? is .Some(v) {
+        // A number says how often.
+        if lib.int_of(lib.text(v)?) is .Some(n) { q.verbose = n > 0; q.twice = n > 1 } else { q.verbose = repo.config.flag("commit", .None, "verbose", false)? }
+    } }
     if q.cleanup.is_empty() { if repo.config.text("commit", .None, "cleanup")? is .Some(v) { q.cleanup = lib.text(v)?.clone(); if q.cleanup == "scissors" { fail lib.Pass {} } } }
     if repo.config.text("commit", .None, "template")? is .Some(v) {
         q.template = lib.text(v)?.clone()
@@ -654,7 +660,8 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
             said.push_str(t)
         }
         if q.amend && !changes { said = unchanged(said) }
-        if q.verbose && q.look.is_empty() { said.push_bytes(bit.write.edit.changes(repo, elsewhere, against)?) }
+        if q.twice && q.look.is_empty() { fail lib.Pass {} }
+        if q.verbose && q.look.is_empty() { said.push_bytes(bit.write.edit.changes(repo, elsewhere, against, q.twice)?) }
         if !bit.sys.say(said) { return .Err(128) }
         return .Err(if changes { 0 } else { 1 })
     }
@@ -683,7 +690,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     let old_index: str = "${repo.git_dir}/index.${bit.sys.pid()}.before"
     if hooked {
         if q.typed || !changes && !q.empty { if lib.read_small(at.at, 1 << 30)? is .Some(d) { bit.sys.write_file(old_index, d.view_of().to_vec()) catch { std.os.Errno { .. } => {} } } }
-        if q.typed { told_now = .Some(bit.write.edit.status(repo, elsewhere, against, [], false, q.all)?); if q.verbose { told_changes = .Some(bit.write.edit.changes(repo, elsewhere, against)?) } }
+        if q.typed { told_now = .Some(bit.write.edit.status(repo, elsewhere, against, [], false, q.all)?); if q.verbose { told_changes = .Some(bit.write.edit.changes(repo, elsewhere, against, q.twice)?) } }
         if !changes && !q.empty { told_loud = .Some(bit.write.edit.status(repo, elsewhere, against, [], colored(repo)?, q.all)?) }
         if q.file is .Some(name) { if name == "-" { ran = true } }
         ran = true
@@ -714,7 +721,7 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
         if q.dated { let p: lib.Person = lib.person(author)?; let d: std.bytes.Bytes = std.bytes.Bytes.new(); lib.put_date(p.time, p.zone, mut d)?; date = lib.text(d)?.clone() }
         let now: std.bytes.Bytes = told_now ?? bit.write.edit.status(repo, elsewhere, against, [], false, q.all)?
         message.push_bytes(bit.write.edit.template(if q.amend && !changes { unchanged(now) } else { now }, who(author), who(committer), date, q.empty_message, q.cleanup != "strip"))
-        if q.verbose { message.push_bytes(bit.write.edit.below(told_changes ?? bit.write.edit.changes(repo, elsewhere, against)?)) }
+        if q.verbose { message.push_bytes(bit.write.edit.below(told_changes ?? bit.write.edit.changes(repo, elsewhere, against, q.twice)?)) }
     }
     bit.sys.write_file(file, message.view_of().to_vec()) catch { std.os.Errno { .. } => fail fatal("could not open '$short'") }
     if !changes && !q.empty {

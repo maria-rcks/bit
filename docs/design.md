@@ -137,7 +137,7 @@ A rebase, a cherry-pick or a revert that stops keeps the same notes in `.git` as
 
 A pack is checked in full before a ref moves, and a server that sends too little or something else is refused. After a push our copy of a ref moves only once the other side has said that its own did.
 
-bit is also the other side, for a git elsewhere that comes through `ssh`: `upload-pack` and `receive-pack`, also when it is started by the names `git-upload-pack` and `git-receive-pack`. `receive-pack` looks at the hooks `update`, `post-receive` and `post-update`; a repository with a `pre-receive` hook is for the original.
+bit is also the other side, for a git elsewhere that comes through `ssh`: `upload-pack` and `receive-pack`, also when it is started by the names `git-upload-pack` and `git-receive-pack`. `receive-pack` runs the hooks `pre-receive`, `update`, `post-receive`, `post-update` and `push-to-checkout`, with push options, and knows `receive.denyCurrentBranch=updateInstead`. While `pre-receive` decides, the objects of the push are in a folder of their own, where commands in the hook find them; if it refuses they are gone. A repository with a `proc-receive` or `reference-transaction` hook is for the original.
 
 Submodules go along with `clone`, `fetch`, `pull` and `push` as `--recurse-submodules` and the settings say. Proxies, client certificates, `git://` and signed pushes are for the original.
 
