@@ -159,7 +159,7 @@ fn Outflow.go(mut s: Outflow, repo: lib.Repo, packed: std.ReadMap, mut store: li
     }
     for k in 0..extras.len() {
         let e: Extra = extras[extras.len() - 1 - k].clone()
-        if e.tag { s.tag(e, lines, mut store)? }
+        if e.tag { s.tag(e, specs, repo, mut store)? }
     }
 }
 
@@ -335,7 +335,11 @@ fn Outflow.commit(mut s: Outflow, ids: Vec<lib.Oid>, specs: Vec<lib.Spec>, repo:
     let changes: lib.Changes = lib.Changes.new()
     let old: Option<lib.Oid> = if based { .Some(lib.read_commit(mut store, ids[1])?.tree) } else { .None }
     if old != .Some(c.tree) { lib.compare_trees(mut store, old, .Some(c.tree), b"", specs, mut changes)? }
-    if s.q.renames { lib.find_renames(mut store, mut changes)? }
+    if s.q.renames {
+        lib.find_renames(mut store, mut changes)?
+        // Where a file and a folder change places, a rename would name what an earlier line has taken away. The files are written out then.
+        if crossed(changes) { changes = lib.Changes.new(); lib.compare_trees(mut store, old, .Some(c.tree), b"", specs, mut changes)? }
+    }
     for e in changes.list { if e.new.mode != 0 && !bit.modules.is_one(e.new.mode) && !(e.score > 0 && e.old.id == e.new.id && e.old.mode == e.new.mode) { s.blob(e.new.id, mut store)? } }
     let name: str = s.sources.lookup(c.id) ?? { fail lib.Pass {} }
     let n: u64 = s.next_mark(c.id)
@@ -393,6 +397,21 @@ fn Outflow.commit(mut s: Outflow, ids: Vec<lib.Oid>, specs: Vec<lib.Spec>, repo:
     s.counted()
 }
 
+/// Whether what is renamed lies in a folder that another change puts a file in place of, or the other way round.
+fn crossed(c: lib.Changes) -> bool {
+    for k in 0..c.list.len() {
+        if c.list[k].score == 0 { continue }
+        let from: [u8] = c.old_name(k)
+        for j in 0..c.list.len() {
+            for other in [c.name(j), c.old_name(j)] {
+                let n: u64 = std.num.min(from.len, other.len)
+                if from.len != other.len && std.bytes.eq(from[0..n], other[0..n]) && (if from.len > n { from[n] } else { other[n] }) == '/' { return true }
+            }
+        }
+    }
+    false
+}
+
 /// What is in a folder comes before what has the folder's name, and renames come last, so that no name is taken before it is free.
 fn deep_first(c: lib.Changes, a: u64, b: u64) -> std.Ordering {
     let (x, y): ([u8], [u8]) = (c.name(a), c.name(b))
@@ -409,24 +428,25 @@ fn Outflow.path(mut s: Outflow, name: [u8]) {
 
 /// A name that no commit was written under. With paths it goes to the last commit before it that changed them, and nowhere when there is none.
 fn Outflow.reset(mut s: Outflow, e: Extra, specs: Vec<lib.Spec>, repo: lib.Repo, mut store: lib.Store) needs { Flow } fails { lib.Pass } {
-    let at: Option<lib.Oid> = .Some(e.id)
-    let h: lib.History = lib.open_history(repo)
-    while !specs.is_empty() && at is .Some(id) {
-        // What is left out stays as it is.
-        if for n in s.closed { if n == id || lib.merge_bases(mut store, mut h, n, id)?.contains(id) { break true } } else { false } { break }
-        let c: lib.Commit = lib.read_commit(mut store, id)?
-        let next: Option<lib.Oid> = .None
-        let same: bool = false
-        if c.parents.is_empty() { same = untouched(mut store, .None, c.tree, specs)? } else {
-            for p in c.parents { if untouched(mut store, .Some(lib.read_commit(mut store, p)?.tree), c.tree, specs)? { next = .Some(p); same = true; break } }
-        }
-        if !same { break }
-        at = next
-    }
     let from: str = lib.NO_ID.hex()
-    if at is .Some(id) { if s.marks.lookup(id) is .Some(m) { from = ":$m" } else if s.q.outer { from = id.hex() } }
+    if s.stand_in(e.id, specs, repo, mut store)? is .Some(id) { if s.marks.lookup(id) is .Some(m) { from = ":$m" } else if s.q.outer { from = id.hex() } }
     s.out.push_str("reset ${e.name}\nfrom $from\n\n")
     s.counted()
+}
+
+/// The commit that stands for another once those without changes in these paths are left out.
+fn Outflow.stand_in(s: Outflow, from: lib.Oid, specs: Vec<lib.Spec>, repo: lib.Repo, mut store: lib.Store) -> Option<lib.Oid> needs { Flow } fails { lib.Pass } {
+    let at: lib.Oid = from
+    if specs.is_empty() { return .Some(at) }
+    let h: lib.History = lib.open_history(repo)
+    loop {
+        // What is left out stays as it is.
+        if for n in s.closed { if n == at || lib.merge_bases(mut store, mut h, n, at)?.contains(at) { break true } } else { false } { return .Some(at) }
+        let c: lib.Commit = lib.read_commit(mut store, at)?
+        if c.parents.is_empty() { return if untouched(mut store, .None, c.tree, specs)? { .None } else { .Some(at) } }
+        let next: Option<lib.Oid> = for p in c.parents { if untouched(mut store, .Some(lib.read_commit(mut store, p)?.tree), c.tree, specs)? { break .Some(p) } } else { .None }
+        at = next ?? { return .Some(at) }
+    }
 }
 
 fn untouched(mut store: lib.Store, old: Option<lib.Oid>, new: lib.Oid, specs: Vec<lib.Spec>) -> bool needs { std.os.Libc } fails { lib.Pass } {
@@ -443,7 +463,7 @@ fn tagged_by(d: [u8]) -> (lib.Oid, str) fails { lib.Pass } {
     (lib.Oid.from_hex(id) ?? { fail lib.Pass {} }, lib.text(kind)?.clone())
 }
 
-fn Outflow.tag(mut s: Outflow, e: Extra, lines: Vec<str>, mut store: lib.Store) needs { Flow } fails { lib.Pass, Halt } {
+fn Outflow.tag(mut s: Outflow, e: Extra, specs: Vec<lib.Spec>, repo: lib.Repo, mut store: lib.Store) needs { Flow } fails { lib.Pass, Halt } {
     let o: lib.Object = lib.read_object(mut store, e.id)?
     let d: [u8] = o.data
     let (to, kind): (lib.Oid, str) = tagged_by(d)?
@@ -468,17 +488,8 @@ fn Outflow.tag(mut s: Outflow, e: Extra, lines: Vec<str>, mut store: lib.Store) 
         if s.q.lost == "abort" { fail Halt { text: "fatal: tag ${e.id.hex()} tags unexported object; use --tag-of-filtered-object=<mode> to handle it" } }
         if kind == "tag" && !s.q.mark_tags { fail Halt { text: "fatal: Error: Cannot export nested tags unless --mark-tags is specified." } }
         if kind != "commit" { fail Halt { text: "fatal: tag ${e.id.hex()} tags unexported object of type $kind" } }
-        // The nearest commit before it that was exported takes its place.
-        let here: Set<str> = Set.new()
-        for l in lines { let _ = here.insert(l[0..40].clone()) }
-        let at: lib.Oid = to
-        loop {
-            if s.marks.lookup(at) is .Some(m) { mark = .Some(m); break }
-            let c: lib.Commit = lib.read_commit(mut store, at)?
-            if c.parents.is_empty() { s.out.push_str("reset ${e.name}\nfrom ${lib.NO_ID.hex()}\n\n"); return }
-            if c.parents.len() > 1 { fail lib.Pass {} }
-            at = c.parents[0]
-        }
+        if s.stand_in(to, specs, repo, mut store)? is .Some(at) { mark = s.marks.lookup(at) }
+        if mark.is_none() { s.out.push_str("reset ${e.name}\nfrom ${lib.NO_ID.hex()}\n\n"); return }
     }
     // The name was used for the inner one already.
     if kind == "tag" { s.out.push_str("reset ${e.name}\nfrom ${lib.NO_ID.hex()}\n\n") }
