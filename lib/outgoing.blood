@@ -152,9 +152,10 @@ priv fn line_ends(text: Word, eol: Word, auto: u8, crlf: bool) -> Rule {
     if auto == 'n' { Rule { turns: '-', crlf: false } } else { Rule { turns: 'a', crlf: auto == 'y' } }
 }
 
-pub fn turns(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Turns needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+/// `dropped`: attributes files that leave the index by the same command, and so don't count any more.
+pub fn turns(repo: lib.Repo, paths: Vec<Vec<u8>>, dropped: Vec<Vec<u8>> = []) -> Turns needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let (auto, crlf, safe): (u8, bool, u8) = settings_of(repo.config)?
-    let s: Source = inward(repo, paths)?
+    let s: Source = inward(repo, paths, staying(repo, dropped)?)?
     judge(s, paths)?
     Turns { s, auto, crlf, safe }
 }
@@ -339,13 +340,11 @@ pub fn check(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, paths: V
     Going { rules: [rule_of(s, auto, crlf, p)? for p in paths], filters: s.filters.clone() }
 }
 
-/// [[check]] for files that are named, which git writes by the attributes files of the working tree. Raises `Pass` when
-/// one of those is written too, or when only the index has it.
-pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Going needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+/// [[check]] for files that are named, which git writes by the attributes files of the working tree, and by those of the index where
+/// one is missing or written too.
+pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Going needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     if paths.len() == 0 { return Going { rules: [], filters: [] } }
-    // Of one that is written too, and one that only the index has, git's order decides which counts. Ours is the working tree as it was.
-    if !lib.is_alone() { for p in paths { if speaks(p) { fail lib.Pass {} } }; present(ix)? }
-    let s: Source = inward(repo, paths)?
+    let s: Source = inward(repo, paths, unseen(repo, ix, paths)?)?
     let (auto, crlf, _): (u8, bool, u8) = settings_of(repo.config)?
     judge(s, paths)?
     Going { rules: [rule_of(s, auto, crlf, p)? for p in paths], filters: s.filters.clone() }
@@ -354,10 +353,21 @@ pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Go
 /// Whether a path is that of an attributes file.
 pub fn speaks(path: [u8]) -> bool { path.len >= 14 && std.bytes.eq(path[path.len - 14..], b".gitattributes") }
 
-/// Raises `Pass` when the index has an attributes file that the working tree lacks: git reads the index's then.
-pub fn present(ix: bit.index.Index) needs { std.os.Libc } fails { lib.Pass } {
+/// [[lib.absent_attributes]] for an index that isn't saved yet, and with those that are about to be written.
+priv fn unseen(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Map<str, Vec<u8>> needs { std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let out: Map<str, Vec<u8>> = Map.new()
     let st: std.sys.CStat = std.sys.zero_stat()
-    for e in ix.entries { if speaks(ix.path(e)) && std.os.lstat_bytes_code(ix.path(e), mut st) != 0 { fail lib.Pass {} } }
+    let coming: Set<Vec<u8>> = Set.new()
+    for p in paths { if speaks(p) { let _ = coming.insert(p.clone()) } }
+    for e in ix.entries {
+        let p: [u8] = ix.path(e)
+        if !speaks(p) || (p.len > 14 && p[p.len - 15] != '/') || (e.stage() != 0 && e.stage() != 2) || (e.mode & 0o170000u32) != 0o100000u32 || (!coming.contains(p.to_vec()) && std.os.lstat_bytes_code(p, mut st) == 0) { continue }
+        let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+        let read: Result<Vec<u8>, lib.Pass> = try { lib.read_object(mut store, bit.trees.short(e.id)?)?.data.view_of().to_vec() }
+        lib.close_store(move store)
+        out.insert(lib.text(p)?.clone(), read?)
+    }
+    out
 }
 
 /// Raises `Pass` when git would warn about any attributes file there is.
@@ -374,10 +384,16 @@ priv fn on_disk(file: Vec<u8>) -> Option<std.bytes.Bytes> needs { std.os.Libc } 
 }
 
 /// Raises `Pass` when something but line ends would be converted in one of these files on its way in.
-pub fn entering(repo: lib.Repo, paths: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } { judge(inward(repo, paths)?, paths)? }
+pub fn entering(repo: lib.Repo, paths: Vec<Vec<u8>>, dropped: Vec<Vec<u8>> = []) needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } { judge(inward(repo, paths, staying(repo, dropped)?)?, paths)? }
 
-/// The rules of the working tree's attributes files that could speak for `paths`.
-priv fn inward(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+priv fn staying(repo: lib.Repo, dropped: Vec<Vec<u8>>) -> Map<str, Vec<u8>> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let out: Map<str, Vec<u8>> = lib.absent_attributes(repo)?
+    for d in dropped { let _ = out.remove(lib.text(d)?) }
+    out
+}
+
+/// The rules of the working tree's attributes files that could speak for `paths`. `left`: those that count as the index has them.
+priv fn inward(repo: lib.Repo, paths: Vec<Vec<u8>>, left: Map<str, Vec<u8>>) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let s: Source = everywhere(repo)?
     if paths.len() == 0 { return s }
     let seen: Set<Vec<u8>> = Set.new()
@@ -388,7 +404,8 @@ priv fn inward(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Source needs { std.sys.En
             if seen.insert(base.clone()) {
                 let file: Vec<u8> = base.clone()
                 file.push_str(".gitattributes")
-                if on_disk(file)? is .Some(data) { read(data, base, false, mut s)? }
+                let known: Option<Vec<u8>> = if left.len() > 0 { left.lookup(lib.text(file)?) } else { .None }
+                if known is .Some(data) { read(data, base, false, mut s)? } else if on_disk(file)? is .Some(data) { read(data, base, false, mut s)? }
             }
             let next: u64 = std.bytes.find_byte(p, end, p.len(), '/')
             if next == p.len() { break }

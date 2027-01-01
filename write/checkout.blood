@@ -339,7 +339,7 @@ priv fn is_commit(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, wor
     if word.is_empty() || word == "." || word.starts_with("./") || word.starts_with("../") || word.starts_with("/") { return false }
     let h: lib.History = lib.open_history(repo)
     let known: bool = provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, word)?; true } catch { lib.NoName { said } => { if said.starts_with("log for ") { std.sys.Stdio.eprintln("fatal: $said"); fail Quit { status: 128 } }; false }, _ => ? } }
-    if known && lib.named("${repo.prefix}$word") {
+    if known && !repo.no_files() && lib.named("${repo.prefix}$word") {
         std.sys.Stdio.eprintln("fatal: ambiguous argument '$word': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'")
         fail Quit { status: 128 }
     }
@@ -516,7 +516,7 @@ priv fn judge_racy(repo: lib.Repo, ix: bit.index.Index) needs { bit.sys.ProcSys,
     if !any { return }
     let trial: bit.index.Index = ix.clone()
     let racy: bit.index.Racy = trial.smudge_racy(repo.root, [])
-    bit.write.add.unconverted(repo, mut trial, racy)?
+    bit.write.add.unconverted(repo, mut trial, racy)
 }
 
 /// Says for every write whether it gets CRLF line ends. Raises `Pass` when a rule converts one otherwise.
@@ -644,10 +644,11 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
 }
 
 /// Saves the index after files changed. Nothing can go back now, so failures are reported.
-priv fn save(repo: lib.Repo, keeper: bit.lock.Keeper, move l: bit.lock.Lock, mut ix: bit.index.Index, fresh: Vec<u64>, sync: bool, failed: bool, clashes: Vec<bit.index.Clash>) -> u8 needs { std.sys.Stdio, std.os.Libc, lib.ReadSys } {
+priv fn save(repo: lib.Repo, keeper: bit.lock.Keeper, move l: bit.lock.Lock, mut ix: bit.index.Index, fresh: Vec<u64>, sync: bool, failed: bool, clashes: Vec<bit.index.Clash>) -> u8 needs { bit.sys.ProcSys, lib.StatSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, lib.ReadSys } {
     if ix.fresh.len() != ix.entries.len() { ix.fresh = Vec.filled(ix.entries.len(), false) }
     for i in fresh { ix.fresh[i] = true }
-    let _ = ix.smudge_racy(repo.root, [])
+    let racy: bit.index.Racy = ix.smudge_racy(repo.root, [])
+    bit.write.add.unconverted(repo, mut ix, racy)
     ix.clash(clashes)
     let wrote: Result<(), bit.lock.Error> = try l.write(ix.to_bytes())
     let done: bool = if wrote is .Err(_) { keeper.abandon(move l); false } else { (try keeper.commit(move l, sync)).is_ok() }
@@ -1116,7 +1117,7 @@ priv fn sort_reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.S
     let word: str = lib.text(q.words[0])?.clone()
     if q.before == .Some(1) { return (word, 1) }
     if q.before.is_some() { fail lib.Pass {} }
-    let there: bool = lib.named("${repo.prefix}$word")
+    let there: bool = !repo.no_files() && lib.named("${repo.prefix}$word")
     let h: lib.History = lib.open_history(repo)
     let known: bool = provide { std.tasks.Tasks.Deterministic } { try { let _ = lib.name_rev(repo, packed, mut store, mut h, if word == "-" { fail lib.Pass {} } else { word })?; true } catch { lib.NoName { said } => { if !said.is_empty() && word.contains("@{") { std.sys.Stdio.eprintln("fatal: $said"); fail Quit { status: 128 } }; false }, _ => ? } }
     if known && there { std.sys.Stdio.eprintln("fatal: ambiguous argument '$word': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"); fail Quit { status: 128 } }

@@ -2,7 +2,7 @@
 namespace lib
 
 /// The attributes files looked at so far, and their lines that matter, the weakest first.
-pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, faults: Option<Faults>, lines: Vec<Line>, sparse: Option<Repo>, left: Map<str, Vec<u8>>, macros: Vec<(Vec<u8>, Vec<Word>)> = [] }
+pub struct Attributes { repo: str, seen: Set<str>, ready: bool, words: Vec<str>, own: Vec<Driver>, filters: Vec<str>, wide: Option<bool>, faults: Option<Faults>, lines: Vec<Line>, whole: Repo, left: Map<str, Vec<u8>>, macros: Vec<(Vec<u8>, Vec<Word>)> = [] }
 
 /// The files a line of an attributes file is for, and what it says about them. `rank`: which file it is in, where the one closest to a path wins.
 priv struct Line { files: Rules, rank: u64, says: Vec<Word> }
@@ -13,9 +13,6 @@ priv struct Line { files: Rules, rank: u64, says: Vec<Word> }
 priv struct Word { key: u8, counts: bool, kind: Treatment }
 
 priv const KEYS: [(str, u8); 6] = [("diff", 'd'), ("binary", 'b'), ("filter", 'f'), ("ident", 'i'), ("working-tree-encoding", 'e'), ("whitespace", 'w')]
-
-/// The repository, when it can have left attributes files out.
-priv fn sparse_one(repo: Repo) -> Option<Repo> { if repo.is_sparse() ?? true { .Some(repo.clone()) } else { .None } }
 
 /// For commands that compare the contents of files. `faults` says whether faults in white space are shown, and `disk` whether files of the working tree
 /// take part, which have to be converted.
@@ -40,7 +37,7 @@ pub fn Attributes.of_complaints(repo: Repo) -> Attributes needs { std.sys.Env } 
 
 priv fn Attributes.about(repo: Repo, move words: Vec<str>) -> Attributes needs { std.sys.Env } {
     let compares: bool = words.contains("diff")
-    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, own: if compares { own_drivers(repo.config) } else { [] }, filters: filters_in(repo.config), wide: if compares { reads_utf8() } else { .None }, faults: try { .Some(Faults.of(repo.config)?) } catch { Pass {} => .None }, lines: [], sparse: sparse_one(repo), left: Map.new() }
+    Attributes { repo: repo.common.clone(), seen: Set.new(), ready: false, words, own: if compares { own_drivers(repo.config) } else { [] }, filters: filters_in(repo.config), wide: if compares { reads_utf8() } else { .None }, faults: try { .Some(Faults.of(repo.config)?) } catch { Pass {} => .None }, lines: [], whole: repo.clone(), left: Map.new() }
 }
 
 /// The filters that are set up. One that isn't does nothing.
@@ -53,22 +50,19 @@ pub fn filters_in(c: Config) -> Vec<str> {
 /// Whether text is UTF-8 here, if that is known.
 pub fn reads_utf8() -> Option<bool> needs { std.sys.Env } { try { .Some(read.utf8_locale()?) } catch { Pass {} => if is_alone() { .Some(true) } else { .None } } }
 
-/// Raises [[Pass]] when the index lists an attributes file that the working tree lacks, which git would read from the index, or one
-/// that git complains about.
+/// Raises [[Pass]] when git complains about an attributes file.
 pub fn check_missing_attributes(index: Index) needs { std.os.Libc, StatSys } fails { Pass } {
     for i in 0..index.count() {
         let name: [u8] = index.name(i)
         if name.len >= 14 && name[name.len - 1] == 's' && std.bytes.eq(name[name.len - 14..], b".gitattributes") {
-            // Whoever asks for attributes reads one that was left out from the index.
-            if index.rows.sparse == .Some(true) && index.absent(i) { continue }
             check_quiet(text(name)?)?
         }
     }
 }
 
-/// Raises [[Pass]] when an attributes file isn't there or git has something to say about it.
+/// Raises [[Pass]] when git has something to say about an attributes file. One that is missing is read from the index by whoever asks.
 pub fn check_quiet(path: str) needs { std.os.Libc } fails { Pass } {
-    let .Some(data) = read_small(path, 1048576)? else { fail Pass {} }
+    let .Some(data) = read_small(path, 1048576)? else { return }
     if complained_of(data, !path.contains("/")) { fail Pass {} }
 }
 
@@ -153,7 +147,7 @@ pub fn Attributes.headings(a: Attributes, name: [u8]) -> Headings fails { Pass }
 pub fn Attributes.check_top(mut a: Attributes) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
     if a.ready { return }
     a.ready = true
-    if a.sparse is .Some(repo) { a.left = left_out(repo, ".gitattributes")? }
+    a.left = absent_attributes(a.whole)?
     let user: str = text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?
     let xdg: str = match std.os.env_bytes("XDG_CONFIG_HOME") {
         .Some(value) if value.len() > 0 => text(value)?,

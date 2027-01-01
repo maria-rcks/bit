@@ -98,6 +98,41 @@ pub fn Index.absent(index: Index, i: u64) -> bool needs { StatSys } {
     StatSys.lstat(c_path(name), mut st) != 0
 }
 
+/// The attributes files that the index has and the working tree lacks, by their paths: git reads them from the index then. During
+/// a merge the side that is ours counts. The current folder is the top one.
+pub fn absent_attributes(repo: Repo) -> Map<str, Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    if repo.no_files() { return out }
+    let path: str = repo.index.clone()
+    let map: std.ReadMap = map_file(path)? ?? { return out }
+    let d: [u8] = map.view_of()
+    // Most have none that is missing, and one look over the bytes shows that none is there at all. Version 4 cuts names short.
+    let any: bool = d.len > 32 && (d[7] == 4u8 || std.bytes.find(d, 0, d.len, b".gitattributes") < d.len)
+    unmap(move map)
+    if !any { return out }
+    let index: Index = open_index(path)?
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let read: Result<(), Pass> = try {
+        let found: Vec<(str, Oid)> = []
+        for i in 0..index.count() {
+            let n: [u8] = index.name(i)
+            if n.len < 14 || !std.bytes.eq(n[n.len - 14..], b".gitattributes") || (n.len > 14 && n[n.len - 15] != '/') { continue }
+            let e: IndexEntry = index.entry(i)
+            if (e.stage != 0 && e.stage != 2) || e.mode & 0xF000 != 0x8000 || StatSys.lstat(c_path(text(n)?), mut st) == 0 { continue }
+            found.push((text(n)?.clone(), e.id))
+        }
+        if !found.is_empty() {
+            let store: Store = open_store(repo.common, repo.swaps())?
+            let each: Result<(), Pass> = try { for (name, id) in found { out.insert(name.clone(), read_object(mut store, id)?.data.view_of().to_vec()) } }
+            close_store(move store)
+            each?
+        }
+    }
+    close_index(move index)
+    read?
+    out
+}
+
 /// The files with one of git's own names that a sparse checkout left out, by their paths: git reads them from the index then.
 pub fn left_out(repo: Repo, name: str) -> Map<str, Vec<u8>> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
     if !repo.is_sparse()? || repo.no_files() { return Map.new() }

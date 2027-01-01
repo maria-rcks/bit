@@ -4,21 +4,46 @@ namespace bit.write.write_tree
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
-    let missing_ok: bool = false
+    let (missing_ok, under): (bool, str) = (false, "")
     for i in 1..args.len() {
-        if std.bytes.eq(args[i], b"--missing-ok") { missing_ok = true } else { return .Original }
+        let a: str = args[i].to_str() ?? { return .Original }
+        if a == "--missing-ok" { missing_ok = true } else if a == "--no-missing-ok" { missing_ok = false } else if a == "--no-prefix" { under = "" }
+        else if a.starts_with("--prefix=") { under = a[9..].clone() }
+        else if a == "--prefix" { if i + 1 < args.len() { return .Original }; std.sys.Stdio.eprintln("error: option `prefix' requires a value"); return .Done { status: 129 } }
+        else if a == "-h" { let _ = try std.sys.Stdio.write_out("$USAGE\n"); return .Done { status: 129 } }
+        else if a.starts_with("-") { std.sys.Stdio.eprintln("error: unknown ${if a.starts_with("--") { "option `${a[2..]}'" } else { "switch `${a[1..2]}'" }}\n$USAGE"); return .Done { status: 129 } }
     }
-    let made: Result<git.Oid, lib.Pass> = try {
-        let repo: lib.Repo = bit.env.open_shared()?
+    let made: Result<Option<str>, lib.Pass> = try {
+        let repo: lib.Repo = bit.env.open_bare()?
         bit.env.plain_index(repo, true)?
         bit.settings.objects(repo.config)?
         let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
         let r: Result<git.Oid, lib.Pass> = try answer(repo, mut store, missing_ok)
         lib.close_store(move store)
-        r?
+        let whole: str = r?.to_hex()
+        if under.is_empty() { .Some(whole) } else { below(repo, whole, under)? }
     }
-    let .Ok(id) = made else { return .Original }
-    try { std.sys.Stdio.write_out("${id.to_hex()}\n")?; .Done { status: 0 } } catch { std.sys.IoError { .. } => .Done { status: 128 } }
+    let .Ok(found) = made else { return .Original }
+    let .Some(id) = found else { std.sys.Stdio.eprintln("fatal: git-write-tree: prefix $under not found"); return .Done { status: 128 } }
+    try { std.sys.Stdio.write_out("$id\n")?; .Done { status: 0 } } catch { std.sys.IoError { .. } => .Done { status: 128 } }
+}
+
+priv const USAGE: str = "usage: git write-tree [--missing-ok] [--prefix=<prefix>/]\n\n    --[no-]missing-ok     allow missing objects\n    --[no-]prefix <prefix>/\n                          write tree object for a subdirectory <prefix>\n"
+
+/// The tree of a folder in the one that was written.
+priv fn below(repo: lib.Repo, whole: str, under: str) -> Option<str> needs { std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    let path: str = if under.ends_with("/") { under[0..under.len() - 1].clone() } else { under.clone() }
+    if path.is_empty() || path.starts_with(".") && (path == "." || path == ".." || path.starts_with("./") || path.starts_with("../")) { return .None }
+    let packed: std.ReadMap = std.ReadMap.empty()
+    defer lib.unmap(move packed)
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let found: Result<Option<str>, lib.Pass> = try {
+        let h: lib.History = lib.open_history(repo)
+        let n: lib.Named = lib.name_rev(repo, packed, mut store, mut h, "$whole:$path")?
+        .Ok(if n.mode & 0xF000 == 0x4000 { .Some(n.id.hex()) } else { .None })
+    } catch { lib.NoName { .. } => .Ok(.None), lib.Pass {} => .Err(lib.Pass {}) }
+    lib.close_store(move store)
+    found?
 }
 
 /// Raises `Pass` while nothing but unused objects has been written: for an index that makes no tree,
@@ -47,8 +72,10 @@ priv fn answer(repo: lib.Repo, mut store: lib.Store, missing_ok: bool) -> git.Oi
         bit.settings.facts(repo.config, mut ix)?
         let id: git.Oid = bit.trees.store_all(mut ix, mut store, mut w, missing_ok)?
         // Whether a doubtful file really changed is git's to judge when filters or line ends come in.
-        let racy: bit.index.Racy = ix.smudge_racy(repo.root, [])
-        bit.write.add.unconverted(repo, mut ix, racy)?
+        if !repo.no_files() {
+            let racy: bit.index.Racy = ix.smudge_racy(repo.root, [])
+            bit.write.add.unconverted(repo, mut ix, racy)
+        }
         (id, ix.to_bytes())
     }
     match move made {

@@ -1,0 +1,253 @@
+/// `git checkout-index`: writes files from the index, into the working tree or somewhere else.
+namespace bit.write.checkout_index
+
+pub bundle Sys = { bit.filters.Sys, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+const USAGE: str = "usage: git checkout-index [<options>] [--] [<file>...]\n\n    -a, --[no-]all        check out all files in the index\n    --[no-]ignore-skip-worktree-bits\n                          do not skip files with skip-worktree set\n    -f, --[no-]force      force overwrite of existing files\n    -q, --[no-]quiet      no warning for existing files and files not in index\n    -n, --no-create       don't checkout new files\n    --create              opposite of --no-create\n    -u, --[no-]index      update stat information in the index file\n    -z                    paths are separated with NUL character\n    --[no-]stdin          read list of paths from the standard input\n    --[no-]temp           write the content to temporary files\n    --[no-]prefix <string>\n                          when creating files, prepend <string>\n    --stage (1|2|3|all)   copy out the files from named stage\n"
+
+struct Stop { text: str, status: u8 = 128 }
+
+struct Ask {
+    all: bool = false, left_out: bool = false, force: bool = false, quiet: bool = false, old: bool = false, note: bool = false, nul: bool = false, piped: bool = false, temp: bool = false
+    /// What comes before every name.
+    under: str = ""
+    /// 0 to 3, or 4 for all three sides of a conflict.
+    stage: u16 = 0
+    names: Vec<str> = []
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let q: Ask = Ask {}
+    try {
+        ask(args, mut q)?
+        if q.all && !q.names.is_empty() { fail Stop { text: "fatal: git checkout-index: don't mix '--all' and explicit filenames" } }
+        if q.piped && !q.names.is_empty() { fail Stop { text: "fatal: git checkout-index: don't mix '--stdin' and explicit filenames" } }
+        if q.all && q.piped { fail Stop { text: "fatal: git checkout-index: don't mix '--all' and '--stdin'" } }
+        if bit.env.open_bare()?.root.is_empty() { fail Stop { text: "fatal: this operation must be run in a work tree" } }
+        let repo: lib.Repo = bit.env.open_shared()?
+        bit.env.plain_index(repo, true)?
+        .Done { status: work(repo, mut q)? }
+    } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => .Original,
+    }
+}
+
+fn ask(args: Vec<std.bytes.Bytes>, mut q: Ask) fails { lib.Pass, Stop } {
+    let words: Vec<str> = []
+    for k in 1..args.len() { words.push(lib.text(args[k])?.clone()) }
+    let k: u64 = 0
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if w == "--" { while k < words.len() { q.names.push(words[k].clone()); k += 1 }; break }
+        if !w.starts_with("-") || w == "-" { q.names.push(w.clone()); continue }
+        let at: u64 = std.bytes.find_byte(w, 0, w.len(), '=')
+        let (name, given): (str, Option<str>) = if w.starts_with("--") && at < w.len() { (w[0..at].clone(), .Some(w[at + 1..].clone())) } else { (w.clone(), .None) }
+        if name == "--prefix" || name == "--stage" {
+            let value: str = given ?? if k < words.len() { k += 1; words[k - 1].clone() } else { fail Stop { text: "error: option `${name[2..]}' requires a value", status: 129 } }
+            if name == "--prefix" { q.under = value; continue }
+            match value { "all" => { q.stage = 4; q.temp = true }, "1" => { q.stage = 1 }, "2" => { q.stage = 2 }, "3" => { q.stage = 3 }, _ => fail Stop { text: "fatal: stage should be between 1 and 3 or all" } }
+            continue
+        }
+        if given.is_some() { fail Stop { text: "error: option `${name[2..]}' takes no value", status: 129 } }
+        match w {
+            "--all" => { q.all = true }, "--no-all" => { q.all = false }, "--ignore-skip-worktree-bits" => { q.left_out = true }, "--no-ignore-skip-worktree-bits" => { q.left_out = false },
+            "--force" => { q.force = true }, "--no-force" => { q.force = false }, "--quiet" => { q.quiet = true }, "--no-quiet" => { q.quiet = false }, "--no-create" => { q.old = true }, "--create" => { q.old = false },
+            "--index" => { q.note = true }, "--no-index" => { q.note = false }, "--stdin" => { q.piped = true }, "--no-stdin" => { q.piped = false }, "--temp" => { q.temp = true }, "--no-temp" => { q.temp = false }, "--no-prefix" => { q.under = "" },
+            _ => {
+                if w.starts_with("--") { fail Stop { text: "error: unknown option `${w[2..]}'\n$USAGE", status: 129 } }
+                for c in std.bytes.of_str(w)[1..] { match c { 'a' => { q.all = true }, 'f' => { q.force = true }, 'q' => { q.quiet = true }, 'n' => { q.old = true }, 'u' => { q.note = true }, 'z' => { q.nul = true }, _ => fail Stop { text: if c == 'h' { USAGE.clone() } else { "error: unknown switch `${std.text.from_utf8_lossy([c])}'\n$USAGE" }, status: 129 } } }
+            },
+        }
+    }
+}
+
+/// One file to write: the entry, and where it goes.
+struct Job { i: u64, to: Vec<u8> }
+
+/// What has been found out so far. `status` is 1 once a file that was asked for stays as it is.
+struct Plan { jobs: Vec<Job> = [], status: u8 = 0, looked: Option<bit.index.Index> = .None, rows: Vec<(Vec<Option<u64>>, str)> = [] }
+
+fn work(repo: lib.Repo, mut q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    let path: str = bit.env.index_of(repo)?
+    let notes: bool = q.note && q.under.is_empty() && !q.temp && q.stage == 0
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let l: Option<bit.lock.Lock> = if notes { .Some(keeper.take(path, 0o666u32) catch { e => fail Stop { text: "fatal: ${e.text()}" } }) } else { .None }
+    let done: Result<(u8, Option<std.bytes.Bytes>), Stop> = try { .Ok(written(repo, mut q, path, notes)?) } catch { Stop { text, status } => .Err(Stop { text, status }), lib.Pass {} => { if move l is .Some(held) { keeper.abandon(move held) }; fail lib.Pass {} } }
+    match move done {
+        .Err(s) => { if move l is .Some(held) { keeper.abandon(move held) }; fail s },
+        .Ok((status, bytes)) => {
+            if move l is .Some(held) {
+                let .Some(b) = bytes else { keeper.abandon(move held); return status }
+                let wrote: Result<(), bit.lock.Error> = try held.write(b)
+                if wrote is .Err(_) { keeper.abandon(move held); fail Stop { text: "fatal: Unable to write new index file" } }
+                keeper.commit(move held, bit.settings.sync_of(repo.config)?.index) catch { _ => fail Stop { text: "fatal: Unable to write new index file" } }
+            }
+            status
+        },
+    }
+}
+
+fn written(repo: lib.Repo, mut q: Ask, path: str, notes: bool) -> (u8, Option<std.bytes.Bytes>) needs { Sys } fails { lib.Pass, Stop } {
+    let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    let p: Plan = Plan {}
+    // What was asked for before a mistake is still done.
+    let wrong: Option<Stop> = .None
+    if q.all {
+        let i: u64 = 0
+        while i < ix.entries.len() {
+            let end: u64 = i + 1
+            while end < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[end]), ix.path(ix.entries[i])) { end += 1 }
+            let hidden: bool = (ix.entries[i].ext & bit.index.SKIP_WORKTREE) != 0 && !q.left_out
+            if lib.starts(ix.path(ix.entries[i]), std.bytes.of_str(repo.prefix)) && !hidden { let _ = one(repo, ix, q, i, end, mut p)? }
+            i = end
+        }
+    } else {
+        for typed in asked(q)? {
+            if bit.write.add.outside(repo, typed)? { wrong = .Some(Stop { text: "fatal: '$typed' is outside repository at '${repo.root}'" }); break }
+            named(repo, ix, q, typed, mut p)?
+        }
+    }
+    let notes_from: u64 = p.jobs.len()
+    if notes_from > 0 { put(repo, mut ix, q, mut p, notes)? }
+    if wrong is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+    if notes { let racy: bit.index.Racy = ix.smudge_racy(repo.root, []); bit.write.add.unconverted(repo, mut ix, racy) }
+    (p.status, if notes { .Some(ix.to_bytes()) } else { .None })
+}
+
+/// The names that were given, or those on standard input.
+fn asked(q: Ask) -> Vec<str> needs { Sys } fails { lib.Pass, Stop } {
+    if !q.piped { return q.names.clone() }
+    let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1 << 30) catch { std.sys.IoError { .. } => fail lib.Pass {} }
+    let out: Vec<str> = []
+    let d: [u8] = raw.view_of()
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, if q.nul { 0u8 } else { '\n' })
+        let l: [u8] = d[at..end]
+        at = end + 1
+        if !q.nul && l.len > 0 && l[0] == '"' { let plain: Vec<u8> = lib.unquoted(l) ?? { fail Stop { text: "fatal: line is badly quoted" } }; out.push(lib.text(plain)?.clone()) } else { out.push(lib.text(l)?.clone()) }
+    }
+    out
+}
+
+fn say(q: Ask, text: str) needs { std.sys.Stdio } { if !q.quiet { std.sys.Stdio.eprintln(text) } }
+
+/// A file that was asked for by name.
+fn named(repo: lib.Repo, ix: bit.index.Index, q: Ask, typed: str, mut p: Plan) needs { Sys } fails { lib.Pass } {
+    let full: str = if typed.starts_with("/") { std.path.normalize(typed) } else { std.path.normalize("${repo.root}/${repo.prefix}$typed") }
+    let name: str = if full.len() > repo.root.len() { full[repo.root.len() + 1..].clone() } else { "" }
+    let key: [u8] = std.bytes.of_str(name)
+    let (low, high): (u64, u64) = (0, ix.entries.len())
+    while low < high { let mid: u64 = (low + high) / 2; if std.bytes.cmp(ix.path(ix.entries[mid]), key) is .Less { low = mid + 1 } else { high = mid } }
+    let end: u64 = low
+    while end < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[end]), key) { end += 1 }
+    if end > low {
+        if (ix.entries[low].ext & bit.index.SKIP_WORKTREE) != 0 && !q.left_out { say(q, "git checkout-index: $name has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout"); p.status = 1; return }
+        if one(repo, ix, q, low, end, mut p)? { return }
+    }
+    p.status = 1
+    say(q, "git checkout-index: $name ${if end == low { "is not in the cache" } else if q.stage != 0 { "does not exist at stage ${q.stage}" } else { "is unmerged" }}")
+}
+
+/// A path of the index, with all its sides. `false` when the side that is wanted isn't there.
+fn one(repo: lib.Repo, ix: bit.index.Index, q: Ask, from: u64, end: u64, mut p: Plan) -> bool needs { Sys } fails { lib.Pass } {
+    let name: Vec<u8> = ix.path(ix.entries[from]).to_vec()
+    if q.stage == 4 {
+        let sides: Vec<Option<u64>> = [.None, .None, .None]
+        for i in from..end { let s: u16 = ix.entries[i].stage(); if s == 0 { return true }; sides[s.to_u64() - 1] = .Some(i) }
+        p.rows.push((sides.clone(), lib.text(name)?.clone()))
+        for s in sides { if s is .Some(i) { p.jobs.push(Job { i, to: [] }) } }
+        return true
+    }
+    let i: u64 = for k in from..end { if ix.entries[k].stage() == q.stage { break k } } else { return false }
+    if q.temp { p.rows.push(([.Some(i)], lib.text(name)?.clone())); p.jobs.push(Job { i, to: [] }); return true }
+    let to: Vec<u8> = std.slice.to_vec(std.bytes.of_str(q.under))
+    to.push_bytes(name)
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code(to, mut st) != 0 { if !q.old { p.jobs.push(Job { i, to }) }; return true }
+    let e: bit.index.Entry = ix.entries[i]
+    let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+    // The folder of a submodule is left alone.
+    if bit.modules.is_one(e.mode) && kind == 0o040000u32 { return true }
+    let same: bool = ix.same_facts(e, st)
+    if q.stage == 0 && same && !ix.doubtful(e) { return true }
+    // Git looks at whole seconds only, and then at the content.
+    if q.stage == 0 && q.under.is_empty() && (same || std.sys.stat_mtime(st).sec.to_u64() == e.mtime_s.to_u64() && (std.sys.stat_ino(st) & 0xFFFFFFFF) == e.ino.to_u64() && (std.sys.stat_size(st).to_u64() & 0xFFFFFFFF) == e.size.to_u64()) {
+        if p.looked.is_none() {
+            let now: bit.index.Index = ix.clone()
+            let sides: Vec<bool> = [x.stage() != 0 for x in ix.entries]
+            if !now.merge(sides, []) { fail lib.Pass {} }
+            let _ = now.refresh(repo)?
+            p.looked = .Some(now)
+        }
+        if p.looked is .Some(now) { if now.at(name) is .Some(k) { if now.fresh[k] { return true } } }
+    }
+    if !q.force { say(q, "${std.text.from_utf8_lossy(to)} already exists, no checkout"); p.status = 1; return true }
+    p.jobs.push(Job { i, to })
+    true
+}
+
+/// A name for a file that isn't there yet.
+fn fresh_name(n: u64, link: bool) -> str needs { Sys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let k: u64 = 0
+    loop {
+        let name: str = ".merge_${if link { "link" } else { "file" }}_${bit.write.outside.letters(std.perf.now_ns() ^ bit.sys.pid().to_u64() * 0x9E37_79B9 + (n * 131 + k) * 7919)}"
+        if std.os.lstat_code(name, mut st) != 0 { return name }
+        k += 1
+    }
+}
+
+fn put(repo: lib.Repo, mut ix: bit.index.Index, q: Ask, mut p: Plan, notes: bool) needs { Sys } fails { lib.Pass, Stop } {
+    let writes: Vec<bit.files.Write> = []
+    for j in p.jobs { let e: bit.index.Entry = ix.entries[j.i]; writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? }) }
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let done: Result<(), Stop> = try {
+        // The rules go by the name in the index, wherever the file ends up.
+        let going: bit.outgoing.Going = bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?
+        bit.files.prepare(repo, mut store, mut writes, going)?
+        let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
+        let called: Map<u64, str> = Map.new()
+        for k in 0..writes.len() {
+            if q.temp { let name: str = fresh_name(k, writes[k].mode == 0o120000u32); called.insert(p.jobs[k].i, name.clone()); writes[k].path = std.slice.to_vec(std.bytes.of_str(name)); writes[k].mode = bit.files.PRIVATE; continue }
+            writes[k].path = p.jobs[k].to.clone()
+            clear(writes[k].path, q.under.len(), q.force)?
+        }
+        let w: bit.files.Written = bit.files.write(store, writes, places, q.under.len())
+        for text in w.errors { std.sys.Stdio.eprintln(text); if text.starts_with("fatal: ") { fail Stop { text: "", status: 128 } }; p.status = 1 }
+        if notes { for k in 0..writes.len() { if std.sys.stat_ino(w.facts[k]) != 0 { ix.entries[p.jobs[k].i].note(w.facts[k]) } } }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for (sides, name) in p.rows {
+            for n in 0..sides.len() { if n > 0 { out.push_byte(' ') }; out.push_str(if sides[n] is .Some(i) { called.lookup(i) ?? "." } else { "." }) }
+            out.push_byte('\t')
+            let plain: str = if name.starts_with(repo.prefix) { name[repo.prefix.len()..].clone() } else { name }
+            if q.nul { out.push_str(plain); out.push_byte(0) } else { lib.put_name("", std.bytes.of_str(plain), true, mut out); out.push_byte('\n') }
+        }
+        let _ = lib.write_out(out)?
+        .Ok(())
+    } catch { Stop { text, status } => .Err(Stop { text, status }), lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } }
+    lib.close_store(move store)
+    done?
+}
+
+/// Takes away what stands where a file or one of its folders has to be. Only with `-f`.
+fn clear(to: Vec<u8>, given: u64, force: bool) needs { Sys } fails { lib.Pass, Stop } {
+    if !force { return }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let end: u64 = given
+    loop {
+        end = std.bytes.find_byte(to, end, to.len(), '/')
+        if end >= to.len() { break }
+        let dir: Vec<u8> = to.view_of()[0..end].to_vec()
+        end += 1
+        if std.os.lstat_bytes_code(dir, mut st) != 0 { return }
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { let _ = try std.os.unlink_bytes(dir); return }
+    }
+    if std.os.lstat_bytes_code(to, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 {
+        if bit.files.clear_away(lib.text(to)?, 0) is .Some(why) { fail Stop { text: "error: cannot remove '${std.text.from_utf8_lossy(to)}': $why", status: 1 } }
+    }
+}

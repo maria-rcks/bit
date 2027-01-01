@@ -269,12 +269,12 @@ priv fn work(repo: lib.Repo, path: str, asked: Ask, sync: bool) -> Made needs { 
         items = []
         if fresh.len() + old > 0 { keep_empty(repo, sync)? }
     }
-    let puts: Vec<bit.index.Put> = if items.len() > 0 { store(repo, ix, items, sync, q.afresh)? } else { [] }
+    let puts: Vec<bit.index.Put> = if items.len() > 0 { store(repo, ix, items, sync, q.afresh, "", gone)? } else { [] }
     if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: if is_folder(st) { 0o160000u32 } else { ix.mode_for(name, st) }, id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
     puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     // Before the merge, so only files that weren't just read are looked at again.
     let racy: bit.index.Racy = ix.smudge_racy(repo.root, puts)
-    unconverted(repo, mut ix, racy)?
+    unconverted(repo, mut ix, racy)
     if !nothing && !ix.merge(gone, puts) { fail lib.Pass {} }
     if q.intent { for name in fresh { let .Some(at) = ix.at(name) else { fail lib.Pass {} }; ix.entries[at].ext = ix.entries[at].ext | bit.index.INTENT_TO_ADD } }
     let turned: bool = false
@@ -564,13 +564,13 @@ struct Named { at: u64, id: git.Oid, mode: u32, known: bool, returns: bool, bad:
 
 /// Names every file, then stores what is new. Contents aren't kept in between: reading a file twice
 /// costs less than holding all of them.
-pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, afresh: bool = false, last: str = "") -> Vec<bit.index.Put> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, afresh: bool = false, last: str = "", gone: Vec<bool> = []) -> Vec<bit.index.Put> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     if for i in items { if is_folder(i.st) { break true } } else { false } {
         // Of a repository inside this one only the commit it is at counts.
         let some: Vec<Item> = [Item { path: i.path.clone(), st: i.st } for i in items if !is_folder(i.st)]
         let paths: Vec<str> = [lib.text(i.path)?.clone() for i in items if is_folder(i.st)]
         let heads: Vec<lib.Oid> = bit.modules.heads(repo, paths)?
-        let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last)? }
+        let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last, gone)? }
         for k in 0..paths.len() {
             if heads[k] == lib.NO_ID { fail lib.Pass {} }
             out.push(bit.index.Put { path: std.slice.to_vec(std.bytes.of_str(paths[k])), mode: 0o160000u32, id: git.Oid.from_sha1(heads[k].raw), st: std.os.lstat_bytes(paths[k]) catch { std.os.Errno { .. } => fail lib.Pass {} } })
@@ -579,8 +579,22 @@ pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool, 
         return out
     }
     let links: Map<u64, std.bytes.Bytes> = Map.new()
-    bit.outgoing.entering(repo, [i.path.clone() for i in items])?
-    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items])?
+    let dropped: Vec<Vec<u8>> = [ix.path(ix.entries[k]).to_vec() for k in 0..gone.len() if gone[k] && bit.outgoing.speaks(ix.path(ix.entries[k]))]
+    if !dropped.is_empty() {
+        // By the rules that still hold, some haven't changed at all. Those stay as they are.
+        let now: bit.index.Index = ix.clone()
+        let _ = now.refresh(repo, true)?
+        let same: Vec<Option<u64>> = [if now.at(i.path) is .Some(k) { if now.fresh[k] { .Some(k) } else { .None } } else { .None } for i in items]
+        if same.len() > 0 && (for s in same { if s.is_some() { break true } } else { false }) {
+            let some: Vec<Item> = [Item { path: items[n].path.clone(), st: items[n].st } for n in 0..items.len() if same[n].is_none()]
+            let out: Vec<bit.index.Put> = if some.is_empty() { [] } else { store(repo, ix, some, sync, afresh, last, gone)? }
+            for n in 0..items.len() { if same[n] is .Some(k) { out.push(bit.index.Put { path: items[n].path.clone(), mode: now.entries[k].mode, id: now.entries[k].id, st: items[n].st }) } }
+            out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+            return out
+        }
+    }
+    bit.outgoing.entering(repo, [i.path.clone() for i in items], dropped)?
+    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items], dropped)?
     turns.afresh = afresh
     if afresh { turns.safe = 'n' }
     if !turns.none() { filter_first(repo, ix, turns, items, last, mut links)? }
@@ -787,13 +801,23 @@ pub fn load(path: [u8], st: std.sys.CStat, link: Option<view std.bytes.Bytes>, m
     read.is_ok() && got == size
 }
 
-/// Raises `Pass` when a filter could make one of these files differ from its object without having changed. Those whose line ends a rule
-/// converts are marked to be looked at again.
-pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+/// Files that were read because they could have changed within the second of the index: what filters and line ends make of them decides.
+/// One that can't be judged is marked to be looked at again, which is always right, only slower for the next command.
+pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } {
+    let done: Result<(), lib.Pass> = try judged(repo, mut ix, r)
+    if done is .Ok(_) { return }
+    for p in r.odd { if ix.at(p) is .Some(i) { ix.entries[i].size = 0 } }
+    for p in r.same { if ix.at(p) is .Some(i) { ix.entries[i].size = 0 } }
+}
+
+priv fn judged(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     if r.odd.len() + r.same.len() == 0 { return }
     // An attributes file that only the index has counts too.
-    if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
-    lib.check_raw_attributes(repo)?
+    if lib.map_file(bit.env.index_of(repo)?)? is .Some(index) {
+        let whole: bool = try { lib.check_indexed_attributes(index)?; true } catch { lib.Pass {} => false }
+        lib.unmap(move index)
+        if !whole { fail lib.Pass {} }
+    }
     let paths: Vec<Vec<u8>> = [p.clone() for p in r.odd]
     for p in r.same { paths.push(p.clone()) }
     bit.outgoing.entering(repo, paths)?

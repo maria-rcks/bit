@@ -21,6 +21,9 @@ pub fn prepare(repo: lib.Repo, mut store: lib.Store, mut writes: Vec<Write>, goi
     for n in 0..from.len() { if made.parts[n] is .Some((at, size)) { writes[from[n]].made = .Some((made.fd, at, size)) } }
 }
 
+/// The mode of a file that is for the user alone.
+pub const PRIVATE: u32 = 0o100600u32
+
 /// What became of the writes: each file's new facts, and git's words for what failed.
 pub struct Written { pub facts: Vec<std.sys.CStat>, pub errors: Vec<str> }
 
@@ -89,8 +92,9 @@ pub fn remove(paths: Vec<Vec<u8>>, stand: [u8]) -> Vec<str> needs { std.os.Libc 
     errors
 }
 
-/// Makes the folders of all writes. `false` when something in the way isn't a folder.
-priv fn make_folders(writes: Vec<Write>) -> Result<(), str> needs { std.os.Libc } {
+/// Makes the folders of all writes. `false` when something in the way isn't a folder. In the first `given` bytes of every path links to
+/// folders will do.
+priv fn make_folders(writes: Vec<Write>, given: u64 = 0) -> Result<(), str> needs { std.os.Libc } {
     let made: Set<Vec<u8>> = Set.new()
     let st: std.sys.CStat = std.sys.zero_stat()
     for w in writes {
@@ -100,7 +104,8 @@ priv fn make_folders(writes: Vec<Write>) -> Result<(), str> needs { std.os.Libc 
             if end == w.path.len() { break }
             let dir: Vec<u8> = w.path.view_of()[0..end].to_vec()
             end += 1
-            if !made.insert(dir.clone()) || kind_of(dir, mut st) == 0o040000u32 { continue }
+            if dir.is_empty() || !made.insert(dir.clone()) || kind_of(dir, mut st) == 0o040000u32 { continue }
+            if end <= given { if (try std.os.stat_bytes(dir)) is .Ok(to) { if (std.sys.stat_mode(to).to_u32() & 0o170000u32) == 0o040000u32 { continue } } }
             let r: Result<(), std.os.Errno> = try std.os.mkdir_bytes(dir, 0o777u32)
             if r is .Err(e) { if e.code != std.os.EEXIST || kind_of(dir, mut st) != 0o040000u32 { return .Err("fatal: cannot create directory at '${std.text.from_utf8_lossy(dir)}': ${std.sys.io_of(e.code, "").kind.message()}") } }
         }
@@ -135,11 +140,11 @@ pub fn find(mut store: lib.Store, writes: Vec<Write>) -> Vec<lib.Place> needs { 
 }
 
 /// Writes files from their objects, on several threads, one folder to a thread. An old file is
-/// removed first, as git does, so that the new one gets its rights from the umask.
-pub fn write(store: lib.Store, writes: Vec<Write>, places: Vec<lib.Place>) -> Written needs { std.os.Libc, std.tasks.Tasks } {
+/// removed first, as git does, so that the new one gets its rights from the umask. `given`: see [[make_folders]].
+pub fn write(store: lib.Store, writes: Vec<Write>, places: Vec<lib.Place>, given: u64 = 0) -> Written needs { std.os.Libc, std.tasks.Tasks } {
     let out: Written = Written { facts: Vec.filled(writes.len(), std.sys.zero_stat()), errors: [] }
     if writes.len() == 0 { return out }
-    if make_folders(writes) is .Err(text) { out.errors.push(text.clone()); return out }
+    if make_folders(writes, given) is .Err(text) { out.errors.push(text.clone()); return out }
     let groups: Vec<(u64, u64)> = []
     for k in 0..writes.len() {
         let same: bool = k > 0 && std.bytes.eq(folder(writes[k - 1].path), folder(writes[k].path)) && k - groups[groups.len() - 1].0 < 64
@@ -278,7 +283,7 @@ priv fn put_file(w: Write, start: u64, mut desk: Desk, mut st: std.sys.CStat) ->
             st = std.os.lstat_bytes(w.path)?
             0
         } else {
-            let fd: std.os.Fd = std.os.open_bytes(w.path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, if w.mode == 0o100755u32 { 0o777u32 } else { 0o666u32 })?
+            let fd: std.os.Fd = std.os.open_bytes(w.path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, if w.mode == 0o100755u32 { 0o777u32 } else if w.mode == PRIVATE { 0o600u32 } else { 0o666u32 })?
             let r: Result<std.sys.CStat, std.os.Errno> = try {
                 if w.made is .Some((made, at, size)) {
                     let piece: Vec<u8> = Vec.filled(std.num.min(size, 1048576), 0u8)
@@ -320,9 +325,10 @@ pub fn clear_away(dir: str, depth: u64) -> Option<str> needs { std.os.Libc } {
     if r is .Err(e) { .Some(std.sys.io_of(e.code, "").kind.message()) } else { .None }
 }
 
-/// The content of an object as its file would have it: with the line ends and the filter of its place. The current folder is the top one.
-pub fn as_on_disk(repo: lib.Repo, mut store: lib.Store, path: str, id: lib.Oid, d: [u8]) -> Vec<u8> needs { bit.filters.Sys } fails { lib.Pass } {
-    let ix: bit.index.Index = bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => bit.index.Index.new(.Sha1) }
+/// The content of an object as its file would have it: with the line ends and the filter of its place. The current folder is the top one. `indexed`: whether the
+/// index has been read, and with it the rules that only it has.
+pub fn as_on_disk(repo: lib.Repo, mut store: lib.Store, path: str, id: lib.Oid, d: [u8], indexed: bool) -> Vec<u8> needs { bit.filters.Sys } fails { lib.Pass } {
+    let ix: bit.index.Index = if indexed { bit.index.load(.Sha1, bit.env.index_of(repo)?) catch { _ => bit.index.Index.new(.Sha1) } } else { bit.index.Index.new(.Sha1) }
     let one: Vec<Write> = [Write { path: std.slice.to_vec(std.bytes.of_str(path)), mode: 0o100644u32, id }]
     let going: bit.outgoing.Going = bit.outgoing.restoring(repo, ix, [one[0].path.clone()])?
     let rule: bit.outgoing.Rule = going.rules[0]
