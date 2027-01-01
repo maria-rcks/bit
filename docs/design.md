@@ -36,8 +36,8 @@ One program. It answers a command itself or hands the whole call to the git that
 | Command | Answered | Handed over |
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths |
-| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
-| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--graph` with `-S`, `-G`, `--diff-filter` or `-z` |
+| `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`, `--color-moved`, `--ws-error-highlight`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
+| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--pickaxe-regex`, `--pickaxe-all`, `--find-object` of a file, `--diff-filter`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--graph` with `-m` or `-z`, `--cc` with a search in changes |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
@@ -101,7 +101,7 @@ The commands that need no files work in a bare repository and inside of a `.git`
 
 Line ends are converted both ways, as `text`, `eol`, `core.autocrlf`, `core.eol` and `core.safecrlf` say. Submodules, filters that are set up, `ident`, other encodings, SHA-256 and reftable go to the original.
 
-`diff`, `-diff` and `binary` in attributes files count, and so do git's 25 built-in languages: in the heading of a hunk, for `-W`, `-L :NAME` and `--word-diff`. So do `xfuncname`, `funcname`, `wordRegex` and `binary` of a `[diff "NAME"]` of your own. `textconv`, `command` and `algorithm` go to the original.
+`diff`, `-diff` and `binary` in attributes files count, and so do git's 25 built-in languages: in the heading of a hunk, for `-W`, `-L :NAME` and `--word-diff`. So do `xfuncname`, `funcname`, `wordRegex` and `binary` of a `[diff "NAME"]` of your own. `textconv`, `command` and `algorithm` go to the original. `core.whitespace` and the `whitespace` attribute count in diffs; `apply` and `am` leave them to the original.
 
 A rebase, a cherry-pick or a revert that stops keeps the same notes in `.git` as git does, so either of the two can go on with what the other began. Work that `--autostash` puts away has its name on the disk before the first file changes. The help below a list to edit is in our own words.
 

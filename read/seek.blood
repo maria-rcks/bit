@@ -14,12 +14,23 @@ pub struct Seek {
     /// The pattern of `-G`, and that made ready.
     pattern: Option<str> = .None
     hunter: Option<Finder> = .None
+    /// `--pickaxe-regex`: the text of `-S` is a pattern, which `counter` is ready to look for. So is one where case doesn't matter.
+    regex: bool = false
+    counter: Option<Finder> = .None
+    /// `--pickaxe-all`: one file that fits brings all others of its commit along.
+    whole: bool = false
+    /// `--find-object`, as it was typed and what that is.
+    object: Option<str> = .None
+    id: Option<lib.Oid> = .None
 }
 
 pub fn Seek.new() -> Seek { Seek { greps: [], authors: [], committers: [], fold: false, syntax: .Basic, since: .None, until: .None, needle: [] } }
 
 /// Whether changes are searched too.
-pub fn Seek.looks(s: Seek) -> bool { s.needle.len() > 0 || s.pattern.is_some() }
+pub fn Seek.looks(s: Seek) -> bool { s.needle.len() > 0 || s.pattern.is_some() || s.object.is_some() }
+
+/// Whether only a look at the whole change tells, not how often a text is in each file.
+fn Seek.hunts(s: Seek) -> bool { s.pattern.is_some() || s.object.is_some() || s.counter.is_some() }
 
 pub fn Seek.any(s: Seek) -> bool { s.greps.len() + s.authors.len() + s.committers.len() > 0 || s.looks() || s.since.is_some() || s.until.is_some() }
 
@@ -29,6 +40,9 @@ pub fn Seek.take(mut s: Seek, a: str, next: Option<str>, mut both: bool) -> bool
     if a.eq("-E") || a.eq("--extended-regexp") { s.syntax = .Extended; return true }
     if a.eq("-F") || a.eq("--fixed-strings") { s.syntax = .Fixed; return true }
     if a.eq("--basic-regexp") { s.syntax = .Basic; return true }
+    if a == "--pickaxe-all" { s.whole = true; return true }
+    if a == "--pickaxe-regex" { s.regex = true; return true }
+    if a.starts_with("--find-object=") { s.object = .Some(a[14..].clone()); return true }
     if a.starts_with("-S") {
         if a.len() > 2 { s.needle = std.bytes.of_str(a[2..]) } else {
             let .Some(text) = next else { fail lib.Pass {} }
@@ -71,20 +85,41 @@ priv struct Finder { strict: regex.Matcher, loose: Option<regex.Matcher>, fold: 
 pub struct Ready { greps: Vec<Finder>, authors: Vec<Finder>, committers: Vec<Finder>, pub since: u64, pub until: u64 }
 
 /// Makes the pattern of `-G` ready. It is an extended one, whatever the others are.
-pub fn Seek.prepare(mut s: Seek) needs { std.sys.Env } fails { lib.Pass } {
+pub fn Seek.prepare(mut s: Seek) needs { std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    // See [[Seek.clash]].
+    if (s.pattern.is_some() || s.object.is_some()) && (s.needle.len() > 0 || s.regex) || s.pattern.is_some() && s.object.is_some() { return }
+    if s.object.is_some() && s.whole { fail lib.Pass {} }
+    if s.needle.len() > 0 && (s.regex || s.fold) { s.counter = .Some(finder(lib.text(s.needle)?.clone(), if s.regex { .Extended } else { .Fixed }, s.fold)?) }
     let .Some(p) = s.pattern else { return }
-    // Git takes one of the two.
-    if s.needle.len() > 0 || p.is_empty() { fail lib.Pass {} }
+    if p.is_empty() { fail lib.Pass {} }
+    s.hunter = .Some(finder(p, .Extended, s.fold)?)
+}
+
+/// Ends the program for options that exclude each other. Git says so after it has looked at the names of commits.
+pub fn Seek.clash(s: Seek) needs { std.os.Libc, lib.ReadSys } {
+    let n: u64 = (if s.pattern.is_some() { 1 } else { 0 }) + (if s.needle.len() > 0 { 1 } else { 0 }) + (if s.object.is_some() { 1 } else { 0 })
+    if n > 1 { lib.die("fatal: options '-G', '-S', and '--find-object' cannot be used together\n") }
+    if s.pattern.is_some() && s.regex { lib.die("fatal: options '-G' and '--pickaxe-regex' cannot be used together, use '--pickaxe-regex' with '-S'\n") }
+}
+
+/// Looks up what `--find-object` names. Only files are searched for here.
+pub fn Seek.name(mut s: Seek, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) needs { std.os.Libc, lib.ReadSys, std.tasks.Tasks } fails { lib.Pass } {
+    let .Some(w) = s.object else { return }
+    let history: lib.History = lib.open_history(repo)
+    let n: lib.Named = try { lib.name_rev(repo, packed, mut store, mut history, w)? } catch { lib.NoName { .. } => { let _ = lib.complain("error: unable to resolve '$w'\n"); lib.ReadSys.leave(129); fail lib.Pass {} }, _ => ? }
+    if !(lib.read_object(mut store, n.id)?.kind is .Blob) { fail lib.Pass {} }
+    s.id = .Some(n.id)
+}
+
+priv fn finder(p: str, syntax: Syntax, fold: bool) -> Finder needs { std.sys.Env } fails { lib.Pass } {
     let own: Seek = Seek.new()
-    own.fold = s.fold
-    own.syntax = .Extended
+    own.fold = fold
+    own.syntax = syntax
     let list: Vec<Finder> = finders(own, [p.clone()])?
-    let one: Finder = list.pop() ?? { fail lib.Pass {} }
-    s.hunter = .Some(move one)
+    list.pop() ?? { fail lib.Pass {} }
 }
 
 pub fn Seek.ready(s: Seek, now: u64) -> Ready needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
-    if s.fold && s.needle.len() > 0 { fail lib.Pass {} }
     Ready {
         greps: finders(s, s.greps)?, authors: finders(s, s.authors)?, committers: finders(s, s.committers)?,
         since: if s.since is .Some(text) { lib.parse_when(text, now)? } else { 0 },
@@ -179,6 +214,24 @@ priv fn person_hits(c: lib.Commit, key: [u8], list: Vec<Finder>) -> bool fails {
     some_hits(list, line[0..p.mail_to + 1])?
 }
 
+/// How often a pattern matches in `d`, without overlaps.
+priv fn Finder.count(f: Finder, d: [u8]) -> u64 fails { lib.Pass } {
+    if !std.bytes.is_valid_utf8(d) || (f.fold && has_odd_folds(d)) { fail lib.Pass {} }
+    let a: u64 = count_matches(f.strict, d)
+    if f.loose is .Some(wide) && !std.bytes.is_ascii(d) && count_matches(wide, d) != a { fail lib.Pass {} }
+    a
+}
+
+priv fn count_matches(m: regex.Matcher, d: [u8]) -> u64 {
+    let (n, at): (u64, u64) = (0, 0)
+    while at < d.len {
+        let .Some(span) = m.find_bytes_at(d, at) else { break }
+        n += 1
+        at = std.num.max(span.hi, span.lo + 1)
+    }
+    n
+}
+
 /// How often `needle` is in `d`, without overlaps.
 priv fn count_of(d: [u8], needle: [u8]) -> u64 {
     let n: u64 = 0
@@ -224,15 +277,25 @@ priv fn content_at(mut store: lib.Store, v: lib.Version, name: [u8]) -> std.byte
     out
 }
 
-/// [[keep_seeking]] and [[keep_hunting]] for a comparison that can have files on disk.
-pub fn Seek.keep(s: Seek, mut store: lib.Store, mut c: lib.Changes) needs { std.os.Libc } fails { lib.Pass } {
-    if s.hunter is .Some(f) { keep_hunting(mut store, mut c, f)? }
+/// Keeps the changes that have what is searched for. Some can have files on disk. `counts` remembers how often the text is in an object.
+pub fn Seek.keep(s: Seek, mut store: lib.Store, mut c: lib.Changes, mut counts: Map<lib.Oid, u64>) needs { std.os.Libc } fails { lib.Pass } {
+    let all: Vec<lib.Changed> = if s.whole { c.list.clone() } else { [] }
+    s.keep_some(mut store, mut c, mut counts)?
+    if s.whole && !c.list.is_empty() { c.list = move all }
+}
+
+priv fn Seek.keep_some(s: Seek, mut store: lib.Store, mut c: lib.Changes, mut counts: Map<lib.Oid, u64>) needs { std.os.Libc } fails { lib.Pass } {
+    if s.hunter is .Some(f) { keep_hunting(mut store, mut c, f)?; return }
+    if s.id is .Some(id) { c.list.retain { e => e.old.mode != 0 && e.old.id == id || e.new.mode != 0 && !e.new.on_disk && e.new.id == id }; return }
     if s.needle.is_empty() { return }
+    let disk: bool = for e in c.list { if e.new.on_disk || e.old.on_disk { break true } } else { false }
+    if s.counter.is_none() && !disk { keep_seeking(mut store, mut c, s.needle, mut counts)?; return }
     let list: Vec<lib.Changed> = []
     for i in 0..c.list.len() {
         let e: lib.Changed = c.list[i]
         if e.old.mode & 0xF000 == 0xE000 || e.new.mode & 0xF000 == 0xE000 { fail lib.Pass {} }
-        if count_of(content_at(mut store, e.old, c.old_name(i))?, s.needle) != count_of(content_at(mut store, e.new, c.name(i))?, s.needle) { list.push(e) }
+        let (a, b): (std.bytes.Bytes, std.bytes.Bytes) = (content_at(mut store, e.old, c.old_name(i))?, content_at(mut store, e.new, c.name(i))?)
+        if (if s.counter is .Some(f) { f.count(a)? != f.count(b)? } else { count_of(a, s.needle) != count_of(b, s.needle) }) { list.push(e) }
     }
     c.list = move list
 }

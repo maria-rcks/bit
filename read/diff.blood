@@ -52,13 +52,12 @@ pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { st
         else if a.eq("--theirs") || a.eq("-3") { q.side = 3 }
         else if a.eq("-0") { q.side = 4 }
         else if a.eq("-c") || a.eq("--cc") { q.wide = a.eq("-c"); q.joined = true }
-        else if a.starts_with("-S") || a.starts_with("-G") {
+        else if a.starts_with("-S") || a.starts_with("-G") || a.starts_with("--pickaxe-") || a.starts_with("--find-object=") {
             let next: Option<str> = if k + 1 < args.len() { .Some(lib.text(args[k + 1])?) } else { .None }
             let _ = q.seek.take(a, next, mut both)?
         }
         else if !q.shape.take(a)? { fail lib.Pass {} }
     }
-    q.seek.prepare()?
     if q.seek.looks() && (q.outside || q.joined || q.shape.check || q.shape.within.is_some() || q.shape.back || q.shape.style.blank != .Counts) { fail lib.Pass {} }
     q.shape.finish(true)?
     q
@@ -68,6 +67,7 @@ pub fn parse_diff(args: Vec<std.bytes.Bytes>, from: u64) -> DiffQuery needs { st
 priv struct Sides { revs: Vec<lib.Named>, specs: Vec<lib.Spec>, files: Vec<str>, notice: str }
 
 pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    q.seek.prepare()?
     if q.outside { return outside(mut q, start)? }
     let repo: lib.Repo = lib.open_anywhere(start)?
     repo.config.plain("disk short")?
@@ -83,7 +83,8 @@ pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, 
     let unborn: bool = (q.cached || q.words.len() == 1) && lib.unborn_branch(repo, packed)?.is_some()
     if unborn && q.words.len() == 1 && q.words[0].eq("HEAD") && (q.split || !repo.has("HEAD")) { return lib.say_unknown("HEAD", q.split) }
     let store: lib.Store = lib.open_store_of(repo)?
-    let sides: Result<Sides, lib.Pass> = try sort_sides(q, repo, packed, mut store)
+    let sides: Result<Sides, lib.Pass> = try sort_sides(mut q, repo, packed, mut store)
+    q.seek.clash()
     let .Ok(both) = sides else {
         lib.close_store(move store)
         fail lib.Pass {}
@@ -106,7 +107,8 @@ pub fn diff(move q: DiffQuery, start: lib.Start) -> u8 needs { bit.sys.ProcSys, 
 }
 
 /// Sorts the words into what is compared and which files count.
-priv fn sort_sides(q: DiffQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> Sides needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn sort_sides(mut q: DiffQuery, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> Sides needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+    q.seek.name(repo, packed, mut store)?
     let s: Sides = Sides { revs: [], specs: [], files: [], notice: "" }
     let history: lib.History = lib.open_history(repo)
     let in_paths: bool = false
@@ -365,7 +367,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     let said: str = c.warnings(fresh, false)
     if q.shape.renames && for e in c.list { if e.new.mode == 0 { break true } } else { false } { said.push(c.warnings(added, true)) }
     q.shape.settle(mut store, mut c)?
-    if q.seek.looks() { if !known.is_empty() { fail lib.Pass {} }; q.seek.keep(mut store, mut c)? }
+    if q.seek.looks() { if !known.is_empty() { fail lib.Pass {} }; let counts: Map<lib.Oid, u64> = Map.new(); q.seek.keep(mut store, mut c, mut counts)? }
     if !known.is_empty() { c.clash(known); c.only(q.shape.filter) }
     if q.shape.within.is_none() { c.ask(mut attributes)? }
     attributes.look(c.looked)?

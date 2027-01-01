@@ -27,7 +27,7 @@ def ranges(seed, odd):
             o=[x for x,p in (('--first-parent',.25),('--topo-order',.15),('--graph',.1),('--reverse',.1),('-3',.1)) if r.random()<p]
             a=[r.choice([['rev-list'],['log','--format=%H %P'],['log','--oneline'],['rev-list','--count']]) ,o,w,['--',*r.sample('abcd',r.choice([1,1,2]))]]; a=sum(a,[])
             # A search leaves holes in a drawing.
-            if r.random()<.3: a=['log',r.choice(['--graph','--graph','--graph --date-order']),r.choice(['--oneline','--format=%H','--stat']),*r.sample(['--no-merges','--merges','--grep=c[0-5]','--grep=c1','--author=a',f'--until={t-3600}',f'--since={t-9000}','-4','--skip=1','--first-parent'],r.choice([1,1,2])),*r.choice([[],[b()],[b(),b()],['--all'],w]),*r.choice([[],[],['--','a']])]; a=sum((x.split() for x in a),[])
+            if r.random()<.3: a=['log',r.choice(['--graph','--graph','--graph --date-order']),r.choice(['--oneline','--format=%H','--stat','--format=medium','-p','--color --oneline']),*r.sample(['--no-merges','--merges','--grep=c[0-5]','--grep=c1','--author=a',f'--until={t-3600}',f'--since={t-9000}','-4','--skip=1','--first-parent',*['-S1','-S2','-G[01]','-G3','--diff-filter=A','--diff-filter=M']*(2 if os.environ.get('HOLES') else 1)],r.choice([1,1,2,3])),*r.choice([[],[b()],[b(),b()],['--all'],w]),*r.choice([[],[],['--','a']])]; a=sum((x.split() for x in a),[])
             x,y=run(G,*a),run(BIT,*a); n+=1
             if y.returncode==97: hand+=1; os.environ.get('HANDS') and print('HAND',a); continue
             if (x.returncode,x.stdout)!=(y.returncode,y.stdout):
@@ -213,7 +213,7 @@ def command(r, ids, refs):
     if k < .015: a, b, c = rev(), rev(), rev(); return ["range-diff"] + r.choice([[], [], ["-s"], ["--no-color"], ["--left-only"], ["--creation-factor=%d" % r.choice([20, 90])]]) + r.choice([[f"{a}..{b}", f"{a}..{c}"], [f"{b}...{c}"], [a, b, c], ["HEAD~3..HEAD~1", "HEAD~3..HEAD"]])
     if k < .04:  # what stands on which side, and one file through its names
         two = [r.choice(["", "", "main"]) + "..." + r.choice(["side", "HEAD~2", "topic/x", "main~3^2"])]
-        if r.random() < .3: return ["log", "--follow"] + r.choice([[], ["--oneline"], ["--name-status", "--oneline"], ["-p"], ["--stat", "-3"], ["--skip=1", "--format=%s"], ["--reverse"]]) + ["--", r.choice(FILES)]
+        if r.random() < .3: return ["log", "--follow"] + r.choice([[], ["-S3"], ["-G[12]", "--oneline"], ["--oneline"], ["--name-status", "--oneline"], ["-p"], ["--stat", "-3"], ["--skip=1", "--format=%s"], ["--reverse"]]) + ["--", r.choice(FILES)]
         return [r.choice(["log", "rev-list"])] + r.sample(["--left-right", "--cherry-pick", "--cherry-mark", "--left-only", "--right-only", "--no-merges", "--count", "--topo-order", "--date-order", "-3", "--cherry"], r.choice([1, 1, 2, 3])) + two
     if k < .06:
         return ["shortlog"] + r.sample(["-s", "-n", "-e", "-sn", "-sne", "-c", "-w", f"-w{r.choice([12, 20, 33])}", f"-w{r.choice([30, 50])},{r.randrange(9)},{r.randrange(9)}", "--no-merges", "--format=%h %s", "--format=%an", "--group=committer", "--group=author", "--group=format:%as", "-3", "--grep=fix", "--reverse"], r.choice([0, 1, 1, 2, 3])) + r.choice([[rev()], [rev()], ["--all"], [f"{rev()}..{rev()}"], [rev(), "--", r.choice(FILES)], [], ["nope"]])
@@ -229,6 +229,8 @@ def command(r, ids, refs):
         if r.random() < .3: a += r.choice([["--raw"], ["--summary"], ["--stat", "-p"], ["--raw", "-p"], ["--shortstat", "-p"], ["--numstat", "--summary"], ["-z"], ["-z", "--name-only"], ["-z", "--raw"], ["-w"], ["--no-renames"], ["--full-index"], ["--diff-filter=" + r.choice(["A", "D", "M", "R", "AM", "a", "d", "AD"])]])
         if r.random() < .3: a += r.choice([["--decorate"], ["--decorate=full"], ["--format=%h%d"], ["--format=%h %D"], ["--date=short"], ["--date=iso", "--format=%h %ad %cd"], ["--date=" + r.choice(["unix", "raw", "relative", "rfc", "iso-strict", "default", "format:%Y/%m/%d %H:%M"]), "--format=%h %ad"], ["--format=%ar %cr %aD"], ["--format=%C(auto)%h%Creset %C(yellow)%s%C(reset)"]])
         if a[0] == "log" and r.random() < .3: a += r.choice([[f"-S{r.randrange(6)}"], ["-S", r.choice(["1\n2", "3", "00", "nope"])], [f"-G{r.randrange(6)}"], ["-G", r.choice(["^[34]$", "nope", "1|5", "^.$", "0+", "[^0-9]"])]])
+        # Less usual ways to search, and what goes with them.
+        if a[0] == "log" and r.random() < .08: a += r.choice([["-S[34]", "--pickaxe-regex"], ["-S^3", "--pickaxe-regex", "-i"], ["-S3", "-i"], ["-S3", "--pickaxe-all"], ["-G[12]", "--pickaxe-all"], ["-S3", "-G4"], ["-G3", "--pickaxe-regex"], ["--pickaxe-all"], ["-S3", "-m"], ["-G[12]", "-m", "--first-parent"], ["--diff-filter=M", "-m"], ["--find-object=HEAD:" + r.choice(FILES).replace(" ", "?")], ["--find-object=HEAD~1:a.txt"], ["--find-object=main:src/b.txt"]])
     elif r.random() < .4: a.append("--count")
     if a[0] != "show" and r.random() < .3:
         for _ in range(r.choice([1, 1, 2])): a += r.choice([["--grep=" + r.choice(["fix", "body", "FIX", "^more", "line.*two", "é", "nope", "a.b"])], ["--grep", "feat"], ["-i", "--grep=FIX"], ["-E", "--grep=(fix|feat)"], ["-F", "--grep=feat(x)"], ["--author=" + r.choice(["Ann", "bo@", "^Bo", "org>$", "Zoë", "nope", "ann.*org"])], ["--committer=Ann"], [f"--since={1700000000 + r.randrange(90000)}"], [f"--until=@{1700000000 + r.randrange(90000)}"], ["--since=2023-11-15"], ["--until", "2023-11-15 01:00"], ["--since=2023-11-15T00:30:00Z"], ["--before=2 days ago"], ["--after=yesterday"]])
@@ -250,6 +252,7 @@ def worker(seed):
                 a = command(r, ids, refs); w, f, x = around(r, d); j = subprocess.run([BIT, *f, *a], cwd=w, env={**n, **x}, capture_output=True, stdin=subprocess.DEVNULL); c["commands"] += 1
                 if j.returncode == 97 and not j.stdout and not j.stderr: c[a[0] + " handed over"] += 1; continue
                 g = subprocess.run(["git", *f, *a], cwd=w, env={**e, **x}, capture_output=True, stdin=subprocess.DEVNULL); c[a[0] + " answered"] += 1; note(c, d, w, f, x)
+                if g.returncode == -6: continue  # git's own mistake, as it says
                 if (g.returncode, g.stdout, g.stderr) != (j.returncode, j.stdout, j.stderr):
                     c["WRONG"] += 1
                     if len(bad) < int(os.environ.get("SHOW", 3)):
