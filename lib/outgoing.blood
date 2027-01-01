@@ -1,12 +1,10 @@
-/// Attributes that change a file on its way from an object into the working tree. Only files no
-/// such rule names are written here; the rest is for the original.
+/// What changes a file on its way from an object into the working tree and back: line ends, by the attributes files and the settings.
+/// Filters, `ident` and other encodings are for the original.
 namespace bit.outgoing
 
-/// `forced` are the rules that can convert line ends whatever the index holds: neither `text=auto`,
-/// which looks there first, nor `-text`, which never converts.
-/// `lines` are all that say something about line ends or other conversions, the weakest first; `top` come
+/// `rules` are those that convert in ways only the original knows. `lines` are all that say something about line ends or other conversions, the weakest first; `top` come
 /// after them, from `info/attributes`.
-priv struct Source { rules: Vec<lib.Rules>, forced: Vec<lib.Rules>, lines: Vec<Line>, top: Vec<Line> }
+priv struct Source { rules: Vec<lib.Rules>, lines: Vec<Line>, top: Vec<Line> }
 
 /// What one line says. `odd` is anything but `text` and `eol` with their usual values.
 priv struct Line { base: Vec<u8>, rules: lib.Rules, text: Word, eol: Word, odd: bool }
@@ -14,7 +12,7 @@ priv struct Line { base: Vec<u8>, rules: lib.Rules, text: Word, eol: Word, odd: 
 @derive(Copy)
 priv enum Word { Silent, Set, Unset, Auto, None, Lf, Crlf }
 
-/// Collects the patterns of lines that convert: filters, `ident`, encodings and CRLF endings.
+/// Collects the patterns of lines that convert.
 priv fn read(d: [u8], base: [u8], top: bool, mut out: Source) fails { lib.Pass } {
     lib.check_lines(d)?
     let at: u64 = if lib.starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
@@ -30,8 +28,6 @@ priv fn read(d: [u8], base: [u8], top: bool, mut out: Source) fails { lib.Pass }
         let stop: u64 = from
         while stop < l.len && !lib.is_space(l[stop]) { stop += 1 }
         let converts: bool = false
-        let ends: bool = false
-        let auto: bool = false
         let line: Line = Line { base: base.to_vec(), rules: lib.parse_rules(l[from..stop], base), text: .Silent, eol: .Silent, odd: false }
         let k: u64 = stop
         while k < l.len {
@@ -40,11 +36,9 @@ priv fn read(d: [u8], base: [u8], top: bool, mut out: Source) fails { lib.Pass }
             while k < l.len && !lib.is_space(l[k]) { k += 1 }
             let word: [u8] = l[w..k]
             line.hear(word)
-            for one in ["filter", "ident", "working-tree-encoding", "crlf", "eol=crlf"] { if lib.starts(word, std.bytes.of_str(one)) { converts = true } }
-            if std.bytes.eq(word, b"text=auto") { auto = true } else { for one in ["text", "!text", "eol", "-eol", "!eol", "crlf", "!crlf"] { if lib.starts(word, std.bytes.of_str(one)) { ends = true } } }
+            for one in ["filter", "ident", "working-tree-encoding", "crlf"] { if lib.starts(word, std.bytes.of_str(one)) { converts = true } }
         }
         if line.odd || !(line.text is .Silent) || !(line.eol is .Silent) { if top { out.top.push(line) } else { out.lines.push(line) } }
-        if ends && !auto { out.forced.push(lib.parse_rules(l[from..stop], base)) }
         if converts { out.rules.push(lib.parse_rules(l[from..stop], base)) }
     }
 }
@@ -82,42 +76,125 @@ priv fn words_for(s: Source, path: [u8]) -> (Word, Word) fails { lib.Pass } {
     (text, eol)
 }
 
-/// Whether one file gets CRLF line ends. Raises `Pass` for other conversions, and for `text=auto eol=crlf`, where
-/// the content has a say.
-priv fn gets_crlf(s: Source, path: [u8]) -> bool fails { lib.Pass } {
+/// What happens to the line ends of a file. `turns`: `t` always, `a` when it looks like text and the index has no CRLF of it, or `-` never. `crlf`: in
+/// the working tree it has CRLF.
+@derive(Copy)
+pub struct Rule { pub turns: u8, pub crlf: bool }
+
+/// The rules for some files on their way in, by the attributes files of the working tree.
+pub struct Turns { s: Source, auto: u8, crlf: bool, pub safe: u8 }
+
+/// What the settings say: `core.autocrlf` as `n`, `y` or `i`, whether text has CRLF here, and `core.safecrlf` as `n`, `w` or `y`.
+priv fn settings_of(c: lib.Config) -> (u8, bool, u8) fails { lib.Pass } {
+    let auto: u8 = if c.text("core", .None, "autocrlf")? is .Some(v) && std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "input") && v.len() == 5 { 'i' } else if c.flag("core", .None, "autocrlf", false)? { 'y' } else { 'n' }
+    let safe: u8 = if c.text("core", .None, "safecrlf")? is .Some(v) && std.bytes.eq_ignore_ascii_case(v, 0, v.len(), "warn") && v.len() == 4 { 'w' } else if c.find("core", .None, "safecrlf").is_none() { 'w' } else if c.flag("core", .None, "safecrlf", false)? { 'y' } else { 'n' }
+    let eol: str = if c.text("core", .None, "eol")? is .Some(v) { lib.text(lib.lower(v))?.clone() } else { "" }
+    (auto, auto == 'y' || auto == 'n' && eol == "crlf", safe)
+}
+
+priv fn rule_of(s: Source, auto: u8, crlf: bool, path: [u8]) -> Rule fails { lib.Pass } {
+    if s.lines.is_empty() && s.top.is_empty() && auto == 'n' { return Rule { turns: '-', crlf: false } }
     let (text, eol): (Word, Word) = words_for(s, path)?
-    if text is .Unset || !(eol is .Crlf) { return false }
-    if text is .Auto { fail lib.Pass {} }
-    true
+    if text is .Unset { return Rule { turns: '-', crlf: false } }
+    let out: bool = if eol is .Crlf { true } else if eol is .Lf { false } else { crlf }
+    if text is .Auto { return Rule { turns: 'a', crlf: out } }
+    if text is .Set || eol is .Crlf || eol is .Lf { return Rule { turns: 't', crlf: out } }
+    if auto == 'n' { Rule { turns: '-', crlf: false } } else { Rule { turns: 'a', crlf: auto == 'y' } }
 }
 
-/// What a rule does to carriage returns of a file on its way in: nothing, or what `text=auto` does, which
-/// leaves them when the index has some, or turning each CRLF into LF.
-/// `Paired` files turn too, and have CRLF in the working tree.
-pub enum Ends { Kept, Auto, Turned, Paired }
-
-/// The [[Ends]] of each of `paths`, by the attributes files of the working tree. Raises `Pass` for filters and
-/// other conversions.
-pub fn ends_of(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Vec<Ends> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    if paths.len() == 0 { return [] }
+pub fn turns(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Turns needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let (auto, crlf, safe): (u8, bool, u8) = settings_of(repo.config)?
     let s: Source = inward(repo, paths)?
-    let out: Vec<Ends> = []
-    for p in paths {
-        let (text, eol): (Word, Word) = words_for(s, p)?
-        out.push(match text {
-            .Unset => .Kept,
-            // git warns about each LF without a CR, and the content has a say.
-            .Auto => if eol is .Crlf { fail lib.Pass {} } else { .Auto },
-            _ => if eol is .Crlf { .Paired } else if text is .Set || eol is .Lf { .Turned } else { .Kept },
-        })
-    }
-    out
+    judge(s, paths)?
+    Turns { s, auto, crlf, safe }
 }
 
-/// Which of `paths` get CRLF line ends in the working tree; `Pass` when a rule converts one in another way.
+/// Whether no file is converted at all.
+pub fn Turns.none(t: Turns) -> bool { t.auto == 'n' && t.s.lines.is_empty() && t.s.top.is_empty() }
+pub fn Turns.rule(t: Turns, path: [u8]) -> Rule fails { lib.Pass } { rule_of(t.s, t.auto, t.crlf, path)? }
+
+/// How the lines of a file end, and whether it looks like something else than text.
+priv struct Count { crlf: u64, lf: u64, cr: u64, odd: bool }
+
+priv fn count(d: [u8]) -> Count {
+    let c: Count = Count { crlf: 0, lf: 0, cr: 0, odd: false }
+    let (nul, seen, unseen): (u64, u64, u64) = (0, 0, 0)
+    let k: u64 = 0
+    while k < d.len {
+        let b: u8 = d[k]
+        k += 1
+        if b == '\r' { if k < d.len && d[k] == '\n' { c.crlf += 1; k += 1 } else { c.cr += 1 }; continue }
+        if b == '\n' { c.lf += 1; continue }
+        if b == 127 { unseen += 1 } else if b >= 32 || b == 8 || b == '\t' || b == 27 || b == 12 { seen += 1 } else { if b == 0 { nul += 1 }; unseen += 1 }
+    }
+    // The sign that DOS ends a file with is none.
+    if d.len > 0 && d[d.len - 1] == 26 { unseen -= 1 }
+    c.odd = c.cr > 0 || nul > 0 || seen / 128 < unseen
+    c
+}
+
+/// Whether the index has text with CRLF for a file. Then `a` leaves it alone.
+pub fn had_crlf(mut store: lib.Store, id: lib.Oid) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    let o: lib.Object = lib.read_object(mut store, id)?
+    if std.bytes.find_byte(o.data, 0, o.data.len(), '\r') == o.data.len() { return false }
+    let c: Count = count(o.data)
+    !c.odd && c.crlf > 0
+}
+
+/// A file as an object has it, or nothing where that is the same. `had`: see [[had_crlf]].
+pub fn clean(d: [u8], r: Rule, had: bool) -> Option<Vec<u8>> {
+    if r.turns == '-' || std.bytes.find_byte(d, 0, d.len, '\r') == d.len { return .None }
+    let c: Count = count(d)
+    if c.crlf == 0 || r.turns == 'a' && (c.odd || had) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(d.len)
+    let at: u64 = 0
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\r')
+        out.push_bytes(d[at..end])
+        if end < d.len && !(end + 1 < d.len && d[end + 1] == '\n') { out.push('\r') }
+        at = end + 1
+    }
+    .Some(out)
+}
+
+/// Whether an object gets CRLF where it has a lone LF.
+priv fn gets_crlf(c: Count, r: Rule) -> bool { r.crlf && r.turns != '-' && c.lf > 0 && !(r.turns == 'a' && (c.cr > 0 || c.crlf > 0 || c.odd)) }
+
+/// A file as the working tree has it, or nothing where that is the same.
+pub fn dress(d: [u8], r: Rule) -> Option<Vec<u8>> {
+    if !r.crlf || r.turns == '-' || !gets_crlf(count(d), r) { return .None }
+    let out: Vec<u8> = []
+    bit.files.with_crlf(d, mut out)
+    .Some(out)
+}
+
+/// What git says when a file would come back with other line ends than it has.
+pub fn Turns.complaint(t: Turns, d: [u8], r: Rule, had: bool, name: [u8]) -> str {
+    if t.safe == 'n' || r.turns == '-' || d.len == 0 { return "" }
+    let c: Count = count(d)
+    if r.turns == 'a' && c.odd { return "" }
+    let after: Count = c
+    if c.crlf > 0 && !(r.turns == 'a' && had) { after.lf += c.crlf; after.crlf = 0 }
+    if gets_crlf(after, r) { after.crlf += after.lf; after.lf = 0 }
+    let (from, to): (str, str) = if c.crlf > 0 && after.crlf == 0 { ("CRLF", "LF") } else if c.lf > 0 && after.lf == 0 { ("LF", "CRLF") } else { return "" }
+    let shown: str = std.text.from_utf8_lossy(name).clone()
+    if t.safe == 'y' { "fatal: $from would be replaced by $to in $shown\n" } else { "warning: in the working copy of '$shown', $from will be replaced by $to the next time Git touches it\n" }
+}
+
+/// One file as an object has it, for whoever has just one. `id` is what the index has of it.
+pub fn taken_in(repo: lib.Repo, mut store: lib.Store, path: [u8], d: [u8], id: Option<lib.Oid>) -> Option<Vec<u8>> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    if std.bytes.find_byte(d, 0, d.len, '\r') == d.len { return .None }
+    let t: Turns = turns(repo, [std.slice.to_vec(path)])?
+    let r: Rule = t.rule(path)?
+    if r.turns == '-' { return .None }
+    let had: bool = if r.turns == 'a' && id is .Some(i) { had_crlf(mut store, i)? } else { false }
+    clean(d, r, had)
+}
+
+/// The rule for each of `paths` on its way into the working tree; `Pass` when something converts one in another way.
 /// Attributes files come from the index about to be used, as git reads them during a checkout, and from
 /// the working tree where it has none. Those in `leaving` are gone by the time it matters.
-pub fn check(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, paths: Vec<Vec<u8>>, leaving: Vec<Vec<u8>>) -> Vec<bool> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+pub fn check(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, paths: Vec<Vec<u8>>, leaving: Vec<Vec<u8>>) -> Vec<Rule> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
     if paths.len() == 0 { return [] }
     let s: Source = everywhere(repo)?
     let seen: Set<Vec<u8>> = Set.new()
@@ -141,21 +218,21 @@ pub fn check(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, paths: V
             end = next + 1
         }
     }
-    let out: Vec<bool> = []
-    for p in paths { out.push(gets_crlf(s, p)?) }
-    out
+    let (auto, crlf, _): (u8, bool, u8) = settings_of(repo.config)?
+    judge(s, paths)?
+    [rule_of(s, auto, crlf, p)? for p in paths]
 }
 
 /// [[check]] for files that are named, which git writes by the attributes files of the working tree. Raises `Pass` when
 /// one of those is written too, or when only the index has it.
-pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Vec<bool> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+pub fn restoring(repo: lib.Repo, ix: bit.index.Index, paths: Vec<Vec<u8>>) -> Vec<Rule> needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
     if paths.len() == 0 { return [] }
-    for p in paths { if speaks(p) { fail lib.Pass {} } }
-    present(ix)?
+    // Of one that is written too, and one that only the index has, git's order decides which counts. Ours is the working tree as it was.
+    if !lib.is_alone() { for p in paths { if speaks(p) { fail lib.Pass {} } }; present(ix)? }
     let s: Source = inward(repo, paths)?
-    let out: Vec<bool> = []
-    for p in paths { out.push(gets_crlf(s, p)?) }
-    out
+    let (auto, crlf, _): (u8, bool, u8) = settings_of(repo.config)?
+    judge(s, paths)?
+    [rule_of(s, auto, crlf, p)? for p in paths]
 }
 
 /// Whether a path is that of an attributes file.
@@ -180,23 +257,8 @@ priv fn on_disk(file: Vec<u8>) -> Option<std.bytes.Bytes> needs { std.os.Libc } 
     lib.read_small(lib.text(file)?, 1048576)?
 }
 
-/// The same for files on their way in, where git reads the attributes files of the working tree.
-/// A file with plain line ends is stored as it is, but git warns when a rule gives it CRLF later.
+/// Raises `Pass` when something but line ends would be converted in one of these files on its way in.
 pub fn entering(repo: lib.Repo, paths: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } { judge(inward(repo, paths)?, paths)? }
-
-/// Raises `Pass` when one of `paths` would be written with other line ends than it is stored with.
-pub fn leaves_plain(repo: lib.Repo, paths: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    let s: Source = inward(repo, paths)?
-    for p in paths { if gets_crlf(s, p)? { fail lib.Pass {} } }
-}
-
-/// Raises `Pass` when a rule settles the line ends of one of `paths`. Under `text=auto` alone, or no
-/// rule at all, git leaves a file as it is when the index has the same content, carriage returns included.
-pub fn settled_ends(repo: lib.Repo, paths: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    if paths.len() == 0 { return }
-    let s: Source = inward(repo, paths)?
-    for p in paths { for r in s.forced { if r.judge(p, false, false) is .Some(true) { fail lib.Pass {} } } }
-}
 
 /// The rules of the working tree's attributes files that could speak for `paths`.
 priv fn inward(repo: lib.Repo, paths: Vec<Vec<u8>>) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
@@ -234,7 +296,7 @@ pub fn shared_files(repo: lib.Repo) -> Vec<str> needs { std.sys.Env } fails { li
 
 /// The rules that hold for every folder.
 priv fn everywhere(repo: lib.Repo) -> Source needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    let s: Source = Source { rules: [], forced: [], lines: [], top: [] }
+    let s: Source = Source { rules: [], lines: [], top: [] }
     for f in shared_files(repo)? {
         if lib.read_small(f, 1048576)? is .Some(data) { read(data, b"", f.ends_with("/info/attributes"), mut s)? }
     }

@@ -37,11 +37,45 @@ pub struct Changes {
     pub looked: Vec<str>
     /// Whether the index remembers old times of files that are as it has them.
     pub stale: bool = false
+    /// What git makes of files on disk whose line ends are converted, by their paths.
+    pub turned: Map<Vec<u8>, Vec<u8>> = Map.new()
 }
 
 pub const NOTHING: Version = Version { mode: 0, id: Oid { raw: [0; 20] }, on_disk: false }
 
 pub fn Changes.new() -> Changes { Changes { names: std.bytes.Bytes.new(), list: [], looked: [] } }
+
+/// The content of a file on disk as an object would have it.
+pub fn Changes.disk(c: Changes, name: [u8]) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
+    if c.turned.len() > 0 { if c.turned.lookup(std.slice.to_vec(name)) is .Some(d) { return d } }
+    let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+/// Those of some files on disk that conversion of line ends changes, as objects would have them. With `tell` git's warnings about it are said.
+pub fn turn_disk(repo: Repo, mut store: Store, index: Index, names: Vec<Vec<u8>>, tell: bool) -> Map<Vec<u8>, Vec<u8>> needs { std.sys.Env, std.os.Libc, ReadSys } fails { Pass } {
+    let out: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, names)?
+    if turns.none() { return out }
+    // Who only looks isn't stopped.
+    if turns.safe == 'y' { turns.safe = 'w' }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for n in names {
+        let r: bit.outgoing.Rule = turns.rule(n)?
+        if r.turns == '-' || std.os.lstat_bytes_code(n, mut st) != 0 || std.sys.stat_mode(st) & 0xF000 != 0x8000 { continue }
+        let .Some(d) = read_small(text(n)?, 268435456)? else { continue }
+        if !r.crlf && std.bytes.find_byte(d, 0, d.len(), '\r') == d.len() { continue }
+        // Of a file in conflict our side counts.
+        let id: Option<Oid> = .None
+        let (at, _): (u64, bool) = index.search(n)
+        let k: u64 = at
+        while k < index.count() && std.bytes.eq(index.name(k), n) { let e: IndexEntry = index.entry(k); if id.is_none() || e.stage == 2 { id = .Some(e.id) }; k += 1 }
+        let had: bool = r.turns == 'a' && if id is .Some(i) { bit.outgoing.had_crlf(mut store, i)? } else { false }
+        if tell { let said: str = turns.complaint(d, r, had, n); if !said.is_empty() { let _ = complain(said) } }
+        if bit.outgoing.clean(d, r, had) is .Some(t) { out.insert(n.clone(), t) }
+    }
+    out
+}
 
 pub fn Changes.name(c: Changes, i: u64) -> [u8] from { c } { c.names.view_range(c.list[i].at, c.list[i].to) }
 

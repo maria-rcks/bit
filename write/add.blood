@@ -237,7 +237,8 @@ priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { bit.
     if q.intent { for name in fresh { let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => fail lib.Pass {} }; puts.push(bit.index.Put { path: name.clone(), mode: ix.mode_for(name, st), id: git.Oid.hash_object(.Sha1, .Blob, b""), st: std.sys.zero_stat() }) } }
     puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     // Before the merge, so only files that weren't just read are looked at again.
-    unconverted(repo, ix.smudge_racy(repo.root, puts))?
+    let racy: bit.index.Racy = ix.smudge_racy(repo.root, puts)
+    unconverted(repo, mut ix, racy)?
     if !nothing && !ix.merge(gone, puts) { fail lib.Pass {} }
     if q.intent { for name in fresh { let .Some(at) = ix.at(name) else { fail lib.Pass {} }; ix.entries[at].ext = ix.entries[at].ext | bit.index.INTENT_TO_ADD } }
     let turned: bool = false
@@ -279,7 +280,14 @@ priv fn is_same(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, i: Item
     let link: Option<std.bytes.Bytes> = if e.mode == 0o120000u32 { .Some(bit.sys.read_link(i.path) catch { std.os.Errno { .. } => fail lib.Pass {} }) } else { .None }
     if link is .Some(to) { return git.Oid.hash_object(.Sha1, .Blob, to) == e.id }
     if !load(i.path, i.st, .None, mut raw) { fail lib.Pass {} }
-    if std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() && converts(repo, i.path)? { fail lib.Pass {} }
+    if std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() {
+        let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+        let id: lib.Oid = bit.trees.short(e.id)?
+        let store: lib.Store = lib.open_store(repo.common)?
+        let turned: Result<Option<Vec<u8>>, lib.Pass> = try bit.outgoing.taken_in(repo, mut store, i.path, raw.view_of()[from..], .Some(id))
+        lib.close_store(move store)
+        if turned? is .Some(d) { return git.Oid.hash_object(.Sha1, .Blob, d) == e.id }
+    }
     git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
 }
 
@@ -486,23 +494,19 @@ pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool) 
     let dir: str = "${repo.common}/objects"
     let lanes: Vec<u64> = [k for k in 0..std.num.min(std.tasks.Tasks.width(), items.len() / 8 + 1)]
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    // With a rule at the top, the first file git may have to convert ends the work.
-    let strict: bool = converts(repo, b"x")?
-    let parts: Vec<Vec<Named>> = std.tasks.par_map_dynamic(lanes, 1) { _ => name_some(ix, items, links, dir, next, strict) }
+    let parts: Vec<Vec<Named>> = std.tasks.par_map_dynamic(lanes, 1) { _ => name_some(ix, items, links, dir, next) }
     let named: Vec<Named> = [Named { at: 0, id: git.Oid.zero(.Sha1), mode: 0, known: false, returns: false, bad: true } for _ in 0..items.len()]
     for part in move parts { for n in move part { let at: u64 = n.at; named[at] = n } }
     let rest: Vec<u64> = []
     let ids: Vec<lib.Oid> = []
-    let kept: Vec<Vec<u8>> = []
+    for n in named { if n.bad { fail lib.Pass {} } }
+    turn_ends(repo, ix, items, dir, mut named, mut links)?
     for k in 0..named.len() {
-        if named[k].bad { fail lib.Pass {} }
-        if named[k].returns { if same_as(ix, items[k].path, named[k].id) { kept.push(items[k].path.clone()) } else if converts(repo, items[k].path)? { fail lib.Pass {} } }
         if named[k].known { continue }
         let id: lib.Oid = bit.trees.short(named[k].id)?
         rest.push(k)
         ids.push(id)
     }
-    bit.outgoing.settled_ends(repo, kept)?
     if rest.len() > 0 {
         let packs: lib.Store = lib.open_store(repo.common)?
         let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
@@ -527,11 +531,38 @@ pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool) 
     [bit.index.Put { path: items[k].path.clone(), mode: named[k].mode, id: named[k].id, st: items[k].st } for k in 0..items.len()]
 }
 
-/// Takes files off the pile until there are none, with one buffer for all of them.
-/// Whether the index holds exactly this content for a path.
-priv fn same_as(ix: bit.index.Index, path: [u8], id: git.Oid) -> bool { if ix.at(path) is .Some(i) { ix.entries[i].id == id && ix.entries[i].stage() == 0 && (ix.entries[i].mode & 0o170000u32) == 0o100000u32 } else { false } }
+/// Gives files the content the repository keeps of them where their line ends are converted, and says which would come back in another form.
+priv fn turn_ends(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, dir: str, mut named: Vec<Named>, mut links: Map<u64, std.bytes.Bytes>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items])?
+    if turns.none() { return }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Result<(), lib.Pass> = try { for k in 0..items.len() {
+        if named[k].mode == 0o120000u32 { continue }
+        let r: bit.outgoing.Rule = turns.rule(items[k].path)?
+        if r.turns == '-' || (!named[k].returns && !r.crlf) { continue }
+        if !load(items[k].path, items[k].st, .None, mut raw) { fail lib.Pass {} }
+        let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+        let had: bool = if r.turns == 'a' && ix.at(items[k].path) is .Some(i) { ix.entries[i].id != git.Oid.zero(.Sha1) && (ix.entries[i].mode & 0o170000u32) == 0o100000u32 && bit.outgoing.had_crlf(mut store, bit.trees.short(ix.entries[i].id)?)? } else { false }
+        let said: str = turns.complaint(raw.view_of()[from..], r, had, items[k].path)
+        let form: Option<Vec<u8>> = bit.outgoing.clean(raw.view_of()[from..], r, had)
+        if form is .Some(d) { named[k].id = git.Oid.hash_object(.Sha1, .Blob, d) }
+        // One that we had marked to be looked at again, and that is as it was, is nothing new.
+        let again: bool = if ix.at(items[k].path) is .Some(i) { ix.entries[i].size == 0 && ix.entries[i].id == named[k].id } else { false }
+        if !said.is_empty() && !again { let _ = lib.complain(said); if said.starts_with("fatal") { lib.ReadSys.leave(128) } }
+        let .Some(d) = form else { continue }
+        named[k].known = w.has_loose(named[k].id)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len())
+        b.push_bytes(d)
+        links.insert(k, b)
+    } }
+    lib.close_store(move store)
+    done?
+}
 
-priv fn name_some(ix: bit.index.Index, items: Vec<Item>, links: Map<u64, std.bytes.Bytes>, dir: str, next: std.sync.Atomic<u64>, strict: bool) -> Vec<Named> needs { std.sys.Fs, std.os.Libc } {
+/// Takes files off the pile until there are none, with one buffer for all of them.
+priv fn name_some(ix: bit.index.Index, items: Vec<Item>, links: Map<u64, std.bytes.Bytes>, dir: str, next: std.sync.Atomic<u64>) -> Vec<Named> needs { std.sys.Fs, std.os.Libc } {
     let out: Vec<Named> = []
     let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
     let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
@@ -545,7 +576,7 @@ priv fn name_some(ix: bit.index.Index, items: Vec<Item>, links: Map<u64, std.byt
                 n.id = git.Oid.from_sha1(std.crypto.sha1(raw))
                 n.returns = n.mode != 0o120000u32 && std.bytes.find_byte(raw, body, raw.len(), '\r') < raw.len()
                 n.known = w.has_loose(n.id)
-                n.bad = n.mode == 0 || (strict && n.returns && !same_as(ix, items[k].path, n.id))
+                n.bad = n.mode == 0
             }
             // One is enough: the others needn't start on more.
             if n.bad { next.store(items.len(), .Relaxed) }
@@ -615,9 +646,9 @@ pub fn load(path: [u8], st: std.sys.CStat, link: Option<view std.bytes.Bytes>, m
     read.is_ok() && got == size
 }
 
-/// Raises `Pass` when a filter or a rule about line ends could make one of these files differ from
-/// its object without having changed.
-pub fn unconverted(repo: lib.Repo, r: bit.index.Racy) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+/// Raises `Pass` when a filter could make one of these files differ from its object without having changed. Those whose line ends a rule
+/// converts are marked to be looked at again.
+pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     if r.odd.len() + r.same.len() == 0 { return }
     // An attributes file that only the index has counts too.
     if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
@@ -625,17 +656,8 @@ pub fn unconverted(repo: lib.Repo, r: bit.index.Racy) needs { std.sys.Env, std.o
     let paths: Vec<Vec<u8>> = [p.clone() for p in r.odd]
     for p in r.same { paths.push(p.clone()) }
     bit.outgoing.entering(repo, paths)?
-    for p in r.odd { if converts(repo, p)? { fail lib.Pass {} } }
-}
-
-/// Whether an attributes file that could speak for `path` mentions line ends.
-pub fn converts(repo: lib.Repo, path: [u8]) -> bool needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
-    let files: Vec<str> = bit.outgoing.shared_files(repo)?
-    files.push(".gitattributes")
-    for k in 0..path.len { if path[k] == '/' { files.push("${lib.text(path[0..k])?}/.gitattributes") } }
-    for f in files {
-        let .Some(data) = lib.read_small(f, 1048576)? else { continue }
-        for word in ["text", "eol", "crlf"] { if std.bytes.find(data, 0, data.len(), word) < data.len() { return true } }
-    }
-    false
+    if r.odd.len() == 0 { return }
+    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, r.odd)?
+    if turns.none() { return }
+    for p in r.odd { if turns.rule(p)?.turns != '-' { if ix.at(p) is .Some(i) { ix.entries[i].size = 0 } } }
 }

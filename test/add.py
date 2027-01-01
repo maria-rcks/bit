@@ -39,6 +39,58 @@ def modes(O, secs, seed):
                         if X[3][k]!=Y[3][k]: print('  ',k,str(X[3][k])[-330:],'\n     |',str(Y[3][k])[-330:])
                 break
     shutil.rmtree(B); print(f'fileMode=false: {n} commands, {hand} handed over, {bad} differ')
+def line_ends(O, secs, seed):
+    """Line ends that attributes files and settings convert, both ways, in files with LF, CRLF, some of each and odd bytes, and all commands that
+    look at files. Git's warnings are counted apart. A few of a thousand differ: git takes a file for changed when only its size was another one,
+    and has one line more when `core.safecrlf=true` stops a stash."""
+    import random, time
+    G=os.environ.get('GIT','/usr/bin/git'); end=time.time()+secs; r=random.Random(seed); n=hand=bad=words=0
+    B=tempfile.mkdtemp(prefix='fm-'); E={'PATH':'/usr/bin:/bin','HOME':B,'GIT_CONFIG_NOSYSTEM':'1','BLOOD_GIT_SLOW':'1','BLOOD_GIT_ORIGINAL':os.path.join(os.path.dirname(os.path.abspath(__file__)),'exit97'),'GIT_EDITOR':'true',**{f'GIT_{w}_{k}':v for w in('AUTHOR','COMMITTER') for k,v in(('NAME','a'),('EMAIL','a@b'),('DATE','1700000000 +0000'))}}
+    def run(x,*a,d): return subprocess.run([x,*a],cwd=d,env=E,capture_output=True)
+    F=['a','b.bat','d/c','d/e.bat','n1','d/n2.bat']
+    ATT=['* text=auto\n','* text=auto\n*.bat text eol=crlf\n','*.bat text\n','* text=auto eol=lf\n','* text=auto eol=crlf\n','*.bat eol=crlf\n','* -text\n','a text\nd/* eol=lf\n','* text=auto\nb.bat -text\n','*.bat binary\n','* text\n']
+    def state(d): 
+        s={k:run(G,*k.split(),d=d).stdout for k in ('ls-files -s','status --porcelain=v2','rev-parse HEAD HEAD^{tree}','stash list','diff')}; s['att']=open(d+'/.gitattributes','rb').read() if os.path.exists(d+'/.gitattributes') else None
+        for f in F:
+            p=f'{d}/{f}'; s[f]=open(p,'rb').read() if os.path.isfile(p) else None
+        return s
+    while time.time()<end:
+        m=B+'/m'; shutil.rmtree(m,ignore_errors=True); os.makedirs(m+'/d'); g=lambda *a:run(G,*a,d=m); g('init','-q','-b','main'); end_=lambda:r.choice(['\n','\r\n','\r\n']); 
+        def val(): e=end_(); return ''.join(r.choice('xyz')+(e if r.random()<.93 else end_()) for _ in range(r.choice([3,9])))+r.choice(['']*9+['\0b','a\rb\n'])
+        w=lambda f,s,mode='w': open(m+'/'+f,mode,newline='').write(s)
+        early=r.random()<.5; conf=r.choice([[],[],['core.autocrlf','true'],['core.autocrlf','input'],['core.autocrlf','input'],['core.eol','crlf']]); a0=r.choice(ATT)
+        if early: conf and g('config',*conf); r.random()<.6 and w('.gitattributes',a0)
+        for f in F[:4]: w(f,val())
+        g('add','-A'); g('add','--renormalize','.'); g('commit','-qm','one'); g('checkout','-qb','side'); f=r.choice(F[:4]); w(f,'side'+end_(),'a'); r.random()<.2 and w('.gitattributes',r.choice(ATT)); g('add','-A'); g('add','--renormalize','.'); g('commit','-qam','side'); g('checkout','-qf','main'); w(r.choice([f,f,r.choice(F[:4])]),'main'+end_(),'a'); g('commit','-qam','two')
+        if not early: conf and g('config',*conf); r.random()<.6 and w('.gitattributes',a0); r.random()<.5 and (g('add','.gitattributes'),g('add','--renormalize','.'),g('commit','-qm','att'))
+        if r.random()<.15: g('config','core.safecrlf',r.choice(['true','false','warn']))
+        for _ in range(r.randrange(1,5)):
+            f=r.choice(F); p=m+'/'+f; x=r.random()
+            if x<.25: w(f,val())
+            elif x<.35 and os.path.exists(p): d_=open(p,'rb').read(); open(p,'wb').write(d_.replace(b'\r\n',b'\n') if r.random()<.5 else d_.replace(b'\n',b'\r\n'))
+            elif x<.45: w('.gitattributes',r.choice([z for z in ATT if 'auto' in z or '-text' in z or 'binary' in z]))
+            else: w(f,r.choice(['new','line'])+end_(),'a')
+        open(B+'/p','wb').write(g('diff','main','side').stdout); time.sleep(.01) if r.random()<.5 else 0
+        for q in 'go': shutil.rmtree(f'{B}/{q}',ignore_errors=True); shutil.copytree(m,f'{B}/{q}',symlinks=True)
+        log=[]
+        for _ in range(r.randrange(1,6)):
+            f=r.choice(F); a=r.choice([['add','-A'],['add',f],['add','-u'],['add','-N',f],['commit','-am','c'],['commit','-m','c','--',f],['stash'],['stash','pop'],['stash','-u'],['checkout','side'],['checkout','-f','side'],['checkout','--',f],['reset','--hard'],['reset','-q','HEAD~1'],['merge','side'],['merge','--abort'],['merge','side','-Xours'],['rm',f],['rm','--cached',f],['mv',f,'moved'],['update-index','--add',f],['update-index','--chmod=+x',f],['add','--chmod=+x',f],['apply','../p'],['apply','--index','../p'],['apply','--cached','../p'],['apply','-3','../p'],['status'],['status','-s'],['status','--porcelain=v2'],['diff'],['diff','HEAD'],['diff','--raw'],['diff','--cached'],['diff','--stat','HEAD'],['cherry-pick','side'],['rebase','side'],['revert','--no-edit','HEAD'],['restore','--staged',f],['restore','--source=side',f],['switch','main'],['diff-files'],['diff-index','HEAD'],['ls-files','-m'],['clean','-fd'],['update-index','--refresh'],['archive','HEAD'],['hash-object',f],['hash-object','-w','--path=a',f],['blame','-s',f],['stash','--','d'],['stash','-k'],['stash','push','-S'],['commit','-m','c'],['diff',f],['diff','HEAD~1'],['diff','--name-only'],['checkout','HEAD~1'],['checkout','HEAD~1','--',f],['reset','--merge'],['add','-v',f],['diff','--check'],['grep','-c','x']]); got=[]; log.append(' '.join(a)); os.environ.get('KEEP') and (shutil.rmtree(B+'/was',ignore_errors=True), subprocess.run(['cp','-a',B+'/o',B+'/was']))
+            for q,x in (('g',G),('o',O)): z=run(x,*a,d=f'{B}/{q}'); got.append((z.returncode,z.stdout.replace(b'/g',b'/T'),z.stderr.replace(f'/{q}/'.encode(),b'/T/'),state(f'{B}/{q}')))
+            n+=1; X,Y=got
+            if Y[0]==97: hand+=1; os.environ.get('HANDS') and print('HAND',a); break
+            if (X[0],X[1],X[3])==(Y[0],Y[1],Y[3]) and X[2]!=Y[2]: words+=1; os.environ.get('WORDS_') and words<=int(os.environ['WORDS_']) and print('WORDS',log,X[2].decode()[-400:],'|',Y[2].decode()[-400:]); continue
+            if (X[0],X[3])!=(Y[0],Y[3]) or X[1:3]!=Y[1:3]:
+                bad+=1
+                if bad<=int(os.environ.get('SHOW',4)):
+                    print('DIFF',log,X[0],Y[0])
+                    if os.environ.get('KEEP'): subprocess.run(['cp','-a',B+'/was',os.environ['KEEP']+f'/{bad}'])
+                    for w,i in(('out',1),('err',2)):
+                        if X[i]!=Y[i]: print('  ',w,X[i][-250:],'|',Y[i][-250:])
+                    for k in X[3]:
+                        if X[3][k]!=Y[3][k]: print('  ',k,str(X[3][k])[-330:],'\n     |',str(Y[3][k])[-330:])
+                break
+    shutil.rmtree(B); print(f'line ends: {n} commands, {hand} handed over, {bad} differ, {words} in warnings only')
+if os.environ.get('ENDS'): line_ends(os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])); sys.exit()
 if os.environ.get('MODES'): modes(os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])); sys.exit()
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
 d = tempfile.mkdtemp(prefix='add-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()

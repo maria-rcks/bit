@@ -185,6 +185,8 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     for p in q.paths { specs.push(repo.spec(p)?) }
     let path: str = bit.env.index_of(repo)?
     if lib.named("$path.lock") { fail lib.Pass {} }
+    // Files that were only touched are no work, and aren't written again when everything else goes back.
+    bit.renew.quietly(repo)
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     if ix.extras.len() > 0 { fail lib.Pass {} }
@@ -206,7 +208,10 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
         let bad: str = unknown(repo, q, specs, [ix.path(e).to_vec() for e in ix.entries])?
         if !bad.is_empty() { std.sys.Stdio.eprintln("${bad}Did you forget to 'git add'?"); return 1 }
     }
+    let _ = ix.refresh(repo)?
+    let same: Vec<bool> = ix.fresh.clone()
     bit.write.add.scan_tracked(mut ix, specs, mut gone, mut items, .None, rules.is_some())?
+    items.retain { t => if ix.at(t.path) is .Some(i) { !same[i] } else { true } }
     // git gives up on a file behind a link, and doesn't take one for deleted where an empty folder is.
     let behind: std.bytes.Bytes = std.bytes.Bytes.new()
     let folder: std.sys.CStat = std.sys.zero_stat()
@@ -223,14 +228,6 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
         items.push(bit.write.add.Item { path: p.path.clone(), st })
     }
     bit.outgoing.sound(repo, ix)?
-    // Other rules count for what is put away than for what comes back.
-    for i in items { if bit.outgoing.speaks(i.path) { fail lib.Pass {} } }
-    for p in before { if bit.outgoing.speaks(p.path) { fail lib.Pass {} } }
-    for i in 0..gone.len() { if (gone[i] || added[i]) && bit.outgoing.speaks(ix.path(ix.entries[i])) { fail lib.Pass {} } }
-    let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync)?
-    puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
-    // On this way git speaks of line ends once more.
-    if !specs.is_empty() || q.staged { for p in puts { if bit.write.add.converts(repo, p.path)? { fail lib.Pass {} } } }
     let lost: Option<str> = .None
     let new: Vec<Vec<u8>> = []
     let empty: Vec<Vec<u8>> = []
@@ -243,9 +240,21 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
             if !top.is_empty() { lost = lib.lost_folder(repo, index, top, !q.ignored, false)? }
             if q.ignored { lib.plan_hunt_by(repo, index, true, b"", false, [], true)?.go(index.rows, index.bytes())? } else { lib.untracked_all(repo, index)? } }
         lib.close_index(move index)
-        for n in found? { if !lib.covers(specs, n) { continue }; if n[n.len() - 1] == '/' { empty.push(n.clone()) } else { if bit.trees.risky_path(n) || bit.outgoing.speaks(n) { fail lib.Pass {} }; new.push(n.clone()) } }
+        for n in found? { if !lib.covers(specs, n) { continue }; if n[n.len() - 1] == '/' { empty.push(n.clone()) } else { if bit.trees.risky_path(n) { fail lib.Pass {} }; new.push(n.clone()) } }
     }
-    if !specs.is_empty() { for n in new { if bit.write.add.converts(repo, n)? { fail lib.Pass {} } } }
+    // Who it is from is settled before anything is stored.
+    if items.len() + new.len() > 0 { let _ = person(repo, "author")?; let _ = person(repo, "committer")? }
+    // Git stores them first, and so it says first how their lines end.
+    let other: bit.index.Index = bit.index.Index.new(.Sha1)
+    let files: Vec<bit.index.Put> = []
+    if q.untracked {
+        let list: Vec<bit.write.add.Item> = []
+        for n in new { list.push(bit.write.add.Item { path: n.clone(), st: std.os.lstat_bytes(n) catch { std.os.Errno { .. } => fail lib.Pass {} } }) }
+        files = bit.write.add.store(repo, other, list, sync)?
+        files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    }
+    let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync)?
+    puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     bit.files.open_to(new)?
     bit.files.open_to(empty)?
     bit.files.open_to([p.path.clone() for p in puts])?
@@ -281,11 +290,6 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     let first: lib.Oid = record(mut store, mut w, staged, [head], author, who, b"index on ", on, true)?
     let parents: Vec<lib.Oid> = [head, first]
     if q.untracked {
-        let other: bit.index.Index = bit.index.Index.new(.Sha1)
-        let list: Vec<bit.write.add.Item> = []
-        for n in new { list.push(bit.write.add.Item { path: n.clone(), st: std.os.lstat_bytes(n) catch { std.os.Errno { .. } => fail lib.Pass {} } }) }
-        let files: Vec<bit.index.Put> = bit.write.add.store(repo, other, list, sync)?
-        files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
         if !other.merge([], files) { fail lib.Pass {} }
         let tree: lib.Oid = bit.trees.short(bit.trees.store_shared(mut other, mut store, mut w)?)?
         parents.push(record(mut store, mut w, tree, [], author, who, b"untracked files on ", on, true)?)
@@ -577,7 +581,8 @@ priv fn missing(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, tree:
         if code != std.os.ENOENT || ix.at(name).is_some() { fail lib.Pass {} }
         out.push(bit.files.Write { path: name.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
     }
-    if bit.outgoing.restoring(repo, ix, [o.path.clone() for o in out])?.contains(true) { fail lib.Pass {} }
+    let ends: Vec<bit.outgoing.Rule> = bit.outgoing.restoring(repo, ix, [o.path.clone() for o in out])?
+    for k in 0..out.len() { if out[k].mode != 0o120000u32 { out[k].ends = ends[k] } }
     out
 }
 

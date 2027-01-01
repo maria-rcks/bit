@@ -124,8 +124,8 @@ priv fn make_next(packs: Vec<Pack>, dir: str, sources: Vec<Source>, groups: Vec<
             let e: Changed = groups[g].list[i]
             let s: Source = sources[g]
             pair.bad = try {
-                load_kept(packs, dir, s, s.old[i], e.old, groups[g].old_name(i), mut kept, mut pair.old)?
-                load_kept(packs, dir, s, s.new[i], e.new, groups[g].name(i), mut kept, mut pair.new)?
+                load_kept(packs, dir, s, s.old[i], e.old, groups[g].old_name(i), mut kept, mut pair.old, groups[g])?
+                load_kept(packs, dir, s, s.new[i], e.new, groups[g].name(i), mut kept, mut pair.new, groups[g])?
                 false
             } catch { Pass {} => true }
             out.push((order[k], make_piece(groups[g], i, pair, style, mut room)))
@@ -138,14 +138,14 @@ priv fn make_next(packs: Vec<Pack>, dir: str, sources: Vec<Source>, groups: Vec<
 priv const IN_A_ROW: u64 = 12
 
 /// [[load]] into `out`, remembering what the object is built on.
-priv fn load_kept(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut kept: Kept, mut out: Vec<u8>) needs { std.os.Libc } fails { Pass } {
+priv fn load_kept(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut kept: Kept, mut out: Vec<u8>, c: Changes) needs { std.os.Libc } fails { Pass } {
     if v.mode != 0 && !v.on_disk && source.places[k].pack != LOOSE && hold_at(packs[source.places[k].pack], source.places[k], mut kept)? is .Some(held) {
         if !held.is_blob() { fail Pass {} }
         out.clear()
         out.push_bytes(kept.view(held))
         return
     }
-    out = load(packs, dir, source, k, v, name, mut kept.scratch)?
+    out = load(packs, dir, source, k, v, name, mut kept.scratch, c)?
 }
 
 /// Takes what was made for one group and format.
@@ -416,16 +416,13 @@ priv fn load_pair(packs: Vec<Pack>, dir: str, source: Source, c: Changes, i: u64
                 return Pair { old: move a, new: move b, bad: false }
             }
         }
-        Pair { old: load(packs, dir, source, source.old[i], e.old, c.old_name(i), mut scratch)?, new: load(packs, dir, source, source.new[i], e.new, c.name(i), mut scratch)?, bad: false }
+        Pair { old: load(packs, dir, source, source.old[i], e.old, c.old_name(i), mut scratch, c)?, new: load(packs, dir, source, source.new[i], e.new, c.name(i), mut scratch, c)?, bad: false }
     } catch { Pass {} => Pair { old: [], new: [], bad: true } }
 }
 
-priv fn load(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut scratch: std.compress.deflate.InflateScratch) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
+priv fn load(packs: Vec<Pack>, dir: str, source: Source, k: u64, v: Version, name: [u8], mut scratch: std.compress.deflate.InflateScratch, c: Changes) -> Vec<u8> needs { std.os.Libc } fails { Pass } {
     if v.mode == 0 { return [] }
-    if v.on_disk {
-        let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
-        return std.bytes.Bytes.into_vec(move data)
-    }
+    if v.on_disk { return c.disk(name)? }
     let at: Place = source.places[k]
     let object: Object = if at.pack == LOOSE { loose_object(dir, v.id, mut scratch)? } else {
         let slot: u64 = if source.links.len() == 0 { 0 } else { source.links[k] }
@@ -703,16 +700,14 @@ priv fn put_header(mut store: Store, c: Changes, i: u64, piece: Piece, digits: (
     let new: Oid = e.new.id
     let length: u64 = digits.1
     if e.new.on_disk {
-        let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
-        new = hash_blob(data)
+        new = hash_blob(c.disk(name)?)
         length = store.unique_length(new, length)?
     }
     // The other way around the file on disk is the old side.
     let old: Oid = e.old.id
     let old_length: u64 = digits.0
     if e.old.on_disk {
-        let .Some(data) = read_small(text(before)?, 268435456)? else { fail Pass {} }
-        old = hash_blob(data)
+        old = hash_blob(c.disk(before)?)
         old_length = store.unique_length(old, old_length)?
     }
     if old != new {

@@ -350,15 +350,31 @@ priv fn tree_of(repo: lib.Repo, mut store: lib.Store, word: str) -> lib.Oid need
 }
 
 /// Whether the file still is what the entry says, content included when times leave a doubt.
-priv fn intact(ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes) -> bool needs { std.os.Libc, lib.ReadSys } {
+/// Whether a file that was just written counts as changed all the same: a rule says that it is text, and the object has CRLF. Everybody has to look again.
+priv fn phantom(mut store: lib.Store, w: bit.files.Write) -> bool needs { std.os.Libc } {
+    if w.ends.turns != 't' { return false }
+    let o: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, w.id)
+    if o is .Ok(one) { std.bytes.find(one.data, 0, one.data.len(), "\r\n") < one.data.len() } else { false }
+}
+
+/// Whether a file is as the index has it, also when only its line ends are others, as they should be.
+priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
     let st: std.sys.CStat = std.sys.zero_stat()
-    if std.os.lstat_bytes_code(ix.path(e), mut st) != 0 || !ix.same_facts(e, st) { return false }
-    if !ix.doubtful(e) { return true }
+    let name: [u8] = ix.path(e)
+    if std.os.lstat_bytes_code(name, mut st) != 0 { return false }
+    // An entry of size 0 has been marked to be looked at again, so the size says nothing.
+    let as_marked: bit.index.Entry = e
+    if e.size == 0 { as_marked.size = (std.sys.stat_size(st) & 0xFFFFFFFF).to_u32() }
+    if !ix.same_facts(as_marked, st) { return false }
+    if e.size != 0 && !ix.doubtful(e) { return true }
     if (e.mode & 0o170000u32) == 0o120000u32 {
-        let to: Result<std.bytes.Bytes, std.os.Errno> = try bit.sys.read_link(ix.path(e))
+        let to: Result<std.bytes.Bytes, std.os.Errno> = try bit.sys.read_link(name)
         return if to is .Ok(t) { git.Oid.hash_object(.Sha1, .Blob, t) == e.id } else { false }
     }
-    bit.write.add.load(ix.path(e), st, .None, mut raw) && git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
+    if !bit.write.add.load(name, st, .None, mut raw) { return false }
+    let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+    if bit.outgoing.taken_in(repo, mut store, name, raw.view_of()[from..], .Some(bit.trees.short(e.id)?))? is .Some(d) { return git.Oid.hash_object(.Sha1, .Blob, d) == e.id }
+    git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
 }
 
 /// Raises `Pass` when a folder on the way to `path` is a link or a file. git would replace it.
@@ -449,7 +465,7 @@ priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid
             let count: u64 = p.writes.len()
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
             let failed: bool = false
-            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
+            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i); if phantom(mut store, p.writes[k]) { p.ix.entries[i].size = 0 } } } }
             for e in w.errors { errors.push(e.clone()); failed = true }
             for e in errors { std.sys.Stdio.eprintln(e) }
             if tell {
@@ -472,23 +488,19 @@ priv fn judge_racy(repo: lib.Repo, ix: bit.index.Index) needs { std.sys.Env, std
     let any: bool = for i in 0..ix.entries.len() { if ix.doubtful(ix.entries[i]) && !(knows && ix.fresh[i]) { break true } } else { false }
     if !any { return }
     let trial: bit.index.Index = ix.clone()
-    bit.write.add.unconverted(repo, trial.smudge_racy(repo.root, []))?
+    let racy: bit.index.Racy = trial.smudge_racy(repo.root, [])
+    bit.write.add.unconverted(repo, mut trial, racy)?
 }
 
 /// Says for every write whether it gets CRLF line ends. Raises `Pass` when a rule converts one otherwise.
 priv fn mark_ends(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, mut writes: Vec<bit.files.Write>, gone: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let leaving: Vec<Vec<u8>> = [g.clone() for g in gone if g.len() >= 14 && std.bytes.eq(g.view_of()[g.len() - 14..], b".gitattributes")]
-    use_ends(ix, mut writes, bit.outgoing.check(repo, ix, mut store, [w.path.clone() for w in writes], leaving)?)?
+    use_ends(mut writes, bit.outgoing.check(repo, ix, mut store, [w.path.clone() for w in writes], leaving)?)
 }
 
-priv fn use_ends(ix: bit.index.Index, mut writes: Vec<bit.files.Write>, ends: Vec<bool>) needs { std.os.Libc } fails { lib.Pass } {
-    let st: std.sys.CStat = std.sys.zero_stat()
+priv fn use_ends(mut writes: Vec<bit.files.Write>, ends: Vec<bit.outgoing.Rule>) {
     for k in 0..writes.len() {
-        if !ends[k] || (writes[k].mode & 0o170000u32) != 0o100000u32 { continue }
-        // It seemed changed because its bytes differ from the object's, which they should. When its times
-        // are the recorded ones, whether it really did is for git to say.
-        if std.os.lstat_bytes_code(writes[k].path, mut st) == 0 { if ix.at(writes[k].path) is .Some(i) { if ix.same_facts(ix.entries[i], st) { fail lib.Pass {} } } }
-        writes[k].crlf = true
+        if (writes[k].mode & 0o170000u32) == 0o100000u32 { writes[k].ends = ends[k] }
     }
 }
 
@@ -590,13 +602,13 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             if e.stage() != q.side { continue }
         }
         clear_way(ix.path(e), mut known, leaving)?
-        if e.stage() == 0 && intact(ix, e, mut raw) { fresh.push(i); continue }
+        if e.stage() == 0 && intact(repo, mut store, ix, e, mut raw)? { fresh.push(i); continue }
         // git would delete a whole folder to make room for a file.
         if std.os.lstat_bytes_code(ix.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { fail lib.Pass {} }
         writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
     }
     // Files that go are removed after the others are written, so their rules still count.
-    use_ends(ix, mut writes, bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?)?
+    use_ends(mut writes, bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?)
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
@@ -1353,7 +1365,7 @@ pub fn thin(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, r
             if dry { keeper.abandon(move l); return 0 }
             let errors: Vec<str> = bit.files.remove(p.gone, std.bytes.of_str(repo.prefix))
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
-            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
+            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i); if phantom(mut store, p.writes[k]) { p.ix.entries[i].size = 0 } } } }
             for e in w.errors { errors.push(e.clone()) }
             for e in errors { std.sys.Stdio.eprintln(e) }
             save(repo, keeper, move l, mut p.ix, p.fresh, sync, w.errors.len() > 0, [])
@@ -1509,7 +1521,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
             for e in bit.files.remove(p.gone, std.bytes.of_str(repo.prefix)) { errors.push(e.clone()) }
             let failed: bool = false
             let w: bit.files.Written = bit.files.write(store, p.writes, p.places)
-            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i) } } }
+            for k in 0..p.writes.len() { if p.ix.at(p.writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { p.ix.entries[i].note(w.facts[k]); p.fresh.push(i); if phantom(mut store, p.writes[k]) { p.ix.entries[i].size = 0 } } } }
             for i in p.modules {
                 match bit.files.make_module(p.ix.path(p.ix.entries[i]).to_vec()) {
                     .Ok(st) => { p.ix.entries[i].note(st); p.fresh.push(i) },
@@ -1718,8 +1730,6 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
         if saves && std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 { changed_here.push(ix.path(ix.entries[i]).to_vec()) }
         if noted.is_none() && std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != (ix.entries[i].mode & 0o170000u32) { fail lib.Pass {} }
     }
-    // It has warnings about line ends then.
-    for one in bit.outgoing.ends_of(repo, changed_here)? { if !(one is .Kept) { fail lib.Pass {} } }
     let gone: Vec<Vec<u8>> = []
     let leaving: Set<Vec<u8>> = Set.new()
     let writes: Vec<bit.files.Write> = []
@@ -1859,9 +1869,7 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
             modules.push(i)
             continue
         }
-        if good[i] || intact(next, e, mut raw) { fresh.push(i); continue }
-        // As new as the index, and only line ends may tell it from the commit: git knows them for equal.
-        if std.os.lstat_bytes_code(next.path(e), mut st) == 0 && next.same_facts(e, st) && std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() { if bit.write.add.converts(repo, next.path(e))? { fail lib.Pass {} } }
+        if good[i] || intact(repo, mut store, next, e, mut raw)? { fresh.push(i); continue }
         // git deletes a whole folder that is in the way, whatever is in it.
         if std.os.lstat_bytes_code(next.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !only_gone(lib.text(next.path(e))?, leaving, 0) { fail lib.Pass {} }
         writes.push(bit.files.Write { path: next.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })

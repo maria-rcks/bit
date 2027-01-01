@@ -250,6 +250,8 @@ priv fn conflicts(clashes: Vec<lib.Clash>, specs: Vec<lib.Spec>, trusts: bool) -
 
 priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: Vec<lib.Spec>, typed: Vec<str>, index: lib.Index, clashes: Vec<lib.Clash>, unborn: bool, mut attributes: lib.Attributes, mut store: lib.Store, notice: str = "") -> u8 needs { bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let c: lib.Changes = lib.Changes.new()
+    // Git looks into every file whose times changed, whatever is printed.
+    let tells: bool = true
     let files: u64 = 0
     for r in revs { if r.mode != 0 { files += 1 } }
     if files > 0 {
@@ -279,6 +281,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     }
     if revs.len() == 0 && !q.cached {
         lib.compare_disk(repo, index, specs, mut c)?
+        c.turned = lib.turn_disk(repo, mut store, index, [std.slice.to_vec(c.name(k)) for k in 0..c.list.len() if c.list[k].new.on_disk], tells)?
     } else if revs.len() == 2 && !q.cached {
         let a: lib.Oid = lib.peel_to_tree(mut store, revs[0].id)?
         let b: lib.Oid = lib.peel_to_tree(mut store, revs[1].id)?
@@ -304,7 +307,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
         let tree: lib.Object = lib.tree_of(mut store, id)?
         store.use_all()
         if index.root_tree()? != .Some(id) { store.sure(id)? }
-        compare_commit_to_disk(repo, mut store, tree, index, specs, q.shape.raw, mut c)?
+        compare_commit_to_disk(repo, mut store, tree, index, specs, q.shape.raw, tells, mut c)?
     } else { fail lib.Pass {} }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let known: Vec<Vec<u8>> = [k.name.clone() for k in clashes if lib.covers(specs, k.name)]
@@ -314,6 +317,8 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
         if q.cached { let names: Set<Vec<u8>> = Set.new(); for k in known { let _ = names.insert(k.clone()) }; c.leave_out(names) }
         if q.shape.patch && !q.cached && q.side == 0 {
             let both: Vec<lib.Many> = conflicts(clashes, specs, index.rows.modes)?
+            let turned: Map<Vec<u8>, Vec<u8>> = lib.turn_disk(repo, mut store, index, [m.name.clone() for m in both if m.now.mode != 0], tells)?
+            for k in 0..both.len() { both[k].body = turned.lookup(both[k].name) }
             let names: Vec<str> = []
             let shown: Set<Vec<u8>> = Set.new()
             for m in both { names.push(lib.text(m.name)?.clone()); let _ = shown.insert(m.name.clone()) }
@@ -328,9 +333,10 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
     lib.check_raw_attributes(repo)?
     // Before the filter: files it drops have been looked at for renames too.
     attributes.check(c.touched()?)?
-    // git shows an unchanged file in place of its object in the index. They differ when a rule that is gone by now changed
-    // the file on its way in, and then the sizes do too.
-    if revs.len() < 2 {
+    // git shows an unchanged file in place of its object in the index, if nothing converts it. They differ when a rule that is gone by now
+    // changed the file on its way in, and then the sizes do too. The object is the right one to show.
+    if revs.len() < 2 && !lib.is_alone() {
+        let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [std.slice.to_vec(c.name(i)) for i in 0..c.list.len()])?
         let ids: Vec<lib.Oid> = []
         let sizes: Vec<u64> = []
         for i in 0..c.list.len() {
@@ -339,7 +345,7 @@ priv fn compare_with(q: DiffQuery, repo: lib.Repo, revs: Vec<lib.Named>, specs: 
             if !known { continue }
             let e: lib.IndexEntry = index.entry(at)
             let size: u64 = index.rows.fact(index.bytes(), e, 36)
-            if size != 0 && e.id == c.list[i].new.id { ids.push(e.id); sizes.push(size) }
+            if size != 0 && e.id == c.list[i].new.id && turns.rule(c.name(i))?.turns == '-' { ids.push(e.id); sizes.push(size) }
         }
         for k in 0..ids.len() { if (lib.read_object(mut store, ids[k])?.data.len() & 0xFFFFFFFF) != sizes[k] { fail lib.Pass {} } }
     }
@@ -377,13 +383,18 @@ priv fn head_tree(repo: lib.Repo, mut store: lib.Store) -> lib.Oid needs { std.o
 }
 
 /// `git diff COMMIT`: the commit against the working tree, for files the index knows.
-priv fn compare_commit_to_disk(repo: lib.Repo, mut store: lib.Store, tree: lib.Object, index: lib.Index, specs: Vec<lib.Spec>, ids: bool, mut c: lib.Changes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn compare_commit_to_disk(repo: lib.Repo, mut store: lib.Store, tree: lib.Object, index: lib.Index, specs: Vec<lib.Spec>, ids: bool, tells: bool, mut c: lib.Changes) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let staged: lib.Changes = lib.Changes.new()
     lib.compare_index(mut store, tree, index, specs, mut staged)?
     let disk: lib.Changes = lib.Changes.new()
     lib.compare_disk(repo, index, specs, mut disk)?
     c.looked = disk.looked.clone()
     c.stale = disk.stale
+    // It looks into all whose times are others, also where that is all.
+    let names: Vec<Vec<u8>> = [std.slice.to_vec(disk.name(k)) for k in 0..disk.list.len() if disk.list[k].new.on_disk]
+    for l in disk.looked { let n: Vec<u8> = std.slice.to_vec(std.bytes.of_str(l)); if !names.contains(n) { names.push(n) } }
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    c.turned = lib.turn_disk(repo, mut store, index, names, tells)?
     let i: u64 = 0
     let j: u64 = 0
     while i < staged.list.len() || j < disk.list.len() {
@@ -404,8 +415,7 @@ priv fn compare_commit_to_disk(repo: lib.Repo, mut store: lib.Store, tree: lib.O
                 let new: lib.Version = disk.list[j].new
                 // Added and then deleted, or back to what the commit has.
                 let same: bool = if new.on_disk && old.mode == new.mode {
-                    let .Some(data) = lib.read_small(lib.text(staged.name(i))?, 268435456)? else { fail lib.Pass {} }
-                    lib.hash_blob(data) == old.id
+                    lib.hash_blob(c.disk(staged.name(i))?) == old.id
                 } else { old.mode == 0 && new.mode == 0 }
                 if !same { c.add(staged.name(i), old, new) }
             }
