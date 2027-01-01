@@ -38,7 +38,8 @@ struct Ask {
 }
 
 /// The side that is merged in: the object as named, its commit, and what a message calls it.
-struct Side { word: str, id: lib.Oid, commit: lib.Oid, title: str, short: str, body: Vec<u8> }
+/// `loose`: a tag that isn't kept under its own name, which never just moves us forward.
+struct Side { word: str, id: lib.Oid, commit: lib.Oid, title: str, short: str, body: Vec<u8>, loose: bool = false }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
@@ -108,7 +109,8 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.w
     for w in q.words { sides.push(side(repo, w)?) }
     if sides.len() > 1 { sides = apart(repo, was, sides)? }
     if sides.len() > 1 { fail lib.Pass {} }
-    let to: Side = if sides.is_empty() { side(repo, q.words[0])? } else { Side { word: sides[0].word.clone(), id: sides[0].id, commit: sides[0].commit, title: sides[0].title.clone(), short: sides[0].short.clone(), body: sides[0].body.clone() } }
+    let to: Side = if sides.is_empty() { side(repo, q.words[0])? } else { Side { word: sides[0].word.clone(), id: sides[0].id, commit: sides[0].commit, title: sides[0].title.clone(), short: sides[0].short.clone(), body: sides[0].body.clone(), loose: sides[0].loose } }
+    if to.loose && q.ff != .Has { q.ff = .Never }
     let all: str = "merge"
     for w in if sides.is_empty() { q.words } else { [x.word.clone() for x in sides] } { all.push(" $w") }
     let action: str = if std.os.env_bytes("GIT_REFLOG_ACTION") is .Some(v) { lib.text(v)?.clone() } else if to.word == "FETCH_HEAD" { "merge ${to.id.hex()}" } else { all }
@@ -296,7 +298,7 @@ fn side(repo: lib.Repo, typed: str) -> Side needs { std.sys.Process, std.sys.Std
     let none: bit.write.pick.Stop = bit.write.pick.Stop { text: "merge: $word - not something we can merge", status: 1 }
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let found: Option<(lib.Oid, lib.Oid, Vec<u8>)> = .None
-    let wrong: bool = false
+    let (wrong, loose): (bool, bool) = (false, false)
     let r: Result<(), lib.Pass> = try {
         let id: Option<lib.Oid> = if word == "FETCH_HEAD" { .Some(fetched(repo)?) } else {
             if !word.starts_with("@") && bit.names.doubtful(repo, word)? { fail lib.Pass {} }
@@ -314,11 +316,12 @@ fn side(repo: lib.Repo, typed: str) -> Side needs { std.sys.Process, std.sys.Std
                 for sign in ["-----BEGIN PGP", "-----BEGIN SSH", "-----BEGIN SIGNED"] { if std.bytes.find(d, 0, d.len, sign) < d.len { fail lib.Pass {} } }
                 let from: u64 = std.bytes.find(d, 0, d.len, "\n\n") + 2
                 if from < d.len { body = d[from..].to_vec() }
-                // One that isn't kept under its own name never just moves us forward.
                 let at_name: u64 = std.bytes.find(d, 0, d.len, "\ntag ") + 5
                 if at_name >= d.len { fail lib.Pass {} }
                 let name: str = lib.text(d[at_name..std.bytes.find_byte(d, at_name, d.len, '\n')])?
-                if !lib.plain_name("refs/tags/$name") || bit.names.one(repo, mut store, "refs/tags/$name")? != at { fail lib.Pass {} }
+                if !lib.plain_name("refs/tags/$name") { fail lib.Pass {} }
+                let kept: lib.Oid = if there(repo, "refs/tags/$name")? { bit.names.one(repo, mut store, "refs/tags/$name")? } else { lib.NO_ID }
+                loose = kept != at
             }
             let top: lib.Oid = lib.peel(mut store, at)?
             let last: lib.Object = lib.read_object(mut store, top)?
@@ -331,7 +334,7 @@ fn side(repo: lib.Repo, typed: str) -> Side needs { std.sys.Process, std.sys.Std
     if wrong { fail none }
     let .Some((id, commit, body)) = found else { fail none }
     let (title, short): (str, str) = called(repo, word)?
-    Side { word, id, commit, title, short, body }
+    Side { word, id, commit, title, short, body, loose }
 }
 
 /// `branch 'x'` for the title of the message, and `x` for the list of commits.
@@ -750,6 +753,7 @@ priv fn fetched_name(repo: lib.Repo) -> str needs { std.os.Libc } fails { lib.Pa
         if line.ends_with(" of .") && what.starts_with("branch '") && what.split("'").len() == 3 { return what }
         // From an address without a name for it, all there is to say is the address.
         if !what.contains(" of ") && !what.contains("'") && !what.contains(" ") { return what }
+        if what.starts_with("tag '") && what.split("' of ").len() <= 2 { return what }
         if !what.starts_with("branch '") || what.split("' of ").len() != 2 || what.ends_with(" of .") { fail lib.Pass {} }
         return what
     }

@@ -16,6 +16,8 @@ struct Ask {
     /// `--ff`, `--no-ff` or `--ff-only`.
     ff: str = ""
     stash: Option<bool> = .None
+    /// Something is said about how to merge, which a rebase takes in another way.
+    joins: bool = false
     /// Whether submodules follow: 'y', 'n', or as the settings have it.
     modules: u8 = 0
 }
@@ -59,10 +61,18 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
             "--no-autostash" => { q.stash = .Some(false) },
             "-n" | "--no-stat" => { q.merge.push("--no-stat") },
             "--no-edit" => { q.merge.push(a) },
+            "--stat" | "--squash" | "--no-squash" | "--commit" | "--no-commit" | "--signoff" | "--no-signoff" | "--log" | "--no-log" | "--allow-unrelated-histories" | "--edit" | "--verify" | "--no-verify" => { q.merge.push(a); q.joins = true },
+            "-X" | "--strategy-option" | "-s" | "--strategy" => {
+                if k >= args.len() { fail lib.Pass {} }
+                q.merge.push("--${if a == "-X" || a == "--strategy-option" { "strategy-option" } else { "strategy" }}=${lib.text(args[k])?}")
+                q.joins = true
+                k += 1
+            },
             "-t" | "--tags" | "--no-tags" | "-p" | "--prune" | "--no-prune" | "-f" | "--force" | "--no-progress" => { q.fetch.push(a) },
             "--no-recurse-submodules" | "--recurse-submodules" | "--recurse-submodules=no" | "--recurse-submodules=yes" | "--recurse-submodules=on-demand" => { q.fetch.push(a.clone()); q.modules = if a.contains("=no") || a.starts_with("--no") { 'n' } else { 'y' } },
             _ => {
                 // `--depth` too: git joins the histories as they were before the fetch, which ends in odd ways.
+                if a.starts_with("--log=") || a.starts_with("--strategy") && a.contains("=") || a.starts_with("-X") || a.starts_with("-s") { q.merge.push(a); q.joins = true; continue }
                 if a.starts_with("-") || a.is_empty() { fail lib.Pass {} }
                 q.words.push(a)
             },
@@ -127,12 +137,13 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
     if p.way == .Unsaid && !branch.is_empty() { p.way = way_of(c, "branch", .Some(branch.clone()))? }
     if p.way == .Unsaid { p.way = way_of(c, "pull", .None)? }
     if p.way == .Unsaid { p.way = .Merge; p.open = true }
+    if q.joins && p.way == .Rebase { fail lib.Pass {} }
 
     // What comes has to be something to join: git words it when it isn't.
     if q.words.len() < 2 {
         let from: str = if branch.is_empty() { "" } else if c.text("branch", .Some(branch.clone()), "remote")? is .Some(v) { lib.text(v)?.clone() } else { "" }
         if branch.is_empty() || !q.words.is_empty() && q.words[0] != from {} else if c.text("branch", .Some(branch.clone()), "merge")? is .Some(v) { p.follows = lib.text(v)?.clone() }
-    } else { for w in q.words.view_of()[1..] { if w.contains("*") || w == "tag" { fail lib.Pass {} } } }
+    }
 
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     let read: Result<(Option<lib.Oid>, str, Option<lib.Oid>), lib.Pass> = try {
@@ -168,7 +179,7 @@ fn plan(q: Ask, repo: lib.Repo) -> Plan needs { Sys } fails { lib.Pass } {
             if tip == ours && ends_with("${repo.common}/logs/$seen", tip) { p.fork = .Some(ours) }
             else { p.fork = lib.Oid.from_hex((bit.write.pick.ask(["merge-base", "--fork-point", seen, if branch.is_empty() { "HEAD" } else { branch }]) catch { bit.write.pick.Stop { .. } => "", _ => ? }).trim()) }
         }
-    } else if stash && q.stash.is_some() && !clean { fail lib.Pass {} }
+    }
     p
 }
 
