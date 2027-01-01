@@ -46,9 +46,14 @@ pub fn stashed(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { lib.ReadSys
     if !std.bytes.eq(args[from], b"show") { fail lib.Pass {} }
     let options: Vec<std.bytes.Bytes> = []
     let name: str = ""
+    // `u` for untracked files too, `o` for them alone.
+    let more: Option<u8> = .None
     for a in args.view_of()[from + 1..] {
         let w: str = lib.text(a)?
-        if w.starts_with("-") { if w == "-u" || w.contains("untracked") || w == "--" { fail lib.Pass {} }; options.push(a.clone()); continue }
+        if w == "-u" || w == "--include-untracked" { more = .Some('u'); continue }
+        if w == "--only-untracked" { more = .Some('o'); continue }
+        if w == "--no-include-untracked" || w == "--no-only-untracked" { more = .Some('-'); continue }
+        if w.starts_with("-") { if w.contains("untracked") || w == "--" { fail lib.Pass {} }; options.push(a.clone()); continue }
         if !name.is_empty() { fail lib.Pass {} }
         name = w
     }
@@ -61,13 +66,14 @@ pub fn stashed(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { lib.ReadSys
     for a in bit.sys.words(["HEAD", "HEAD"]) { options.push(a.clone()) }
     let q: DiffQuery = parse_diff(options, 0)?
     q.usual = plain
-    .Stash { which, name, query: move q }
+    .Stash { which, name, more, query: move q }
 }
 
 /// The changes of one stash, from the commit it was made on.
-pub fn show_stash(which: Option<u64>, name: str, move q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn show_stash(which: Option<u64>, name: str, more: Option<u8>, move q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_work(start)?
-    if repo.config.flag("stash", .None, "showincludeuntracked", false)? || !repo.prefix.is_empty() && repo.config.flag("diff", .None, "relative", false)? { fail lib.Pass {} }
+    let more: u8 = more ?? (if repo.config.flag("stash", .None, "showincludeuntracked", false)? { 'u' } else { '-' })
+    if !repo.prefix.is_empty() && repo.config.flag("diff", .None, "relative", false)? { fail lib.Pass {} }
     if q.usual {
         q.shape.stat = repo.config.flag("stash", .None, "showstat", true)?
         q.shape.patch = repo.config.flag("stash", .None, "showpatch", false)?
@@ -83,7 +89,7 @@ pub fn show_stash(which: Option<u64>, name: str, move q: DiffQuery, start: lib.S
         }
         lib.close_store(move store)
         let id: lib.Oid = found?
-        q.words = ["${id.hex()}^1", id.hex().clone()]
+        q.between(repo, id, more)?
         return diff(move q, lib.Start { at: 0, folders: [], sets: start.sets.clone() })?
     }
     let lines: Vec<lib.LogLine> = lib.read_reflog(repo, "refs/stash")? ?? []
@@ -94,6 +100,18 @@ pub fn show_stash(which: Option<u64>, name: str, move q: DiffQuery, start: lib.S
     }
     if which >= lines.len() { return lib.complain("fatal: log for '${if name.starts_with("stash@") { "stash" } else { "refs/stash" }}' only has ${lines.len()} entries\n") }
     let id: lib.Oid = lines[lines.len() - 1 - which].new
-    q.words = ["${id.hex()}^1", id.hex().clone()]
+    q.between(repo, id, more)?
     diff(move q, lib.Start { at: 0, folders: [], sets: start.sets.clone() })?
+}
+
+/// What to compare for a stash: the commit it was made on with its files, and with `more` what was untracked.
+priv fn DiffQuery.between(mut q: DiffQuery, repo: lib.Repo, id: lib.Oid, more: u8) needs { std.os.Libc } fails { lib.Pass } {
+    q.words = ["${id.hex()}^1", id.hex().clone()]
+    if more == '-' { return }
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let c: Result<lib.Commit, lib.Pass> = try lib.read_commit(mut store, id)
+    lib.close_store(move store)
+    let parents: Vec<lib.Oid> = c?.parents.clone()
+    if parents.len() > 2 { q.untracked = .Some(parents[2]) }
+    q.only = more == 'o'
 }
