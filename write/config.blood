@@ -74,6 +74,7 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
         match w {
             "--global" => { q.scope = 'g' }, "--system" => { q.scope = 's' }, "--local" => { q.scope = 'l' }, "--worktree" => { q.scope = 'w' },
             "--file" => { q.scope = 'f'; q.file = value ?? "" },
+            "--blob" => { q.scope = 'b'; q.file = value ?? "" },
             "--type" => { q.kind = value ?? "" },
             "--no-type" => { q.kind = "" },
             "--bool" | "--int" | "--bool-or-int" | "--path" | "--expiry-date" => { q.kind = w[2..].clone() },
@@ -131,7 +132,19 @@ fn read_all(q: Ask, repo: Option<lib.Repo>) -> lib.Config needs { Sys } fails { 
     let c: lib.Config = lib.Config.empty()
     c.home = lib.text(std.os.env_bytes("HOME") ?? std.bytes.Bytes.new())?.clone()
     if repo is .Some(r) { c.git_dir = r.git_dir.clone() }
-    let level: lib.Level = match q.scope { 'g' => .Global, 's' => .System, 'w' => .Worktree, 'f' => .Command, _ => .Local }
+    let level: lib.Level = match q.scope { 'g' => .Global, 's' => .System, 'w' => .Worktree, 'f' | 'b' => .Command, _ => .Local }
+    if q.scope == 'b' {
+        let .Some(r) = repo else { fail Stop { text: "fatal: --blob can only be used inside a git repository", status: 128 } }
+        let store: lib.Store = lib.open_store_of(r)?
+        let found: Result<Option<lib.Object>, lib.Pass> = try { let id: Option<lib.Oid> = try { .Some(bit.names.one(r, mut store, q.file)?) } catch { lib.Pass {} => .None }; if id is .Some(i) { .Some(lib.read_object(mut store, i)?) } else { .None } }
+        lib.close_store(move store)
+        let .Some(o) = found? else { fail Stop { text: "error: unable to resolve config blob '${q.file}'\nfatal: error processing config file(s)", status: 128 } }
+        if !(o.kind is .Blob) { fail Stop { text: "error: reference '${q.file}' does not point to a blob\nfatal: error processing config file(s)", status: 128 } }
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.push_bytes(o.data)
+        c.add_plain(level, "blob:${q.file}", move d)?
+        return c
+    }
     for path in files_of(q, repo, false)? {
         let .Some(d) = lib.read_small(path, 67_108_864)? else {
             if q.scope == 'f' || (q.scope == 'g' && q.what == .List) { fail Stop { text: "fatal: unable to read config file '$path': No such file or directory", status: 128 } }
@@ -144,6 +157,7 @@ fn read_all(q: Ask, repo: Option<lib.Repo>) -> lib.Config needs { Sys } fails { 
 
 /// The files of a scope: those that are read, or the one that is changed.
 fn files_of(q: Ask, repo: Option<lib.Repo>, change: bool) -> Vec<str> needs { Sys } fails { lib.Pass, Stop } {
+    if q.scope == 'b' { fail Stop { text: "fatal: writing config blobs is not supported", status: 128 } }
     if q.scope == 'f' {
         if q.file == "-" || q.file.is_empty() { fail lib.Pass {} }
         return [if q.file.starts_with("/") || repo.is_none() { q.file.clone() } else if repo is .Some(r) { "${r.prefix}${q.file}" } else { q.file.clone() }]
@@ -174,9 +188,10 @@ fn name_of(c: lib.Config, s: lib.Setting) -> str fails { lib.Pass } {
 /// Where a setting is from, before it in the output.
 fn before(q: Ask, c: lib.Config, s: lib.Setting, repo: Option<lib.Repo>, mut out: std.bytes.Bytes) fails { lib.Pass } {
     let gap: u8 = if q.nul { 0 } else { '\t' }
-    if q.scopes { out.push_str(if q.scope == 'f' { "command" } else { match s.level { .System => "system", .Global => "global", .Local => "local", .Worktree => "worktree", .Command => "command" } }); out.push_byte(gap) }
+    if q.scopes { out.push_str(if q.scope == 'f' || q.scope == 'b' { "command" } else { match s.level { .System => "system", .Global => "global", .Local => "local", .Worktree => "worktree", .Command => "command" } }); out.push_byte(gap) }
     if !q.origin { return }
     let path: str = std.path.normalize(c.paths[s.file])
+    if q.scope == 'b' { out.push_str(c.paths[s.file]); out.push_byte(gap); return }
     if s.level == .Command && q.scope != 'f' { out.push_str("command line:"); out.push_byte(gap); return }
     // git stands at the top of the working tree, and calls its files from there.
     if repo is .Some(r) { if !r.root.is_empty() && r.git_dir == "${r.root}/.git" && path.starts_with("${r.root}/.git/") { path = path[r.root.len() + 1..].clone() } else if r.root.is_empty() && path == "${r.git_dir}/config" { path = "config" } }

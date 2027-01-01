@@ -83,9 +83,9 @@ struct Piece { patch: bool, set: bool, from: u64, to: u64, trim: bool = false }
 
 /// One file to change. `data` is its new content. With `sides` it is in conflict: the base, ours and theirs. `rejects` is what
 /// didn't fit, for a file beside it.
-struct Job { new: Vec<u8>, mode: u32, drops: bool, data: Vec<u8>, sides: Vec<Vec<u8>> = [], rejects: Vec<u8> = [], fresh: bool = false }
+struct Job { new: Vec<u8>, mode: u32, drops: bool, data: Vec<u8>, sides: Vec<Vec<u8>> = [], rejects: Vec<u8> = [], fresh: bool = false, dressed: Option<Vec<u8>> = .None }
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys, transport.sys.DetachSys } {
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, Sys, transport.sys.DetachSys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let q: Ask = parse_words(args) catch { lib.Pass {} => return .Original, Stop { text, status } => { std.sys.Stdio.eprintln(text); return .Done { status } } }
     let texts: Vec<std.bytes.Bytes> = []
@@ -180,7 +180,7 @@ priv fn Ask.look_out(mut q: Ask, word: str, status: u8) fails { Stop } {
 /// Whether anything is to be changed, and not only shown.
 priv fn Ask.acts(q: Ask) -> bool { q.really || !(q.check || q.stat || q.numbers || q.summary) }
 
-priv fn answer(given: Ask, texts: Vec<std.bytes.Bytes>, names: Vec<str>, mut said: std.bytes.Bytes) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+priv fn answer(given: Ask, texts: Vec<std.bytes.Bytes>, names: Vec<str>, mut said: std.bytes.Bytes) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let q: Ask = given.clone()
     // An earlier patch without faults comes in before git sees those of the next.
     if q.space == 'e' && texts.len() > 1 && q.acts() { fail lib.Pass {} }
@@ -273,7 +273,7 @@ priv fn Ask.wants(q: Ask, p: Part) -> bool {
 }
 
 /// Works all results out, and brings them in unless `--check` only asks.
-priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts: Vec<Part>, names: Vec<str>, mut marks: Marks, mut said: std.bytes.Bytes, mut until: u64) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts: Vec<Part>, names: Vec<str>, mut marks: Marks, mut said: std.bytes.Bytes, mut until: u64) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let acts: bool = q.acts()
     let by_index: bool = q.index || q.cached
     let sync: bit.settings.Sync = bit.settings.Sync { loose: false, index: false, refs: true }
@@ -283,7 +283,7 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
         let failed: Option<u64> = .None
         let jobs: Vec<Job> = results(q, texts, repo, none, parts, names, mut marks, mut said, mut failed)?
         until = failed ?? std.u64.MAX
-        let ends: Vec<bit.outgoing.Rule> = if repo is .Some(r) { check_rules(r, parts, jobs)? } else { [] }
+        let ends: Vec<bit.outgoing.Rule> = if repo is .Some(r) { check_rules(r, parts, mut jobs)? } else { [] }
         if !acts { until = std.u64.MAX; return 0 }
         if q.space == 'e' && marks.count > 0 { return 0 }
         if failed.is_none() { remark(q, marks, mut said) }
@@ -312,7 +312,7 @@ priv fn bring(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, parts
         let now: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
         bit.settings.facts(r.config, mut now)?
         let jobs: Vec<Job> = try { results(q, texts, repo, .Some(now.clone()), parts, names, mut marks, mut said, mut failed)? } catch { Stop { text, status } => { stopped = .Some(Stop { text, status }); fail lib.Pass {} }, _ => ? }
-        if !q.cached { ends = check_rules(r, parts, jobs)? }
+        if !q.cached { ends = check_rules(r, parts, mut jobs)? }
         // Objects nobody refers to do no harm when it stops here.
         let ids: Vec<git.Oid> = store_all(r, jobs, sync.loose)?
         (move now, move jobs, move ids)
@@ -368,7 +368,7 @@ priv fn clash(repo: lib.Repo, mut ix: bit.index.Index, jobs: Vec<Job>, sync: boo
 }
 
 /// `-N`: new files are only meant to be added.
-priv fn intend(repo: lib.Repo, jobs: Vec<Job>) -> u8 needs { Sys } fails { lib.Pass } {
+priv fn intend(repo: lib.Repo, jobs: Vec<Job>) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass } {
     let words: Vec<str> = ["add", "-N", "-f", "--"]
     let _ = repo
     for j in jobs { if j.fresh { words.push(":(top,literal)${lib.text(j.new)?}") } }
@@ -763,7 +763,7 @@ priv fn check_names(parts: Vec<Part>) fails { lib.Pass } {
 struct Now { data: Vec<u8>, mode: u32, there: bool, fresh: bool = false, sides: Vec<Vec<u8>> = [], rejects: Vec<u8> = [] }
 
 /// Works out every file. Whatever is wrong is said in git's words, for all parts, and then nothing changes.
-priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, parts: Vec<Part>, names: Vec<str>, mut marks: Marks, mut said: std.bytes.Bytes, mut failed: Option<u64>) -> Vec<Job> needs { Sys } fails { lib.Pass, Stop } {
+priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, parts: Vec<Part>, names: Vec<str>, mut marks: Marks, mut said: std.bytes.Bytes, mut failed: Option<u64>) -> Vec<Job> needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let known: Map<Vec<u8>, Now> = Map.new()
     let order: Vec<Vec<u8>> = []
     let bad: bool = false
@@ -936,7 +936,7 @@ priv fn swapped(repo: Option<lib.Repo>, p: Part, now: Vec<u8>, name: str) -> Res
 priv fn mode_text(mode: u32) -> str { if mode == 0o100755u32 { "100755" } else { "100644" } }
 
 /// A file as it is before all patches, or git's words for why it can't be used.
-priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name: Vec<u8>) -> Result<Now, str> needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name: Vec<u8>) -> Result<Now, str> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     let known: std.bytes.Bytes = std.bytes.Bytes.new()
     if !q.cached && bit.write.add.through_link(name, mut known) { fail lib.Pass {} }
     let st: std.sys.CStat = std.sys.zero_stat()
@@ -977,7 +977,7 @@ priv fn loaded(q: Ask, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, name
 }
 
 /// Whether a file has the content the index knows.
-priv fn same_file(repo: Option<lib.Repo>, name: [u8], st: std.sys.CStat, e: bit.index.Entry) -> bool needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+priv fn same_file(repo: Option<lib.Repo>, name: [u8], st: std.sys.CStat, e: bit.index.Entry) -> bool needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     if !bit.write.add.load(name, st, .None, mut raw) { return false }
     if repo is .Some(r) && std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() {
@@ -1014,13 +1014,29 @@ priv fn blob_named(repo: lib.Repo, name: Vec<u8>) -> Option<Vec<u8>> needs { std
 }
 
 /// Files that something but line ends converts on their way in or out are the original's.
-priv fn check_rules(repo: lib.Repo, parts: Vec<Part>, jobs: Vec<Job>) -> Vec<bit.outgoing.Rule> needs { std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
+priv fn check_rules(repo: lib.Repo, parts: Vec<Part>, mut jobs: Vec<Job>) -> Vec<bit.outgoing.Rule> needs { bit.filters.Sys } fails { lib.Pass } {
     let paths: Vec<Vec<u8>> = []
     for p in parts { paths.push(p.old.clone()); if p.moves { paths.push(p.new.clone()) } }
     bit.outgoing.entering(repo, paths)?
     bit.files.open_to(paths)?
     let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [j.new.clone() for j in jobs])?
-    [turns.rule(j.new)? for j in jobs]
+    let out: Vec<bit.outgoing.Rule> = [turns.rule(j.new)? for j in jobs]
+    let (files, from): (Vec<bit.filters.Job>, Vec<u64>) = ([], [])
+    for k in 0..jobs.len() {
+        if jobs[k].drops || (jobs[k].mode & 0o170000u32) != 0o100000u32 || out[k].filter == 0 { continue }
+        let id: lib.Oid = bit.trees.short(git.Oid.hash_object(.Sha1, .Blob, jobs[k].data))?
+        files.push(bit.filters.Job { path: jobs[k].new.clone(), filter: out[k].filter, out: true, source: .Bytes { data: bit.outgoing.dress(jobs[k].data, out[k], id) ?? jobs[k].data.clone() } })
+        from.push(k)
+    }
+    if files.is_empty() { return out }
+    // All of them, before the first file changes.
+    let store: lib.Store = lib.open_store(repo.common)?
+    let made: Result<bit.filters.Made, lib.Pass> = try turns.run(repo, mut store, files)
+    lib.close_store(move store)
+    let m: bit.filters.Made = made?
+    for n in 0..from.len() { jobs[from[n]].dressed = m.of(n)? }
+    m.close()
+    out
 }
 
 priv fn split(d: [u8]) -> Vec<Piece> {
@@ -1232,7 +1248,7 @@ priv fn write_files(jobs: Vec<Job>, ends: Vec<bit.outgoing.Rule>, prefix: str) -
         if j.drops { gone.push(j.new.clone()); continue }
         if bit.files.make_way(j.new) is .Err(text) { std.sys.Stdio.eprintln(text); return 1 }
         let body: Vec<u8> = j.data.clone()
-        if k < ends.len() { if bit.outgoing.dress(body, ends[k]) is .Some(turned) { body = turned } }
+        if k < ends.len() { if j.dressed is .Some(d) { body = d.clone() } else if bit.outgoing.dress(body, ends[k], bit.trees.short(git.Oid.hash_object(.Sha1, .Blob, body)) catch { _ => lib.NO_ID }) is .Some(turned) { body = turned } }
         let side: Vec<u8> = j.new.clone()
         side.push_str(".apply-${bit.sys.pid()}")
         let r: Result<(), std.os.Errno> = try {

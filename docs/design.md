@@ -37,7 +37,7 @@ One program. It answers a command itself or hands the whole call to the git that
 |---|---|---|
 | `show` | commits, tags, folders and files, several at once; merges in the combined form (`--cc`, `-c`), with `-m` or `--first-parent` | `-m` with paths |
 | `diff` | commits, `A..B`, `A...B`, `--merge-base`, `--cached`, the working tree, two files of commits, `--no-index` with two files, `-R`, `--relative`, `--check`, `--ignore-blank-lines`, `-S`, `-G`, `--color-moved`, `--ws-error-highlight`; files in conflict, with `--ours`, `--theirs` and `--base` | whole folders with `--no-index`, `--patience`, `--histogram`, `--dirstat`. The data in binary patches is compressed in bit's own way, always as whole files |
-| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--pickaxe-regex`, `--pickaxe-all`, `--find-object` of a file, `--diff-filter`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--graph` with `-m` or `-z`, `--cc` with a search in changes |
+| `log`, `rev-list` | histories, ranges, `--not`, `--all` and the like, paths, formats, `--date`, `--reverse`, `--first-parent`, searches with `-S`, `-G`, `--pickaxe-regex`, `--pickaxe-all`, `--find-object` of a file, `--diff-filter`, `--grep`, `--author`, `--since`, `--decorate`, `--graph`, `--follow`, `--topo-order` and `--date-order`, `--left-right`, `--cherry-pick` and `--cherry-mark`, `--objects`, `--stdin` and `--glob` for `rev-list`, `-L` for lines, patterns and functions | `--boundary`, `--full-history`, `--filter`, `--disk-usage`, `--graph` with `-m` or `-z`, `--cc` with a search in changes |
 | `grep` | every option but these | `--and`, `--or`, `--not`, `-p`, `-W`, `--all-match` |
 | `status` | every format, `--ignored`, path patterns, `-v`; merges, picks, reverts, rebases, `am` and bisections in progress | submodules that are checked out |
 | `rev-parse`, `merge-base` | names, ranges, upstreams, reflogs, places; `--all`, `--is-ancestor`, `--fork-point`, `:/TEXT`, `^{/TEXT}` | `--octopus` |
@@ -99,7 +99,9 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `write-tree`, `read-tree`, `commit-tree`, `hash-object` | common forms, `read-tree --empty` |
 | `update-ref` | one ref, or with `--stdin`, `-z` too, any number at once: all are locked and checked before the first one changes. `prepare` keeps the locks until `commit` or `abort`. `symref-*` commands go to git |
 
-Line ends are converted both ways, as `text`, `eol`, `core.autocrlf`, `core.eol` and `core.safecrlf` say. Submodules, filters that are set up, `ident`, other encodings, SHA-256 and reftable go to the original.
+Line ends are converted both ways, as `text`, `eol`, `core.autocrlf`, `core.eol` and `core.safecrlf` say. Filters convert files as gitattributes(5) describes them: `clean` and `smudge`, or a `process` that stays, with `required` and with files that come later. What they make is collected in full before the first file changes, so a filter that fails or dies never leaves half a file, and a required one that fails leaves everything as it was. git stops in the middle then, with files missing. `git lfs` works with bit as the only git. `ident` counts too. Submodules, other encodings, SHA-256 and reftable go to the original.
+
+A command that isn't git's own is an `alias.NAME`, or a program `git-NAME` in the `PATH`.
 
 `diff`, `-diff` and `binary` in attributes files count, and so do git's 25 built-in languages: in the heading of a hunk, for `-W`, `-L :NAME` and `--word-diff`. So do `xfuncname`, `funcname`, `wordRegex` and `binary` of a `[diff "NAME"]` of your own. `textconv`, `command` and `algorithm` go to the original. `core.whitespace` and the `whitespace` attribute count in diffs; `apply` and `am` leave them to the original.
 
@@ -154,6 +156,8 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
 - **`--word-diff` of a line with a NUL byte:** git cuts the line off there, with its mark. bit shows all of it.
 - **`blame --ignore-rev`, without a git to ask:** which older line a changed one came from is a guess, in git too. bit takes the most similar one near by, in order. So it can name other lines than git does: in random edits 90 of 100 lines came out the same, and nearly all where code was only laid out anew. A line that was replaced by something else stays with the ignored commit, where git often finds it some neighbour.
+- **`rev-list --objects` with hidden commits and paths:** in 1 or 2 of 100 random ranges bit lists some objects that the other side has already. git leaves those out.
+- **`cherry-pick` and `revert` without a name to commit with:** git changes the files and then refuses. bit refuses first.
 - **`clone --reference X --dissociate`:** git 2.47 fails to check out files when `X` has everything. bit's clone works.
 - **`bisect skip A..B`:** for the one step that follows, git takes everything that leads to `A` for good, and can then name a wrong commit. bit only skips.
 - **A merge git gives up on:** it takes your changes away and puts them back, which costs you folders with nothing in them. bit looks before it touches anything. It also gets out of some conflicts with `merge --abort` where git says that an entry isn't up to date.

@@ -10,7 +10,7 @@ struct Stop { text: str, status: u8 }
 /// Where the archive goes. `held` waits until there is enough of it.
 struct Out { fd: i32, squeeze: bool, level: u8, held: std.bytes.Bytes, sent: u64 = 0, broken: bool = false }
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, Sys } {
     try { .Done { status: answer(args)? } } catch {
         lib.Pass {} => .Original,
         Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
@@ -45,7 +45,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass } {
     q
 }
 
-priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let q: Ask = parse(args)?
     let repo: lib.Repo = bit.env.open_bare()?
     bit.settings.objects(repo.config)?
@@ -65,7 +65,7 @@ priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass,
     match r? { .Ok(status) => status, .Err(s) => fail Stop { text: s.text.clone(), status: s.status } }
 }
 
-priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let word: str = q.words[0].clone()
     if !word.starts_with("@") && bit.names.doubtful(repo, word)? { fail lib.Pass {} }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
@@ -120,7 +120,15 @@ priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 ne
     // Attributes come from the tree alone.
     let folders: Set<Vec<u8>> = Set.new()
     for p in paths { let _ = folders.insert(b".gitattributes".to_vec()); for k in 0..p.len() { if p[k] == '/' { let f: Vec<u8> = p.view_of()[0..k + 1].to_vec(); f.push_str(".gitattributes"); let _ = folders.insert(f) } } }
-    let ends: Vec<bit.outgoing.Rule> = bit.outgoing.check(repo, whole, mut store, paths, [f.clone() for f in folders.items()])?
+    let going: bit.outgoing.Going = bit.outgoing.check(repo, whole, mut store, paths, [f.clone() for f in folders.items()])?
+    let parts: Map<u64, u64> = Map.new()
+    let jobs: Vec<bit.filters.Job> = []
+    for n in 0..list.len() {
+        if (list[n].mode & 0o170000u32) != 0o100000u32 || going.rules[n].filter == 0 { continue }
+        parts.insert(n, jobs.len())
+        jobs.push(bit.filters.Job { path: paths[n].clone(), filter: going.rules[n].filter, out: true, source: .Object { id: bit.trees.short(list[n].id)?, rule: going.rules[n] } })
+    }
+    let made: bit.filters.Made = bit.filters.run(going.filters, repo, mut store, jobs)?
     let out: Out = Out { fd: 1, squeeze: q.format != "tar", level: q.level, held: std.bytes.Bytes.new() }
     if !q.output.is_empty() {
         out.fd = std.os.Libc.open(q.output, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666) catch { std.os.Errno { code } => fail Stop { text: "fatal: could not create archive file '${q.output}': ${std.sys.io_of(code, "").kind.message()}", status: 128 } }
@@ -166,7 +174,11 @@ priv fn write(repo: lib.Repo, mut store: lib.Store, q: Ask, umask: u32) -> u8 ne
         let o: Result<lib.Object, lib.Pass> = try lib.read_object(mut store, id)
         let .Ok(blob) = o else { fail Stop { text: "error: cannot read '${id.hex()}'", status: 128 } }
         let data: Vec<u8> = blob.data.view_of().to_vec()
-        if (e.mode & 0o170000u32) == 0o100000u32 { if bit.outgoing.dress(data, ends[n]) is .Some(turned) { data = turned } }
+        if (e.mode & 0o170000u32) == 0o100000u32 {
+            let turned: Option<Vec<u8>> = if parts.lookup(n) is .Some(k) { made.of(k)? } else { .None }
+            if turned.is_none() { turned = bit.outgoing.dress(data, going.rules[n], id) }
+            if turned is .Some(t) { data = t.clone() }
+        }
         entry(full, e.mode, id.hex(), data, when, umask, mut out)
         out.flush(false)
         if out.broken { return 141 }

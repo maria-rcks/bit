@@ -12,7 +12,7 @@ priv const RETURNS: u8 = 32
 
 /// Answers whether an entry changed. Entries marked `fresh` already are taken as they are. The current folder is the top one. Conflicts count as fresh where `torn` is set.
 /// Raises `Pass` for others, submodules, and files that a filter converts.
-pub fn Index.refresh(mut ix: Index, repo: lib.Repo, torn: bool = false) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn Index.refresh(mut ix: Index, repo: lib.Repo, torn: bool = false) -> bool needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     for e in ix.entries { if e.stage() != 0 && !torn || (e.mode & 0o170000u32) == 0o160000u32 { fail lib.Pass {} } }
     let knows: bool = ix.fresh.len() == ix.entries.len()
     let parts: Vec<u64> = []
@@ -48,7 +48,11 @@ pub fn Index.refresh(mut ix: Index, repo: lib.Repo, torn: bool = false) -> bool 
                 let to: std.bytes.Bytes = bit.sys.read_link(ix.path(ix.entries[i])) catch { std.os.Errno { .. } => fail lib.Pass {} }
                 sure = if git.Oid.hash_object(ix.fmt, .Blob, to) != ix.entries[i].id { LEAVE } else if ix.same_facts(ix.entries[i], st) { FRESH } else { TOUCHED }
             } else {
-                if (state & READ) == 0 { unread.odd.push(ix.path(ix.entries[i]).to_vec()) }
+                if (state & READ) == 0 {
+                    unread.odd.push(ix.path(ix.entries[i]).to_vec())
+                    // Too large to be read here, but perhaps not for a filter.
+                    if std.sys.stat_size(st) > 268435456 { paths.push(ix.path(ix.entries[i]).to_vec()); read.push((i, false, false, st)) }
+                }
                 sure = LEAVE
             }
         }
@@ -61,17 +65,27 @@ pub fn Index.refresh(mut ix: Index, repo: lib.Repo, torn: bool = false) -> bool 
     if !turns.none() && !read.is_empty() {
         let raw: std.bytes.Bytes = std.bytes.Bytes.new()
         let store: lib.Store = lib.open_store(repo.common)?
-        let done: Result<(), lib.Pass> = try { for k in 0..read.len() {
+        let done: Result<(), lib.Pass> = try {
+        let files: Vec<(Vec<u8>, bit.outgoing.Rule)> = []
+        let parts: Map<u64, u64> = Map.new()
+        for k in 0..read.len() { let r: bit.outgoing.Rule = turns.rule(paths[k])?; if r.filter != 0 { parts.insert(k, files.len()); files.push((paths[k].clone(), r)) } }
+        let made: bit.filters.Made = turns.filtered(repo, mut store, files)?
+        defer made.close()
+        for k in 0..read.len() {
             let (i, returns, equal, st) = read[k]
             let r: bit.outgoing.Rule = turns.rule(paths[k])?
             // Without a carriage return, or a rule about them, the bytes are all there is to it.
-            if !returns || r.turns == '-' { continue }
+            if r.filter == 0 && !r.ident && (!returns || r.turns == '-') { continue }
             // Left alone when the index has the same.
-            if r.turns == 'a' && equal { continue }
-            if !bit.write.add.load(paths[k], st, .None, mut raw) { fail lib.Pass {} }
-            let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+            if r.filter == 0 && !r.ident && r.turns == 'a' && equal { continue }
+            let first: Option<Vec<u8>> = if parts.lookup(k) is .Some(n) { made.of(n)? } else { .None }
+            if first.is_none() && !bit.write.add.load(paths[k], st, .None, mut raw) { fail lib.Pass {} }
+            let from: u64 = if first.is_some() { 0 } else { std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1 }
             let had: bool = r.turns == 'a' && bit.outgoing.had_crlf(mut store, bit.trees.short(ix.entries[i].id)?)?
-            let same: bool = if bit.outgoing.clean(raw.view_of()[from..], r, had) is .Some(d) { git.Oid.hash_object(.Sha1, .Blob, d) == ix.entries[i].id } else { equal }
+            let body: [u8] = if first is .Some(f) { f.view_of() } else { raw.view_of()[from..] }
+            let turned: Option<Vec<u8>> = bit.outgoing.clean(body, r, had)
+            if turned.is_none() { turned = first.clone() }
+            let same: bool = if turned is .Some(d) { git.Oid.hash_object(.Sha1, .Blob, d) == ix.entries[i].id } else { equal }
             fresh[i] = same
             // Its bytes are those of the object, and still it isn't as it should be: nobody may take it for settled.
             if equal && !same { ix.entries[i].size = 0 }

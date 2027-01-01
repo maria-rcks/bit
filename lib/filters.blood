@@ -1,0 +1,373 @@
+/// Programs of the user that convert files between the working tree and objects: `filter.NAME.clean` and `smudge`, one call for each file, or
+/// `filter.NAME.process`, which stays for all of them.
+///
+/// Whatever they make is collected beside the repository first. So nobody ever sees half of it, and nothing has changed yet when one fails.
+namespace bit.filters
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+pub struct Filter { pub name: str, clean: Option<str>, smudge: Option<str>, process: Option<str>, required: bool }
+
+/// The filters that are set up.
+pub fn all(c: lib.Config) -> Vec<Filter> fails { lib.Pass } {
+    let out: Vec<Filter> = []
+    for name in lib.filters_in(c) {
+        if for f in out { if f.name == name { break true } } else { false } { continue }
+        let words: Vec<Option<str>> = []
+        for key in ["clean", "smudge", "process"] { words.push(if c.text("filter", .Some(name.clone()), key)? is .Some(v) { .Some(lib.text(v)?.clone()) } else { .None }) }
+        out.push(Filter { name: name.clone(), clean: words[0].clone(), smudge: words[1].clone(), process: words[2].clone(), required: c.flag("filter", .Some(name.clone()), "required", false)? })
+    }
+    out
+}
+
+/// What is to be converted: a file of the working tree, an object on its way into it, with the rule for the rest, or some bytes.
+pub enum Source { File, Object { id: lib.Oid, rule: bit.outgoing.Rule }, Bytes { data: Vec<u8> } }
+
+/// `filter` counts from 1, as in [[bit.outgoing.Rule]]. `out`: into the working tree.
+pub struct Job { pub path: Vec<u8>, pub filter: u64, pub out: bool, pub source: Source }
+
+/// What filters have made, in one file without a name. `parts`: for each job where its content is, or nothing when that stays as it was.
+pub struct Made { pub fd: i32, pub parts: Vec<Option<(u64, u64)>> }
+
+/// Runs the filters for all jobs. The program ends here, with git's words, when one fails that is required.
+pub fn run(filters: Vec<Filter>, repo: lib.Repo, mut store: lib.Store, jobs: Vec<Job>, late: bool = false) -> Made needs { Sys } fails { lib.Pass } {
+    let made: Made = Made { fd: -1, parts: [.None for _ in jobs] }
+    let order: Vec<u64> = [k for k in 0..jobs.len()]
+    // One program after the other, each for all of its files.
+    order.sort_by { a, b => if jobs[a].filter != jobs[b].filter { std.Ord.cmp(jobs[a].filter, jobs[b].filter) } else { std.Ord.cmp(a, b) } }
+    let at: u64 = 0
+    while at < order.len() {
+        let end: u64 = at
+        while end < order.len() && jobs[order[end]].filter == jobs[order[at]].filter { end += 1 }
+        let f: Filter = filters[jobs[order[at]].filter - 1].clone()
+        let some: Vec<u64> = order.view_of()[at..end].to_vec()
+        if f.process is .Some(program) && !program.is_empty() { stay(f, program, repo, mut store, jobs, some, late, mut made)? }
+        else { for k in some { once(f, repo, mut store, jobs[k], k, mut made)? } }
+        at = end
+    }
+    made
+}
+
+/// A file failed. Without `required` it stays as it is.
+priv fn lost(f: Filter, j: Job) needs { std.os.Libc, lib.ReadSys } {
+    if f.required { lib.die("fatal: ${std.text.from_utf8_lossy(j.path)}: ${if j.out { "smudge filter ${f.name}" } else { "clean filter '${f.name}'" }} failed\n") }
+}
+
+priv fn Made.open(mut m: Made, repo: lib.Repo) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    if m.fd >= 0 { return }
+    for dir in ["${repo.common}/objects", std.sys.Env.var("TMPDIR") ?? "/tmp", "/tmp"] {
+        let path: str = "$dir/tmp_obj_filter_${bit.sys.pid()}"
+        m.fd = std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_APPEND, 0o600) catch { std.os.Errno { .. } => -1 }
+        if m.fd >= 0 { std.os.unlink_bytes_quiet(std.bytes.of_str(path)); return }
+    }
+    fail lib.Pass {}
+}
+
+priv fn Made.size(m: Made) -> u64 needs { std.os.Libc } fails { lib.Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(m.fd, mut st) catch { std.os.Errno { .. } => fail lib.Pass {} }
+    std.sys.stat_size(st).to_u64()
+}
+
+/// Appends. The program ends when there is no room: nothing has changed by then.
+priv fn Made.add(m: Made, d: [u8]) needs { std.os.Libc, lib.ReadSys } {
+    let at: u64 = 0
+    while at < d.len {
+        let n: i64 = std.os.Libc.write(m.fd, d[at..]) catch { std.os.Errno { code } => { lib.die("fatal: cannot keep what a filter made: ${std.sys.io_of(code, "").kind.message()}\n"); 0 } }
+        at += n.to_u64()
+    }
+}
+
+/// A piece of what was made.
+pub fn read_part(fd: i32, from: u64, mut into: Vec<u8>) needs { std.os.Libc } fails { lib.Pass } {
+    let got: u64 = 0
+    while got < into.len() {
+        let n: i64 = std.os.Libc.pread(fd, mut into.slice_mut(got, into.len()), (from + got).to_i64()) catch { std.os.Errno { .. } => fail lib.Pass {} }
+        if n <= 0 { fail lib.Pass {} }
+        got += n.to_u64()
+    }
+}
+
+/// What was made of job `k`, or nothing when it stays as it was.
+pub fn Made.of(m: Made, k: u64) -> Option<Vec<u8>> needs { std.os.Libc } fails { lib.Pass } {
+    let .Some((from, size)) = m.parts[k] else { return .None }
+    // Who wants it in one piece has room for this much.
+    if size > 1073741824 { fail lib.Pass {} }
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    read_part(m.fd, from, mut out)?
+    .Some(out)
+}
+
+pub fn Made.close(m: Made) needs { std.os.Libc } { if m.fd >= 0 { std.os.close_quiet(std.os.from_raw(m.fd)) } }
+
+/// Hands the content of a job to `put`, piece by piece.
+priv fn each_piece(repo: lib.Repo, mut store: lib.Store, j: Job, mut to: std.sys.IoChild, framed: bool) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    let whole: Vec<u8> = match j.source {
+        .File => {
+            let fd: std.os.Fd = std.os.open_bytes(j.path, std.os.O_RDONLY, 0) catch { std.os.Errno { .. } => fail lib.Pass {} }
+            let piece: Vec<u8> = Vec.filled(65516, 0u8)
+            let good: Result<bool, lib.Pass> = try { loop {
+                let n: u64 = fd.read(mut piece.slice_mut(0, piece.len())) catch { std.os.Errno { .. } => fail lib.Pass {} }
+                if n == 0 { break true }
+                if !send(mut to, piece.view_of()[0..n], framed) { break false }
+            } }
+            std.os.close_quiet(move fd)
+            return good?
+        },
+        .Object { id, rule } => {
+            let d: Vec<u8> = lib.read_object(mut store, id)?.data
+            bit.outgoing.dress(d, rule, id) ?? d
+        },
+        .Bytes { data } => data.clone(),
+    }
+    let _ = repo
+    let at: u64 = 0
+    while at < whole.len() {
+        let end: u64 = std.num.min(at + 65516, whole.len())
+        if !send(mut to, whole.view_of()[at..end], framed) { return false }
+        at = end
+    }
+    true
+}
+
+priv fn send(mut to: std.sys.IoChild, d: [u8], framed: bool) -> bool {
+    if framed { return send(mut to, packet(d), false) }
+    (try to.write_all(d)).is_ok()
+}
+
+priv fn packet(d: [u8]) -> Vec<u8> {
+    let all: str = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(d.len + 4)
+    for k in 0..4u64 { out.push(all.byte(((d.len + 4) >> (12 - 4 * k)) & 15)) }
+    out.push_bytes(d)
+    out
+}
+
+// One call for each file
+
+/// The command with `%f` as the name of the file, for a shell.
+priv fn spelled(command: str, path: [u8]) -> str {
+    let name: str = "'"
+    for c in std.text.from_utf8_lossy(path).split("") { name.push(if c == "'" { "'\\''" } else if c == "!" { "'\\!'" } else { c }) }
+    name.push("'")
+    let (out, at): (str, u64) = ("", 0)
+    while at < command.len() {
+        let next: u64 = std.bytes.find_byte(command, at, command.len(), '%')
+        out.push(command[at..next])
+        if next == command.len() { break }
+        let what: u8 = if next + 1 < command.len() { command.byte(next + 1) } else { 0 }
+        if what == 'f' { out.push(name) } else if what == '%' { out.push("%") } else { out.push("%"); at = next + 1; continue }
+        at = next + 2
+    }
+    out
+}
+
+/// Whether a command is only the name of a program, and that isn't there.
+priv fn nowhere(command: str) -> bool needs { std.sys.Env, bit.sys.ProcSys, lib.StatSys } {
+    for b in std.bytes.of_str(command) { for odd in b"|&;<>()$`\\\"' \t\n*?[#~=%" { if b == odd { return false } } }
+    bit.pager.find(command).is_none()
+}
+
+priv fn once(f: Filter, repo: lib.Repo, mut store: lib.Store, j: Job, k: u64, mut made: Made) needs { Sys } fails { lib.Pass } {
+    let command: str = (if j.out { f.smudge } else { f.clean }) ?? ""
+    if command.is_empty() { lost(f, j); return }
+    let words: str = spelled(command, j.path)
+    if nowhere(words) {
+        let _ = lib.complain("error: cannot run $words: No such file or directory\nerror: cannot fork to run external filter '$command'\nerror: external filter '$command' failed\n")
+        lost(f, j)
+        return
+    }
+    made.open(repo)?
+    let from: u64 = made.size()?
+    let cmd = std.sys.Command { program: "/bin/sh", args: ["-c", "exec /bin/sh -c \"$$0\" >>/dev/fd/${made.fd}", words], cwd: repo.root.clone(), env: .None, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let code: u64 = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        // It needn't read all of it.
+        let gave: Result<bool, lib.Pass> = try each_piece(repo, mut store, j, mut child, false)
+        std.sys.IoChild.close_stdin(mut child)
+        let ended: u64 = match std.sys.IoChild.close_exit(move child)? { .Code { code } => code.to_u64(), _ => 128 }
+        let _ = gave?
+        ended
+    } catch { std.sys.IoError { .. } => fail lib.Pass {}, lib.Pass {} => fail lib.Pass {} }
+    if code != 0 {
+        let _ = lib.complain("error: external filter '$command' failed $code\nerror: external filter '$command' failed\n")
+        lost(f, j)
+        return
+    }
+    made.parts[k] = .Some((from, made.size()? - from))
+}
+
+// One program for all
+
+/// A program that stays. `gave_up`: it wants no more of them.
+priv linear struct Talk { child: std.sys.IoChild, rx: std.bytes.Bytes, at: u64, cleans: bool, smudges: bool, delays: bool }
+
+/// The other side ended, or makes no sense.
+priv struct Gone {}
+
+/// The next packet, or nothing for an empty one.
+priv fn Talk.next(mut t: Talk) -> Option<Vec<u8>> fails { Gone } {
+    t.need(4)?
+    let size: u64 = 0
+    for i in 0..4u64 { let .Some(d) = std.enc.hex_nibble(t.rx.byte(t.at + i)) else { fail Gone {} }; size = size * 16 + d.to_u64() }
+    if size == 0 { t.at += 4; return .None }
+    if size < 4 { fail Gone {} }
+    t.need(size)?
+    let out: Vec<u8> = t.rx.view_range(t.at + 4, t.at + size).to_vec()
+    t.at += size
+    .Some(out)
+}
+
+priv fn Talk.need(mut t: Talk, n: u64) fails { Gone } {
+    if t.at == t.rx.len() { t.rx.clear(); t.at = 0 }
+    if t.at > 1048576 { t.rx.consume(t.at); t.at = 0 }
+    while t.rx.len() - t.at < n {
+        let got: u64 = t.child.read_stdout_some(mut t.rx) catch { std.sys.IoError { .. } => fail Gone {} }
+        if got == 0 { fail Gone {} }
+    }
+}
+
+/// Lines up to an empty packet.
+priv fn Talk.lines(mut t: Talk) -> Vec<str> fails { Gone } {
+    let out: Vec<str> = []
+    while t.next()? is .Some(p) { let s: str = std.text.from_utf8_lossy(p).clone(); out.push(if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s }) }
+    out
+}
+
+/// What the lines up to an empty packet say about how it went, or nothing when they don't.
+priv fn Talk.status(mut t: Talk) -> str fails { Gone } {
+    let out: str = ""
+    for l in t.lines()? { if l.starts_with("status=") { out = l[7..].clone() } }
+    out
+}
+
+priv fn Talk.say(mut t: Talk, lines: Vec<Vec<u8>>) fails { Gone } {
+    let all: Vec<u8> = []
+    for l in lines { all.push_bytes(packet(l)) }
+    all.push_str("0000")
+    if !send(mut t.child, all, false) { fail Gone {} }
+}
+
+priv fn line(key: str, value: [u8]) -> Vec<u8> { let out: Vec<u8> = std.slice.to_vec(std.bytes.of_str(key)); out.push_bytes(value); out.push('\n'); out }
+
+/// Starts the program and agrees with it on what it can do. Nothing when that fails, which has been said then.
+priv fn greet(program: str, repo: lib.Repo) -> Option<Talk> needs { Sys } {
+    if nowhere(program) { let _ = lib.complain("error: cannot run $program: No such file or directory\nerror: cannot fork to run subprocess '$program'\n"); return .None }
+    let cmd = std.sys.Command { program: "/bin/sh", args: ["-c", program.clone()], cwd: repo.root.clone(), env: .None, stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { std.sys.IoError { kind, .. } => {
+        let _ = lib.complain("error: cannot run $program: ${kind.message()}\nerror: cannot fork to run subprocess '$program'\n")
+        return .None
+    } }
+    let t: Talk = Talk { child: move child, rx: std.bytes.Bytes.new(), at: 0, cleans: false, smudges: false, delays: false }
+    let odd: Result<str, Gone> = try {
+        t.say([line("git-filter-client", b""), line("version=2", b"")])?
+        let first: str = if t.next()? is .Some(p) { std.text.from_utf8_lossy(p).trim_end().clone() } else { "" }
+        if first != "git-filter-server" { "Unexpected line '$first', expected git-filter-server" } else {
+            let second: str = if t.next()? is .Some(p) { std.text.from_utf8_lossy(p).trim_end().clone() } else { "" }
+            if second != "version=2" { "Unexpected line '$second', expected version" } else {
+                let _ = t.lines()?
+                t.say([line("capability=", b"clean"), line("capability=", b"smudge"), line("capability=", b"delay")])?
+                for l in t.lines()? { if l == "capability=clean" { t.cleans = true } else if l == "capability=smudge" { t.smudges = true } else if l == "capability=delay" { t.delays = true } }
+                ""
+            }
+        }
+    }
+    match odd {
+        .Ok(words) => {
+            if words.is_empty() { return .Some(move t) }
+            let _ = lib.complain("error: $words\nerror: initialization for subprocess '$program' failed\nerror: $program died of signal 15\n")
+            t.drop()
+            .None
+        },
+        .Err(_) => { t.drop(); lib.die("fatal: the remote end hung up unexpectedly\n"); .None },
+    }
+}
+
+priv fn Talk.drop(move t: Talk) needs { std.sys.Process } { let Talk { child, .. } = move t; std.sys.IoChild.abort(move child) }
+
+/// Tells it that this was all, and waits for its end.
+priv fn Talk.end(move t: Talk) needs { std.sys.Process } { let Talk { child, .. } = move t; std.sys.IoChild.close_stdin(mut child); let _ = try std.sys.IoChild.close_exit(move child) }
+
+/// Takes the content that comes, up to an empty packet, and the last word about it. Answers the status.
+priv fn Talk.take(mut t: Talk, mut made: Made, k: u64) -> str needs { std.os.Libc, lib.ReadSys } fails { Gone, lib.Pass } {
+    let from: u64 = made.size()?
+    while t.next()? is .Some(p) { made.add(p) }
+    let last: str = t.status()?
+    if !last.is_empty() && last != "success" { return last }
+    made.parts[k] = .Some((from, made.size()? - from))
+    "success"
+}
+
+priv fn stay(f: Filter, program: str, repo: lib.Repo, mut store: lib.Store, jobs: Vec<Job>, some: Vec<u64>, late: bool, mut made: Made) needs { Sys } fails { lib.Pass } {
+    made.open(repo)?
+    let at: u64 = 0
+    while at < some.len() {
+        let .Some(t) = greet(program, repo) else { lost(f, jobs[some[at]]); at += 1; continue }
+        let waiting: Vec<u64> = []
+        let r: Result<Ended, lib.Pass> = try t.serve(f, repo, mut store, jobs, some, late, mut at, mut waiting, mut made)
+        let .Ok(how) = r else { t.drop(); fail lib.Pass {} }
+        if how == .Gone {
+            // Another one starts for the next file.
+            t.drop()
+            let _ = lib.complain("error: external filter '$program' failed\n")
+            lost(f, jobs[some[at]])
+            for k in waiting { lost(f, jobs[k]) }
+            at += 1
+            continue
+        }
+        let got: Result<(), lib.Pass> = try { if !waiting.is_empty() { collect(f, program, jobs, waiting, mut t, mut made)? } }
+        t.end()
+        got?
+        if how == .Tired { while at < some.len() { lost(f, jobs[some[at]]); at += 1 } }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Ended { Through, Tired, Gone }
+
+/// Goes through the files from `at` on, until the program wants no more or is gone. `at` is then the one it was about.
+priv fn Talk.serve(mut t: Talk, f: Filter, repo: lib.Repo, mut store: lib.Store, jobs: Vec<Job>, some: Vec<u64>, late: bool, mut at: u64, mut waiting: Vec<u64>, mut made: Made) -> Ended needs { Sys } fails { lib.Pass } {
+    while at < some.len() {
+        let k: u64 = some[at]
+        let j: Job = jobs[k]
+        if if j.out { !t.smudges } else { !t.cleans } { lost(f, j); at += 1; continue }
+        let head: Vec<Vec<u8>> = [line(if j.out { "command=smudge" } else { "command=clean" }, b""), line("pathname=", j.path)]
+        if j.source is .Object { id, .. } { head.push(line("blob=", std.bytes.of_str(id.hex()))) }
+        let patient: bool = late && j.out && t.delays && some.len() > 1
+        if patient { head.push(line("can-delay=", b"1")) }
+        // Nothing at all when it is gone.
+        let how: str = try {
+            t.say(head)?
+            if !each_piece(repo, mut store, j, mut t.child, true)? { fail Gone {} }
+            if !send(mut t.child, b"0000", false) { fail Gone {} }
+            let first: str = t.status()?
+            if first == "success" { t.take(mut made, k)? } else { first }
+        } catch { lib.Pass {} => fail lib.Pass {}, Gone {} => "" }
+        if how.is_empty() { return .Gone }
+        at += 1
+        if how == "delayed" && patient { waiting.push(k) } else if how != "success" { lost(f, j); if how == "abort" { return .Tired } }
+    }
+    .Through
+}
+
+/// Gets the files that the program asked to have more time for.
+priv fn collect(f: Filter, program: str, jobs: Vec<Job>, waiting: Vec<u64>, mut t: Talk, mut made: Made) needs { Sys } fails { lib.Pass } {
+    let open: Map<Vec<u8>, u64> = Map.new()
+    for k in waiting { open.insert(jobs[k].path.clone(), k) }
+    let good: bool = try { while open.len() > 0 {
+        t.say([line("command=", b"list_available_blobs")])?
+        let ready: Vec<Vec<u8>> = []
+        while t.next()? is .Some(p) { if lib.starts(p, b"pathname=") { ready.push(p.view_of()[9..if p[p.len() - 1] == '\n' { p.len() - 1 } else { p.len() }].to_vec()) } }
+        if t.status()? != "success" || ready.is_empty() { break }
+        for path in ready {
+            let .Some(k) = open.remove(path) else { let _ = lib.complain("error: external filter '$program' signaled that '${std.text.from_utf8_lossy(path)}' is now available although it has not been delayed earlier\n"); fail Gone {} }
+            t.say([line("command=", b"smudge"), line("pathname=", path)])?
+            if !send(mut t.child, b"0000", false) { fail Gone {} }
+            let word: str = t.status()?
+            if word == "success" { word = t.take(mut made, k)? }
+            if word != "success" { lost(f, jobs[k]) }
+        }
+    }; true } catch { Gone {} => false, lib.Pass {} => fail lib.Pass {} }
+    if !good { let _ = lib.complain("error: external filter '$program' failed\n") }
+    for k in waiting { if open.contains(jobs[k].path) { let _ = lib.complain("error: '${std.text.from_utf8_lossy(jobs[k].path)}' was not filtered properly\n"); lost(f, jobs[k]) } }
+}

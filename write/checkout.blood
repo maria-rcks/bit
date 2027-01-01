@@ -358,7 +358,7 @@ priv fn phantom(mut store: lib.Store, w: bit.files.Write) -> bool needs { std.os
 }
 
 /// Whether a file is as the index has it, also when only its line ends are others, as they should be.
-priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes) -> bool needs { bit.sys.ProcSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
     let st: std.sys.CStat = std.sys.zero_stat()
     let name: [u8] = ix.path(e)
     if std.os.lstat_bytes_code(name, mut st) != 0 { return false }
@@ -431,7 +431,7 @@ priv fn holds_work(repo: lib.Repo, dir: str, gone: Set<Vec<u8>>, depth: u64) -> 
 
 /// Files from the index or a tree.
 priv fn paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, typed: Vec<std.bytes.Bytes>, to_disk: bool, to_index: bool, tell: bool) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let specs: Vec<lib.Spec> = []
     for t in typed {
@@ -493,19 +493,14 @@ priv fn judge_racy(repo: lib.Repo, ix: bit.index.Index) needs { std.sys.Env, std
 }
 
 /// Says for every write whether it gets CRLF line ends. Raises `Pass` when a rule converts one otherwise.
-priv fn mark_ends(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, mut writes: Vec<bit.files.Write>, gone: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+priv fn mark_ends(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, mut writes: Vec<bit.files.Write>, gone: Vec<Vec<u8>>) needs { bit.sys.ProcSys, lib.ReadSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let leaving: Vec<Vec<u8>> = [g.clone() for g in gone if g.len() >= 14 && std.bytes.eq(g.view_of()[g.len() - 14..], b".gitattributes")]
-    use_ends(mut writes, bit.outgoing.check(repo, ix, mut store, [w.path.clone() for w in writes], leaving)?)
-}
-
-priv fn use_ends(mut writes: Vec<bit.files.Write>, ends: Vec<bit.outgoing.Rule>) {
-    for k in 0..writes.len() {
-        if (writes[k].mode & 0o170000u32) == 0o100000u32 { writes[k].ends = ends[k] }
-    }
+    let going: bit.outgoing.Going = bit.outgoing.check(repo, ix, mut store, [w.path.clone() for w in writes], leaving)?
+    bit.files.prepare(repo, mut store, mut writes, going)?
 }
 
 priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, specs: Vec<lib.Spec>, path: str, to_disk: bool) -> Restore
-    needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
@@ -608,9 +603,10 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
     }
     // Files that go are removed after the others are written, so their rules still count.
-    use_ends(mut writes, bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?)
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
+    let going: bit.outgoing.Going = bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?
+    bit.files.prepare(repo, mut store, mut writes, going)?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
     Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, torn }
 }
@@ -798,7 +794,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
     // A branch without a commit has the empty tree.
     let unborn: bool = head.is_none()
     let was: lib.Oid = head ?? lib.NO_ID
-    if unborn && word.is_none() && !q.stay { fail lib.Pass {} }
+    if unborn && word.is_none() && !q.stay && !(q.orphan && q.command is .Switch) { fail lib.Pass {} }
     let old: Old = Old { branch: branch.clone(), id: head, tree: .Some(if unborn { no_tree() } else { lib.read_commit(mut store, was)?.tree }) }
     let to: Target = if unborn && word.is_none() { Target { name: "HEAD", id: lib.NO_ID, tree: no_tree(), branch: .None } } else { target(q, repo, packed, mut store, word, was, branch)? }
     if q.create is .Some(name) { check_new(q, repo, packed, name)? }
@@ -808,7 +804,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
         if word.is_some() { std.sys.Stdio.eprintln("fatal: '--orphan' cannot take <start-point>"); fail Quit { status: 128 } }
         to = Target { name: "HEAD", id: lib.NO_ID, tree: no_tree(), branch: .None }
     }
-    if (q.orphan || unborn) && q.create.is_some() && !q.track.is_empty() { fail lib.Pass {} }
+    if (q.orphan || unborn && word.is_none()) && q.create.is_some() && !q.track.is_empty() { fail lib.Pass {} }
     if q.create.is_some() { if q.detach { fail lib.Pass {} } } else if !q.detach {
         // Without a branch `switch` refuses.
         if to.branch is .None && q.command is .Switch && !(to.name == "HEAD") { fail lib.Pass {} }
@@ -826,7 +822,7 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
     let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
     // Which branch the new one follows, found out before anything changes.
     let start: str = if q.guessed { if word is .Some(w) { w.clone() } else { "" } } else if to.name == "HEAD" { branch.clone() ?? "HEAD" } else { to.name.clone() }
-    let up: Option<bit.follow.Upstream> = if q.create.is_some() && !q.orphan && !unborn { bit.follow.meant(repo, packed, start)? } else { .None }
+    let up: Option<bit.follow.Upstream> = if q.create.is_some() && !q.orphan && !(unborn && word.is_none()) { bit.follow.meant(repo, packed, start)? } else { .None }
     let how: u8 = if q.create is .Some(name) && (up.is_some() || !q.track.is_empty()) { bit.follow.manner(repo, q.track, up, name)? } else { 'n' }
     if q.track == "direct" && up.is_none() { std.sys.Stdio.eprintln("fatal: cannot set up tracking information; starting point '$start' is not a branch"); fail Quit { status: 128 } }
     let left: str = ""
@@ -1081,7 +1077,7 @@ priv fn sort_reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.S
 
 /// Moves the branch to a commit, and index and files with it as far as asked.
 priv fn reset(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
     if lib.named("${repo.git_dir}/MERGE_AUTOSTASH") || (lib.read_small("${repo.git_dir}/MERGE_RR", 65536)? ?? std.bytes.Bytes.new()).len() > 0 { fail lib.Pass {} }
     if repo.config.find("reset", .None, "quiet").is_some() { fail lib.Pass {} }
@@ -1216,7 +1212,7 @@ priv fn unstaged(ix: bit.index.Index, mut out: std.bytes.Bytes) needs { std.os.L
 
 /// `reset -- PATHS`: these files in the index become what the tree has.
 priv fn unstage(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: lib.Oid, typed: Vec<std.bytes.Bytes>) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let specs: Vec<lib.Spec> = []
     for t in typed { let s: lib.Spec = repo.spec(t)?; if s.exclude { fail lib.Pass {} }; specs.push(s) }
@@ -1303,7 +1299,7 @@ pub fn able(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.S
 /// Takes index and files from one commit to another and keeps local changes, as a switch does. The refs
 /// are the caller's. Raises `Pass` with nothing changed, and answers [[REFUSED]] when local work is in the way.
 pub fn advance(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, branch: Option<str>, from: lib.Oid, to: lib.Oid, opening: str) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let old: Old = Old { branch: branch.clone(), id: .Some(from), tree: .Some(lib.read_commit(mut store, from)?.tree) }
     let next: Target = Target { name: "HEAD", id: to, tree: lib.read_commit(mut store, to)?.tree, branch: .None }
@@ -1312,7 +1308,7 @@ pub fn advance(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store
 
 /// Brings in the files of the first commit. What is there already and in its way isn't touched, and then the answer is [[REFUSED]].
 pub fn fill(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, to: lib.Oid) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let next: Target = Target { name: "HEAD", id: to, tree: lib.read_commit(mut store, to)?.tree, branch: .None }
     move_files(Ask { command: .Switch, quiet: true, merging: true }, repo, mut keeper, mut store, Old { branch: .None, id: .None, tree: .Some(no_tree()) }, next)?
@@ -1323,7 +1319,7 @@ pub fn fill(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, t
 /// Raises `Pass` with nothing changed, also when local work is in the way, unless `hands_over` is off: then git's words
 /// are said and the answer is [[REFUSED]].
 pub fn enter(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, head: lib.Oid, before: lib.Oid, tree: lib.Oid, clashes: Vec<bit.index.Clash>, unstaged: Vec<bit.index.Put>, hands_over: bool = true) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let old: Old = Old { branch: .None, id: .Some(head), tree: .Some(before) }
     let next: Target = Target { name: "HEAD", id: head, tree, branch: .None }
@@ -1333,7 +1329,7 @@ pub fn enter(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, 
 /// [[enter]] for callers that go on by themselves: when local work is in the way, git's words are said and the answer is
 /// [[REFUSED]], with nothing changed.
 pub fn bring(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, head: lib.Oid, before: lib.Oid, tree: lib.Oid, clashes: Vec<bit.index.Clash>, merging: bool = true) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let old: Old = Old { branch: .None, id: .Some(head), tree: .Some(before) }
     let next: Target = Target { name: "HEAD", id: head, tree, branch: .None }
@@ -1342,7 +1338,7 @@ pub fn bring(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, 
 
 /// Makes index and files equal the commit `id`, whatever is in them. No ref moves.
 pub fn force_to(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, id: lib.Oid, tree: lib.Oid) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     move_files(Ask { command: .Reset, force: true, quiet: true }, repo, mut keeper, mut store, Old { branch: .None, id: .Some(id), tree: .None }, Target { name: "HEAD", id, tree, branch: .None })?
 }
@@ -1351,7 +1347,7 @@ pub fn force_to(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Stor
 /// is the top one. Files with local work stay, and so do those in conflict: they are listed in `left` and `torn`. With `dry`
 /// nothing happens beyond a look at whether all of it can be done. Raises `Pass` with nothing changed.
 pub fn thin(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, rules: Option<bit.sparse.Rules>, dry: bool, mut left: Vec<str>, mut torn: Vec<str>) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
@@ -1374,7 +1370,7 @@ pub fn thin(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, r
 }
 
 priv fn plan_thin(repo: lib.Repo, mut store: lib.Store, rules: Option<bit.sparse.Rules>, path: str, mut left: Vec<str>, mut torn: Vec<str>) -> Restore
-    needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
@@ -1426,7 +1422,7 @@ pub fn replace_all(repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.S
 /// sure that there are none. Answers 0, or 1 when some file couldn't be written, which has been said then.
 /// Raises `Pass` before the first file for submodules, filters and what else [[mark_ends]] can't do.
 pub fn populate(repo: lib.Repo) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     check(repo)?
     let store: lib.Store = lib.open_store(repo.common)?
@@ -1457,7 +1453,7 @@ priv fn reset_notes(word: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Env } {
 
 /// Makes the index equal a commit and leaves the files alone.
 priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, to: Target, mut list: std.bytes.Bytes) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
@@ -1487,7 +1483,7 @@ priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.
 
 /// Brings index and files to the new tree. Answers 0, or 1 when some file couldn't be written.
 priv fn move_files(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, old: Old, to: Target) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let list: std.bytes.Bytes = std.bytes.Bytes.new()
     let status: u8 = move_all(q, repo, mut keeper, mut store, old, to, mut list)?
@@ -1497,7 +1493,7 @@ priv fn move_files(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut stor
 
 /// [[move_files]], with the changed files to list in `list`.
 priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, old: Old, to: Target, mut list: std.bytes.Bytes) -> u8
-    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
@@ -1654,7 +1650,7 @@ priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec
 /// A switch that keeps local changes: only files that differ between the two commits move, and each
 /// of them has to be as the old commit left it.
 priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool, clashing: Vec<Vec<u8>>, shows: bool) -> Restore
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
@@ -1816,7 +1812,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
 
 /// A forced switch: every tracked file becomes what the new commit has.
 priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, first: bool) -> Restore
-    needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+    needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?

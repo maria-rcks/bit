@@ -27,12 +27,18 @@ priv fn part(config: lib.Config, variable: str, role: str, key: str) -> std.byte
 
 /// `role` is `committer` or `author`. Raises `Pass` when git would have to guess, or for a date
 /// in any form but `seconds zone`.
-pub fn identity(config: lib.Config, role: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { lib.Pass } {
+pub fn identity(config: lib.Config, role: str) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
     let author: bool = role == "author"
-    let name: std.bytes.Bytes = part(config, if author { "GIT_AUTHOR_NAME" } else { "GIT_COMMITTER_NAME" }, role, "name")?
-    let mail: std.bytes.Bytes = part(config, if author { "GIT_AUTHOR_EMAIL" } else { "GIT_COMMITTER_EMAIL" }, role, "email")?
+    let mail: std.bytes.Bytes = part(config, if author { "GIT_AUTHOR_EMAIL" } else { "GIT_COMMITTER_EMAIL" }, role, "email") catch { lib.Pass {} => guessed(config, author, .None)? }
+    let name: std.bytes.Bytes = part(config, if author { "GIT_AUTHOR_NAME" } else { "GIT_COMMITTER_NAME" }, role, "name") catch { lib.Pass {} => guessed(config, author, .Some(mail.clone()))? }
     let set: std.bytes.Bytes = std.os.env_bytes(if author { "GIT_AUTHOR_DATE" } else { "GIT_COMMITTER_DATE" }) ?? std.bytes.Bytes.new()
     compose(name, mail, set)?
+}
+
+/// Whether somebody has said who they are, so that [[identity]] has nothing to guess.
+pub fn is_known(config: lib.Config, role: str) -> bool needs { std.sys.Env } {
+    let author: bool = role == "author"
+    (try part(config, if author { "GIT_AUTHOR_NAME" } else { "GIT_COMMITTER_NAME" }, role, "name")).is_ok() && (try part(config, if author { "GIT_AUTHOR_EMAIL" } else { "GIT_COMMITTER_EMAIL" }, role, "email")).is_ok()
 }
 
 /// Who moved a ref, for its log. Without a name in the settings that is the account and the machine, which is not good enough for
@@ -48,6 +54,32 @@ pub fn logged(config: lib.Config) -> std.bytes.Bytes needs { std.sys.Env, std.sy
         }
     }
     compose(name, mail, std.os.env_bytes("GIT_COMMITTER_DATE") ?? std.bytes.Bytes.new())?
+}
+
+/// What git takes where nobody has said who they are: the name of the account, and the address `mail` if that is missing. Mostly that isn't good enough, and
+/// the program ends here. A part that is set to nothing is for the original.
+priv fn guessed(config: lib.Config, author: bool, mail: Option<std.bytes.Bytes>) -> std.bytes.Bytes needs { std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    for who in ["user", if author { "author" } else { "committer" }] { if config.find(who, .None, if mail.is_some() { "name" } else { "email" }).is_some() { fail lib.Pass {} } }
+    if std.os.env_bytes(if mail.is_some() { if author { "GIT_AUTHOR_NAME" } else { "GIT_COMMITTER_NAME" } } else if author { "GIT_AUTHOR_EMAIL" } else { "GIT_COMMITTER_EMAIL" }).is_some() { fail lib.Pass {} }
+    let never: bool = config.flag("user", .None, "useconfigonly", false)?
+    let (user, full): (std.bytes.Bytes, std.bytes.Bytes) = account()?
+    let out: std.bytes.Bytes = full.clone()
+    let why: str = ""
+    if mail is .Some(m) {
+        if never { why = "no name was given and auto-detection is disabled" } else if full.is_empty() { why = "empty ident name (for <${std.text.from_utf8_lossy(m.view_of())}>) not allowed" }
+    } else {
+        if std.os.env_bytes("EMAIL") is .Some(v) && v.len() > 0 { return v.clone() }
+        out = user.clone()
+        out.push_byte('@')
+        out.push_str(machine()?)
+        if never { why = "no email was given and auto-detection is disabled" } else if lib.text(out)?.ends_with(".(none)") { why = "unable to auto-detect email address (got '${lib.text(out)?}')" }
+    }
+    if !why.is_empty() {
+        lib.die("${if author { "Author" } else { "Committer" }} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set the identity only in this repository.\n\nfatal: $why\n")
+    }
+    // The original has something to say about that afterwards.
+    if !lib.is_alone() { fail lib.Pass {} }
+    out
 }
 
 /// The account we run as, and the full name it has.

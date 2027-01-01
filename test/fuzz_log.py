@@ -28,11 +28,17 @@ def ranges(seed, odd):
             a=[r.choice([['rev-list'],['log','--format=%H %P'],['log','--oneline'],['rev-list','--count']]) ,o,w,['--',*r.sample('abcd',r.choice([1,1,2]))]]; a=sum(a,[])
             # A search leaves holes in a drawing.
             if r.random()<.3: a=['log',r.choice(['--graph','--graph','--graph --date-order']),r.choice(['--oneline','--format=%H','--stat','--format=medium','-p','--color --oneline']),*r.sample(['--no-merges','--merges','--grep=c[0-5]','--grep=c1','--author=a',f'--until={t-3600}',f'--since={t-9000}','-4','--skip=1','--first-parent',*['-S1','-S2','-G[01]','-G3','--diff-filter=A','--diff-filter=M']*(2 if os.environ.get('HOLES') else 1)],r.choice([1,1,2,3])),*r.choice([[],[b()],[b(),b()],['--all'],w]),*r.choice([[],[],['--','a']])]; a=sum((x.split() for x in a),[])
-            x,y=run(G,*a),run(BIT,*a); n+=1
+            given=None
+            # What commits lead to, and words from the standard input.
+            if r.random()<.25 or os.environ.get('OBJECTS'):
+                u=w+r.choice([[],[],[],[f'{b()}:'],[f'{b()}:a'],['--all'],['--branches=b1*'],['--glob=heads/b[2-4]'],['--not','--branches=b0']]); a=['rev-list','--objects',*r.sample(['--no-object-names','--count','--reverse','-3','--topo-order','--no-merges'],r.choice([0,0,1]))]
+                if r.random()<.4: given=('\n'.join(u)+'\n'+r.choice(['','','--\na\n'])).encode(); a+=r.choice([[],['--not',b()]])+['--stdin']
+                else: a+=u+r.choice([[],[],['--','a'],['--','b','c']])
+            x,y=run(G,*a,i=given),run(BIT,*a,i=given); n+=1
             if y.returncode==97: hand+=1; os.environ.get('HANDS') and print('HAND',a); continue
             if (x.returncode,x.stdout)!=(y.returncode,y.stdout):
                 bad+=1
-                if bad<=int(os.environ.get('SHOW',2)): print('DIFF',a,x.returncode,y.returncode,x.stderr[-200:],y.stderr[-200:]); print(' git',x.stdout.decode()[:500]); print(' bit',y.stdout.decode()[:500])
+                if bad<=int(os.environ.get('SHOW',2)): print('DIFF',a,given,x.returncode,y.returncode,x.stderr[-200:],y.stderr[-200:]); print(' git',x.stdout.decode()[:500]); print(' bit',y.stdout.decode()[:500])
             if os.environ.get('KEEP') and bad==1: shutil.copytree(d,os.environ['KEEP']+'/repo',symlinks=True); print(a); return
     shutil.rmtree(B); print(f'ranges with paths: {n} calls, {hand} handed over, {bad} differ')
 def dates(seed):

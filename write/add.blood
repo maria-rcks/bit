@@ -5,7 +5,7 @@ namespace bit.write.add
 
 bundle Sys = { std.sys.Stdio, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 
-pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { std.sys.Process, Sys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     try { .Done { status: answer(args)? } } catch {
         Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
@@ -72,7 +72,7 @@ priv fn hint(repo: lib.Repo, key: str, text: str) -> str fails { lib.Pass } {
     "\nhint: $text$last"
 }
 
-priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+priv fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let q: Ask = parse(args)?
     let repo: lib.Repo = bit.env.open_shared()?
     if std.sys.Env.var("GIT_ADVICE").is_some() { fail lib.Pass {} }
@@ -159,7 +159,7 @@ pub fn outside(repo: lib.Repo, t: str) -> bool needs { std.os.Libc, lib.ReadSys,
 /// what git says when a path names nothing.
 struct Made { index: Option<std.bytes.Bytes>, said: str, refused: Vec<Vec<u8>>, wrong: Option<str>, unmet: Vec<str> = [], beyond: Vec<str> = [] }
 
-priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn work(repo: lib.Repo, path: str, q: Ask, sync: bool) -> Made needs { std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let specs: Vec<lib.Spec> = q.specs.clone()
     let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
@@ -274,13 +274,13 @@ priv fn keep_empty(repo: lib.Repo, sync: bool) needs { std.sys.Fs, std.os.Libc, 
 }
 
 /// Whether a file whose facts changed still has the content and mode the index knows.
-priv fn is_same(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, i: Item) -> bool needs { lib.ReadSys, std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
+priv fn is_same(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, i: Item) -> bool needs { bit.sys.ProcSys, std.sys.Process, lib.ReadSys, std.sys.Env, std.os.Libc, lib.StatSys } fails { lib.Pass } {
     if ix.mode_for(i.path, i.st) != e.mode || (e.ext & bit.index.INTENT_TO_ADD) != 0 { return false }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let link: Option<std.bytes.Bytes> = if e.mode == 0o120000u32 { .Some(bit.sys.read_link(i.path) catch { std.os.Errno { .. } => fail lib.Pass {} }) } else { .None }
     if link is .Some(to) { return git.Oid.hash_object(.Sha1, .Blob, to) == e.id }
     if !load(i.path, i.st, .None, mut raw) { fail lib.Pass {} }
-    if std.bytes.find_byte(raw, 0, raw.len(), '\r') < raw.len() {
+    if bit.outgoing.could_turn(repo, raw) {
         let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
         let id: lib.Oid = bit.trees.short(e.id)?
         let store: lib.Store = lib.open_store(repo.common)?
@@ -481,16 +481,18 @@ struct Named { at: u64, id: git.Oid, mode: u32, known: bool, returns: bool, bad:
 
 /// Names every file, then stores what is new. Contents aren't kept in between: reading a file twice
 /// costs less than holding all of them.
-pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool) -> Vec<bit.index.Put> needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool) -> Vec<bit.index.Put> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let links: Map<u64, std.bytes.Bytes> = Map.new()
+    bit.outgoing.entering(repo, [i.path.clone() for i in items])?
+    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items])?
+    if !turns.none() { filter_first(repo, ix, turns, items, mut links)? }
     for k in 0..items.len() {
-        // git streams very large files into a pack.
-        if std.sys.stat_size(items[k].st) > 268435456 { fail lib.Pass {} }
+        // git streams very large files into a pack. What a filter makes of one is another matter.
+        if std.sys.stat_size(items[k].st) > 268435456 && !links.contains(k) { fail lib.Pass {} }
         if (std.sys.stat_mode(items[k].st).to_u32() & 0o170000u32) == 0o120000u32 {
             links.insert(k, bit.sys.read_link(items[k].path) catch { std.os.Errno { .. } => fail lib.Pass {} })
         }
     }
-    bit.outgoing.entering(repo, [i.path.clone() for i in items])?
     let dir: str = "${repo.common}/objects"
     let lanes: Vec<u64> = [k for k in 0..std.num.min(std.tasks.Tasks.width(), items.len() / 8 + 1)]
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -500,7 +502,7 @@ pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool) 
     let rest: Vec<u64> = []
     let ids: Vec<lib.Oid> = []
     for n in named { if n.bad { fail lib.Pass {} } }
-    turn_ends(repo, ix, items, dir, mut named, mut links)?
+    turn_ends(repo, turns, ix, items, dir, mut named, mut links)?
     for k in 0..named.len() {
         if named[k].known { continue }
         let id: lib.Oid = bit.trees.short(named[k].id)?
@@ -532,8 +534,7 @@ pub fn store(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, sync: bool) 
 }
 
 /// Gives files the content the repository keeps of them where their line ends are converted, and says which would come back in another form.
-priv fn turn_ends(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, dir: str, mut named: Vec<Named>, mut links: Map<u64, std.bytes.Bytes>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
-    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [i.path.clone() for i in items])?
+priv fn turn_ends(repo: lib.Repo, turns: bit.outgoing.Turns, ix: bit.index.Index, items: Vec<Item>, dir: str, mut named: Vec<Named>, mut links: Map<u64, std.bytes.Bytes>) needs { std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     if turns.none() { return }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let w: bit.objects.Writer = bit.objects.Writer.at(dir, .Sha1)
@@ -541,10 +542,10 @@ priv fn turn_ends(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, dir: st
     let done: Result<(), lib.Pass> = try { for k in 0..items.len() {
         if named[k].mode == 0o120000u32 { continue }
         let r: bit.outgoing.Rule = turns.rule(items[k].path)?
-        if r.turns == '-' || (!named[k].returns && !r.crlf) { continue }
+        if links.contains(k) || r.turns == '-' || (!named[k].returns && !r.crlf) { continue }
         if !load(items[k].path, items[k].st, .None, mut raw) { fail lib.Pass {} }
         let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
-        let had: bool = if r.turns == 'a' && ix.at(items[k].path) is .Some(i) { ix.entries[i].id != git.Oid.zero(.Sha1) && (ix.entries[i].mode & 0o170000u32) == 0o100000u32 && bit.outgoing.had_crlf(mut store, bit.trees.short(ix.entries[i].id)?)? } else { false }
+        let had: bool = r.turns == 'a' && had_before(ix, items[k].path, mut store)?
         let said: str = turns.complaint(raw.view_of()[from..], r, had, items[k].path)
         let form: Option<Vec<u8>> = bit.outgoing.clean(raw.view_of()[from..], r, had)
         if form is .Some(d) { named[k].id = git.Oid.hash_object(.Sha1, .Blob, d) }
@@ -557,6 +558,48 @@ priv fn turn_ends(repo: lib.Repo, ix: bit.index.Index, items: Vec<Item>, dir: st
         b.push_bytes(d)
         links.insert(k, b)
     } }
+    lib.close_store(move store)
+    done?
+}
+
+/// Whether the index has text with CRLF for a file.
+priv fn had_before(ix: bit.index.Index, path: [u8], mut store: lib.Store) -> bool needs { std.os.Libc } fails { lib.Pass } {
+    let .Some(i) = ix.at(path) else { return false }
+    ix.entries[i].id != git.Oid.zero(.Sha1) && (ix.entries[i].mode & 0o170000u32) == 0o100000u32 && bit.outgoing.had_crlf(mut store, bit.trees.short(ix.entries[i].id)?)?
+}
+
+/// Puts the finished content of files that a filter or `ident` converts into `contents`. All filters are through before anything is stored.
+priv fn filter_first(repo: lib.Repo, ix: bit.index.Index, turns: bit.outgoing.Turns, items: Vec<Item>, mut contents: Map<u64, std.bytes.Bytes>) needs { bit.filters.Sys } fails { lib.Pass } {
+    let (some, files, plain): (Vec<u64>, Vec<(Vec<u8>, bit.outgoing.Rule)>, Vec<(u64, bit.outgoing.Rule)>) = ([], [], [])
+    for k in 0..items.len() {
+        if (std.sys.stat_mode(items[k].st).to_u32() & 0o170000u32) != 0o100000u32 { continue }
+        let r: bit.outgoing.Rule = turns.rule(items[k].path)?
+        if r.filter != 0 { some.push(k); files.push((items[k].path.clone(), r)) } else if r.ident { plain.push((k, r)) }
+    }
+    if some.is_empty() && plain.is_empty() { return }
+    let store: lib.Store = lib.open_store(repo.common)?
+    let done: Result<(), lib.Pass> = try {
+        let made: bit.filters.Made = turns.filtered(repo, mut store, files)?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        let end: u64 = some.len()
+        for n in 0..end + plain.len() {
+            let (k, r): (u64, bit.outgoing.Rule) = if n < end { (some[n], files[n].1) } else { plain[n - end] }
+            let first: Option<Vec<u8>> = if n < end { made.of(n)? } else { .None }
+            if first.is_none() {
+                // Nobody converted it. What is left is done like for any other.
+                if std.sys.stat_size(items[k].st) > 268435456 || !load(items[k].path, items[k].st, .None, mut raw) { fail lib.Pass {} }
+                first = .Some(raw.view_range(std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1, raw.len()).to_vec())
+            }
+            let body: Vec<u8> = first ?? []
+            let had: bool = r.turns == 'a' && had_before(ix, items[k].path, mut store)?
+            let said: str = turns.complaint(body, r, had, items[k].path)
+            if !said.is_empty() { let _ = lib.complain(said); if said.starts_with("fatal") { lib.ReadSys.leave(128) } }
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_bytes(bit.outgoing.clean(body, r, had) ?? body)
+            contents.insert(k, b)
+        }
+        made.close()
+    }
     lib.close_store(move store)
     done?
 }
@@ -656,8 +699,7 @@ pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) n
     let paths: Vec<Vec<u8>> = [p.clone() for p in r.odd]
     for p in r.same { paths.push(p.clone()) }
     bit.outgoing.entering(repo, paths)?
-    if r.odd.len() == 0 { return }
-    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, r.odd)?
+    let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, paths)?
     if turns.none() { return }
-    for p in r.odd { if turns.rule(p)?.turns != '-' { if ix.at(p) is .Some(i) { ix.entries[i].size = 0 } } }
+    for p in paths { if !turns.rule(p)?.idle() { if ix.at(p) is .Some(i) { ix.entries[i].size = 0 } } }
 }

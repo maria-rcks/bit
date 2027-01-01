@@ -2,8 +2,24 @@
 /// The current folder is the top one.
 namespace bit.files
 
-/// A file to write, and the rule for its line ends.
-pub struct Write { pub path: Vec<u8>, pub mode: u32, pub id: lib.Oid, pub ends: bit.outgoing.Rule = bit.outgoing.Rule { turns: '-', crlf: false } }
+/// A file to write, and the rule for its line ends. `made`: what a filter made of it, as a part of [[bit.filters.Made]].
+pub struct Write { pub path: Vec<u8>, pub mode: u32, pub id: lib.Oid, pub ends: bit.outgoing.Rule = bit.outgoing.Rule { turns: '-', crlf: false }, pub made: Option<(i32, u64, u64)> = .None }
+
+/// Gives each write its rule and runs the filters, before anything changes. The program ends here when one fails that is required.
+pub fn prepare(repo: lib.Repo, mut store: lib.Store, mut writes: Vec<Write>, going: bit.outgoing.Going) needs { bit.filters.Sys } fails { lib.Pass } {
+    let (jobs, from): (Vec<bit.filters.Job>, Vec<u64>) = ([], [])
+    for k in 0..writes.len() {
+        if (writes[k].mode & 0o170000u32) != 0o100000u32 { continue }
+        writes[k].ends = going.rules[k]
+        if going.rules[k].filter == 0 { continue }
+        jobs.push(bit.filters.Job { path: writes[k].path.clone(), filter: going.rules[k].filter, out: true, source: .Object { id: writes[k].id, rule: going.rules[k] } })
+        from.push(k)
+    }
+    if jobs.is_empty() { return }
+    // The file they are in stays open until the end.
+    let made: bit.filters.Made = bit.filters.run(going.filters, repo, mut store, jobs, true)?
+    for n in 0..from.len() { if made.parts[n] is .Some((at, size)) { writes[from[n]].made = .Some((made.fd, at, size)) } }
+}
 
 /// What became of the writes: each file's new facts, and git's words for what failed.
 pub struct Written { pub facts: Vec<std.sys.CStat>, pub errors: Vec<str> }
@@ -239,7 +255,7 @@ priv fn write_one(store: lib.Store, w: Write, place: lib.Place, mut desk: Desk, 
 priv fn put_file(w: Write, start: u64, mut desk: Desk, mut st: std.sys.CStat) -> Option<str> needs { std.os.Libc } {
     let name: str = std.text.from_utf8_lossy(w.path)
     let from: u64 = start
-    if w.ends.crlf && w.mode != 0o120000u32 { if bit.outgoing.dress(desk.data.view_of()[from..], w.ends) is .Some(turned) { desk.data = turned; from = 0 } }
+    if !w.ends.idle() && w.made.is_none() && w.mode != 0o120000u32 { if bit.outgoing.dress(desk.data.view_of()[from..], w.ends, w.id) is .Some(turned) { desk.data = turned; from = 0 } }
     if kind_of(w.path, mut st) != 0 { std.os.unlink_bytes_quiet(w.path) }
     let code: i32 = try {
         if w.mode == 0o120000u32 {
@@ -248,7 +264,19 @@ priv fn put_file(w: Write, start: u64, mut desk: Desk, mut st: std.sys.CStat) ->
             0
         } else {
             let fd: std.os.Fd = std.os.open_bytes(w.path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, if w.mode == 0o100755u32 { 0o777u32 } else { 0o666u32 })?
-            let r: Result<std.sys.CStat, std.os.Errno> = try { std.os.write_all(fd, desk.data.view_of()[from..])?; fd.fstat()? }
+            let r: Result<std.sys.CStat, std.os.Errno> = try {
+                if w.made is .Some((made, at, size)) {
+                    let piece: Vec<u8> = Vec.filled(std.num.min(size, 1048576), 0u8)
+                    let done: u64 = 0
+                    while done < size {
+                        if size - done < piece.len() { piece.truncate(size - done) }
+                        bit.filters.read_part(made, at + done, mut piece) catch { lib.Pass {} => fail std.os.Errno { code: std.os.EIO } }
+                        std.os.write_all(fd, piece)?
+                        done += piece.len()
+                    }
+                } else { std.os.write_all(fd, desk.data.view_of()[from..])? }
+                fd.fstat()?
+            }
             std.os.close(move fd)?
             st = r?
             0

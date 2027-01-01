@@ -1,0 +1,179 @@
+/// Commands that aren't git's own: programs called `git-NAME`, and the `alias.NAME` of the user.
+namespace bit.extra
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+/// Git's own commands. Nobody can put another meaning on these.
+priv const OWN: str = " add am annotate apply archive bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-cache credential-store daemon describe diagnose diff diff-files diff-index diff-tree difftool fast-export fast-import fetch fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects gc get-tar-commit-id grep hash-object help hook http-backend http-fetch http-push imap-send index-pack init init-db instaweb interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes pack-objects pack-redundant pack-refs patch-id pickaxe prune prune-packed pull push quiltimport range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd remote-ftp remote-ftps remote-http remote-https repack replace replay request-pull rerere reset restore rev-list rev-parse revert rm send-pack shell shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule subtree switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree "
+
+fn is_own(name: str) -> bool { name.starts_with("blood-") || (!name.contains(" ") && OWN.contains(" $name ")) }
+
+/// What is to be done: another command line, or nothing any more.
+pub enum Next { Go { args: Vec<std.bytes.Bytes> }, Over { status: u8 } }
+
+fn bytes(s: str) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(s); b }
+
+/// Replaces aliases until the command is one of git's. A program of another name is run here.
+pub fn expand(args: Vec<std.bytes.Bytes>) -> Next needs { Sys } {
+    let now: Vec<std.bytes.Bytes> = args.clone()
+    let seen: Vec<str> = []
+    loop {
+        let at: u64 = command_at(now) ?? { return .Go { args: now } }
+        let name: str = now[at].to_str() ?? { return .Go { args: now } }
+        if is_own(name) { return .Go { args: now } }
+        // A word like these is a file or a mistake, and no name.
+        if name.contains("/") { return .Go { args: now } }
+        if (try lib.read_start(now)) is .Ok(start) {
+            if start.lost() is .Some(said) { std.sys.Stdio.eprintln(said); return .Over { status: 128 } }
+            if bit.pager.find("git-$name") is .Some(path) { return .Over { status: outside(start, path, name, now, at) } }
+            if seen.contains(name) {
+                let list: str = ""
+                let from: u64 = for k in 0..seen.len() { if seen[k] == name { break k } } else { 0 }
+                for k in 0..seen.len() { list.push("\n  ${seen[k]}${if k == from { " <==" } else if k + 1 == seen.len() { " ==>" } else { "" }}") }
+                std.sys.Stdio.eprintln("fatal: alias loop detected: expansion of '${seen[0]}' does not terminate:$list")
+                return .Over { status: 128 }
+            }
+            let text: Option<str> = meaning(start, name)
+            if text is .Some(t) {
+                seen.push(name.clone())
+                if t.starts_with("!") { return .Over { status: shell(start, t[1..].clone(), now, at) } }
+                let words: Vec<str> = match split(t) { .Ok(w) => w, .Err(why) => { std.sys.Stdio.eprintln("fatal: bad alias.$name string: $why"); return .Over { status: 128 } } }
+                let next: Vec<std.bytes.Bytes> = [now[k].clone() for k in 0..at]
+                for w in words { next.push(bytes(w)) }
+                for k in at + 1..now.len() { next.push(now[k].clone()) }
+                if words.is_empty() { std.sys.Stdio.eprintln("expansion of alias '$name' failed; '' is not a git command"); return .Over { status: 1 } }
+                now = next
+                continue
+            }
+        } else { return .Go { args: now } }
+        if seen.len() > 0 { std.sys.Stdio.eprintln("expansion of alias '${seen[0]}' failed; '$name' is not a git command") } else { std.sys.Stdio.eprintln("git: '$name' is not a git command. See 'git --help'.${like(name)}") }
+        return .Over { status: 1 }
+    }
+}
+
+/// Where the command stands behind git's own options. Nothing where there is none, or an option that ends everything.
+fn command_at(args: Vec<std.bytes.Bytes>) -> Option<u64> {
+    let k: u64 = 0
+    while k < args.len() {
+        let a: str = args[k].to_str() ?? { return .None }
+        if !a.starts_with("-") { return .Some(k) }
+        if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" { k += 2; continue }
+        if !(a == "-p" || a == "-P" || a == "--no-pager" || a == "--paginate" || a == "--no-optional-locks" || a == "--no-lazy-fetch" || a.starts_with("--git-dir=") || a.starts_with("--work-tree=")) { return .None }
+        k += 1
+    }
+    .None
+}
+
+/// Runs `with` in the folders of `-C` and comes back.
+fn meaning(start: lib.Start, name: str) -> Option<str> needs { Sys } {
+    let back: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .None }
+    let out: Option<str> = try {
+        start.enter()?
+        let c: lib.Config = try { lib.open_any_with(start)?.config } catch { lib.Pass {} => {
+            let c: lib.Config = lib.user_config("")?
+            start.apply(mut c)?
+            c
+        } }
+        if c.text("alias", .None, lib.text(lib.lower(name))?.clone())? is .Some(v) { .Some(lib.text(v)?.clone()) } else { .None }
+    } catch { lib.Pass {} => .None }
+    let _ = try lib.ReadSys.fchdir(back)
+    std.os.close_quiet(std.os.from_raw(back))
+    out
+}
+
+/// Hands on what `-c` says, for a program that may call git again.
+fn hand_on(start: lib.Start) needs { Sys } {
+    if start.sets.is_empty() { return }
+    let n: u64 = if std.sys.Env.var("GIT_CONFIG_COUNT") is .Some(v) { std.num.parse_u64(v) catch { _ => 0 } } else { 0 }
+    for one in start.sets {
+        let cut: u64 = std.bytes.find_byte(one, 0, one.len(), '=')
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_KEY_$n"), lib.c_path(one[0..cut]), 1)
+        let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_VALUE_$n"), lib.c_path(if cut < one.len() { one[cut + 1..].clone() } else { "true" }), 1)
+        n += 1
+    }
+    let _ = lib.ReadSys.setenv(lib.c_path("GIT_CONFIG_COUNT"), lib.c_path("$n"), 1)
+}
+
+fn wait(program: str, words: Vec<str>, cwd: str) -> u8 needs { Sys } {
+    let cmd = std.sys.Command { program: program.clone(), args: words.clone(), cwd: cwd.clone(), env: .None, stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        match std.sys.IoChild.close_exit(move child)? { .Code { code } => code, _ => 128 }
+    } catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("fatal: cannot run $program: ${kind.message()}"); 128 } }
+}
+
+fn rest(args: Vec<std.bytes.Bytes>, at: u64) -> Vec<str> { [std.text.from_utf8_lossy(args[k].view_of()).clone() for k in at + 1..args.len()] }
+
+fn outside(start: lib.Start, path: str, name: str, args: Vec<std.bytes.Bytes>, at: u64) -> u8 needs { Sys } {
+    if (try start.enter()).is_err() { return 128 }
+    hand_on(start)
+    let _ = name
+    wait(path, rest(args, at), "")
+}
+
+/// `!COMMAND` is for the shell, at the top of the working tree.
+fn shell(start: lib.Start, text: str, args: Vec<std.bytes.Bytes>, at: u64) -> u8 needs { Sys } {
+    if (try start.enter()).is_err() { return 128 }
+    let top: str = ""
+    if (try lib.open_any_with(start)) is .Ok(repo) {
+        if !repo.root.is_empty() { top = repo.root.clone(); let _ = lib.ReadSys.setenv(lib.c_path("GIT_PREFIX"), lib.c_path(repo.prefix), 1) }
+    }
+    hand_on(start)
+    let more: Vec<str> = rest(args, at)
+    let words: Vec<str> = ["-c", if more.is_empty() { text.clone() } else { "$text \"$$@\"" }, text.clone()]
+    for m in more { words.push(m.clone()) }
+    wait("/bin/sh", words, top)
+}
+
+/// Takes a command line apart as a shell does, as far as quotes and backslashes go.
+fn split(s: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let word: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (open, any, k): (u8, bool, u64) = (0, false, 0)
+    while k < s.len() {
+        let b: u8 = s.byte(k)
+        k += 1
+        if open == 0 && (b == ' ' || (b >= 9 && b <= 13)) { if any { out.push(std.text.from_utf8_lossy(word.view_of()).clone()); word.clear(); any = false }; continue }
+        any = true
+        if open == 0 && (b == '"' || b == '\'') { open = b; continue }
+        if open != 0 && b == open { open = 0; continue }
+        if b == '\\' && open != '\'' { if k == s.len() { return .Err("cmdline ends with \\") }; word.push_byte(s.byte(k)); k += 1; continue }
+        word.push_byte(b)
+    }
+    if open != 0 { return .Err("unclosed quote") }
+    if any { out.push(std.text.from_utf8_lossy(word.view_of()).clone()) }
+    .Ok(out)
+}
+
+/// The commands that somebody may have meant.
+fn like(name: str) -> str {
+    let best: u64 = 3
+    let list: Vec<str> = []
+    for one in OWN.split(" ") {
+        if one.is_empty() || one.contains("--") { continue }
+        let d: u64 = apart(name, one)
+        if d < best { best = d; list = [] }
+        if d == best && d < 3 { list.push(one.clone()) }
+    }
+    if list.is_empty() || best >= name.len() { return "" }
+    let out: str = "\n\nThe most similar command${if list.len() == 1 { " is" } else { "s are" }}"
+    for l in list { out.push("\n\t$l") }
+    out
+}
+
+/// How many letters have to change, come, go or swap places.
+fn apart(a: str, b: str) -> u64 {
+    let (x, y): (u64, u64) = (a.len(), b.len())
+    let rows: Vec<Vec<u64>> = [[j for j in 0..y + 1]]
+    for i in 1..x + 1 {
+        let row: Vec<u64> = [i]
+        for j in 1..y + 1 {
+            let same: bool = a.byte(i - 1) == b.byte(j - 1)
+            let n: u64 = std.num.min(std.num.min(rows[i - 1][j] + 1, row[j - 1] + 1), rows[i - 1][j - 1] + (if same { 0 } else { 1 }))
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { n = std.num.min(n, rows[i - 2][j - 2] + 1) }
+            row.push(n)
+        }
+        rows.push(row)
+    }
+    rows[x][y]
+}

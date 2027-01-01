@@ -57,17 +57,30 @@ pub fn Changes.disk(c: Changes, name: [u8]) -> Vec<u8> needs { std.os.Libc } fai
 }
 
 /// Reads which of some files on disk conversion of line ends changes, and what git has to say about it.
-pub fn Changes.turn_disk(mut c: Changes, repo: Repo, mut store: Store, index: Index, names: Vec<Vec<u8>>) needs { std.sys.Env, std.os.Libc, ReadSys } fails { Pass } {
+pub fn Changes.turn_disk(mut c: Changes, repo: Repo, mut store: Store, index: Index, names: Vec<Vec<u8>>) needs { bit.sys.ProcSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys } fails { Pass } {
     let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, names)?
     if turns.none() { return }
     // Who only looks isn't stopped.
     if turns.safe == 'y' { turns.safe = 'w' }
     let st: std.sys.CStat = std.sys.zero_stat()
+    let files: Vec<(Vec<u8>, bit.outgoing.Rule)> = []
     for n in names {
         let r: bit.outgoing.Rule = turns.rule(n)?
-        if r.turns == '-' || std.os.lstat_bytes_code(n, mut st) != 0 || std.sys.stat_mode(st) & 0xF000 != 0x8000 { continue }
-        let .Some(d) = read_small(text(n)?, 268435456)? else { continue }
-        if !r.crlf && std.bytes.find_byte(d, 0, d.len(), '\r') == d.len() { continue }
+        // Nobody is asked about an empty file.
+        if r.filter != 0 && std.os.lstat_bytes_code(n, mut st) == 0 && std.sys.stat_mode(st) & 0xF000 == 0x8000 && std.sys.stat_size(st) > 0 { files.push((n.clone(), r)) }
+    }
+    let made: bit.filters.Made = turns.filtered(repo, mut store, files)?
+    defer made.close()
+    let next: u64 = 0
+    for n in names {
+        let r: bit.outgoing.Rule = turns.rule(n)?
+        if r.idle() || std.os.lstat_bytes_code(n, mut st) != 0 || std.sys.stat_mode(st) & 0xF000 != 0x8000 { continue }
+        let first: Option<Vec<u8>> = .None
+        if r.filter != 0 && std.sys.stat_size(st) > 0 { first = made.of(next)?; next += 1 }
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        if first is .Some(f) { d.push_bytes(f) } else { let .Some(raw) = read_small(text(n)?, 268435456)? else { continue }; d = raw }
+        if first is .Some(f) { c.turned.insert(n.clone(), f) }
+        if !r.ident && !r.crlf && std.bytes.find_byte(d, 0, d.len(), '\r') == d.len() { continue }
         // Of a file in conflict our side counts.
         let id: Option<Oid> = .None
         let (at, _): (u64, bool) = index.search(n)
@@ -341,7 +354,7 @@ priv fn version_of(e: Option<Entry>) -> Version fails { Pass } {
 }
 
 /// Compares the index with the working tree in the current folder, on a few threads.
-pub fn compare_disk(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+pub fn compare_disk(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let states: Vec<u8> = disk_states(repo, index, specs, mut out)?
     if out.add_disk(index, states) { fail Pass {} }
 }
@@ -382,7 +395,7 @@ priv const EQUAL: u8 = 7
 /// Looks at every entry's file. An entry whose file has other facts than the index remembers is
 /// compared by content.
 /// `out.looked` gets the names of those.
-pub fn disk_states(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) -> Vec<u8> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+pub fn disk_states(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) -> Vec<u8> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     if index.rows.odd() || index.rows.unmerged { fail Pass {} }
     settle_states(repo, index, look_at_disk(index.rows, index.bytes(), specs), mut out)?
 }
@@ -414,7 +427,13 @@ pub fn same_on_disk(index: Index) -> bool needs { std.os.Libc, StatSys, std.task
 }
 
 /// What is left to say about the files [[look_at_disk]] had to read.
-pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Changes) -> Vec<u8> needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Changes) -> Vec<u8> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+    // A filter or `ident` can make another file of what was read.
+    let some: Vec<u64> = [i for i in 0..states.len() if states[i] == PLAIN || states[i] == RUNS || states[i] == TOUCHED || states[i] == EQUAL]
+    if !some.is_empty() {
+        let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [std.slice.to_vec(index.name(i)) for i in some])?
+        if !turns.none() { for i in some { let r: bit.outgoing.Rule = turns.rule(index.name(i))?; if r.filter != 0 || r.ident { states[i] = DOUBT } } }
+    }
     let unsure: bool = for s in states { if s == DOUBT { break true } } else { false }
     if unsure { settle_doubt(repo, index, mut states)? }
     for i in 0..states.len() {
@@ -427,7 +446,7 @@ pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Ch
 
 /// Compares the files that need more than a look, links and files with carriage returns, as `commit` does: by the rules
 /// for line ends. Raises [[Pass]] where those could change what counts.
-priv fn settle_doubt(repo: Repo, index: Index, mut states: Vec<u8>) needs { std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
+priv fn settle_doubt(repo: Repo, index: Index, mut states: Vec<u8>) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let ix: bit.index.Index = bit.index.parse(.Sha1, index.bytes()) catch { _ => fail Pass {} }
     if ix.entries.len() != states.len() { fail Pass {} }
     // A file that is there although it was left out counts like any other.

@@ -67,6 +67,11 @@ pub struct LogQuery {
     paint: lib.Paint
     /// It is `shortlog`, which puts the entries together.
     short: Option<ShortAsk> = .None
+    /// `--objects`, without names with `bare`. `lax`: names of nothing are no mistake. `piped`: more words come from the standard input.
+    objects: bool = false
+    bare: bool = false
+    lax: bool = false
+    piped: bool = false
 }
 
 fn number(s: str) -> u64 fails { lib.Pass } {
@@ -104,7 +109,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
             continue
         }
         if q.words.len() > 0 { q.late.push((q.words.len(), a.clone())) }
-        if a.eq("--all") || a.eq("--branches") || a.eq("--remotes") || a.eq("--tags") || a.eq("--not") {
+        if a.eq("--all") || a.eq("--branches") || a.eq("--remotes") || a.eq("--tags") || a.eq("--not") || a.starts_with("--branches=") || a.starts_with("--remotes=") || a.starts_with("--tags=") || a.starts_with("--glob=") {
             q.words.push(a)
             continue
         }
@@ -160,6 +165,11 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if kind == .RevList && (a == "--abbrev-commit" || a == "--no-abbrev-commit") { q.short_ids = a == "--abbrev-commit" }
         else if kind == .RevList {
             if a.eq("--count") { q.count = true }
+            else if a == "--objects" { q.objects = true }
+            else if a == "--no-object-names" { q.bare = true } else if a == "--object-names" { q.bare = false }
+            else if a == "--do-walk" { q.no_walk = false }
+            else if a == "--ignore-missing" { q.lax = true }
+            else if a == "--stdin" { q.piped = true }
             else if a.eq("--parents") { q.parents = true }
             else if a.eq("--no-walk") || a.eq("--no-walk=sorted") { q.no_walk = true }
             else { fail lib.Pass {} }
@@ -287,9 +297,29 @@ priv fn set_format(mut q: LogQuery, value: str) fails { lib.Pass } {
     if custom { q.layout = .Custom }
 }
 
+/// Adds the words that `--stdin` brings, one on each line. Paths come behind `--`.
+priv fn take_lines(mut q: LogQuery) needs { lib.ReadSys, std.sys.Env, std.os.Libc, transport.sys.DetachSys } fails { lib.Pass } {
+    let d: std.bytes.Bytes = bit.sys.read_input()?
+    // A `--not` before it doesn't count for these.
+    let against: bool = false
+    for w in q.words { if w == "--not" { against = !against } }
+    if against { q.words.push("--not") }
+    let paths: bool = false
+    for raw in lib.text(d)?.lines() {
+        let l: str = raw.clone()
+        if paths { q.paths.push(l); continue }
+        if l.is_empty() { continue }
+        if l == "--" { paths = true; continue }
+        if l.starts_with("-") && !(l == "--not" || l == "--all" || l == "--branches" || l == "--tags" || l == "--remotes" || l.starts_with("--glob=") || l.starts_with("--branches=") || l.starts_with("--tags=") || l.starts_with("--remotes=")) { lib.die("fatal: invalid option '$l' in --stdin mode\n") }
+        q.words.push(l)
+    }
+    q.split = true
+}
+
 pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, transport.sys.DirSys, std.sys.Process, transport.sys.DetachSys, transport.sys.SignalSys, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_anywhere(start)?
     repo.config.plain("short")?
+    if q.piped { take_lines(mut q)? }
     // The plumbing listens to none of these.
     if q.kind != .RevList { q.habits(repo.config)? }
     if q.stashes && repo.no_files() { return lib.complain("fatal: this operation must be run in a work tree\n") }
@@ -394,6 +424,7 @@ fn tip_of(words: Vec<str>, who: Digger, repo: lib.Repo, packed: std.ReadMap, mut
     let against: bool = false
     for w in words {
         if w == "--not" { against = !against; continue }
+        if w.contains("=") && w.starts_with("--") { fail lib.Pass {} }
         if w.starts_with("--") {
             let below: str = if w == "--all" { "refs/" } else if w == "--tags" { "refs/tags/" } else if w == "--remotes" { "refs/remotes/" } else { "refs/heads/" }
             let refs: lib.Refs = lib.list_refs(repo, packed, below)?
@@ -442,6 +473,11 @@ pub fn read_words(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut
             if in_paths { fail lib.Pass {} }
             if word.eq("--not") { against = !against; continue }
             store.begun = true
+            if word.contains("=") {
+                for (_, id) in refs_of(repo, packed, word)? { if store.graph.find(id)?.is_some() || leads_to_commit(mut store, id)? { starts.push((id, against)) } }
+                if !against { shown += 1 }
+                continue
+            }
             let refs: lib.Refs = lib.list_refs(repo, packed, if word.eq("--all") { "refs/" } else if word.eq("--tags") { "refs/tags/" } else if word.eq("--remotes") { "refs/remotes/" } else { "refs/heads/" })?
             for i in 0..refs.list.len() {
                 // A tag can stand for a file or a folder, which no history leads to.
@@ -815,6 +851,11 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     let seen: Option<Set<u64>> = .None
     // By place in `picked`, the commits before it that a search in changes went over.
     let passed: Vec<Vec<u64>> = []
+    // What `--objects` was given beside commits, and whether that is all.
+    let others: Vec<Other> = []
+    let alone: bool = false
+    // Whose hidden parents count as known then, and hidden commits that do by themselves.
+    let (edges, hidden): (Vec<u64>, Vec<u64>) = ([], [])
     // By place in `picked`, what the reflog says.
     let notes: Vec<lib.Note> = []
     if q.past {
@@ -862,7 +903,14 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if q.no_walk && !q.unsorted { picked.sort_by { a, b => std.Ord.cmp(history.commits[b].date, history.commits[a].date) } }
         if q.no_walk && picked.len() > 1 && !q.unsorted { let once: Set<u64> = Set.new(); picked.retain { i => once.insert(i) } }
     } else {
-        let _ = read_words(repo, packed, mut store, mut history, q.words, q.late, q.split, q.paths, mut walk)?
+        if q.objects {
+            if q.drawn || q.parents || q.left_right || q.sided() { fail lib.Pass {} }
+            let asked: u64 = q.words.len()
+            others = others_in(repo, packed, mut store, mut history, mut q.words, q.lax)?
+            alone = asked > 0 && (for w in q.words { if w != "--not" { break false } } else { true })
+            store.begun = true
+        } else if q.lax { fail lib.Pass {} }
+        if !alone { let _ = read_words(repo, packed, mut store, mut history, q.words, q.late, q.split, q.paths, mut walk)? } else { for typed in q.paths { walk.specs.push(repo.spec(typed)?) } }
         // Only now, because git looks at the commits first.
         q.seek.clash()
         if q.drawn && q.reverse { lib.die("fatal: options '--graph' and '--reverse' cannot be used together\n") }
@@ -882,10 +930,10 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         // Git weighs hidden first parents in a way of its own here.
         // Without a commit, or with paths only, rev-list prints how it is used.
         if q.kind == .RevList && !store.begun { fail lib.Pass {} }
-        if (q.kind == .RevList && q.words.len() == 0) || (q.first_parent && walk.oldest > 0 && walk.specs.len() > 0) { fail lib.Pass {} }
+        if (q.kind == .RevList && q.words.len() == 0 && !alone) || (q.first_parent && walk.oldest > 0 && walk.specs.len() > 0) { fail lib.Pass {} }
         if q.seek.looks() { ask_everywhere(repo, mut attributes)? }
         // What is too new is out before the order is made, unless git can make it as it goes, with a commit graph.
-        let flows: bool = !ranged && !both && history.uses_graph()? && (store.graph.count() > 0 || store.graph.chained)
+        let flows: bool = (q.objects || !ranged && !both) && history.uses_graph()? && (store.graph.count() > 0 || store.graph.chained)
         let late: bool = flows && ready.until != std.u64.MAX
         if q.order != 0 { let all: Vec<u64> = [i for i in walk.whole(mut store, mut history)? if late || !q.lines.is_empty() || history.commits[i].date <= ready.until]; walk.reorder(sorted(q.order, all, flows && q.first_parent, mut store, mut history)?) }
         if !q.lines.is_empty() {
@@ -950,11 +998,36 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 passed.push(some)
             }
             thinned = false
+        } else if q.objects {
+            let (tips, ends): (Vec<u64>, Vec<u64>) = walk.named()
+            // With a commit graph git makes the order as it goes, and only knows of what was named.
+            if q.order != 0 && flows { edges = tips; hidden = ends } else if !ends.is_empty() {
+                let (most, skip, merges, roots): (u64, u64, Option<bool>, bool) = (q.most, q.skip, q.merges, q.roots)
+                q.most = std.u64.MAX
+                q.skip = 0
+                q.merges = .None
+                q.roots = false
+                edges = pick(q, repo, ready, mut store, mut history, mut walk, mut attributes, true)?
+                walk.reorder(edges.clone())
+                q.most = most
+                q.skip = skip
+                q.merges = merges
+                q.roots = roots
+            }
+            picked = pick(q, repo, ready, mut store, mut history, mut walk, mut attributes)?
         } else { picked = pick(q, repo, ready, mut store, mut history, mut walk, mut attributes)? }
         if thinned { let (list, all): (Vec<u64>, Set<u64>) = q.cut_to(picked, asked); picked = list; seen = .Some(all) }
         if q.reverse && !q.follow { picked.reverse() }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if q.kind == .RevList && q.objects {
+        let l: Listing = list_objects(mut store, mut history, picked, others, edges, hidden, walk.specs, !q.bare)?
+        if q.count { out.push_str("${picked.len() + l.count}\n") } else {
+            for i in picked { out.push_str(history.commits[i].id.hex()[0..if q.short_ids { store.short_length(history.commits[i].id)? } else { 40 }]); out.push_byte('\n') }
+            out.push_bytes(l.out)
+        }
+        return lib.write_out(out)?
+    }
     if q.kind == .RevList {
         if q.count && (q.left_right || q.cherry == 'm') {
             let (left, right, same): (u64, u64, u64) = (0, 0, 0)
@@ -1041,7 +1114,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 if each && changes.list.len() == 0 { continue }
             }
             // `show` too says nothing about a commit whose files the filter all leaves out.
-            if q.kind == .Show && !merge && q.shape.filter.len() > 0 {
+            if q.kind == .Show && (!merge || way == '1') && q.shape.filter.len() > 0 {
                 if changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)?.list.len() == 0 { continue }
             }
             if !first && !q.ends { out.push_byte(stop) }

@@ -45,7 +45,7 @@ fn parse_files(words: Vec<str>) -> FilesAsk needs { lib.ReadSys, std.os.Libc } f
     if (q.tags || q.stage) { q.once = false }
     if q.ignored && !q.others && !q.cached { q.wrong = "fatal: ls-files -i must be used with either -o or -c\n" }
     if q.ignored && q.wrong.is_empty() && !q.standard && q.typed.is_empty() { q.wrong = "fatal: ls-files --ignored needs some exclude pattern\n" }
-    if q.ignored && (!q.typed.is_empty() || (q.others && q.cached)) { fail lib.Pass {} }
+    if q.ignored && (!q.typed.is_empty() && q.folders || (q.others && q.cached)) { fail lib.Pass {} }
     if !(q.stage || q.deleted || q.others || q.modified || q.unmerged) { q.cached = true }
     q
 }
@@ -66,7 +66,7 @@ priv fn FilesAsk.take(mut q: FilesAsk, w: str) -> bool {
     true
 }
 
-priv fn files(repo: lib.Repo, ask: FilesAsk) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn files(repo: lib.Repo, ask: FilesAsk) -> u8 needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     repo.config.plain("disk")?
     let q: FilesAsk = ask.clone()
     q.high = repo.config.flag("core", .None, "quotepath", true)?
@@ -102,7 +102,7 @@ priv fn files(repo: lib.Repo, ask: FilesAsk) -> u8 needs { std.sys.Stdio, std.sy
 }
 
 /// Lists everything, and answers which of the paths found something.
-priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut out: std.bytes.Bytes, mut notice: str) -> Vec<bool> needs { std.sys.Stdio, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<lib.Spec>, mut out: std.bytes.Bytes, mut notice: str) -> Vec<bool> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Stdio, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let hit: Vec<bool> = Vec.filled(specs.len(), false)
     let asked: bool = for s in specs { if !s.exclude { break true } } else { false }
     let prefix: str = if q.whole_names { "" } else { repo.prefix.clone() }
@@ -121,7 +121,10 @@ priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<l
         }
         let found: Vec<Vec<u8>> = if q.ignored {
             if !start.is_empty() { fail lib.Pass {} }
-            lib.ignored_files(repo, index, !q.folders, q.folders)?
+            if q.typed.is_empty() { lib.ignored_files(repo, index, !q.folders, q.folders)? } else {
+                let all: Vec<Vec<u8>> = lib.plan_hunt_by(repo, index, true, "", false, [], false)?.go(index.rows, index.bytes())?
+                [n.clone() for n in all if q.leaves_out(repo, n)?]
+            }
         } else {
             let hunt: lib.Hunt = lib.plan_hunt_by(repo, index, !q.folders, start, q.standard, q.typed, q.folders && q.empty)?
             hunt.go(index.rows, index.bytes())?
@@ -162,7 +165,7 @@ priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<l
         // A submodule's name can be typed with a slash.
         if specs.len() > 0 && e.mode & 0xF000 == 0xE000 && lib.enters(specs, name) { fail lib.Pass {} }
         if !(if asked { lib.covers(specs, name) } else { lib.starts(name, repo.prefix) && lib.covers(specs, name) }) { continue }
-        if (q.cached || q.stage) && (!q.unmerged || e.stage != 0) && (!q.ignored || lib.ignored(repo, name, false)?) {
+        if (q.cached || q.stage) && (!q.unmerged || e.stage != 0) && (!q.ignored || q.leaves_out(repo, name)?) {
             q.note(specs, name, mut hit)
             q.entry(if e.stage != 0 { "M" } else if q.tags && index.absent(i) { "S" } else { "H" }, name, e, prefix, if digits.is_empty() { 40 } else { digits[i] }, mut out)?
             if q.once { continue }
@@ -174,6 +177,18 @@ priv fn FilesAsk.put(q: FilesAsk, repo: lib.Repo, index: lib.Index, specs: Vec<l
         if q.modified && state != lib.SAME { q.note(specs, name, mut hit); q.entry("C", name, e, prefix, if digits.is_empty() { 40 } else { digits[i] }, mut out)? }
     }
     hit
+}
+
+/// Whether a pattern of `-x` or a file with such patterns leaves out this file, or a folder it is in.
+priv fn FilesAsk.leaves_out(q: FilesAsk, repo: lib.Repo, name: [u8]) -> bool needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    if !q.typed.is_empty() {
+        let all: str = ""
+        for t in q.typed { all.push("$t\n") }
+        let rules: lib.Rules = lib.parse_rules(std.bytes.of_str(all), b"")
+        for k in 0..name.len { if name[k] == '/' { if rules.judge(name[0..k], true, false) is .Some(out) { if out { return true } } } }
+        if rules.judge(name, false, false) is .Some(out) { return out }
+    }
+    q.standard && lib.ignored(repo, name, false)?
 }
 
 priv fn FilesAsk.note(q: FilesAsk, specs: Vec<lib.Spec>, name: [u8], mut hit: Vec<bool>) { if q.strict { for k in 0..specs.len() { if !hit[k] && specs[k].covers(name) { hit[k] = true } } } }

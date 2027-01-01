@@ -39,6 +39,32 @@ def modes(O, secs, seed):
                         if X[3][k]!=Y[3][k]: print('  ',k,str(X[3][k])[-330:],'\n     |',str(Y[3][k])[-330:])
                 break
     shutil.rmtree(B); print(f'fileMode=false: {n} commands, {hand} handed over, {bad} differ')
+def filter_server(mode):
+    """A filter that stays for all files, as gitattributes(5) describes it. It swaps small and capital letters. MODE: `ok`, or how it fails."""
+    i, o = sys.stdin.buffer, sys.stdout.buffer
+    def packet():
+        h = i.read(4)
+        if len(h) < 4: sys.exit(0)
+        return None if h == b'0000' else i.read(int(h, 16) - 4)
+    def lines():
+        out = []
+        while (x := packet()) is not None: out.append(x.decode().rstrip('\n'))
+        return out
+    def say(*a):
+        for x in a: o.write(b'0000' if x is None else b'%04x' % (len(x) + 4) + x)
+        o.flush()
+    lines(); say(b'git-filter-server\n', b'version=2\n', None); lines(); say(b'capability=clean\n', b'capability=smudge\n', *[b'capability=delay\n'] * (mode == 'late'), None); kept = {}
+    while True:
+        head = dict(x.split('=', 1) for x in lines()); d = b''
+        if head['command'] == 'list_available_blobs':
+            say(*(b'pathname=' + k.encode() + b'\n' for k in list(kept)[:2]), None, b'status=success\n', None); continue
+        while (x := packet()) is not None: d += x
+        name = head['pathname']
+        if mode == 'late' and head.get('can-delay') == '1': kept[name] = d; say(b'status=delayed\n', None); continue
+        if mode == 'late' and name in kept and head['command'] == 'smudge': d = kept.pop(name)
+        if mode == 'error' and 'b' in name: say(b'status=error\n', None); continue
+        if mode == 'half' and 'b' in name: say(b'status=success\n', None, b'half'); os._exit(1)
+        d = d.swapcase(); say(b'status=success\n', None, *(d[k:k + 60000] for k in range(0, len(d), 60000)), None, None)
 def line_ends(O, secs, seed):
     """Line ends that attributes files and settings convert, both ways, in files with LF, CRLF, some of each and odd bytes, and all commands that
     look at files. Git's warnings are counted apart. A few of a thousand differ: git takes a file for changed when only its size was another one,
@@ -49,6 +75,8 @@ def line_ends(O, secs, seed):
     def run(x,*a,d): return subprocess.run([x,*a],cwd=d,env=E,capture_output=True)
     F=['a','b.bat','d/c','d/e.bat','n1','d/n2.bat']
     ATT=['* text=auto\n','* text=auto\n*.bat text eol=crlf\n','*.bat text\n','* text=auto eol=lf\n','* text=auto eol=crlf\n','*.bat eol=crlf\n','* -text\n','a text\nd/* eol=lf\n','* text=auto\nb.bat -text\n','*.bat binary\n','* text\n']
+    here=os.path.abspath(__file__); filters=os.environ.get('FILTERS')
+    if filters: ATT=['* filter=f\n','*.bat filter=f\n','* filter=f text=auto eol=crlf\n','* ident\n','* ident filter=f\n','*.bat ident text eol=crlf\n','d/* filter=f\na ident\n','* text=auto\n','* filter=f -text\n']
     def state(d): 
         s={k:run(G,*k.split(),d=d).stdout for k in ('ls-files -s','status --porcelain=v2','rev-parse HEAD HEAD^{tree}','stash list','diff')}; s['att']=open(d+'/.gitattributes','rb').read() if os.path.exists(d+'/.gitattributes') else None
         for f in F:
@@ -58,6 +86,10 @@ def line_ends(O, secs, seed):
         m=B+'/m'; shutil.rmtree(m,ignore_errors=True); os.makedirs(m+'/d'); g=lambda *a:run(G,*a,d=m); g('init','-q','-b','main'); end_=lambda:r.choice(['\n','\r\n','\r\n']); 
         def val(): e=end_(); return ''.join(r.choice('xyz')+(e if r.random()<.93 else end_()) for _ in range(r.choice([3,9])))+r.choice(['']*9+['\0b','a\rb\n'])
         w=lambda f,s,mode='w': open(m+'/'+f,mode,newline='').write(s)
+        if filters:
+            plain=val; val=lambda:plain()+r.choice(['','$Id$'+end_(),'x $Id: old $ y'+end_(),'$Id'])
+            stays=('filter.f.process',f"python3 {here} --filter {r.choice(['ok','ok','ok','late','late','error','half'])}")
+            for k,v in r.choice([[stays],[stays],[('filter.f.clean','tr a-zA-Z A-Za-z'),('filter.f.smudge','tr a-zA-Z A-Za-z')],[('filter.f.clean','tr a-z A-Z')],[('filter.f.clean','sh -c "cat; echo %f"'),('filter.f.smudge','sed \\$d')],[('filter.f.clean','head -c 2; exit 3')],[('filter.f.smudge','nothing-there')]]): g('config',k,v)
         early=r.random()<.5; conf=r.choice([[],[],['core.autocrlf','true'],['core.autocrlf','input'],['core.autocrlf','input'],['core.eol','crlf']]); a0=r.choice(ATT)
         if early: conf and g('config',*conf); r.random()<.6 and w('.gitattributes',a0)
         for f in F[:4]: w(f,val())
@@ -90,6 +122,7 @@ def line_ends(O, secs, seed):
                         if X[3][k]!=Y[3][k]: print('  ',k,str(X[3][k])[-330:],'\n     |',str(Y[3][k])[-330:])
                 break
     shutil.rmtree(B); print(f'line ends: {n} commands, {hand} handed over, {bad} differ, {words} in warnings only')
+if sys.argv[1] == '--filter': filter_server(sys.argv[2])
 if os.environ.get('ENDS'): line_ends(os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])); sys.exit()
 if os.environ.get('MODES'): modes(os.path.abspath(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])); sys.exit()
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
