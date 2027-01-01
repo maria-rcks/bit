@@ -44,10 +44,12 @@ On a machine without another git such a call fails and says that the original gi
 
 ## How far to trust it
 
-This is early work. A second tester, who tried to break it, has passed `gc`, the writing commands but `reset`, and the reading commands as they were in December 2026. What came later has its author's comparisons with git behind it. No test has found lost work since the last fixes, but keep a second copy of anything that matters.
+This is early work. A second tester, who tried to break it, has passed `gc`, the writing commands but `reset`, and the reading commands as they were in December 2026. What came later has its author's comparisons with git behind it. On 1 January 2027 a run of git's own suite still found four ways to lose work, which are fixed: `checkout NAME` where a file and a branch of a remote have that name, two actions in one `branch` call, a push with `push.useForceIfIncludes`, and the deletion of the folder a shell stands in. There may be more, so keep a second copy of anything that matters.
 
 ## Tests
 
-git's own suite, with bit in place of git: of 30,630 tests in 1,007 scripts, 30,626 pass. The 4 others (t5540, t5550) fail with git itself on that machine.
+git's own suite, run against `0545dc8` on 1 January 2027: bit alone, with no git to hand over to, passes 15,505 of 30,915 tests. Another 10,751 pass when the original git is there to take over what bit can't do. About 3,500 fail.
+
+Until that day this page said that 30,626 of 30,630 pass. That was wrong: the way the suite was started made bit hand most of its calls to the original, so git was tested in large part.
 
 The other tests compare bit with git on random repositories, kill it at every system call, run both side by side, and damage files in many ways: [test/README.md](../test/README.md).
