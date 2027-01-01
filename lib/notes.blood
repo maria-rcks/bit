@@ -1,0 +1,93 @@
+/// Notes on commits and other objects, by git-notes(1): a tree with a file for each, called after the object.
+namespace lib
+
+/// `at` has the note of each object by its name in hex, and `others` what else the tree has.
+pub struct Notes { pub at: Map<str, Oid>, pub others: Vec<(str, u32, Oid)> }
+
+/// Reads the notes of a commit's tree. Names can be cut into folders of two digits.
+pub fn read_notes(mut store: Store, tree: Oid) -> Notes needs { std.os.Libc } fails { Pass } {
+    let n: Notes = Notes { at: Map.new(), others: [] }
+    let open: Vec<(str, str, Oid)> = [("", "", tree)]
+    while open.len() > 0 {
+        let (shown, name, id): (str, str, Oid) = open.pop() catch { _ => break }
+        let o: Object = read_object(mut store, id)?
+        if !(o.kind is .Tree) { fail Pass {} }
+        let at: u64 = 0
+        while next_entry(o.data, mut at)? is .Some(e) {
+            let part: str = text(o.data.view_of()[e.from..e.to])?.clone()
+            let full: str = "$name$part"
+            let hex: bool = for b in std.bytes.of_str(part) { if std.enc.hex_nibble(b).is_none() || b >= 'A' && b <= 'F' { break false } } else { true }
+            if hex && e.mode == 0x4000 && part.len() == 2 && full.len() < 40 { open.push(("$shown$part/", full, e.id)); continue }
+            if hex && full.len() == 40 && e.mode != 0x4000 { n.at.insert(full, e.id) } else { n.others.push(("$shown$part", e.mode, e.id)) }
+        }
+    }
+    n
+}
+
+/// Which notes `log` shows: a title for each ref, and what it has.
+pub struct ShownNotes { pub lists: Vec<(str, Notes)> }
+
+/// The whole name of a ref for `--ref` and `--notes=`.
+pub fn notes_ref(typed: str) -> str { if typed.starts_with("refs/notes/") { typed.clone() } else if typed.starts_with("notes/") { "refs/$typed" } else { "refs/notes/$typed" } }
+
+/// The ref that notes are in unless another is named.
+pub fn usual_notes(repo: Repo) -> str needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    if std.os.env_bytes("GIT_NOTES_REF") is .Some(v) { return text(v)?.clone() }
+    if repo.config.text("core", .None, "notesref")? is .Some(v) { return text(v)?.clone() }
+    "refs/notes/commits"
+}
+
+/// Adds a ref, or all that a pattern fits.
+priv fn matching(repo: Repo, packed: std.ReadMap, p: str, mut refs: Vec<str>) needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    if p.is_empty() { return }
+    if !is_pattern(p) { if !refs.contains(p) { refs.push(p.clone()) }; return }
+    let start: u64 = 0
+    while start < p.len() && !is_pattern(p[0..start + 1]) { start += 1 }
+    let all: Refs = list_refs(repo, packed, p[0..start])?
+    for i in 0..all.list.len() { let full: str = text(all.name(i))?.clone(); if read.covers_ref(p, all.name(i)) && !refs.contains(full) { refs.push(full) } }
+}
+
+/// Reads those of `named`, and with `usual` the ones that are shown without a word.
+pub fn shown_notes(repo: Repo, packed: std.ReadMap, mut store: Store, named: Vec<str>, usual: bool) -> ShownNotes needs { std.sys.Env, std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    let out: ShownNotes = ShownNotes { lists: [] }
+    let refs: Vec<str> = []
+    if usual {
+        refs.push(usual_notes(repo)?)
+        let more: Vec<str> = []
+        if std.os.env_bytes("GIT_NOTES_DISPLAY_REF") is .Some(v) { for p in text(v)?.split(":") { more.push(p.clone()) } }
+        else { for s in repo.config.settings { if repo.config.names(s, "notes", .None, "displayref") { if repo.config.value(s) is .Some(v) { more.push(text(v)?.clone()) } } } }
+        for p in more { matching(repo, packed, p, mut refs)? }
+    }
+    for n in named { matching(repo, packed, notes_ref(n), mut refs)? }
+    for r in refs {
+        let .Some(id) = read_ref(repo, packed, r)? else { continue }
+        let title: str = if r == "refs/notes/commits" { "Notes" } else { "Notes (${if r.starts_with("refs/notes/") { r[11..].clone() } else if r.starts_with("refs/") { r[5..].clone() } else { r.clone() }})" }
+        out.lists.push((title, read_notes(mut store, peel_to_tree(mut store, id)?)?))
+    }
+    out
+}
+
+/// Puts the notes of a commit below its message, with an empty line in front of each.
+pub fn ShownNotes.put(s: ShownNotes, mut store: Store, id: Oid, oneline: bool, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { Pass } {
+    for (title, n) in s.lists {
+        let .Some(blob) = n.at.lookup(id.hex()) else { continue }
+        let o: Object = read_object(mut store, blob)?
+        if o.data.len() == 0 { continue }
+        if !oneline { out.push_byte('\n') }
+        out.push_str("$title:\n")
+        let at: u64 = 0
+        while at < o.data.len() {
+            let end: u64 = std.bytes.find_byte(o.data, at, o.data.len(), '\n')
+            out.push_str("    ")
+            out.push_bytes(o.data.view_of()[at..end])
+            out.push_byte('\n')
+            at = end + 1
+        }
+        if oneline { out.push_byte('\n') }
+    }
+}
+
+/// `%N`: the notes as they are.
+pub fn ShownNotes.raw(s: ShownNotes, mut store: Store, id: Oid, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { Pass } {
+    for (_, n) in s.lists { if n.at.lookup(id.hex()) is .Some(blob) { let o: Object = read_object(mut store, blob)?; out.push_bytes(o.data); if o.data.len() > 0 && o.data.byte(o.data.len() - 1) != '\n' { out.push_byte('\n') } } }
+}

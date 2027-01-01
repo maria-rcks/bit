@@ -1,0 +1,197 @@
+/// `git check-attr`: what the attributes files say about a path.
+namespace read
+
+/// One line: the files it is for and its words, as [[AttrWord]] has them.
+priv struct AttrLine { rules: lib.Rules, words: Vec<AttrWord> }
+
+/// `value` is what the command prints for it. `named`: a name for several words, which count when it is set.
+priv struct AttrWord { name: str, value: str }
+
+/// Everything read so far. `names` has each attribute in the order it was first seen in.
+priv struct AttrBook { names: Vec<str>, macros: Map<str, Vec<AttrWord>>, files: Map<str, Vec<AttrLine>>, high: bool }
+
+priv struct AttrAsk { all: bool = false, cached: bool = false, stdin: bool = false, nul: bool = false, source: Option<str> = .None, asked: Vec<str> = [], paths: Vec<str> = [] }
+
+/// Where attributes files are read from: the working tree with the index behind it, the index alone, or a tree.
+priv struct AttrPlace { repo: lib.Repo, cached: bool, tree: Option<lib.Oid> }
+
+fn check_attr(repo: lib.Repo, words: Vec<str>) -> u8 needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let q: AttrAsk = AttrAsk {}
+    let plain: Vec<str> = []
+    let split: Option<u64> = .None
+    let k: u64 = 1
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if split.is_some() || !w.starts_with("-") || w == "-" { plain.push(w); continue }
+        match w {
+            "--" => { split = .Some(plain.len()) }, "-a" | "--all" => { q.all = true }, "--cached" => { q.cached = true }, "--stdin" => { q.stdin = true }, "-z" => { q.nul = true },
+            "--source" => { if k >= words.len() { fail lib.Pass {} }; q.source = .Some(words[k].clone()); k += 1 },
+            _ => { if w.starts_with("--source=") { q.source = .Some(w[9..].clone()) } else { fail lib.Pass {} } },
+        }
+    }
+    // Without `--` the first one is the attribute, or all of them with `--stdin`.
+    let count: u64 = if q.all { 0 } else if split is .Some(n) { n } else if q.stdin { plain.len() } else { std.num.min(plain.len(), 1) }
+    // An empty list of attributes before `--` is none at all, and with `-a` what stands there is a path.
+    if q.all && split is .Some(n) { if n > 0 { fail lib.Pass {} } }
+    q.asked = [plain[i].clone() for i in 0..count]
+    q.paths = [plain[i].clone() for i in count..plain.len()]
+    let wrong: str = if !q.all && q.asked.is_empty() { "No attribute specified" } else if q.stdin && !q.paths.is_empty() { "Can't specify files with --stdin" } else if !q.stdin && q.paths.is_empty() { "No file specified" } else { "" }
+    if !wrong.is_empty() { tell("error: $wrong\nusage: git check-attr [--source <tree-ish>] [-a | --all | <attr>...] [--] <pathname>..."); return 129 }
+    for a in q.asked { if !attr_name(std.bytes.of_str(a)) { tell("error: $a: not a valid attribute name"); return 255 }; if a == "builtin_objectmode" { fail lib.Pass {} } }
+    let store: lib.Store = lib.open_store_of(repo)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let status: u8 = 0
+    let r: Result<(), lib.Pass> = try {
+        let place: AttrPlace = AttrPlace { repo: repo.clone(), cached: q.cached, tree: .None }
+        if q.source is .Some(name) {
+            let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+            let history: lib.History = lib.open_history(repo)
+            let found: Option<lib.Oid> = try { .Some(lib.peel_to_tree(mut store, lib.name_rev(repo, packed, mut store, mut history, name)?.id)?) } catch { _ => .None }
+            lib.unmap(move packed)
+            if found is .Some(t) { place.tree = .Some(t) } else { tell("fatal: $name: not a valid tree-ish source"); status = 128 }
+        } else if repo.no_files() {
+            // Without files it is those of the last commit.
+            { let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty(); let found: Result<lib.Oid, lib.Pass> = try { lib.peel_to_tree(mut store, lib.resolve(repo, packed, mut store, "HEAD")?)? }; lib.unmap(move packed); place.tree = .Some(found?) }
+        }
+        let book: AttrBook = AttrBook { names: [], macros: Map.new(), files: Map.new(), high: repo.config.flag("core", .None, "quotepath", true)? }
+        book.macros.insert("binary", [AttrWord { name: "diff", value: "unset" }, AttrWord { name: "merge", value: "unset" }, AttrWord { name: "text", value: "unset" }])
+        for n in ["binary", "diff", "merge", "text"] { book.names.push(n.clone()) }
+        if status == 0 {
+            if !q.stdin { for p in q.paths { if !q.judge(place, std.slice.to_vec(std.bytes.of_str(p)), mut store, mut book, mut out)? { status = 128; break } } } else {
+                let feed: Feed = Feed.new(if q.nul { 0 } else { '\n' })
+                while status == 0 {
+                    if !feed.ready() && out.len() > 0 { status = flush(mut out); if status != 0 { break } }
+                    let .Some(line) = feed.next() else { break }
+                    if !q.nul && line.len() > 0 && line[0] == '"' { let .Some(name) = lib.unquoted(line) else { let _ = flush(mut out); tell("fatal: line is badly quoted"); status = 128; break }; line = name }
+                    if !q.judge(place, line, mut store, mut book, mut out)? { status = 128 }
+                }
+            }
+        }
+    }
+    lib.close_store(move store)
+    r?
+    let wrote: u8 = flush(mut out)
+    if status != 0 { status } else { wrote }
+}
+
+/// Letters, digits and a few signs, and no dash in front.
+priv fn attr_name(d: [u8]) -> bool {
+    if d.len == 0 || d[0] == '-' { return false }
+    for b in d { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.') { return false } }
+    true
+}
+
+/// Prints what is asked about one path, or says that it lies outside.
+priv fn AttrAsk.judge(q: AttrAsk, place: AttrPlace, typed: Vec<u8>, mut store: lib.Store, mut book: AttrBook, mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio, Small } fails { lib.Pass } {
+    let t: str = lib.text(typed)?
+    if !place.repo.root.is_empty() {
+        let full: str = std.path.normalize(if t.starts_with("/") { t.clone() } else { "${place.repo.root}/${place.repo.prefix}$t" })
+        if full != place.repo.root && !full.starts_with("${place.repo.root}/") { let _ = flush(mut out); tell("fatal: '$t' is outside repository at '${place.repo.root}'"); return false }
+    }
+    let path: Vec<u8> = if place.repo.root.is_empty() { typed.clone() } else { place.repo.path(typed)? }
+    // The weakest first: the machine's, the user's, those on the way, and the repository's own.
+    let chain: Vec<str> = []
+    let shared: Vec<str> = bit.outgoing.shared_files(place.repo)?
+    for f in shared { if !f.ends_with("/info/attributes") { chain.push(f.clone()) } }
+    let from: u64 = 0
+    loop { chain.push("${lib.text(path.view_of()[0..from])?}.gitattributes"); let next: u64 = std.bytes.find_byte(path, from, path.len(), '/'); if next >= path.len() { break }; from = next + 1 }
+    chain.push("${place.repo.common}/info/attributes")
+    for f in chain { if !book.files.contains(f) { let list: Vec<AttrLine> = book.read(place, f, mut store)?; book.files.insert(f.clone(), list) } }
+    let says: Map<str, str> = Map.new()
+    let n: u64 = chain.len()
+    let folder: bool = path.len() > 0 && path[path.len() - 1] == '/'
+    let bare: [u8] = if folder { path.view_of()[0..path.len() - 1] } else { path.view_of() }
+    while n > 0 {
+        n -= 1
+        let .Some(list) = book.files.get_view(chain[n]) else { continue }
+        let i: u64 = list.len()
+        while i > 0 {
+            i -= 1
+            if !(list[i].rules.judge(bare, folder, false) is .Some(true)) { continue }
+            book.hear(list[i].words, mut says)
+        }
+    }
+    let names: Vec<str> = if q.all { [a.clone() for a in book.names if says.lookup(a) is .Some(v) && v != "unspecified"] } else { q.asked.clone() }
+    for a in names {
+        let v: str = says.lookup(a) ?? "unspecified"
+        if q.nul { out.push_bytes(typed); out.push_byte(0); out.push_str(a); out.push_byte(0); out.push_str(v); out.push_byte(0); continue }
+        lib.put_name("", typed, book.high, mut out)
+        out.push_str(": $a: $v\n")
+    }
+    true
+}
+
+/// Takes the words of a line from the last to the first. What is known already comes from a stronger one.
+priv fn AttrBook.hear(b: AttrBook, words: Vec<AttrWord>, mut says: Map<str, str>) {
+    let k: u64 = words.len()
+    while k > 0 {
+        k -= 1
+        let w: AttrWord = words[k].clone()
+        if says.contains(w.name) { continue }
+        let set: bool = w.value == "set"
+        if set { if b.macros.lookup(w.name) is .Some(inner) { says.insert(w.name, w.value); b.hear(inner, mut says); continue } }
+        says.insert(w.name, w.value)
+    }
+}
+
+/// Reads one attributes file and remembers the names in it.
+priv fn AttrBook.read(mut b: AttrBook, place: AttrPlace, file: str, mut store: lib.Store) -> Vec<AttrLine> needs { Small } fails { lib.Pass } {
+    let outer: bool = file.starts_with("/") || file == "${place.repo.common}/info/attributes"
+    let data: Option<Vec<u8>> = .None
+    if outer { if lib.read_small(file, 16777216)? is .Some(d) { data = .Some(d.into_vec()) } }
+    else if place.tree is .Some(t) { if lib.path_entry(mut store, t, file)? is .Some(v) { if v.mode & 0xF000 == 0x8000 { data = .Some(lib.read_object(mut store, v.id)?.data.clone()) } } }
+    else {
+        if !place.cached && !place.repo.root.is_empty() {
+            let st: std.sys.CStat = std.sys.zero_stat()
+            // One that is a link isn't followed.
+            if std.os.lstat_bytes_code("${place.repo.root}/$file", mut st) == 0 && std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o100000u32 { if lib.read_small("${place.repo.root}/$file", 16777216)? is .Some(d) { data = .Some(d.into_vec()) } }
+        }
+        if data.is_none() {
+            let index: lib.Index = lib.open_index_of(place.repo)?
+            let (at, here): (u64, bool) = index.search(std.bytes.of_str(file))
+            let id: Option<lib.Oid> = if here { .Some(index.entry(at).id) } else { .None }
+            lib.close_index(move index)
+            if id is .Some(i) { data = .Some(lib.read_object(mut store, i)?.data.clone()) }
+        }
+    }
+    let .Some(all) = data else { return [] }
+    let d: [u8] = all.view_of()
+    lib.check_lines(d)?
+    let base: str = if outer { "" } else { file[0..file.len() - 14].clone() }
+    let out: Vec<AttrLine> = []
+    let at: u64 = if lib.starts(d, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < d.len {
+        let end: u64 = std.bytes.find_byte(d, at, d.len, '\n')
+        let l: [u8] = d[at..end]
+        at = end + 1
+        let from: u64 = 0
+        while from < l.len && lib.is_space(l[from]) { from += 1 }
+        if from == l.len || l[from] == '#' { continue }
+        let stop: u64 = from
+        if l[from] == '"' { stop += 1; while stop < l.len && l[stop] != '"' { stop += if l[stop] == '\\' { 2 } else { 1 } } }
+        while stop < l.len && !lib.is_space(l[stop]) { stop += 1 }
+        let named: bool = lib.starts(l[from..], b"[attr]")
+        if named { if !base.is_empty() { fail lib.Pass {} }; b.note(lib.text(l[from + 6..stop])?) }
+        let words: Vec<AttrWord> = []
+        let k: u64 = stop
+        while k < l.len {
+            while k < l.len && lib.is_space(l[k]) { k += 1 }
+            let w: u64 = k
+            while k < l.len && !lib.is_space(l[k]) { k += 1 }
+            if k == w { break }
+            let word: str = lib.text(l[w..k])?.clone()
+            let sign: bool = word.starts_with("-") || word.starts_with("!")
+            let eq: u64 = std.bytes.find_byte(word, 0, word.len(), '=')
+            let name: str = word[(if sign { 1u64 } else { 0 })..eq].clone()
+            b.note(name)
+            words.push(AttrWord { name, value: if word.starts_with("-") { "unset" } else if sign { "unspecified" } else if eq < word.len() { word[eq + 1..].clone() } else { "set" } })
+        }
+        if named { b.macros.insert(lib.text(l[from + 6..stop])?.clone(), words); continue }
+        let pattern: Vec<u8> = if l[from] == '"' { lib.unquoted(l[from..stop]) ?? { fail lib.Pass {} } } else { l[from..stop].to_vec() }
+        out.push(AttrLine { rules: lib.parse_rules(pattern, std.bytes.of_str(base)), words })
+    }
+    out
+}
+
+priv fn AttrBook.note(mut b: AttrBook, name: str) { if !b.names.contains(name) { b.names.push(name.clone()) } }

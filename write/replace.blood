@@ -1,0 +1,134 @@
+/// `git replace`: objects that stand in for others.
+namespace bit.write.replace
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Stop { text: str, status: u8 }
+
+fn wrong(text: str) -> Stop { Stop { text: "error: $text", status: 255 } }
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+fn usage(text: str) -> Stop { Stop { text: "${if text.is_empty() { "" } else { "fatal: $text\n\n" }}usage: git replace [-f] <object> <replacement>\n   or: git replace [-f] --graft <commit> [<parent>...]\n   or: git replace -d <object>...\n   or: git replace [--format=<format>] [-l [<pattern>]]", status: 129 } }
+
+struct Ask { way: u8 = 0, force: bool = false, format: str = "", words: Vec<str> = [] }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let q: Ask = Ask {}
+        let split: bool = false
+        for k in 1..args.len() {
+            let w: str = lib.text(args[k])?.clone()
+            if split || !w.starts_with("-") { q.words.push(w); continue }
+            let way: u8 = match w { "-l" | "--list" => 'l', "-d" | "--delete" => 'd', "-g" | "--graft" => 'g', _ => 0 }
+            if way != 0 { if q.way != 0 && q.way != way { fail usage("options are mutually exclusive") }; q.way = way; continue }
+            if w == "--" { split = true } else if w == "-f" || w == "--force" { q.force = true } else if w.starts_with("--format=") { q.format = w[9..].clone() } else { fail lib.Pass {} }
+        }
+        // Without a word about it, a name is replaced and none are listed.
+        if q.way == 0 { q.way = if q.words.is_empty() { 'l' } else { 'r' } }
+        if !q.format.is_empty() && q.way != 'l' { fail usage("--format cannot be used when not listing") }
+        if q.force && q.way != 'r' && q.way != 'g' { fail usage("-f only makes sense when writing a replacement") }
+        if q.way == 'd' && q.words.is_empty() { fail usage("-d needs at least one argument") }
+        if q.way == 'r' && q.words.len() != 2 { fail usage("bad number of arguments") }
+        if q.way == 'g' && q.words.is_empty() { fail usage("-g needs at least one argument") }
+        if q.way == 'l' && q.words.len() > 1 { fail usage("only one pattern can be given with -l") }
+        let repo: lib.Repo = bit.env.open_bare()?
+        bit.commits.check(repo)?
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        // Names are those of the objects themselves, and what stands in for them doesn't count.
+        let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+        let refused: Option<Stop> = .None
+        let done: Option<u8> = .None
+        try { done = .Some(work(q, repo, packed, mut store)?) } catch { Stop { text, status } => { refused = .Some(Stop { text, status }) }, lib.Pass {} => {} }
+        lib.close_store(move store)
+        lib.unmap(move packed)
+        if refused is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+        .Done { status: done ?? { fail lib.Pass {} } }
+    } catch {
+        Stop { text, status } => { std.sys.Stdio.eprintln(text); .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+/// What a word names.
+fn named(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> Option<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let h: lib.History = lib.open_history(repo)
+    try { .Some(lib.name_rev(repo, packed, mut store, mut h, word)?.id) } catch { lib.NoName { .. } => .None, _ => ? }
+}
+
+fn word_for(k: lib.Type) -> str { match k { .Commit => "commit", .Tree => "tree", .Blob => "blob", .Tag => "tag" } }
+
+fn work(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.way == 'l' {
+        if !q.format.is_empty() && q.format != "short" && q.format != "medium" && q.format != "long" { fail wrong("invalid replace format '${q.format}'\nvalid formats are 'short', 'medium' and 'long'") }
+        let refs: lib.Refs = lib.list_refs(repo, packed, "refs/replace/")?
+        let out: str = ""
+        for i in 0..refs.list.len() {
+            let name: str = lib.text(refs.name(i))?[13..].clone()
+            if !q.words.is_empty() && !read.covers_ref(q.words[0], std.bytes.of_str(name)) { continue }
+            if q.format.is_empty() || q.format == "short" { out.push("$name\n"); continue }
+            let to: lib.Oid = refs.list[i].id
+            if q.format == "medium" { out.push("$name -> ${to.hex()}\n"); continue }
+            let from: lib.Oid = lib.Oid.from_hex(name) ?? { fail lib.Pass {} }
+            out.push("$name (${word_for(lib.read_object(mut store, from)?.kind)}) -> ${to.hex()} (${word_for(lib.read_object(mut store, to)?.kind)})\n")
+        }
+        return if out.is_empty() || bit.sys.say(out) { 0 } else { 1 }
+    }
+    let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
+    if q.way == 'd' {
+        let bad: bool = false
+        for w in q.words {
+            let found: Option<lib.Oid> = named(repo, packed, mut store, w)?
+            let .Some(id) = found else { std.sys.Stdio.eprintln("error: failed to resolve '$w' as a valid ref"); bad = true; continue }
+            let full: str = "refs/replace/${id.hex()}"
+            let .Some(old) = lib.read_ref(repo, packed, full)? else { std.sys.Stdio.eprintln("error: replace ref '${id.hex()}' not found"); bad = true; continue }
+            let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+            let c: bit.refs.Change = bit.refs.Change { name: full, new: .None, old: .Some(old), itself: true }
+            let why: str = try { bit.refs.apply(repo, mut keeper, c, who)?; "" } catch { bit.refs.Broken { text } => text, lib.Pass {} => bit.refs.trouble(repo, c) }
+            if !why.is_empty() { std.sys.Stdio.eprintln("error: $why"); bad = true; continue }
+            let _ = bit.sys.say("Deleted replace ref '${id.hex()}'\n")
+        }
+        return if bad { 1 } else { 0 }
+    }
+    let .Some(from) = named(repo, packed, mut store, q.words[0])? else { fail wrong("failed to resolve '${q.words[0]}' as a valid ref") }
+    let to: lib.Oid = lib.NO_ID
+    if q.way == 'r' {
+        to = named(repo, packed, mut store, q.words[1])? ?? { fail wrong("failed to resolve '${q.words[1]}' as a valid ref") }
+        let (a, b): (str, str) = (word_for(lib.read_object(mut store, from)?.kind), word_for(lib.read_object(mut store, to)?.kind))
+        if a != b && !q.force { fail wrong("Objects must be of the same type.\n'${q.words[0]}' points to a replaced object of type '$a'\nwhile '${q.words[1]}' points to a replacement object of type '$b'.") }
+    } else { to = graft(q, repo, packed, from, mut store)? }
+    let full: str = "refs/replace/${from.hex()}"
+    let old: Option<lib.Oid> = lib.read_ref(repo, packed, full)?
+    if old.is_some() && !q.force { fail wrong("replace ref '$full' already exists") }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    let c: bit.refs.Change = bit.refs.Change { name: full, new: .Some(to), old: .Some(old ?? bit.refs.ZERO), itself: true }
+    try { bit.refs.apply(repo, mut keeper, c, who)? } catch {
+        bit.refs.Broken { text } => fail wrong(text),
+        lib.Pass {} => fail wrong(bit.refs.trouble(repo, c)),
+    }
+    0
+}
+
+/// The same commit with other parents, stored.
+fn graft(q: Ask, repo: lib.Repo, packed: std.ReadMap, from: lib.Oid, mut store: lib.Store) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    let o: lib.Object = lib.read_object(mut store, lib.peel(mut store, from)?)?
+    if !(o.kind is .Commit) { fail wrong("could not parse ${q.words[0]} as a commit") }
+    let d: [u8] = o.data.view_of()
+    for bad in [b"gpgsig ".to_vec(), b"mergetag ".to_vec()] { if lib.header_of(d, bad).is_some() { fail lib.Pass {} } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tree: u64 = std.bytes.find_byte(d, 0, d.len, '\n') + 1
+    out.push_bytes(d[0..tree])
+    for w in q.words.view_of()[1..] {
+        let .Some(id) = named(repo, packed, mut store, w)? else { fail wrong("not a valid object name: '$w'") }
+        let p: lib.Oid = lib.peel(mut store, id)?
+        if !(lib.read_object(mut store, p)?.kind is .Commit) { fail wrong("could not parse $w as a commit") }
+        out.push_str("parent ${p.hex()}\n")
+    }
+    let at: u64 = tree
+    while lib.starts(d[at..], b"parent ") { at = std.bytes.find_byte(d, at, d.len, '\n') + 1 }
+    out.push_bytes(d[at..])
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let made: lib.Oid = bit.trees.short(w.put_shared(mut store, .Commit, out) catch { _ => fail wrong("could not write replacement commit for: '${q.words[0]}'") })?
+    if made == from { fail wrong("new commit is the same as the old one: '${from.hex()}'") }
+    made
+}

@@ -1,0 +1,224 @@
+/// `git interpret-trailers`: shows and adds the lines at the end of a message.
+namespace bit.write.interpret
+
+bundle Sys = { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys }
+
+struct Stop { text: str, status: u8 }
+
+/// Where a new line goes, and what happens when there is one of its kind, or none.
+struct Way { place: str = "end", there: str = "addIfDifferentNeighbor", missing: str = "add" }
+
+/// A kind of line from the settings, `trailer.NAME`.
+struct Kind { name: str, key: str = "", way: Way, cmd: str = "" }
+
+/// A line: its key and value, or with an empty key anything else.
+struct Line { key: str, value: str }
+
+struct Fresh { line: Line, way: Way }
+
+struct Ask { inplace: bool = false, trims: bool = false, only: bool = false, given: bool = false, unfold: bool = false, divides: bool = true, fresh: Vec<(str, Way, [bool; 3])> = [], files: Vec<str> = [] }
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    try { .Done { status: answer(args)? } } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => .Original,
+    }
+}
+
+fn usage(text: str) -> Stop { Stop { text: "${text}usage: git interpret-trailers [--in-place] [--trim-empty]\n                              [(--trailer (<key>|<key-alias>)[(=|:)<value>])...]\n                              [--parse] [<file>...]", status: 129 } }
+
+/// One of the words that `--where` and the others take, in any case.
+fn among(v: str, all: str) -> Option<str> { for w in all.split(" ") { if std.bytes.eq_ignore_ascii_case(v, 0, v.len(), w) && v.len() == w.len() { return .Some(w.clone()) } }; .None }
+
+priv const PLACES: str = "after before end start"
+priv const THERE: str = "addIfDifferent addIfDifferentNeighbor add replace doNothing"
+priv const MISSING: str = "doNothing add"
+
+fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let (now, set): (Way, [bool; 3]) = (Way {}, [false; 3])
+    let split: bool = false
+    let k: u64 = 1
+    while k < args.len() {
+        let w: str = lib.text(args[k])?.clone()
+        k += 1
+        if split || !w.starts_with("-") || w == "-" { q.files.push(w); continue }
+        let eq: u64 = std.bytes.find_byte(w, 0, w.len(), '=')
+        let name: str = w[0..eq].clone()
+        match name {
+            "--" => { split = true; continue }, "--in-place" => { q.inplace = true; continue }, "--trim-empty" => { q.trims = true; continue }, "--only-trailers" => { q.only = true; continue },
+            "--only-input" => { q.given = true; continue }, "--unfold" => { q.unfold = true; continue }, "--parse" => { q.only = true; q.given = true; q.unfold = true; continue },
+            "--divider" => { q.divides = true; continue }, "--no-divider" => { q.divides = false; continue },
+            "--no-where" => { set[0] = false; continue }, "--no-if-exists" => { set[1] = false; continue }, "--no-if-missing" => { set[2] = false; continue },
+            "--trailer" | "--where" | "--if-exists" | "--if-missing" => {},
+            _ => fail usage("error: unknown ${if w.starts_with("--") { "option `${w[2..]}'" } else { "switch `${w[1..2]}'" }}\n"),
+        }
+        let value: str = if eq < w.len() { w[eq + 1..].clone() } else { if k >= args.len() { fail usage("error: option `${name[2..]}' requires a value\n") }; k += 1; lib.text(args[k - 1])?.clone() }
+        match name {
+            "--trailer" => { q.fresh.push((value, now.clone(), set)) },
+            "--where" => { now.place = among(value, PLACES) ?? { fail Stop { text: "", status: 129 } }; set[0] = true },
+            "--if-exists" => { now.there = among(value, THERE) ?? { fail Stop { text: "", status: 129 } }; set[1] = true },
+            _ => { now.missing = among(value, MISSING) ?? { fail Stop { text: "", status: 129 } }; set[2] = true },
+        }
+    }
+    if q.given && !q.fresh.is_empty() { fail usage("fatal: --trailer with --only-input does not make sense\n\n") }
+    let start: lib.Start = lib.Start.none()
+    let config: lib.Config = try { bit.env.open_bare()?.config } catch { lib.Pass {} => { let c: lib.Config = lib.user_config("")?; start.apply(mut c)?; c } }
+    for key in ["commentchar", "commentstring"] { if config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+    let (usual, marks): (Way, str) = (Way {}, ":")
+    if config.text("trailer", .None, "separators")? is .Some(v) { marks = lib.text(v)?.clone() }
+    settle(config, .None, mut usual)?
+    let kinds: Vec<Kind> = []
+    for s in config.settings {
+        if !s.has_sub || !std.bytes.eq(lib.lower(config.section(s)), b"trailer") { continue }
+        let name: str = lib.text(config.sub(s))?.clone()
+        if for x in kinds { if x.name == name { break true } } else { false } { continue }
+        let kind: Kind = Kind { name: name.clone(), way: usual.clone() }
+        if config.text("trailer", .Some(name.clone()), "key")? is .Some(v) { kind.key = lib.text(v)?.clone() }
+        if config.text("trailer", .Some(name.clone()), "cmd")? is .Some(v) { kind.cmd = lib.text(v)?.clone() }
+        if config.find("trailer", .Some(name.clone()), "command").is_some() { fail lib.Pass {} }
+        settle(config, .Some(name), mut kind.way)?
+        kinds.push(kind)
+    }
+    let fresh: Vec<Fresh> = []
+    for (typed, way, set) in q.fresh {
+        let cut: u64 = 0
+        while cut < typed.len() && typed.byte(cut) != '=' && std.bytes.find_byte(marks, 0, marks.len(), typed.byte(cut)) == marks.len() { cut += 1 }
+        let (key, value): (str, str) = (typed[0..cut].trim().clone(), if cut < typed.len() { typed[cut + 1..].trim().clone() } else { "" })
+        if key.is_empty() { std.sys.Stdio.eprintln("error: empty trailer token in trailer '$typed'"); continue }
+        let own: Way = usual.clone()
+        for x in kinds { if x.fits(key) {
+            own = x.way.clone()
+            if !x.key.is_empty() { key = x.key.clone() }
+            if !x.cmd.is_empty() { value = output_of(x.cmd, value)? }
+            break
+        } }
+        if set[0] { own.place = way.place.clone() }
+        if set[1] { own.there = way.there.clone() }
+        if set[2] { own.missing = way.missing.clone() }
+        fresh.push(Fresh { line: Line { key, value }, way: own })
+    }
+    if q.files.is_empty() {
+        if q.inplace { fail Stop { text: "fatal: no input file given for in-place editing", status: 128 } }
+        let d: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail Stop { text: "fatal: could not read from stdin", status: 128 } }
+        let out: std.bytes.Bytes = q.turn(d, kinds, fresh, marks)
+        return if out.len() == 0 { 0 } else { lib.write_out(out)? }
+    }
+    for f in q.files {
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.os.read_file_bytes(f, mut d) catch { std.os.Errno { code } => fail Stop { text: "fatal: could not read input file '$f': ${std.sys.io_of(code, "").kind.message()}", status: 128 } }
+        let out: std.bytes.Bytes = q.turn(d, kinds, fresh, marks)
+        if q.inplace { replace(f, out)? } else if out.len() > 0 { let wrote: u8 = lib.write_out(out)?; if wrote != 0 { return wrote } }
+    }
+    0
+}
+
+/// Puts the new content in the place of a file at once.
+fn replace(file: str, d: [u8]) needs { Sys } fails { lib.Pass, Stop } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if lib.StatSys.stat(lib.c_path(file), mut st) != 0 || std.sys.stat_mode(st).to_u32() & 0o170000u32 != 0o100000u32 { fail Stop { text: "fatal: file $file is not a regular file", status: 128 } }
+    let fresh: str = "$file.bit-${bit.sys.pid()}"
+    let wrote: Result<(), std.os.Errno> = try {
+        let fd: std.os.Fd = std.os.open_bytes(fresh, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, std.sys.stat_mode(st).to_u32() & 0o7777u32)?
+        let r: Result<(), std.os.Errno> = try std.os.write_all(fd, d)
+        std.os.close(move fd)?
+        r?
+    }
+    if wrote.is_err() { std.os.unlink_bytes_quiet(fresh); fail Stop { text: "fatal: could not open temporary file", status: 128 } }
+    std.sys.Fs.rename(fresh, file) catch { std.sys.IoError { .. } => { std.os.unlink_bytes_quiet(fresh); fail Stop { text: "fatal: could not rename temporary file to $file", status: 128 } } }
+}
+
+fn settle(c: lib.Config, sub: Option<str>, mut w: Way) fails { lib.Pass } {
+    if c.text("trailer", sub, "where")? is .Some(v) { if among(lib.text(v)?, PLACES) is .Some(x) { w.place = x } }
+    if c.text("trailer", sub, "ifexists")? is .Some(v) { if among(lib.text(v)?, THERE) is .Some(x) { w.there = x } }
+    if c.text("trailer", sub, "ifmissing")? is .Some(v) { if among(lib.text(v)?, MISSING) is .Some(x) { w.missing = x } }
+}
+
+fn output_of(cmd: str, value: str) -> str needs { Sys } fails { lib.Pass } {
+    let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch([std.sys.RawCommand.new(bit.sys.words(["/bin/sh", "-c", "$cmd \"$$@\"", cmd.clone(), value.clone()]))], 1) catch { _ => fail lib.Pass {} }
+    lib.text(all[0].stdout)?.trim().clone()
+}
+
+/// What of a key stands before a separator at its end.
+fn bare(key: str) -> str { let n: u64 = key.len(); while n > 0 && !(key.byte(n - 1) >= '0' && key.byte(n - 1) <= '9' || key.byte(n - 1) >= 'a' && key.byte(n - 1) <= 'z' || key.byte(n - 1) >= 'A' && key.byte(n - 1) <= 'Z') { n -= 1 }; key[0..n].clone() }
+
+/// Two keys are the same when one is the start of the other, in any case.
+fn same_key(a: str, b: str) -> bool { let (x, y): (str, str) = (bare(a), bare(b)); let n: u64 = std.num.min(x.len(), y.len()); std.bytes.eq_ignore_ascii_case(x, 0, n, y[0..n]) }
+
+fn begins(w: str, key: str) -> bool { let n: u64 = bare(key).len(); w.len() >= n && std.bytes.eq_ignore_ascii_case(w, 0, n, key[0..n]) }
+
+fn Kind.fits(k: Kind, key: str) -> bool { begins(k.name, key) || !k.key.is_empty() && begins(k.key, key) }
+
+/// Whether a line says what the new one says.
+fn Line.equals(l: Line, f: Line) -> bool { !l.key.is_empty() && same_key(l.key, f.key) && l.value.len() == f.value.len() && std.bytes.eq_ignore_ascii_case(l.value, 0, l.value.len(), f.value) }
+
+/// A whole message with the new lines in it.
+fn Ask.turn(q: Ask, d: [u8], kinds: Vec<Kind>, fresh: Vec<Fresh>, marks: str) -> std.bytes.Bytes {
+    let end: u64 = d.len
+    // What comes behind a line with three dashes is a patch.
+    if q.divides {
+        let at: u64 = 0
+        while at < d.len {
+            if lib.starts(d[at..], b"---") && (at + 3 == d.len || lib.is_space(d[at + 3])) { end = at; break }
+            at = std.num.min(std.bytes.find_byte(d, at, d.len, '\n') + 1, d.len)
+        }
+    }
+    let (first, last): (u64, u64) = bit.trailers.block(d[0..end], marks)
+    let lines: Vec<Line> = []
+    let at: u64 = first
+    while at < last {
+        let to: u64 = std.bytes.find_byte(d, at, last, '\n')
+        let l: [u8] = d[at..to]
+        at = to + 1
+        if l.len > 0 && l[0] == '#' { continue }
+        let t: str = std.text.from_utf8_lossy(l).clone()
+        if l.len > 0 && (l[0] == ' ' || l[0] == '\t') && !lines.is_empty() && !lines[lines.len() - 1].key.is_empty() { lines[lines.len() - 1].value.push("\n$t"); continue }
+        let cut: u64 = 0
+        while cut < l.len && std.bytes.find_byte(marks, 0, marks.len(), l[cut]) == marks.len() { cut += 1 }
+        if cut == 0 || cut == l.len || !bit.trailers.is_one(l, marks) { if !t.is_empty() { lines.push(Line { key: "", value: t }) }; continue }
+        let key: str = t[0..cut].trim().clone()
+        for x in kinds { if !x.key.is_empty() && x.fits(key) { key = x.key.clone(); break } }
+        lines.push(Line { key, value: t[cut + 1..].trim().clone() })
+    }
+    for l in mut lines { if !l.key.is_empty() { l.value = l.value.trim_end().clone(); if q.unfold { let out: str = ""; for part in l.value.split("\n") { if !out.is_empty() { out.push(" ") }; out.push(part.trim()) }; l.value = out } } }
+    if !q.given { for f in fresh { put(f, mut lines) } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !q.only {
+        out.push_bytes(d[0..first])
+        // An empty line in front.
+        let gap: bool = if first == 0 { false } else { let k: u64 = first; if d[k - 1] == '\n' { k -= 1 }; let s: u64 = k; while s > 0 && d[s - 1] != '\n' { s -= 1 }; for b in d[s..k] { if !lib.is_space(b) { break false } } else { true } }
+        if !gap { if first > 0 && d[first - 1] != '\n' { out.push_byte('\n') }; out.push_byte('\n') }
+    }
+    for l in lines {
+        if l.key.is_empty() { if !q.only { out.push_str("${l.value}\n") }; continue }
+        if q.trims && l.value.is_empty() { continue }
+        let tail: u8 = l.key.byte(l.key.trim_end().len() - 1)
+        out.push_str(l.key)
+        if std.bytes.find_byte(marks, 0, marks.len(), tail) == marks.len() { out.push_byte(marks.byte(0)); out.push_byte(' ') }
+        out.push_str("${l.value}\n")
+    }
+    if !q.only { out.push_bytes(d[last..]) }
+    out
+}
+
+/// Adds one line, or not, as its way says.
+fn put(f: Fresh, mut lines: Vec<Line>) {
+    let (middle, back): (bool, bool) = (f.way.place == "after" || f.way.place == "before", f.way.place == "after" || f.way.place == "end")
+    let found: Option<u64> = .None
+    for i in 0..lines.len() { let k: u64 = if back { lines.len() - 1 - i } else { i }; if !lines[k].key.is_empty() && same_key(lines[k].key, f.line.key) { found = .Some(k); break } }
+    let behind: bool = f.way.place == "after" || f.way.place == "end"
+    let .Some(there) = found else {
+        if f.way.missing == "add" { if behind { lines.push(f.line.clone()) } else { let _ = try lines.insert(0, f.line.clone()) } }
+        return
+    }
+    let on: u64 = if middle { there } else if back { lines.len() - 1 } else { 0 }
+    let adds: bool = match f.way.there {
+        "doNothing" => false, "add" | "replace" => true,
+        "addIfDifferent" => for l in lines { if l.equals(f.line) { break false } } else { true },
+        _ => !lines[on].equals(f.line),
+    }
+    if !adds { return }
+    let at: u64 = if behind { on + 1 } else { on }
+    let _ = try lines.insert(at, f.line.clone())
+    if f.way.there == "replace" { let _ = try lines.remove(if at <= there { there + 1 } else { there }) }
+}

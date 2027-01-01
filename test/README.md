@@ -14,6 +14,7 @@ Every test runs real git and bit on the same made-up repository and compares. `B
 | Script | Looks at |
 |---|---|
 | `fuzz_{read,diff,log,status,lists,short,merges,remote}.py` | random commands in random repositories; `merges` also in the middle of conflicts. `RANGES=1 fuzz_log.py` does ranges with paths, and drawings of what a search finds (`HOLES=1`: more of those that look at changes), `DATES=1 fuzz_log.py` what dates mean in words, `OBJECTS=1 RANGES=1` what `rev-list --objects` lists, and `ATTRS=1` puts attributes files with languages and drivers into every repository of `diff` and `log`, and `CODES=.5` asks more often for what tells by the exit code |
+| `steps.py` BIN [NAME...] | the lists of `steps.txt`, step by step in two equal repositories: notes, attributes, trailers, hooks, `cherry`, `whatchanged` and replacements |
 | `edge.py`, `shallow_write.py` | reading and writing where the history ends early: shallow clones of every depth, replaced and grafted parents |
 | `add.py`, `commit.py`, `checkout.py`, `read_tree.py`, `commit_tree.py`, `hash_object.sh`, `write_tree.sh`, `update_ref.sh`, `index.sh` | one command each: files, index, refs, reflogs, output, status. `ENDS=1 FILTERS=1 add.py` runs commands with filters and `ident`. `MODES=1 add.py BIN SECONDS SEED` is `core.fileMode=false` with all commands that look at files, `ENDS=1` converted line ends |
 | `front.py`, `hooks.py`, `fsync.py`, `renew.py`, `partial.py`, `links.py` | `-C` and `-c`, hooks, what is flushed, old objects used again, partial clones, refs that are links |

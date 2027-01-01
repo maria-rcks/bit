@@ -65,6 +65,8 @@ pub linear struct Store {
     /// There is no git to ask when something can't be told.
     pub alone: bool = false
     pub graph: Graph
+    /// Which objects others stand in for, by git-replace(1).
+    pub swaps: Map<Oid, Oid> = Map.new()
     common: str
     /// Where a shallow clone ends: git knows of no parents for these commits, whatever is stored in them. Read when
     /// somebody asks, because it can be long and most small commands read no commit.
@@ -344,7 +346,7 @@ pub fn Store.is_edge(mut s: Store, id: Oid) -> bool needs { std.os.Libc } fails 
 /// The store of a repository, with its own word for how long short names are.
 pub fn open_store_of(repo: Repo) -> Store needs { std.os.Libc } fails { Pass } {
     let wanted: Option<u64> = repo.config.short_names()?
-    let store: Store = open_store(repo.common)?
+    let store: Store = open_store(repo.common, repo.swaps())?
     store.wanted = wanted
     store.alone = repo.config.alone
     let limit: Option<std.bytes.Bytes> = repo.config.text("diff", .None, "renamelimit") catch { Pass {} => .None }
@@ -380,7 +382,8 @@ pub fn lenders(dir: str) -> Vec<str> needs { std.os.Libc } fails { Pass } {
 /// The path of a pack without its ending. One that is lent has its folder in its name.
 pub fn Store.pack_path(store: Store, i: u64) -> str { if store.packs[i].base.starts_with("/") { store.packs[i].base.clone() } else { "${store.dir}/pack/${store.packs[i].base}" } }
 
-pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
+/// `swapped`: whether objects can stand in for others. What moves objects around needs them as they are.
+pub fn open_store(common: str, swapped: bool = false) -> Store needs { std.os.Libc } fails { Pass } {
     let dir: str = "$common/objects"
     let lent: Vec<str> = lenders(dir)?
     let multi: std.ReadMap = match map_file("$dir/pack/multi-pack-index")? {
@@ -394,6 +397,11 @@ pub fn open_store(common: str) -> Store needs { std.os.Libc } fails { Pass } {
     if !good {
         close_store(move store)
         fail Pass {}
+    }
+    if swapped {
+        let found: Map<Oid, Oid> = swaps_of(common) catch { Pass {} => { close_store(move store); fail Pass {} } }
+        // A commit graph knows nothing of these.
+        if found.len() > 0 { close_graph(std.mem.replace(mut store.graph, no_graph())); store.swaps = found }
     }
     store
 }
@@ -684,6 +692,52 @@ priv fn place_in(mut store: Store, i: u64, id: Oid) -> Option<Place> needs { std
 
 /// Reads an object, or raises [[Pass]] when it isn't here (git may then fetch it).
 pub fn read_object(mut store: Store, id: Oid) -> Object needs { std.os.Libc } fails { Pass } {
+    if store.swaps.len() == 0 { return read_stored(mut store, id)? }
+    let real: Oid = store.stand_in(id)?
+    read_stored(mut store, real)?
+}
+
+/// The object that is read for another.
+pub fn Store.stand_in(store: Store, id: Oid) -> Oid fails { Pass } {
+    let at: Oid = id
+    for hop in 0..6 {
+        let .Some(next) = store.swaps.lookup(at) else { return at }
+        // Git gives up too.
+        if hop == 5 { fail Pass {} }
+        at = next
+    }
+    at
+}
+
+/// What `refs/replace` says, in files and packed.
+pub fn swaps_of(common: str) -> Map<Oid, Oid> needs { std.os.Libc } fails { Pass } {
+    let out: Map<Oid, Oid> = Map.new()
+    let packed: std.ReadMap = map_file("$common/packed-refs")? ?? std.ReadMap.empty()
+    let r: Result<(), Pass> = try {
+        let d: [u8] = packed.view_of()
+        let at: u64 = first_from(d, b"refs/replace/")?
+        while at + 94 <= d.len && std.bytes.eq(d[at + 41..at + 54], b"refs/replace/") {
+            let .Some(to) = Oid.from_hex(d[at..at + 40]) else { fail Pass {} }
+            if Oid.from_hex(d[at + 54..at + 94]) is .Some(from) { out.insert(from, to) }
+            at = std.bytes.find_byte(d, at, d.len, '\n') + 1
+        }
+    }
+    unmap(move packed)
+    r?
+    let dir: str = "$common/refs/replace"
+    if std.os.lstat_code(dir, mut std.sys.zero_stat()) != 0 { return out }
+    for e in inside(dir)? {
+        let .Some(from) = Oid.from_hex(std.bytes.of_str(e.name)) else { continue }
+        let .Some(d) = read_small("$dir/${e.name}", 8192)? else { continue }
+        if d.len() < 40 { fail Pass {} }
+        let .Some(to) = Oid.from_hex(d.view_range(0, 40)) else { fail Pass {} }
+        out.insert(from, to)
+    }
+    out
+}
+
+/// [[read_object]] for what is stored under this name, whatever stands in for it.
+pub fn read_stored(mut store: Store, id: Oid) -> Object needs { std.os.Libc } fails { Pass } {
     if find_multi(store, id)? is .Some(found) {
         if ready(mut store, found.pack, false)? { return store.take(found)? }
     }
@@ -785,6 +839,8 @@ priv const NOWHERE: Place = Place { pack: std.u64.MAX - 1, offset: 0 }
 /// Finds many objects at once. An index with fewer names than there are objects left to find is
 /// read through once instead of searched for each, so thousands of small packs cost little.
 pub fn place_all(mut store: Store, ids: Vec<Oid>) -> Vec<Place> needs { std.os.Libc, ReadSys, StatSys } fails { Pass } {
+    // Another object under the same name can't be told from it here.
+    if store.swaps.len() > 0 { for id in ids { if store.swaps.contains(id) { fail Pass {} } } }
     let out: Vec<Place> = Vec.with_capacity(ids.len())
     let left: Map<Oid, u64> = Map.new()
     // The same object under several names is looked up once.

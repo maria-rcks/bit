@@ -1,0 +1,26 @@
+"""steps.py BIN [NAME...]: lists of commands, one after the other, in two equal repositories, one with git and one with ours and no other git.
+After each step the output, the exit code, the refs, their logs and the files have to be the same. A line with `!` in front only prepares."""
+import os, re, shutil, subprocess, sys, tempfile
+BIN = os.path.abspath(sys.argv[1]); GIT = os.environ.get('GIT', '/usr/bin/git'); D = tempfile.mkdtemp(prefix='steps-')
+E = {'PATH': '/usr/bin:/bin', 'HOME': D, 'LANG': 'C.UTF-8', 'GIT_CONFIG_NOSYSTEM': '1', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@a'), ('DATE', '1700000000 +0000'))}}
+LISTS = {}
+for name, text in re.findall(r'^== (\w+)\n(.*?)(?=^== |\Z)', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'steps.txt')).read(), re.M | re.S): LISTS[name] = text.splitlines()
+def shell(line, d, git, env): return subprocess.run(['bash', '-c', f'git() {{ {git} "$@"; }}; export -f git; {line}'], cwd=d, env={**E, **env}, capture_output=True, timeout=60)
+def state(d):
+    if not os.path.isdir(d + '/.git'): return []
+    g = lambda *a: subprocess.run([GIT, *a], cwd=d, env={**E, 'GIT_NO_REPLACE_OBJECTS': '1'}, capture_output=True).stdout
+    return [g('for-each-ref'), open(d + '/.git/HEAD').read(), g('status', '-s'), g('reflog', '--all', '--format=%gd %gs'), g('config', '-l', '--local'), sorted(x for x in os.listdir(d + '/.git') if x != 'index'), sorted(os.listdir(d))]
+bad = n = 0
+for name in sys.argv[2:] or LISTS:
+    g, o = (f'{D}/{name}/{x}/r' for x in 'go'); [os.makedirs(x) for x in (g, o)]
+    for line in LISTS[name]:
+        if not line: continue
+        if line[0] == '!': [shell(line[1:], x, GIT, {}) for x in (g, o)]; continue
+        n += 1; a = shell(line, g, GIT, {}); b = shell(line, o, BIN, {'BLOOD_GIT_ORIGINAL': '/bin/false', 'BLOOD_GIT_SLOW': '1'}); s, t = state(g), state(o)
+        # How a command is used is told in our own words.
+        said = lambda x, d: (x.returncode, x.stdout.replace(d.encode(), b'@'), x.stderr.split(b'usage: ')[0].replace(d.encode(), b'@'))
+        x, y = said(a, g), said(b, o)
+        if (x, s) == (y, t): continue
+        bad += 1; print(f'DIFF {name}: {line}\n   git  {x}\n   ours {y}'); [print('   ', p, '|', q) for p, q in zip(s, t) if p != q]
+        if s != t: shutil.rmtree(o); shutil.copytree(g, o, symlinks=True)
+shutil.rmtree(D); print(f'steps: {n}, {bad} differ')

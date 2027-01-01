@@ -1,0 +1,322 @@
+/// `git notes`: everything but `merge`.
+namespace bit.write.notes
+
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+fn wrong(text: str) -> Stop { Stop { text: "error: $text", status: 1 } }
+
+/// One `-m`, `-F` or `-C`. What comes from another note stays as it is.
+struct Part { text: Vec<u8>, raw: bool }
+
+struct Ask {
+    what: str
+    name: str
+    force: bool = false
+    empty: bool = false
+    lenient: bool = false
+    stdin: bool = false
+    dry: bool = false
+    wordy: bool = false
+    strip: bool = true
+    edit: bool = false
+    /// What stands between two parts, or nothing.
+    between: Option<str> = .Some("\n")
+    parts: Vec<(u8, str)> = []
+    words: Vec<str> = []
+}
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { transport.sys.DetachSys, Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let q: Ask = parse(args)?
+        let repo: lib.Repo = bit.env.open_bare()?
+        bit.commits.check(repo)?
+        let _ = repo.config.flag("core", .None, "quotepath", true)?
+        for key in ["commentchar", "commentstring"] { if repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+        if q.name.is_empty() { q.name = lib.usual_notes(repo)? }
+        if q.what == "get-ref" { return .Done { status: if bit.sys.say("${q.name}\n") { 0 } else { 1 } } }
+        if !q.name.starts_with("refs/notes/") { fail fatal("refusing to ${q.what} notes in ${q.name} (outside of refs/notes/)") }
+        let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+        let store: lib.Store = lib.open_store(repo.common, repo.swaps()) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+        let refused: Option<Stop> = .None
+        let done: Option<u8> = .None
+        try { done = .Some(work(q, repo, packed, mut store)?) } catch { Stop { text, status } => { refused = .Some(Stop { text, status }) }, lib.Pass {} => {} }
+        lib.close_store(move store)
+        lib.unmap(move packed)
+        if refused is .Some(s) { fail Stop { text: s.text.clone(), status: s.status } }
+        .Done { status: done ?? { fail lib.Pass {} } }
+    } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn usage(text: str) -> Stop { Stop { text: "${if text.is_empty() { "" } else { "error: $text\n" }}usage: git notes [--ref <notes-ref>] [list | add | copy | append | edit | show | remove | prune | get-ref]", status: 129 } }
+
+fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
+    let words: Vec<str> = []
+    for k in 1..args.len() { words.push(lib.text(args[k].view_of())?.clone()) }
+    let name: str = ""
+    let k: u64 = 0
+    while k < words.len() && words[k].starts_with("-") {
+        let w: str = words[k].clone()
+        k += 1
+        if w == "--ref" {
+            if k >= words.len() { fail usage("option `ref' requires a value") }
+            name = lib.notes_ref(words[k].clone())
+            k += 1
+        } else if w.starts_with("--ref=") { name = lib.notes_ref(w[6..].clone()) } else { fail lib.Pass {} }
+    }
+    let q: Ask = Ask { what: if k < words.len() { words[k].clone() } else { "list" }, name }
+    k += 1
+    let known: [str; 9] = ["list", "add", "copy", "append", "edit", "show", "remove", "prune", "get-ref"]
+    if !(for one in known { if q.what == one { break true } } else { false }) { if q.what == "merge" { fail lib.Pass {} }; fail usage("unknown subcommand: `${q.what}'") }
+    let (writes, split): (bool, bool) = (q.what == "add" || q.what == "append" || q.what == "edit", false)
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if split || !w.starts_with("-") || w == "-" { q.words.push(w); continue }
+        if w == "--" { split = true; continue }
+        let taken: bool = true
+        match w {
+            "-f" | "--force" if q.what == "add" || q.what == "copy" => { q.force = true },
+            "--allow-empty" if writes => { q.empty = true },
+            "--stripspace" if writes => { q.strip = true }, "--no-stripspace" if writes => { q.strip = false },
+            "--separator" if writes => { q.between = .Some("\n") }, "--no-separator" if writes => { q.between = .None },
+            "--ignore-missing" if q.what == "remove" => { q.lenient = true },
+            "--stdin" if q.what == "remove" || q.what == "copy" => { q.stdin = true },
+            "-n" | "--dry-run" if q.what == "prune" => { q.dry = true }, "-v" | "--verbose" if q.what == "prune" => { q.wordy = true },
+            _ => { taken = false },
+        }
+        if taken { continue }
+        if !writes { fail lib.Pass {} }
+        if w.starts_with("--separator=") { q.between = .Some(w[12..].clone()); continue }
+        let found: bool = false
+        let ways: [(u8, str); 4] = [('m', "--message"), ('F', "--file"), ('C', "--reuse-message"), ('c', "--reedit-message")]
+        for (letter, long) in ways {
+            let value: Option<str> = .None
+            if w == long || w.len() == 2 && w.byte(1) == letter { if k >= words.len() { fail usage("${if w == long { "option `${long[2..]}'" } else { "switch `${w[1..]}'" }} requires a value") }; value = .Some(words[k].clone()); k += 1 }
+            else if w.starts_with("$long=") { value = .Some(w[long.len() + 1..].clone()) } else if w.byte(1) == letter { value = .Some(w[2..].clone()) }
+            if value is .Some(v) { q.parts.push((letter, v)); if letter == 'c' { q.edit = true }; found = true; break }
+        }
+        if !found { fail lib.Pass {} }
+    }
+    let most: u64 = if q.what == "remove" { std.u64.MAX } else if q.what == "copy" { 2 } else if q.what == "prune" || q.what == "get-ref" { 0 } else { 1 }
+    if q.words.len() > most || (q.stdin && q.what == "copy" && !q.words.is_empty()) { fail usage("too many arguments") }
+    if q.what == "copy" && !q.stdin && q.words.is_empty() { fail usage("too few arguments") }
+    q
+}
+
+/// What a word names.
+fn named(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    let h: lib.History = lib.open_history(repo)
+    try { lib.name_rev(repo, packed, mut store, mut h, word)?.id } catch { lib.NoName { .. } => fail fatal("failed to resolve '$word' as a valid ref."), _ => ? }
+}
+
+fn work(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 needs { transport.sys.DetachSys, Sys } fails { lib.Pass, Stop } {
+    let before: Option<lib.Oid> = lib.read_ref(repo, packed, q.name)?
+    let n: lib.Notes = if before is .Some(id) { lib.read_notes(mut store, lib.peel_to_tree(mut store, id)?)? } else { lib.Notes { at: Map.new(), others: [] } }
+    let word: str = if q.words.is_empty() { "HEAD" } else { q.words[0].clone() }
+    match q.what {
+        "list" => {
+            if q.words.is_empty() {
+                let all: Vec<str> = [k.clone() for k in n.at.keys()]
+                all.sort_by { a, b => std.Ord.cmp(a, b) }
+                let out: str = ""
+                for k in all { if n.at.lookup(k) is .Some(id) { out.push("${id.hex()} $k\n") } }
+                return if out.is_empty() || bit.sys.say(out) { 0 } else { 1 }
+            }
+            let id: lib.Oid = named(repo, packed, mut store, word)?
+            let .Some(note) = n.at.lookup(id.hex()) else { fail wrong("no note found for object ${id.hex()}.") }
+            if bit.sys.say("${note.hex()}\n") { 0 } else { 1 }
+        },
+        "show" => {
+            let id: lib.Oid = named(repo, packed, mut store, word)?
+            let .Some(note) = n.at.lookup(id.hex()) else { fail wrong("no note found for object ${id.hex()}.") }
+            let o: lib.Object = lib.read_object(mut store, note)?
+            if o.data.len() == 0 { 0 } else { lib.write_out(o.data)? }
+        },
+        "remove" => remove(q, repo, packed, before, mut n, mut store)?,
+        "prune" => {
+            let gone: Vec<str> = []
+            for k in n.at.keys() { if !lib.is_here(mut store, lib.Oid.from_hex(k) ?? { fail lib.Pass {} })? { gone.push(k.clone()) } }
+            gone.sort_by { a, b => std.Ord.cmp(a, b) }
+            if q.dry || q.wordy { let out: str = ""; for g in gone { out.push("$g\n") }; if !out.is_empty() { let _ = bit.sys.say(out) } }
+            if q.dry || gone.is_empty() { return 0 }
+            for g in gone { let _ = n.at.remove(g) }
+            commit(q, repo, before, n, mut store, "Notes removed by 'git notes prune'")?
+            0
+        },
+        "copy" => copy(q, repo, packed, before, mut n, mut store)?,
+        _ => write(q, repo, packed, before, mut n, mut store)?,
+    }
+}
+
+fn remove(q: Ask, repo: lib.Repo, packed: std.ReadMap, before: Option<lib.Oid>, mut n: lib.Notes, mut store: lib.Store) -> u8 needs { transport.sys.DetachSys, Sys } fails { lib.Pass, Stop } {
+    let words: Vec<str> = if q.words.is_empty() && !q.stdin { ["HEAD"] } else { q.words.clone() }
+    if q.stdin { for l in lib.text(bit.sys.read_input()?)?.split("\n") { let t: str = l.trim_end().clone(); if !t.is_empty() { words.push(t) } } }
+    let (bad, any): (bool, bool) = (false, false)
+    for w in words {
+        let id: lib.Oid = try { named(repo, packed, mut store, w)? } catch { Stop { .. } => { std.sys.Stdio.eprintln("error: Failed to resolve '$w' as a valid ref."); bad = true; continue }, _ => ? }
+        if n.at.remove(id.hex()).is_some() { any = true; std.sys.Stdio.eprintln("Removing note for object $w") } else { std.sys.Stdio.eprintln("Object $w has no note"); if !q.lenient { bad = true } }
+    }
+    if bad { return 1 }
+    if !any { return 0 }
+    commit(q, repo, before, n, mut store, "Notes removed by 'git notes remove'")?
+    0
+}
+
+fn copy(q: Ask, repo: lib.Repo, packed: std.ReadMap, before: Option<lib.Oid>, mut n: lib.Notes, mut store: lib.Store) -> u8 needs { transport.sys.DetachSys, Sys } fails { lib.Pass, Stop } {
+    if q.stdin {
+        let bad: bool = false
+        for l in lib.text(bit.sys.read_input()?)?.split("\n") {
+            let p: Vec<str> = [x.clone() for x in l.split(" ") if !x.is_empty()]
+            if p.is_empty() { continue }
+            if p.len() < 2 { fail fatal("malformed input line: '$l'.") }
+            let (from, to): (lib.Oid, lib.Oid) = (named(repo, packed, mut store, p[0])?, named(repo, packed, mut store, p[1])?)
+            let .Some(note) = n.at.lookup(from.hex()) else { continue }
+            if n.at.contains(to.hex()) && !q.force { std.sys.Stdio.eprintln("error: failed to copy notes from '${p[0]}' to '${p[1]}'"); bad = true; continue }
+            n.at.insert(to.hex(), note)
+        }
+        commit(q, repo, before, n, mut store, "Notes added by 'git notes copy'")?
+        return if bad { 1 } else { 0 }
+    }
+    let from: lib.Oid = named(repo, packed, mut store, q.words[0])?
+    let to: lib.Oid = named(repo, packed, mut store, if q.words.len() > 1 { q.words[1] } else { "HEAD" })?
+    if n.at.contains(to.hex()) {
+        if !q.force { fail wrong("Cannot copy notes. Found existing notes for object ${to.hex()}. Use '-f' to overwrite existing notes") }
+        std.sys.Stdio.eprintln("Overwriting existing notes for object ${to.hex()}")
+    }
+    let .Some(note) = n.at.lookup(from.hex()) else { fail wrong("missing notes on source object ${from.hex()}. Cannot copy.") }
+    n.at.insert(to.hex(), note)
+    commit(q, repo, before, n, mut store, "Notes added by 'git notes copy'")?
+    0
+}
+
+fn close_line(mut d: std.bytes.Bytes) { if d.len() > 0 && d.byte(d.len() - 1) != '\n' { d.push_byte('\n') } }
+
+/// What stands between two parts that are both there.
+fn part(q: Ask, mut d: std.bytes.Bytes) { if d.len() == 0 { return }; if q.between is .Some(s) { d.push_str(s); if !s.ends_with("\n") { d.push_byte('\n') } } }
+
+/// `add`, `append` and `edit`.
+fn write(q: Ask, repo: lib.Repo, packed: std.ReadMap, before: Option<lib.Oid>, mut n: lib.Notes, mut store: lib.Store) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let word: str = if q.words.is_empty() { "HEAD" } else { q.words[0].clone() }
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (way, v) in q.parts {
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        if way == 'm' { d.push_str(v) } else if way == 'F' {
+            if v == "-" { d = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail fatal("cannot read '-'") } }
+            else { std.os.read_file_bytes(v, mut d) catch { std.os.Errno { code } => fail fatal("could not open or read '$v': ${std.sys.io_of(code, "").kind.message()}") } }
+        } else {
+            let o: lib.Object = lib.read_object(mut store, named(repo, packed, mut store, v)?)?
+            if !(o.kind is .Blob) { fail fatal("cannot read note data from non-blob object '$v'.") }
+            d.push_bytes(o.data)
+        }
+        if q.strip && way != 'C' && way != 'c' { d = bit.messages.tidy(d) }
+        part(q, mut text)
+        text.push_bytes(d)
+    }
+    if q.what == "edit" && !q.parts.is_empty() { std.sys.Stdio.eprintln("The -m/-F/-c/-C options have been deprecated for the 'edit' subcommand.\nPlease use 'git notes add -f -m/-F/-c/-C' instead.") }
+    let id: lib.Oid = named(repo, packed, mut store, word)?
+    let old: Option<lib.Oid> = n.at.lookup(id.hex())
+    let given: bool = !q.parts.is_empty()
+    // Without a text of its own, `add` on a note that is there edits it.
+    let what: str = if q.what == "add" && old.is_some() && !q.force && !given { "edit" } else { q.what.clone() }
+    if what == "add" && old.is_some() {
+        if !q.force { fail wrong("Cannot add notes. Found existing notes for object ${id.hex()}. Use '-f' to overwrite existing notes") }
+        std.sys.Stdio.eprintln("Overwriting existing notes for object ${id.hex()}")
+    }
+    if !given || q.edit {
+        if !given && what == "edit" { if old is .Some(o) { text.push_bytes(lib.read_object(mut store, o)?.data) } }
+        text = ask(repo, id, text)?
+    }
+    if what == "append" { if old is .Some(o) {
+        let all: std.bytes.Bytes = std.bytes.Bytes.new()
+        all.push_bytes(lib.read_object(mut store, o)?.data)
+        if all.len() > 0 && text.len() > 0 { part(q, mut all) }
+        all.push_bytes(text)
+        text = all
+    } }
+    if text.len() == 0 && !q.empty {
+        std.sys.Stdio.eprintln("Removing note for object ${id.hex()}")
+        if n.at.remove(id.hex()).is_none() { return 0 }
+        commit(q, repo, before, n, mut store, "Notes removed by 'git notes $what'")?
+        return 0
+    }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let made: lib.Oid = bit.trees.short(w.put_shared(mut store, .Blob, text) catch { _ => fail fatal("unable to write note object") })?
+    n.at.insert(id.hex(), made)
+    commit(q, repo, before, n, mut store, "Notes added by 'git notes $what'")?
+    0
+}
+
+/// Lets the user write the note, with the object it is for below.
+fn ask(repo: lib.Repo, id: lib.Oid, text: [u8]) -> std.bytes.Bytes needs { Sys } fails { lib.Pass, Stop } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.push_bytes(text)
+    close_line(mut d)
+    d.push_str("\n#\n# Write/edit the notes for the following object:\n#\n")
+    let shown: std.bytes.Bytes = bit.write.edit.ask(repo, .None, "", ["show", "--stat", "--no-notes", id.hex()])?
+    let at: u64 = 0
+    while at < shown.len() {
+        let end: u64 = std.bytes.find_byte(shown, at, shown.len(), '\n')
+        d.push_byte('#')
+        if end > at { if shown.byte(at) != '\t' { d.push_byte(' ') }; d.push_bytes(shown.view_range(at, end)) }
+        d.push_byte('\n')
+        at = end + 1
+    }
+    d.push_str("#\n")
+    let file: str = "${repo.git_dir}/NOTES_EDITMSG"
+    bit.sys.write_file(file, d.view_of().to_vec()) catch { std.os.Errno { .. } => fail fatal("could not create file '$file'") }
+    if !bit.write.edit.open(repo.config, file, "${repo.git_dir}/index", repo.prefix, bit.ident.identity(repo.config, "author")?, false)? { fail fatal("please supply the note contents using either -m or -F option") }
+    let back: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.os.read_file_bytes(file, mut back) catch { std.os.Errno { .. } => fail fatal("could not read '$file'") }
+    std.os.unlink_bytes_quiet(file)
+    bit.messages.tidy(bit.write.edit.uncommented(back))
+}
+
+/// Stores the notes from `from` to `to`, whose names have `depth` digits less than they stand in `all`. With two or more under every digit they go into folders.
+fn store_level(all: Vec<(str, lib.Oid)>, from: u64, to: u64, depth: u64, others: Vec<(str, u32, lib.Oid)>, mut w: bit.objects.Writer, mut store: lib.Store) -> lib.Oid needs { Sys } fails { lib.Pass, Stop } {
+    let count: [u64; 16] = [0; 16]
+    for k in from..to { count[(std.enc.hex_nibble(all[k].0.byte(depth)) ?? 0).to_u64()] += 1 }
+    let wide: bool = depth < 38 && for c in count { if c < 2 { break false } } else { true }
+    let list: Vec<(str, u32, lib.Oid)> = others.clone()
+    let k: u64 = from
+    while k < to {
+        if !wide { list.push((all[k].0[depth..].clone(), 0o100644u32, all[k].1)); k += 1; continue }
+        let end: u64 = k
+        while end < to && all[end].0[depth..depth + 2] == all[k].0[depth..depth + 2] { end += 1 }
+        list.push((all[k].0[depth..depth + 2].clone(), 0o40000u32, store_level(all, k, end, depth + 2, [], mut w, mut store)?))
+        k = end
+    }
+    // A folder's name counts with a slash behind it.
+    list.sort_by { a, b => std.Ord.cmp(if a.1 == 0o40000u32 { "${a.0}/" } else { a.0.clone() }, if b.1 == 0o40000u32 { "${b.0}/" } else { b.0.clone() }) }
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (name, mode, id) in list { d.push_str(if mode == 0o40000u32 { "40000" } else if mode == 0o100755u32 { "100755" } else if mode == 0o120000u32 { "120000" } else if mode == 0o160000u32 { "160000" } else { "100644" }); d.push_byte(' '); d.push_str(name); d.push_byte(0); d.push_bytes(id.raw) }
+    bit.trees.short(w.put_shared(mut store, .Tree, d) catch { _ => fail fatal("failed to write notes tree to database") })?
+}
+
+/// Stores the notes as a commit on top of the last, and moves the ref to it.
+fn commit(q: Ask, repo: lib.Repo, before: Option<lib.Oid>, n: lib.Notes, mut store: lib.Store, words: str) needs { Sys } fails { lib.Pass, Stop } {
+    let author: std.bytes.Bytes = bit.ident.identity(repo.config, "author")?
+    let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let all: Vec<(str, lib.Oid)> = []
+    for k in n.at.keys() { if n.at.lookup(k) is .Some(id) { all.push((k.clone(), id)) } }
+    all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    for o in n.others { if o.0.contains("/") { fail lib.Pass {} } }
+    let tree: lib.Oid = store_level(all, 0, all.len(), 0, n.others, mut w, mut store)?
+    let message: str = "$words\n"
+    let id: lib.Oid = bit.trees.short(w.put_shared(mut store, .Commit, bit.commits.body(tree, if before is .Some(p) { [p] } else { [] }, author, who, std.bytes.of_str(message))) catch { _ => fail fatal("failed to commit notes tree to database") })?
+    let c: bit.refs.Change = bit.refs.Change { name: q.name.clone(), new: .Some(id), old: .Some(before ?? bit.refs.ZERO), message: std.bytes.of_str("notes: $words") }
+    let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
+    try { bit.refs.apply(repo, mut keeper, c, who)? } catch {
+        bit.refs.Broken { text } => fail fatal("update_ref failed for ref '${q.name}': $text"),
+        lib.Pass {} => fail fatal("update_ref failed for ref '${q.name}': ${bit.refs.trouble(repo, c)}"),
+    }
+}

@@ -51,6 +51,8 @@ One program. It answers a command itself or hands the whole call to the git that
 | `blame`, `annotate` | a file, also on disk, only added, renamed or in the middle of a merge, ranges of commits, `--since`, `--first-parent`, `--reverse`, `--contents`, `-L` with numbers, patterns and functions, several times, `-w`, `-M`, `-C` up to three times, `-p`, `--line-porcelain`, `--incremental`, `-c`, `-s`, `-l`, `-e`, `-n`, `-f`, `-b`, `-t`, `--root`, `--abbrev`, `--date`, `--color-lines`, `--color-by-age`, `--ignore-rev`, `--ignore-revs-file`, and the `blame` settings | `-S`, `--score-debug`, `--show-stats`, and lines that a commit to be ignored has changed |
 | `remote` | `remote`, `-v`, `get-url`, `show` | `show` of a remote with refspecs for pushing |
 | `reflog` | `show`, `list`, `exists`, `expire` and `delete` with every option, the `gc.reflogExpire` settings, and `log -g` with every format | paths and searches, `gc.PATTERN.reflogExpire` |
+| `check-attr` | every option | `builtin_objectmode` |
+| `cherry`, `whatchanged` | all but a limit for `cherry` | `whatchanged --graph` |
 | `check-ignore` | every option, with paths or `--stdin` | patterns in place of paths, submodules |
 | `patch-id` | `--stable`, `--unstable`, `--verbatim` | |
 | `format-patch` | ranges, `-N`, `--root`, paths, `--stdout`, `-o`, `-n`, `-N`, `-k`, `-v`, `-s`, `--cover-letter`, `--rfc`, `--subject-prefix`, `--from`, `--to`, `--cc`, `--in-reply-to`, `--thread`, `--signature`, `--suffix`, `--numbered-files`, `--zero-commit`, the options of `diff`, and the `format` settings for these | `--attach`, `--inline`, `--output`, `--base`, `--thread=deep`, notes |
@@ -71,6 +73,10 @@ The commands that need no files work in a bare repository and inside of a `.git`
 
 | Command | Answered |
 |---|---|
+| `notes` | every subcommand but `merge`; `log` and `show` print notes, with `--notes`, `core.notesRef` and `notes.displayRef` |
+| `replace` | `-l` with its formats, `-d`, `-f` and `--graft`; every command reads what stands in for an object |
+| `interpret-trailers` | every option, and the settings but `trailer.NAME.command` |
+| `hook run` | with `--ignore-missing` and `--to-stdin` |
 | `add` | every form but `-p`, `-e`, `--refresh` and submodules, from any folder |
 | `commit` | what is staged, `-a`, or some paths (`-i`, `-o`); a message from `-m`, `-F`, `-C`, `-c`, `--fixup`, `--squash` or an editor, with `-s`, `--trailer`, `--cleanup` and `-v`; `--amend`, `--author`, `--date`, `--reset-author`, `--dry-run`; hooks; commits that end a merge, a pick or a revert. No signing, `-p` or templates |
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |

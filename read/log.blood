@@ -31,6 +31,17 @@ pub struct LogQuery {
     left_right: bool
     /// Only the commits named, without what leads to them.
     no_walk: bool
+    /// Whether the usual notes are shown, which others are, and whether somebody said so.
+    noted: bool = true
+    notes: Vec<str> = []
+    told: bool = false
+    /// Nobody chose a format on the command line.
+    plain: bool = true
+    /// `cherry`: whether each commit is also on the other side, and with `v` its subject.
+    picks: u8 = 0
+    /// `whatchanged`: nothing about commits that changed nothing.
+    lean: bool = false
+    cap: u64 = std.u64.MAX
     /// `--no-commit-header`.
     headless: bool = false
     /// Commits and ranges, `--all` and the like among them, then paths.
@@ -186,7 +197,10 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if a.eq("--decorate=auto") { q.decorate = if bit.pager.watched() { 's' } else { 0 } }
         else if a.eq("--decorate") || a.eq("--decorate=short") { q.decorate = 's' }
         else if a.eq("--decorate=full") { q.decorate = 'f' }
-        else if a.eq("--no-notes") || a.eq("--no-show-signature") || a.eq("--no-mailmap") && false { }
+        else if a == "--no-notes" { q.noted = false; q.notes = []; q.told = true }
+        else if a == "--notes" || a == "--show-notes" { q.noted = true; q.told = true }
+        else if a.starts_with("--notes=") || a.starts_with("--show-notes=") { let v: str = a[std.bytes.find_byte(a, 0, a.len(), '=') + 1..].clone(); if !q.told { q.noted = false }; q.notes.push(v); q.told = true }
+        else if a.eq("--no-show-signature") || a.eq("--no-mailmap") && false { }
         else if a.eq("--no-walk") || a.eq("--no-walk=sorted") { q.no_walk = true; q.unsorted = false }
         else if a.eq("--no-walk=unsorted") { q.no_walk = true; q.unsorted = true }
         else if a.eq("--no-abbrev-commit") { q.short_ids = false; q.sized = true }
@@ -210,6 +224,7 @@ pub fn parse_log(args: Vec<std.bytes.Bytes>, from: u64, kind: LogKind) -> LogQue
         else if !q.shape.take(a)? { fail lib.Pass {} }
         if both { k += 1 }
     }
+    q.plain = !q.formatted
     q.shape.finish(kind == .Show || q.joined || !q.lines.is_empty())?
     if !q.lines.is_empty() { only_lines(mut q)? }
     if q.follow && (q.drawn || q.past || q.no_walk || q.merges.is_some() || q.merge_diffs != 'd' || q.first_parent || q.shape.filter.len() > 0 || !q.shape.renames || q.seek.greps.len() + q.seek.authors.len() + q.seek.committers.len() > 0 || q.seek.until.is_some()) { fail lib.Pass {} }
@@ -264,7 +279,7 @@ priv fn LogQuery.sided(q: LogQuery) -> bool { q.left_right || q.only != 0 || q.c
 
 /// What the settings of `log` and `format` say where the command line says nothing.
 priv fn LogQuery.habits(mut q: LogQuery, c: lib.Config) fails { lib.Pass } {
-    c.plain("i18n mailmap notes.displayref note")?
+    c.plain("i18n mailmap")?
     if q.formatted {} else if c.text("format", .None, "pretty")? is .Some(raw) {
         let how: str = lib.text(raw)?.clone()
         // `pretty.NAME` names more of them.
@@ -335,10 +350,8 @@ pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bi
     if q.shape.any() { attributes.check_top()? }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
-    if lib.replaces(packed)? { fail lib.Pass {} }
-    // Notes are printed below the message, and a mail map changes names.
+    // A mail map changes names.
     if q.kind != .RevList {
-        if lib.read_ref(repo, packed, "refs/notes/commits")?.is_some() { fail lib.Pass {} }
         // Searches for people look at the names in the map too.
         if q.seek.authors.len() + q.seek.committers.len() > 0 && lib.named(repo.on_disk(".mailmap")) { fail lib.Pass {} }
     }
@@ -820,6 +833,19 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         if q.shape.patch || q.shape.any() { q.shape.style.beside = store.name_length()? }
         store.wanted = .Some(std.num.min(q.shape.style.digits, 40))
     }
+    if q.picks != 0 {
+        // These it says in its own words.
+        for w in q.words[0].split("...") {
+            try { let _ = lib.name_rev(repo, packed, mut store, mut history, w)? } catch {
+                lib.NoName { .. } => {
+                    if w != "@{upstream}" { lib.die("fatal: unknown commit $w\n") }
+                    let _ = lib.complain("Could not find a tracked remote branch, please specify <upstream> manually.\nusage: git cherry [-v] [<upstream> [<head> [<limit>]]]\n")
+                    lib.ReadSys.leave(129)
+                },
+                _ => ?,
+            }
+        }
+    }
     let walk: lib.Walk = lib.Walk.new()
     walk.first_parent = q.first_parent
     let time: u64 = now()
@@ -1050,6 +1076,15 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             for i in picked { let m: u8 = sides.lookup(i) ?? '>'; if q.cherry == 'm' && (m == '=' || m == '~') { same += 1 } else if m == '<' || m == '~' { left += 1 } else { right += 1 } }
             out.push_str(if !q.left_right { "${left + right}\t$same\n" } else if q.cherry == 'm' { "$left\t$right\t$same\n" } else { "$left\t$right\n" })
         } else if q.count { out.push_str("${picked.len()}\n") } else {
+            if q.picks != 0 {
+                for i in picked {
+                    let id: lib.Oid = history.commits[i].id
+                    out.push_str("${if mark_of(q, i, sides) == "=" { "-" } else { "+" }} ${id.hex()[0..if q.short_ids { store.short_length(id)? } else { 40 }]}")
+                    if q.picks == 'v' { out.push_byte(' '); lib.put_subject_of(history.whole(mut store, i)?, mut out) }
+                    out.push_byte('\n')
+                }
+                return if out.len() == 0 { 0 } else { lib.write_out(out)? }
+            }
             for i in picked {
                 out.push_str(mark_of(q, i, sides))
                 out.push_str(history.commits[i].id.hex()[0..if q.short_ids { store.short_length(history.commits[i].id)? } else { 40 }])
@@ -1066,6 +1101,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
         people: if mapped { lib.people_of(repo, packed, mut store)? } else { .None },
         dates: q.dates, pattern: q.pattern.clone(), now: time,
         paint: q.paint.clone(),
+        notes: if (if q.layout == .Custom { std.bytes.find(q.format, 0, q.format.len(), "%N") < q.format.len() } else { q.plain || q.told }) && (q.noted || !q.notes.is_empty()) { .Some(lib.shown_notes(repo, packed, mut store, q.notes, q.noted)?) } else { .None },
         marks: if named { .Some(lib.read_marks(repo, packed, mut store, q.decorate == 'f')?) } else { .None },
     }
     if picked.len() > 0 && !q.past { settle_names(q, repo, packed, mut store, mut history, walk, history.commits[picked[0]].clone(), named || wide)? }
@@ -1107,6 +1143,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     // Colours of the lanes, and of what a search has found.
     if q.paint.on && q.past && ready.reads_text() { fail lib.Pass {} }
     if q.drawn && q.first_parent && walk.specs.len() > 0 { fail lib.Pass {} }
+    let shown: u64 = 0
     // What the exit code says.
     let (changed, faulty): (bool, bool) = (q.shape.code && !q.lines.is_empty() && !picked.is_empty(), false)
     for n in 0..picked.len() + 1 {
@@ -1150,14 +1187,17 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
                 if each && changes.list.len() == 0 { continue }
             }
             // `show` too says nothing about a commit whose files the filter all leaves out.
-            if q.kind == .Show && (!merge || way == '1') && q.shape.filter.len() > 0 {
+            if q.lean && merge && way == '-' { continue }
+            if (q.lean || q.kind == .Show && q.shape.filter.len() > 0) && (!merge || way == '1') {
                 if changes_in(q, i, c.parents, mut store, mut history, walk, mut counts, mut attributes)?.list.len() == 0 { continue }
             }
+            if q.lean { if shown == q.cap { break }; shown += 1 }
             if !first && !q.ends { out.push_byte(stop) }
             first = false
             let mark: str = if q.drawn { "" } else { mark_of(q, i, sides) }
             if q.past { put_past(q, c, notes[n], look, mut store, mut out)? } else { let begun: u64 = out.len(); put_head(q, repo, c, if each { .Some(c.parents[side]) } else { .None }, mark, if sides.is_empty() { '>' } else { mark_char(q, i, sides) }, look, mut store, mut out)?; if q.paint.on && ready.reads_text() && q.layout != .Custom && q.layout != .Oneline { ready.mark(q.paint, begun, mut out) } }
             if q.ends && !blank { out.push_byte(stop) }
+            if q.layout == .Oneline { if look.notes is .Some(s) { s.put(mut store, c.id, true, mut out)? } }
             if told == 0 { told = out.len() }
             if !q.lines.is_empty() { if q.shape.patch { out.push_byte('\n'); if patches.get_view(i) is .Some(t) { out.push_bytes(t.view_of()) } }; continue }
             if merge && (way == '-' || (way == 'c' || way == 'C') && !q.shape.any()) || !q.shape.any() && !q.shape.code && !merge { continue }
@@ -1225,7 +1265,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     if q.drawn { out = page }
     if q.short is .Some(s) { out = s.gather(out) }
     // A search that went on behind the last one it found has compared others since.
-    if changed && !q.reverse && q.seek.looks() && picked.len() < q.most && !history.commits[picked[picked.len() - 1]].parents.is_empty() { changed = false }
+    if changed && !q.reverse && !ranged && !both && q.seek.looks() && picked.len() < q.most && !history.commits[picked[picked.len() - 1]].parents.is_empty() { changed = false }
     let code: u8 = if faulty { 2 } else if changed { 1 } else { 0 }
     if out.len() == 0 { return code }
     let wrote: u8 = lib.write_out(out)?
@@ -1483,4 +1523,20 @@ priv fn put_head(q: LogQuery, repo: lib.Repo, c: lib.Commit, from: Option<lib.Oi
     if q.decorate != 0 && look.marks is .Some(marks) { marks.put(c.id, " (", ")", q.paint, mut out) }
     out.push_byte(if q.layout == .Oneline { ' ' } else { '\n' })
     lib.put_commit(mut store, c, q.layout, look, mut out)?
+}
+
+/// `git cherry`: what `HEAD` or another head has that isn't upstream, oldest first.
+fn parse_cherry(args: Vec<std.bytes.Bytes>, from: u64) -> LogQuery needs { lib.ReadSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let (picks, words, more): (u8, Vec<str>, Vec<str>) = ('p', [], [])
+    for k in from..args.len() {
+        let a: str = lib.text(args[k])?.clone()
+        if a == "-v" || a == "--verbose" { picks = 'v' } else if a == "--abbrev" || a.starts_with("--abbrev=") { more.push("--abbrev-commit"); more.push(a) } else if a == "--no-abbrev" { more = [] } else if a.starts_with("-") { fail lib.Pass {} } else { words.push(a) }
+    }
+    if words.len() > 2 { fail lib.Pass {} }
+    let all: Vec<str> = ["--cherry", "--reverse"]
+    for m in more { all.push(m.clone()) }
+    all.push("${if words.is_empty() { "@{upstream}" } else { words[0].clone() }}...${if words.len() > 1 { words[1].clone() } else { "HEAD" }}")
+    let q: LogQuery = parse_log(bit.sys.words(all), 0, .RevList)?
+    q.picks = picks
+    q
 }
