@@ -1,17 +1,19 @@
 # Kills our repack at random moments, runs real git writers beside it, and checks that no object is lost. Args: mode seed seconds
+# CMD='repack -ad' or another one in place of gc: then what nobody leads to may go.
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 mode, seed, secs = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]); r = random.Random(seed)
-G = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); T = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + '/dist/git'); SRC = os.path.expanduser('~/bit-case/src.git')
+G = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); T = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + '/dist/git'); SRC = os.environ.get('SRC', os.path.expanduser('~/bit-case/src.git'))
 os.environ.update(HOME='/tmp/nohome', BLOOD_GIT_ORIGINAL=G, GIT_AUTHOR_NAME='a', GIT_AUTHOR_EMAIL='a@example.com', GIT_COMMITTER_NAME='a', GIT_COMMITTER_EMAIL='a@example.com')
 d = tempfile.mkdtemp(prefix='crash', dir='/dev/shm'); t0 = time.time(); bad = []; n = 0; killed = 0; made = 0
 def git(*a, inp=None, cwd=None, ok=True):
     p = subprocess.run([G, *a], input=inp, cwd=cwd, capture_output=True)
     if ok and p.returncode: raise SystemExit('git %s: %s' % (a, p.stderr[-300:]))
     return p.stdout
+CMD = os.environ.get('CMD', 'gc --quiet').split()
 def every(repo): return set(l.split()[0] for l in git('cat-file', '--batch-all-objects', '--batch-check', cwd=repo).splitlines())
 def build():
     R = d + '/base'; git('init', '-q', '-b', 'master', R); git('config', 'gc.auto', '0', cwd=R)
-    tip = git('rev-list', '--skip=%d' % r.randrange(1000, 60000), '-n1', 'HEAD', cwd=SRC).split()[0].decode()
+    tip = git('rev-list', '--skip=%d' % (r.randrange(1000, min(60000, many - 500)) if (many := int(git('rev-list', '--count', 'HEAD', cwd=SRC))) > 2000 else r.randrange(many // 3 + 1)), '-n1', 'HEAD', cwd=SRC).split()[0].decode()
     objs = [l.split()[0] for l in git('rev-list', '--objects', '-n', '400', tip, cwd=SRC).splitlines()]
     r.shuffle(objs) if seed % 2 else None
     pd = R + '/.git/objects/pack'; loose, rest = objs[:1500], objs[1500:]
@@ -43,14 +45,14 @@ def writers(repo, stop, log):
         else: git('branch', 'b%d' % k, 'HEAD~%d' % r.randrange(5), cwd=repo); git('rev-list', '--objects', '--all', '--count', cwd=repo)
 while time.time() - t0 < secs:
     n += 1; R = d + '/r'; shutil.rmtree(R, ignore_errors=True); shutil.copytree(base, R, symlinks=True)
-    before = every(R); log = []; stop = threading.Event(); err = []
+    before = every(R) if CMD[0] == 'gc' else set(l.split()[0] for l in git('rev-list', '--objects', '--all', '--reflog', '--indexed-objects', cwd=R).splitlines()); log = []; stop = threading.Event(); err = []
     if mode == 'both':
         def w():
             try: writers(R, stop, log)
             except BaseException as e: err.append(str(e))
         th = threading.Thread(target=w); th.start(); time.sleep(r.random() * .1)
     for attempt in range(3):
-        p = subprocess.Popen([T, 'gc', '--quiet'], cwd=R, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        p = subprocess.Popen([T, *CMD], cwd=R, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL)
         if mode != 'plain' and attempt < 2:
             time.sleep(r.random() ** 1.5 * .35)
             if p.poll() is None: p.send_signal(r.choice([signal.SIGKILL, signal.SIGTERM])); killed += 1
@@ -74,7 +76,7 @@ while time.time() - t0 < secs:
         if err: bad.append(('writer failed', err[0][-300:]))
         miss = set(log) - every(R)
         if miss: bad.append(('new object lost', len(miss)))
-        p = subprocess.run([T, 'gc', '--quiet'], cwd=R, capture_output=True)
+        p = subprocess.run([T, *CMD], cwd=R, capture_output=True)
         if set(log) - every(R): bad.append(('new object lost after second run', p.returncode))
     f = subprocess.run([G, 'fsck', '--connectivity-only', '--no-dangling'], cwd=R, capture_output=True)
     reach = subprocess.run([G, 'rev-list', '--objects', '--all', '--reflog', '--indexed-objects', '--quiet'], cwd=R, capture_output=True)

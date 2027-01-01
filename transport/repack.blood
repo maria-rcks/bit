@@ -25,10 +25,23 @@ pub struct Options {
     pub logs: transport.reflog.Rules
     /// Blobs of this size and more are never delta candidates.
     pub big: u64 = 536_870_912
+    /// What is done: 0 a whole clean-up, `a` one new pack of everything reachable, `i` a pack of what is in none, and `p` none at all, where
+    /// only unreachable files go.
+    pub how: u8 = 0
+    /// Whether old packs and files that are in a pack go, with `a` and `i`.
+    pub deletes: bool = true
+    /// Unreachable objects of the packs that go get files of their own.
+    pub loosens: bool = false
+    /// With `p`: nothing is deleted, only listed.
+    pub dry: bool = false
+    /// Names of more objects that count as used.
+    pub more: Vec<u8> = []
+    /// What others lend is taken for missing: there are copies here.
+    pub alone: bool = false
 }
 
 /// What was done, for the caller's messages.
-pub struct Report { pub held: Vec<transport.roots.Taken>, pub stale: Vec<str>, pub promised: u64, pub packed: u64, pub cruft: u64, pub dropped: u64, pub refs_packed: bool, pub reused: u64, pub deltas: u64, pub bytes: u64 }
+pub struct Report { pub held: Vec<transport.roots.Taken>, pub stale: Vec<str>, pub promised: u64, pub packed: u64, pub cruft: u64, pub dropped: u64, pub refs_packed: bool, pub reused: u64, pub deltas: u64, pub bytes: u64, pub listed: Vec<(str, u8)> = [] }
 
 pub enum Error {
     Db { e: transport.odb.Error }
@@ -554,7 +567,7 @@ pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.K
         // know is new, and new files are never deleted.
         bit.refuse.packed_left(common)?
         let before = transport.roots.read(common, width)?
-        let t = transport.odb.open("$common/objects", width, wanted.limit)?
+        let t = transport.odb.open("$common/objects", width, wanted.limit, !wanted.alone)?
         defer transport.odb.Table.close(move t)
         let after = transport.roots.read(common, width)?
         let ends: Vec<u8> = before.ends.clone()
@@ -577,6 +590,7 @@ pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.K
         let opt = Options {
             limit: wanted.limit, window: wanted.window, depth: wanted.depth, level: wanted.level, big: wanted.big,
             expire: if !keep { wanted.expire } else { 0 }, expire_all: !keep && wanted.expire_all,
+            how: wanted.how, deletes: wanted.deletes, loosens: wanted.loosens && !keep, dry: wanted.dry,
             logs: if !keep { transport.reflog.Rules { total: wanted.logs.total, unreachable: wanted.logs.unreachable } } else { transport.reflog.Rules {} },
         }
         let roots: Vec<u32> = []
@@ -590,6 +604,7 @@ pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.K
         }
         numbers(t, g, after.refs, false, mut roots)?
         numbers(t, g, after.index, false, mut roots)?
+        numbers(t, g, wanted.more, false, mut roots)?
         let known = transport.reflog.Known.new(t, g, after)
         let verdicts = std.tasks.par_map_dynamic<transport.roots.Log, transport.reflog.Verdict>(after.logs, 1) { log => transport.reflog.judge(t, g, after, known, log, opt.logs) }
         for v in verdicts { for o in v.keeps { roots.push(o) } }
@@ -603,7 +618,7 @@ pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.K
         numbers(t, g, before.notes, false, mut notes)?
         numbers(t, g, after.notes, false, mut notes)?
         transport.graph.reach(t, g, notes, false, mut r)?
-        let live: Vec<u32> = [o for o in r.order if !t.kept[o.to_u64()] && !t.promised[o.to_u64()]]
+        let live: Vec<u32> = [o for o in r.order if !t.kept[o.to_u64()] && !t.promised[o.to_u64()] && (opt.how != 'i' || t.pack[o.to_u64()] == transport.odb.LOOSE)]
         // Promisor objects all stay, wanted or not, even those in a kept pack: git does the same.
         let promised: Vec<u32> = [o for o in r.order if t.promised[o.to_u64()]]
         for i in 0..t.len() { if t.promised[i] && !r.has[i] { r.has[i] = true; promised.push(i.to_u32()) } }
@@ -614,6 +629,14 @@ pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.K
         for i in 0..t.len() { if !r.has[i] && !opt.expire_all && (opt.expire == 0 || t.secs[i] > opt.expire) { recent.push(i.to_u32()) } }
         transport.graph.reach(t, g, recent, false, mut r)?
         let cruft: Vec<u32> = [o for o in r.order.view_of()[seen..] if !t.kept[o.to_u64()]]
+        if opt.how == 'p' {
+            let listed: Vec<(str, u8)> = drop_loose(t, g, r, opt.dry)
+            if !opt.dry && after.ends.len() > 0 && !keep { tidy_ends(common, t, r, mut k) }
+            return Report { held, stale: [], promised: 0, packed: 0, cruft: 0, dropped: listed.len(), refs_packed: false, reused: 0, deltas: 0, bytes: 0, listed }
+        }
+        // These only add packs, or keep what nobody uses where it is.
+        if opt.how == 'i' { promised = []; cruft = [] }
+        if opt.how == 'a' && !opt.deletes { cruft = [] }
 
         let done: Vec<Pack> = []
         let report = Report { held, stale: stale(t, g, after), promised: promised.len(), packed: live.len(), cruft: cruft.len(), dropped: 0, refs_packed: false, reused: 0, deltas: 0, bytes: 0 }
@@ -632,6 +655,14 @@ pub fn run(common: str, width: u64, tag: str, wanted: Options, mut k: bit.lock.K
         check_stop(opt.limit, "writing the new pack")?
         for p in done { publish(p)? }
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$common/objects/pack"))?
+        if opt.how == 'i' { if opt.deletes { drop_packed(t, live) }; return report }
+        if opt.how == 'a' {
+            if opt.deletes {
+                if opt.loosens { loosen(t, g, r, opt)? }
+                report.dropped = clean(t, r, done, true)
+            }
+            return report
+        }
         for i in 0..verdicts.len() { if verdicts[i].rewrite { let _ = transport.reflog.rewrite(t, g, after.logs[i], verdicts[i], mut k) } }
         report.dropped = clean(t, r, done)
         if report.dropped > 0 && after.ends.len() > 0 { tidy_ends(common, t, r, mut k) }
@@ -675,9 +706,64 @@ priv fn tidy_ends(common: str, t: transport.odb.Table, r: transport.graph.Reache
     try { k.commit(move held, false)? } catch { _ => {} }
 }
 
+/// Deletes the files of unreachable objects, and of those that are in a pack as well. Answers what was unreachable, in order.
+priv fn drop_loose(t: transport.odb.Table, g: transport.graph.Graph, r: transport.graph.Reached, dry: bool) -> Vec<(str, u8)> needs { std.sys.Fs, transport.sys.DirSys } {
+    let out: Vec<(str, u8)> = []
+    for s in t.loose {
+        let i: u64 = s.object.to_u64()
+        let path: str = transport.odb.loose_path(t.dir, t.oid(i))
+        let used: bool = r.has[i] || t.kept[i]
+        if used && t.pack[i] == transport.odb.LOOSE { continue }
+        if !used { out.push((transport.odb.hex(t.oid(i)), g.info[i].kind)) }
+        if dry { continue }
+        // Whoever stored it again since then needs it.
+        let now: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        if !used && now / 1_000_000_000 != s.secs.to_i64() { continue }
+        remove(path)
+    }
+    if !dry { for first in 0..256u64 { if t.folders[first] { transport.sys.remove_empty("${t.dir}/${two(first)}") } } }
+    out
+}
+
+/// Deletes the files of objects that are in a pack: those of `fresh`, which the new one has, and any that were in an older one.
+priv fn drop_packed(t: transport.odb.Table, fresh: Vec<u32>) needs { std.sys.Fs, transport.sys.DirSys } {
+    let packed: Vec<bool> = Vec.filled(t.len(), false)
+    for o in fresh { packed[o.to_u64()] = true }
+    for s in t.loose {
+        let i: u64 = s.object.to_u64()
+        if t.pack[i] == transport.odb.LOOSE && !packed[i] { continue }
+        remove(transport.odb.loose_path(t.dir, t.oid(i)))
+    }
+    for first in 0..256u64 { if t.folders[first] { transport.sys.remove_empty("${t.dir}/${two(first)}") } }
+}
+
+priv fn two(n: u64) -> str { let d: str = "0123456789abcdef"; "${d[n / 16..n / 16 + 1]}${d[n % 16..n % 16 + 1]}" }
+
+/// Gives unreachable objects of packs that are about to go files of their own, each as old as its pack.
+priv fn loosen(t: transport.odb.Table, g: transport.graph.Graph, r: transport.graph.Reached, opt: Options) needs { std.sys.Fs, std.os.Libc } fails { transport.odb.Error, std.sys.IoError } {
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    let (data, folders): (Vec<u8>, Set<str>) = ([], Set.new())
+    for i in 0..t.len() {
+        if r.has[i] || t.kept[i] || t.pack[i] == transport.odb.LOOSE || (opt.expire != 0 && t.secs[i] <= opt.expire) { continue }
+        let path: str = transport.odb.loose_path(t.dir, t.oid(i))
+        if transport.odb.there(path)? { continue }
+        content(t, i.to_u32(), mut scratch, mut data)?
+        let folder: str = path[0..path.len() - t.width * 2 + 1].clone()
+        std.sys.Fs.make_dir_all(folder)?
+        let fresh: str = "$folder/tmp_obj_${path[path.len() - 12..]}"
+        let whole: std.bytes.Bytes = bit.objects.header(match g.info[i].kind { 1 => .Commit, 2 => .Tree, 4 => .Tag, _ => .Blob }, data.len())
+        whole.push_bytes(data)
+        std.sys.Fs.write(fresh, std.compress.deflate.deflate_zlib_level(whole, opt.level))?
+        transport.sys.set_time(fresh, t.secs[i].to_i64())
+        std.sys.Fs.rename(fresh, path)?
+        folders.insert(folder)
+    }
+    for f in folders.items_view() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f))? }
+}
+
 /// Deletes the packs and loose files the new packs replace. An object that was to be dropped but
 /// was written again since then keeps every file that holds it.
-priv fn clean(t: transport.odb.Table, r: transport.graph.Reached, done: Vec<Pack>) -> u64 needs { std.sys.Fs, std.tasks.Tasks, transport.sys.DirSys } {
+priv fn clean(t: transport.odb.Table, r: transport.graph.Reached, done: Vec<Pack>, spares: bool = false) -> u64 needs { std.sys.Fs, std.tasks.Tasks, transport.sys.DirSys } {
     let dropped: u64 = 0
     // By pack: whether it holds something that is being dropped.
     let last_copy: Vec<bool> = Vec.filled<bool>(t.packs.len(), false)
@@ -713,6 +799,8 @@ priv fn clean(t: transport.odb.Table, r: transport.graph.Reached, done: Vec<Pack
         let i: u64 = s.object.to_u64()
         let path: str = transport.odb.loose_path(t.dir, t.oid(i))
         if !r.has[i] && !t.kept[i] {
+            // A file of its own isn't touched when only packs are made anew.
+            if spares { return 0u8 }
             let now: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => return 0u8 }
             if now / 1_000_000_000 != s.secs.to_i64() { return 0u8 }
         }

@@ -1,0 +1,197 @@
+/// `git repack` and `git prune`, done by what does `gc`: nothing goes that anything leads to, or that somebody has stored again meanwhile.
+namespace bit.repack
+
+bundle Sys = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, bit.sys.ProcSys, lib.ReadSys, lib.StatSys, transport.sys.DirSys, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, std.sys.Signals }
+
+struct Stop { text: str, status: u8 }
+
+fn fatal(text: str) -> Stop { Stop { text: "fatal: $text", status: 128 } }
+
+struct Ask {
+    all: bool = false, loosens: bool = false, deletes: bool = false, quiet: bool = false, keeps: bool = false, cruft: bool = false, local: bool = false, steps: bool = false
+    servers: bool = true, expire: str = "", window: u64 = 10, depth: u64 = 50, dry: bool = false, wordy: bool = false, heads: Vec<str> = []
+}
+
+const PACK: str = "usage: git repack [-a] [-A] [-d] [-f] [-F] [-l] [-n] [-q] [-b] [-m] [--window=<n>] [--depth=<n>] [--threads=<n>] [--keep-pack=<pack-name>] [--write-midx]"
+const PRUNE: str = "usage: git prune [-n] [-v] [--progress] [--expire <time>] [--] [<head>...]"
+
+pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
+    let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
+    try {
+        let words: Vec<str> = []
+        for k in 1..args.len() { words.push(lib.text(args[k].view_of())?.clone()) }
+        let prunes: bool = std.bytes.eq(args[0], b"prune")
+        let q: Ask = if prunes { prune_words(words)? } else { pack_words(words)? }
+        // A clean-up never fetches what a partial clone lacks.
+        let _ = lib.ReadSys.setenv("GIT_NO_LAZY_FETCH\0", "1\0", 1)
+        transport.front.check_environment()?
+        bit.env.only_here()?
+        let repo: lib.Repo = lib.open_any_with(lib.Start.none())?
+        bit.guard.check(repo)?
+        .Done { status: work(q, repo, prunes)? }
+    } catch {
+        Stop { text, status } => { if !text.is_empty() { std.sys.Stdio.eprintln(text) }; .Done { status } },
+        lib.Pass {} => { lib.ReadSys.fchdir(start) catch { std.os.Errno { .. } => return .Done { status: 128 } }; .Original },
+    }
+}
+
+fn named(repo: lib.Repo, word: str) -> Option<lib.Oid> needs { Sys } fails { lib.Pass } {
+    let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+    let store: lib.Store = lib.open_store(repo.common) catch { lib.Pass {} => { lib.unmap(move packed); fail lib.Pass {} } }
+    let h: lib.History = lib.open_history(repo)
+    let (id, odd): (Option<lib.Oid>, bool) = try { (.Some(lib.name_rev(repo, packed, mut store, mut h, word)?.id), false) } catch { lib.NoName { .. } => (.None, false), lib.Pass {} => (.None, true) }
+    lib.close_store(move store)
+    lib.unmap(move packed)
+    if odd { fail lib.Pass {} }
+    id
+}
+
+fn number(text: str) -> u64 fails { Stop } { std.num.parse_u64(text) catch { _ => fail Stop { text: "error: not a number: $text\n$PACK", status: 129 } } }
+
+fn pack_words(words: Vec<str>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask {}
+    let k: u64 = 0
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        // Words alone mean nothing to git here.
+        if !w.starts_with("-") { continue }
+        if w.starts_with("--") {
+            let eq: u64 = std.bytes.find_byte(w, 0, w.len(), '=')
+            let name: str = w[0..eq].clone()
+            match name {
+                "--quiet" => { q.quiet = true }, "--local" => { q.local = true }, "--keep-unreachable" => { q.keeps = true }, "--cruft" => { q.cruft = true },
+                "--no-cruft" => { q.cruft = false }, "--window" | "--depth" | "--threads" | "--window-memory" | "--unpack-unreachable" | "--cruft-expiration" | "--geometric" => {
+                    let v: str = if eq < w.len() { w[eq + 1..].clone() } else { if k >= words.len() { fail Stop { text: "error: option `${name[2..]}' requires a value\n$PACK", status: 129 } }; k += 1; words[k - 1].clone() }
+                    if name == "--window" { q.window = number(v)? } else if name == "--depth" { q.depth = number(v)? } else if name == "--unpack-unreachable" { q.loosens = true; q.all = true; q.expire = v } else if name == "--cruft-expiration" { q.expire = v } else if name == "--geometric" { q.steps = true }
+                },
+                // Packs are written the same way with or without these.
+                "--write-bitmap-index" | "--no-write-bitmap-index" | "--write-midx" | "--no-write-midx" | "--progress" | "--no-progress" | "--pack-kept-objects" | "--no-pack-kept-objects" | "--name-hash-version" | "--path-walk" | "--no-quiet" | "--no-local" => {},
+                _ => fail lib.Pass {},
+            }
+            continue
+        }
+        let i: u64 = 1
+        while i < w.len() {
+            let c: u8 = w.byte(i)
+            i += 1
+            match c {
+                'a' => { q.all = true }, 'A' => { q.all = true; q.loosens = true }, 'd' => { q.deletes = true }, 'q' => { q.quiet = true }, 'l' => { q.local = true }, 'k' => { q.keeps = true },
+                'n' => { q.servers = false }, 'f' | 'F' | 'b' | 'm' => {},
+                'g' => { q.steps = true; if i == w.len() { k += 1 }; break },
+                _ => fail Stop { text: "error: unknown switch `${w[i - 1..i]}'\n$PACK", status: 129 },
+            }
+        }
+    }
+    q
+}
+
+fn prune_words(words: Vec<str>) -> Ask fails { lib.Pass, Stop } {
+    let q: Ask = Ask { expire: "now" }
+    let split: bool = false
+    let k: u64 = 0
+    while k < words.len() {
+        let w: str = words[k].clone()
+        k += 1
+        if split || !w.starts_with("-") { q.heads.push(w); continue }
+        match w {
+            "--" => { split = true }, "-n" | "--dry-run" => { q.dry = true }, "-v" | "--verbose" => { q.wordy = true }, "-nv" | "-vn" => { q.dry = true; q.wordy = true }, "--progress" | "--no-progress" => {}, "--exclude-promisor-objects" => {},
+            "--expire" => { if k >= words.len() { fail Stop { text: "error: option `expire' requires a value\n$PRUNE", status: 129 } }; q.expire = words[k].clone(); k += 1 },
+            _ => { if w.starts_with("--expire=") { q.expire = w[9..].clone() } else { fail Stop { text: "error: unknown ${if w.starts_with("--") { "option `${w[2..]}'" } else { "switch `${w[1..2]}'" }}\n$PRUNE", status: 129 } } },
+        }
+    }
+    q
+}
+
+fn work(q: Ask, repo: lib.Repo, prunes: bool) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    let common: str = repo.common.clone()
+    let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let limit: transport.when.Limit = if q.expire.is_empty() { .Never } else { transport.when.parse(q.expire, now) ?? { fail lib.Pass {} } }
+    // Which objects are named beside the refs.
+    let more: Vec<u8> = []
+    for h in q.heads {
+        let id: lib.Oid = named(repo, h)? ?? { fail fatal("unrecognized argument: $h") }
+        more.push_bytes(id.raw)
+    }
+    let how: u8 = if prunes { 'p' } else if q.cruft || q.keeps || q.steps { 'a' } else if q.all { 'a' } else { 'i' }
+    // What others lend goes into the new pack, unless only one's own objects are asked for: afterwards nobody need lend anything.
+    let lenders: Vec<str> = if how == 'a' && !q.local && !prunes { lib.lenders("$common/objects")? } else { [] }
+    let k: bit.lock.Keeper = bit.lock.Keeper.new()
+    let busy: Option<str> = bit.gc.enter(common, mut k) catch { _ => fail lib.Pass {} }
+    if busy is .Some(said) { fail Stop { text: said.trim_end().clone(), status: 128 } }
+    transport.sys.hold_signals()
+    let brought: Vec<str> = []
+    let out: Result<transport.repack.Report, Stop> = try {
+        for l in lenders { bring(l, "$common/objects", mut brought)? }
+        attempt(q, repo, how, limit, more, !lenders.is_empty(), mut k)?
+    }
+    // Copies that nobody needed after all. They still are where they came from.
+    for b in brought { bit.gc.drop_file(b) }
+    bit.gc.drop_file("$common/gc.pid")
+    transport.sys.release_signals()
+    let r: transport.repack.Report = out?
+    for h in r.held { std.sys.Stdio.eprintln("warning: '${h.path}.lock' exists: unused objects were kept") }
+    if prunes {
+        let said: str = ""
+        if q.dry || q.wordy { for (name, kind) in r.listed { said.push("$name ${match kind { 1 => "commit", 2 => "tree", 4 => "tag", _ => "blob" }}\n") } }
+        return if said.is_empty() || bit.sys.say(said) { 0 } else { 1 }
+    }
+    if r.packed + r.promised + r.cruft == 0 && !q.quiet { let _ = bit.sys.say("Nothing new to pack.\n") }
+    if q.servers && (repo.config.flag("repack", .None, "updateserverinfo", true) ?? true) { let _ = try bit.gc.tell_servers(repo) }
+    0
+}
+
+/// Tries until nobody else is in the way, as the clean-up does.
+fn attempt(q: Ask, repo: lib.Repo, how: u8, limit: transport.when.Limit, more: Vec<u8>, alone: bool, mut k: bit.lock.Keeper) -> transport.repack.Report needs { Sys } fails { Stop } {
+    let common: str = repo.common.clone()
+    let tries: u64 = 0
+    let start: u64 = std.perf.now_ns()
+    let past_locks: bool = false
+    let keeps: bool = q.cruft || q.keeps || q.steps
+    loop {
+        tries += 1
+        let e: transport.repack.Error = try {
+            return transport.repack.run(common, 20, "${bit.sys.pid()}", transport.repack.Options {
+                limit: transport.sys.Limit { at: 0 }, lazy: bit.gc.promisor_remote(repo.config) ?? false, window: q.window, depth: q.depth,
+                expire: match limit { .At { secs } => secs.to_u32(), _ => 0 },
+                expire_all: if how == 'p' { limit is .Now } else { !keeps && q.deletes || keeps && limit is .Now },
+                past_locks, late_ok: tries >= 3, logs: transport.reflog.Rules {},
+                how, deletes: q.deletes, loosens: q.loosens && !(limit is .Now), dry: q.dry, more: more.clone(), alone,
+            }, mut k)?
+        } catch { e => e }
+        match e {
+            .Db { e: d } => { if tries >= 10 || !(d is .Vanished { .. } || d is .Missing { .. } && tries < 3) { fail Stop { text: bit.refuse.own_words(transport.repack.Error.Db { e: d }).trim_end().clone(), status: 128 } } },
+            .Roots { e: r } => {
+                if bit.refuse.enough(tries, start) && !past_locks && r is .Held { name, .. } && name != "packed-refs" { past_locks = true }
+                else if bit.refuse.enough(tries, start) || r is .Unknown { .. } { fail Stop { text: bit.refuse.own_words(transport.repack.Error.Roots { e: r }).trim_end().clone(), status: 128 } }
+            },
+            .Stopped => fail Stop { text: "", status: 130 },
+            .Late { during } => fail fatal("stopped while $during"),
+            .Write { path, kind } => fail fatal("cannot write ${if path.is_empty() { "$common/objects/pack" } else { path }}: $kind"),
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+/// Gives the files of a lender a second name here, or copies them where that can't be. `brought` are those that weren't here before.
+fn bring(from: str, to: str, mut brought: Vec<str>) needs { Sys } fails { Stop } {
+    try {
+        let folders: Vec<str> = []
+        for e in std.sys.Fs.list(from)? { if e.name.len() == 2 { folders.push(e.name.clone()) } }
+        // Objects move from files into packs and never back, so the packs come last, each with its index at the end.
+        folders.push("pack")
+        for f in folders {
+            if !lib.named("$from/$f") { continue }
+            std.sys.Fs.make_dir_all("$to/$f")?
+            let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("$from/$f")? if f != "pack" || e.name.starts_with("pack-") && (e.name.ends_with(".pack") || e.name.ends_with(".idx"))]
+            names.sort_by { a, b => std.Ord.cmp("${if a.ends_with(".idx") { "1" } else { "0" }}$a", "${if b.ends_with(".idx") { "1" } else { "0" }}$b") }
+            for n in names {
+                let path: str = "$to/$f/$n"
+                if lib.named(path) || n.starts_with("tmp_") { continue }
+let linked: Result<(), std.os.Errno> = try std.os.link_bytes("$from/$f/$n", path)
+                if linked is .Err(_) { let side: str = "$to/$f/tmp_${bit.sys.pid()}_$n"; std.sys.Fs.write(side, std.sys.Fs.read("$from/$f/$n")?)?; std.sys.Fs.rename(side, path)? }
+                brought.push(path)
+            }
+        }
+    } catch { std.sys.IoError { path, kind } => fail fatal("cannot copy $path: $kind") }
+}

@@ -9,6 +9,8 @@ bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, 
 enum Forward { May, Has, Never }
 
 struct Ask {
+    /// `--rerere-autoupdate` and its opposite.
+    again: Option<bool> = .None
     quiet: bool = false
     stat: bool = true
     words: Vec<str> = []
@@ -60,7 +62,6 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.
     let typed: Vec<str> = []
     for a in args.view_of()[1..] { typed.push(lib.text(a)?.clone()) }
     parse(typed, mut q, repo.prefix)?
-    if lib.current_branch(repo)?.is_some() && lib.named("${repo.git_dir}/MERGE_RR") { fail lib.Pass {} }
     if repo.prefix.len() > 0 { lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} } }
     // Before the first `add` there is no index, and nothing in conflict.
     let index: str = bit.env.index_of(repo)?
@@ -213,7 +214,8 @@ fn parse(args: Vec<str>, mut q: Ask, prefix: str) needs { std.os.Libc } fails { 
             "--" => { plain = true },
             // Quiet, it has no list of files either.
             "-q" | "--quiet" => { q.quiet = true; q.stat = false },
-            "-v" | "--verbose" | "--no-gpg-sign" | "--no-verify-signatures" | "--no-rerere-autoupdate" | "--no-progress" | "--overwrite-ignore" => {},
+            "--rerere-autoupdate" => { q.again = .Some(true) }, "--no-rerere-autoupdate" => { q.again = .Some(false) },
+            "-v" | "--verbose" | "--no-gpg-sign" | "--no-verify-signatures" | "--no-progress" | "--overwrite-ignore" => {},
             "-n" | "--no-stat" | "--no-summary" => { q.stat = false }, "--stat" | "--summary" => { q.stat = true },
             "--ff-only" => { q.ff = .Has }, "--ff" => { q.ff = .May }, "--no-ff" => { q.ff = .Never },
             "--no-commit" => { q.stop = true }, "--commit" => { q.stop = false },
@@ -512,10 +514,9 @@ fn both(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, was: lib.Oid, to: S
     if q.edit.is_none() && std.os.env_bytes("GIT_MERGE_AUTOEDIT").is_some() { fail lib.Pass {} }
     let edits: bool = asks(q)
     if edits { bit.write.edit.check(repo.config)? }
-    if repo.config.flag("rerere", .None, "enabled", lib.named("${repo.common}/rr-cache"))? { fail lib.Pass {} }
     // Despite its name this chooses how everything is merged.
     if repo.config.text("pull", .None, "twohead")? is .Some(v) { if !std.bytes.eq(v, b"ort") { fail lib.Pass {} } }
-    if repo.config.flag("commit", .None, "gpgsign", false)? || repo.config.find("diff", .None, "algorithm").is_some() || lib.named("${repo.common}/rr-cache") { fail lib.Pass {} }
+    if repo.config.flag("commit", .None, "gpgsign", false)? || repo.config.find("diff", .None, "algorithm").is_some() { fail lib.Pass {} }
     if bit.env.has_hook(repo, "reference-transaction")? { fail lib.Pass {} }
     if bit.refs.blocked(repo, branch, .None).is_some() || !bit.lock.is_free("${repo.git_dir}/ORIG_HEAD") || bit.refs.linked("${repo.git_dir}/ORIG_HEAD") { fail lib.Pass {} }
     let who: std.bytes.Bytes = bit.ident.identity(repo.config, "committer")?
@@ -619,6 +620,7 @@ fn settle(repo: lib.Repo, mut keeper: bit.lock.Keeper, q: Ask, merged: bit.ort.M
         if q.squash { squashed(repo, was, to.commit)?; after(repo, q) }
         if m.clashes.len() == 0 { std.sys.Stdio.eprintln("Automatic merge went well; stopped before committing as requested") }
         if m.clashes.len() == 0 { if put_by { let _ = bit.sys.say(later) }; return 0 }
+        bit.rerere.after(repo, q.again)
         let _ = bit.sys.say("Automatic merge failed; fix conflicts and then commit the result.\n")
         if put_by { let _ = bit.sys.say(later) }
         return 1

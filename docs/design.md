@@ -77,6 +77,8 @@ The commands that need no files work in a bare repository and inside of a `.git`
 | `replace` | `-l` with its formats, `-d`, `-f` and `--graft`; every command reads what stands in for an object |
 | `interpret-trailers` | every option, and the settings but `trailer.NAME.command` |
 | `hook run` | with `--ignore-missing` and `--to-stdin` |
+| `rerere` | every subcommand; merges, picks, rebases, reverts and stashes remember how conflicts were settled when `rerere.enabled` says so |
+| `repack`, `prune` | `-a`, `-A`, `-d`, `-l`, `-k`, `--cruft`, `--unpack-unreachable`, `--expire`, `-n`, `-v`: the work of `gc`, with its care for what others are writing. No `--keep-pack` or `--max-pack-size`; `--geometric` makes one pack |
 | `add` | every form but `-p`, `-e`, `--refresh` and submodules, from any folder |
 | `commit` | what is staged, `-a`, or some paths (`-i`, `-o`); a message from `-m`, `-F`, `-C`, `-c`, `--fixup`, `--squash` or an editor, with `-s`, `--trailer`, `--cleanup` and `-v`; `--amend`, `--author`, `--date`, `--reset-author`, `--dry-run`; hooks; commits that end a merge, a pick or a revert. No signing, `-p` or templates |
 | `checkout`, `switch` | a branch, tag, commit, `-`, `@{-N}` or `:/TEXT`; `-b`, `-B`, `-c`, `-C`, `--track`, `--detach`, `--orphan`, `-f`, a remote's branch by its short name, staged changes that come along, and the `post-checkout` hook. No `-m`, `-p` or submodules |

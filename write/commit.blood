@@ -307,7 +307,6 @@ priv fn check(repo: lib.Repo, q: Ask) -> bit.settings.Sync needs { std.sys.Env, 
     if bit.env.has_hook(repo, "reference-transaction")? { fail lib.Pass {} }
     if q.typed { bit.write.edit.check(repo.config)? }
     if q.amend { for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "notes") { fail lib.Pass {} } } }
-    if (lib.read_small("${repo.git_dir}/MERGE_RR", 65536)? ?? std.bytes.Bytes.new()).len() > 0 { fail lib.Pass {} }
     // A pick that belongs to a rebase has rules of its own.
     if (lib.named("${repo.git_dir}/rebase-merge") || lib.named("${repo.git_dir}/rebase-apply")) && lib.named("${repo.git_dir}/CHERRY_PICK_HEAD") { fail lib.Pass {} }
     if std.sys.Env.var("GIT_LITERAL_PATHSPECS").is_some() || std.sys.Env.var("GIT_GLOB_PATHSPECS").is_some() || std.sys.Env.var("GIT_ICASE_PATHSPECS").is_some() { fail lib.Pass {} }
@@ -735,14 +734,11 @@ priv fn settle(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, base: Base, 
     note.push_str("$action: ")
     note.push_bytes(first)
     let c: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(base.head ?? bit.refs.ZERO), message: note.into_vec() }
-    try { bit.refs.apply(repo, mut keeper, c, committer)?; bit.write.checkout.forget_all(repo); if recalls(repo)? { let _ = try bit.sys.write_file("${repo.git_dir}/MERGE_RR", []) }; .Ok(id) } catch {
+    try { bit.refs.apply(repo, mut keeper, c, committer)?; let open: Option<Vec<u8>> = if bit.rerere.wanted(repo)? { bit.rerere.after(repo); if lib.read_small("${repo.git_dir}/MERGE_RR", 1 << 26)? is .Some(d) { .Some(d.into_vec()) } else { .Some([]) } } else { .None }; bit.write.checkout.forget_all(repo); if open is .Some(d) { let _ = try bit.sys.write_file("${repo.git_dir}/MERGE_RR", d.clone()) }; .Ok(id) } catch {
         bit.refs.Broken { text } => { std.sys.Stdio.eprintln("fatal: $text"); .Err(128) },
         lib.Pass {} => if ran { fail Stop { text: "fatal: ${bit.refs.trouble(repo, c)}", status: 128 } } else { fail lib.Pass {} },
     }
 }
-
-/// Whether git remembers how conflicts were settled here. A commit leaves it an empty list of those that are open.
-priv fn recalls(repo: lib.Repo) -> bool needs { std.os.Libc, lib.StatSys } fails { lib.Pass } { repo.config.flag("rerere", .None, "enabled", lib.named("${repo.common}/rr-cache"))? }
 
 /// How `status` ends for an amendment that leaves nothing.
 priv fn unchanged(d: [u8]) -> std.bytes.Bytes {

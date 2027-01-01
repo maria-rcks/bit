@@ -1,7 +1,8 @@
 # gc again and again while eight real gits commit new files in worktrees of their own. No run may fail or go to the original, and every commit has to be whole. Args: seconds [options for gc, or -cgc.NAME=VALUE...]. BIT names the program.
+# CMD='repack -ad' runs another command in place of gc.
 # With `--prune=now` git itself loses what others are writing, and so may ours. Everything else has to survive.
 import os, subprocess, sys, tempfile, threading, time
-G = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + '/dist/git'); secs = float(sys.argv[1]); MORE = sys.argv[2:]; T = tempfile.mkdtemp(prefix='writers', dir='/dev/shm'); R = T + '/r'; os.mkdir(R); os.mkdir(T + '/home')
+G = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + '/dist/git'); CMD = os.environ.get('CMD', 'gc --quiet').split(); secs = float(sys.argv[1]); MORE = sys.argv[2:]; T = tempfile.mkdtemp(prefix='writers', dir='/dev/shm'); R = T + '/r'; os.mkdir(R); os.mkdir(T + '/home')
 open(T + '/orig', 'w').write('#!/bin/sh\necho "$1" >> %s/handed\nexec %s "$@"\n' % (T, G)); os.chmod(T + '/orig', 0o755)
 env = dict(PATH='/usr/bin:/bin', HOME=T + '/home', BLOOD_GIT_ORIGINAL=T + '/orig', GIT_AUTHOR_NAME='a', GIT_AUTHOR_EMAIL='a@b', GIT_COMMITTER_NAME='a', GIT_COMMITTER_EMAIL='a@b')
 def run(d, *a, p=G): return subprocess.run([p, *[y for x in a for y in (['-c', x[2:]] if x.startswith('-cgc.') else [x])]], cwd=d, env=env, capture_output=True, text=True)
@@ -27,8 +28,8 @@ def refs(i):
         n += 1; x = run(R, 'update-ref', 'refs/heads/t%d/x%d' % (i, n % 5), 'main'); y = run(R, 'update-ref', '-d', 'refs/heads/t%d/x%d' % (i, n % 5)); [hurt.append(z.stderr[:120]) for z in (x, y) if z.returncode and 'File exists' not in z.stderr]
 ts = [threading.Thread(target=write, args=(i,)) for i in range(8)] + [threading.Thread(target=refs, args=(i,)) for i in range(int(os.environ.get('REFS', 6)))]; [t.start() for t in ts]; runs = 0
 while time.time() < stop:
-    words = [*[x for x in MORE if x.startswith('-c')], 'gc', '--quiet', *[x for x in MORE if not x.startswith('-c')]]; r = run(R, *words, p=O); runs += 1
+    words = [*[x for x in MORE if x.startswith('-c')], *CMD, *[x for x in MORE if not x.startswith('-c')]]; r = run(R, *words, p=O); runs += 1
     if r.returncode: bad.append((words, r.returncode, r.stderr[-200:]))
 [t.join() for t in ts]; handed = open(T + '/handed').read().split() if os.path.exists(T + '/handed') else []
 heads = [m[-1] for m in made if m]; lost = [c for m in made for c in m if run(R, 'cat-file', '-e', c + '^{tree}').returncode]; f = run(R, 'fsck', '--full', '--no-dangling')
-print('writers:', runs, 'runs beside', sum(map(len, made)), 'commits;', len(bad), 'failed,', handed.count('gc'), 'handed over,', len(lost), 'commits lost, fsck %d,' % f.returncode, len(hurt), 'commands of the others failed', hurt[:1], bad[:2], f.stderr[-300:] if f.returncode else '')
+print('writers:', runs, 'runs beside', sum(map(len, made)), 'commits;', len(bad), 'failed,', handed.count(CMD[0]), 'handed over,', len(lost), 'commits lost, fsck %d,' % f.returncode, len(hurt), 'commands of the others failed', hurt[:1], bad[:2], f.stderr[-300:] if f.returncode else '')

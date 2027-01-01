@@ -5,7 +5,7 @@ BIN = os.path.abspath(sys.argv[1]); GIT = os.environ.get('GIT', '/usr/bin/git');
 E = {'PATH': '/usr/bin:/bin', 'HOME': D, 'LANG': 'C.UTF-8', 'GIT_CONFIG_NOSYSTEM': '1', **{f'GIT_{w}_{k}': v for w in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', 'a'), ('EMAIL', 'a@a'), ('DATE', '1700000000 +0000'))}}
 LISTS = {}
 for name, text in re.findall(r'^== (\w+)\n(.*?)(?=^== |\Z)', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'steps.txt')).read(), re.M | re.S): LISTS[name] = text.splitlines()
-def shell(line, d, git, env): return subprocess.run(['bash', '-c', f'git() {{ {git} "$@"; }}; export -f git; {line}'], cwd=d, env={**E, **env}, capture_output=True, timeout=60)
+def shell(line, d, git, env): return subprocess.run(['bash', '-c', f'git() {{ {git} "$@"; }}; export -f git; {line}'], cwd=d, env={**E, 'REAL': GIT, **env}, capture_output=True, timeout=60)
 def state(d):
     if not os.path.isdir(d + '/.git'): return []
     g = lambda *a: subprocess.run([GIT, *a], cwd=d, env={**E, 'GIT_NO_REPLACE_OBJECTS': '1'}, capture_output=True).stdout

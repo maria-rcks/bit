@@ -15,6 +15,8 @@ fn error(text: str) -> Stop { Stop { text: "error: $text", status: 128 } }
 enum Act { Start, Continue, Skip, Abort, Quit }
 
 struct Ask {
+    /// `--rerere-autoupdate` and its opposite.
+    again: Option<bool> = .None
     back: bool
     act: Act = .Start
     commit: bool = true
@@ -71,7 +73,8 @@ fn parse(args: Vec<std.bytes.Bytes>, back: bool) -> Ask fails { lib.Pass, Stop }
             "-x" if !back => { q.origin = true }, "--ff" if !back => { q.forward = true },
             "--allow-empty" if !back => { q.empty = true }, "--allow-empty-message" if !back => { q.blank = true },
             "--keep-redundant-commits" | "--empty=keep" if !back => { q.redundant = true; q.empty = true }, "--empty=drop" if !back => { q.drop = true }, "--empty=stop" if !back => {},
-            "--strategy=ort" | "--strategy=recursive" | "--no-gpg-sign" | "--no-rerere-autoupdate" => {},
+            "--rerere-autoupdate" => { q.again = .Some(true) }, "--no-rerere-autoupdate" => { q.again = .Some(false) },
+            "--strategy=ort" | "--strategy=recursive" | "--no-gpg-sign" => {},
             "-m" | "--mainline" => { if k >= args.len() { fail lib.Pass {} }; q.main = std.num.parse_u64(lib.text(args[k])?) catch { _ => fail lib.Pass {} }; k += 1 },
             "-X" | "--strategy-option" => { if k >= args.len() { fail lib.Pass {} }; favor(mut q, lib.text(args[k])?)?; k += 1 },
             _ => {
@@ -104,7 +107,7 @@ fn favor(mut q: Ask, word: str) fails { lib.Pass } { match word { "ours" => { q.
 pub fn check(repo: lib.Repo) needs { Sys } fails { lib.Pass } {
     bit.write.checkout.able(repo)?
     bit.commits.check(repo)?
-    if repo.config.flag("commit", .None, "gpgsign", false)? || repo.config.flag("rerere", .None, "enabled", lib.named("${repo.common}/rr-cache"))? { fail lib.Pass {} }
+    if repo.config.flag("commit", .None, "gpgsign", false)? { fail lib.Pass {} }
     if repo.config.find("diff", .None, "algorithm").is_some() || repo.config.find("merge", .None, "renormalize").is_some() || repo.config.last("commit", .None, "cleanup").is_some() { fail lib.Pass {} }
     for key in ["commentchar", "commentstring"] { if repo.config.find("core", .None, key).is_some() { fail lib.Pass {} } }
     // Despite its name this chooses how everything is merged.
@@ -440,6 +443,7 @@ fn take(q: Ask, repo: lib.Repo, id: lib.Oid, mut store: lib.Store, mut begun: bo
         if r is .Err(_) { fail Stop { text: "fatal: could not write the state of the ${q.name()} in '${repo.git_dir}'", status: 128 } }
         std.sys.Stdio.eprintln("error: could not ${if q.back { "revert" } else { "apply" }} ${ch.short}... ${ch.title}")
         advise(repo, q)?
+        bit.rerere.after(repo, q.again)
         return .Stopped
     }
     bit.sys.write_file("${repo.git_dir}/AUTO_MERGE", std.bytes.of_str("${m.tree.hex()}\n")) catch { std.os.Errno { .. } => {} }
@@ -579,6 +583,7 @@ fn skip(asked: Ask, repo: lib.Repo) -> u8 needs { Sys } fails { lib.Pass, Stop }
         if safe != head_of(repo)?.hex() { fail error("there is nothing to skip\nhint: have you committed already?\nhint: try \"git ${q.name()} --continue\"") }
     }
     if listed { read_options(mut q, repo)? }
+    bit.rerere.clear(repo)
     rewind(head_of(repo)?)?
     if !listed { return 0 }
     let rest: Vec<(lib.Oid, bool)> = [list[k] for k in std.num.min(1, list.len())..list.len()]
