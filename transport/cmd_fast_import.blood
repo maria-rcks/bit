@@ -15,13 +15,13 @@ struct Kept { kind: u8, data: Vec<u8> = [], at: u64 = 0, deep: u64 = 0 }
 /// A file or folder in the tree of a branch. What is in a folder is read when somebody asks. `id` is right unless it is `dirty`.
 struct Twig { name: Vec<u8>, mode: u32, id: lib.Oid, kids: Vec<u32> = [], open: bool = false, dirty: bool = false, was: Vec<u8> = [], was_id: Option<lib.Oid> = .None, places: Map<Vec<u8>, u64> = Map.new() }
 
-struct Branch { name: str, tip: Option<lib.Oid> = .None, root: u32 = 0, gone: bool = false, moved: bool = false }
+struct Branch { name: str, tip: Option<lib.Oid> = .None, root: u32 = 0, gone: bool = false, moved: bool = false, notes: Option<(u64, u64)> = .None }
 
 struct Import {
     repo: lib.Repo, store: lib.Store
     held: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, over: bool = false, line: Vec<u8> = [], again: bool = false
     dates: str = "raw", force: bool = false, quiet: bool = false, trusted: bool = false, needs_done: bool = false, done: bool = false, relative: bool = false
-    marks_to: str = "", marks_from: Vec<(str, bool)> = [], talk: i32 = 1, started: bool = false
+    marks_to: str = "", to_typed: bool = false, from_typed: bool = false, from_said: bool = false, marks_read: bool = false, edges: str = "", moved: Vec<(str, str, bool)> = [], modules: Map<lib.Oid, lib.Oid> = Map.new(), marks_from: Vec<(str, bool)> = [], talk: i32 = 1, started: bool = false
     limit: u64 = 100, level: u8 = 6, depth: u64 = 50
     kept: Map<lib.Oid, Kept> = Map.new(), order: Vec<lib.Oid> = []
     /// The pack that is being written, what waits to be written to it, and what is in it.
@@ -76,7 +76,17 @@ fn Import.option(mut i: Import, a: str) -> bool fails { Stop } {
     let name: str = a[0..eq].clone()
     match name {
         "quiet" => { i.quiet = true }, "stats" => { i.quiet = false },
-        "max-pack-size" | "big-file-threshold" | "active-branches" | "export-pack-edges" => { if eq == a.len() { return false } },
+        "max-pack-size" | "big-file-threshold" => { if eq == a.len() { return false } },
+        "active-branches" => { let _ = std.num.parse_u64(a[std.num.min(eq + 1, a.len())..]) catch { _ => fail fatal("--active-branches: argument must be a non-negative integer") } },
+        "export-pack-edges" => { if eq == a.len() { return false }; i.edges = place_named(i.repo, a[eq + 1..].clone()) },
+        "rewrite-submodules-from" | "rewrite-submodules-to" => {
+            let what: str = a[std.num.min(eq + 1, a.len())..].clone()
+            let cut: u64 = std.bytes.find_byte(what, 0, what.len(), ':')
+            if cut == what.len() || cut == 0 { fail fatal("Expected format name:filename for submodule rewrite option") }
+            let called: str = what[0..cut].clone()
+            let file: str = what[cut + 1..].clone()
+            i.moved.push((called, place_named(i.repo, file), name == "rewrite-submodules-from"))
+        },
         "depth" => { i.depth = std.num.parse_u64(a[std.num.min(eq + 1, a.len())..]) catch { _ => fail fatal("--depth: argument must be a non-negative integer") } },
         _ => return false,
     }
@@ -91,8 +101,15 @@ fn Import.feature(mut i: Import, a: str, typed: bool) -> bool needs { Sys } fail
         "date-format" => { if !(value == "raw" || value == "raw-permissive" || value == "rfc2822" || value == "now") { fail fatal("unknown --date-format argument $value") }; i.dates = value },
         "import-marks" | "import-marks-if-exists" | "export-marks" => {
             if !typed && !i.trusted { fail fatal("feature '$a' forbidden in input without --allow-unsafe-features") }
-            let file: str = if i.relative { "${i.repo.git_dir}/info/fast-import/$value" } else if value.starts_with("/") { value } else { "${i.repo.prefix}$value" }
-            if name == "export-marks" { i.marks_to = file } else { i.marks_from.push((file, name == "import-marks")) }
+            let file: str = if i.relative { "${i.repo.git_dir}/info/fast-import/$value" } else { place_named(i.repo, value) }
+            // What was typed wins over what the stream says.
+            if name == "export-marks" { if typed || !i.to_typed { i.marks_to = file }; if typed { i.to_typed = true } }
+            else if typed { i.marks_from.push((file, name == "import-marks")); i.from_typed = true }
+            else {
+                if i.from_said { fail fatal("Only one import-marks command allowed per stream") }
+                i.from_said = true
+                if !i.from_typed { i.marks_from.push((file, name == "import-marks")) }
+            }
         },
         "relative-marks" => { i.relative = true }, "no-relative-marks" => { i.relative = false }, "force" => { i.force = true }, "done" => { i.needs_done = true },
         "get-mark" | "cat-blob" | "ls" | "notes" => {},
@@ -102,6 +119,8 @@ fn Import.feature(mut i: Import, a: str, typed: bool) -> bool needs { Sys } fail
     }
     true
 }
+
+fn place_named(repo: lib.Repo, file: str) -> str { if file.starts_with("/") { file.clone() } else { "${repo.prefix}$file" } }
 
 // Reading
 
@@ -435,7 +454,6 @@ fn Import.tree(mut i: Import, n: u32) -> lib.Oid needs { Sys } fails { lib.Pass,
 
 fn Import.all(mut i: Import) needs { Sys } fails { lib.Pass, Stop } {
     while i.next() {
-        if i.line.is_empty() { continue }
         if i.after("feature ") is .Some(f) {
             if i.started { fail fatal("Got feature command '${shown(f)}' after data command") }
             if !i.feature(shown(f), false)? { fail fatal("This version of fast-import does not support feature ${shown(f)}.") }
@@ -469,7 +487,12 @@ fn Import.answer(i: Import, d: [u8]) needs { std.os.Libc } fails { Stop } {
     while at < d.len { at += (std.os.Libc.write(i.talk, d[at..]) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; fail fatal("write to frontend failed: ${std.sys.io_of(code, "").kind.message()}") } }).to_u64() }
 }
 
-fn Import.marked(i: Import, m: [u8]) -> lib.Oid fails { Stop } {
+/// The object of a mark. `after`: what is to be said when something else follows it.
+fn Import.marked(i: Import, m: [u8], after: str = "Garbage after mark") -> lib.Oid fails { Stop } {
+    let end: u64 = 0
+    while end < m.len && m[end] >= '0' && m[end] <= '9' { end += 1 }
+    if end == 0 { fail fatal("invalid mark: :${shown(m)}") }
+    if end < m.len { fail fatal("$after: ${shown(i.line)}") }
     let n: u64 = std.num.parse_u64(shown(m)) catch { _ => fail fatal("invalid mark: :${shown(m)}") }
     i.marks.lookup(n) ?? { fail fatal("mark :$n not declared") }
 }
@@ -497,7 +520,9 @@ fn Import.person(i: Import, d: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { 
         "rfc2822" => { let .Some((s, zone)) = bit.dates.read(date) else { fail fatal("Invalid rfc2822 date \"$date\" in ident: ${shown(d)}") }; bit.dates.stamp(s, zone) },
         _ => { if !raw_date(date, i.dates == "raw-permissive") { fail fatal("Invalid raw date \"$date\" in ident: ${shown(d)}") }; date },
     }
-    let out: Vec<u8> = d[0..close + 2].to_vec()
+    // Without a name the space before the address is missing.
+    let out: Vec<u8> = if open == 0 { [' '] } else { [] }
+    out.push_bytes(d[0..close + 2])
     out.push_bytes(std.bytes.of_str(when))
     out
 }
@@ -578,17 +603,26 @@ fn Import.commit(mut i: Import, name: str) needs { Sys } fails { lib.Pass, Stop 
     let parents: Vec<lib.Oid> = []
     if b.tip is .Some(t) { parents.push(t) }
     while i.take("merge ") is .Some(w) { let named: lib.Oid = i.commitish(w)?; let id: lib.Oid = i.to_commit(named, shown(w))?; parents.push(id) }
+    let noted: bool = false
     while i.next() {
         if i.line.is_empty() { break }
+        // Files by their own names can be notes too.
+        if !lib.starts(i.line, b"N ") && !lib.starts(i.line, b"ls ") && !lib.starts(i.line, b"cat-blob ") { b.notes = .None }
         if i.after("M ") is .Some(w) { i.modify(b.root, w)? }
-        else if i.after("D ") is .Some(w) { let p: Vec<u8> = path_of(w)?; i.cut(b.root, p)? }
+        else if i.after("D ") is .Some(w) { let p: Vec<u8> = path_of(w, shown(i.line))?; i.cut(b.root, p)? }
         else if i.after("R ") is .Some(w) { i.carry(b.root, w, true)? }
         else if i.after("C ") is .Some(w) { i.carry(b.root, w, false)? }
-        else if i.after("N ") is .Some(w) { i.note(b.root, w)? }
+        else if i.after("N ") is .Some(w) { i.note(b.root, w, mut b.notes)?; noted = true }
         else if i.line.view_of() == b"deleteall" { i.twigs[b.root.to_u64()] = Twig { name: [], mode: 0o040000u32, id: lib.NO_ID, open: true, was: i.twigs[b.root.to_u64()].was.clone(), was_id: i.twigs[b.root.to_u64()].was_id } }
         else if i.after("ls ") is .Some(w) { i.list(w, .Some(b.root))? }
         else if i.after("cat-blob ") is .Some(w) { i.show(w)? }
         else { i.again = true; break }
+    }
+    if noted {
+        let (many, deep): (u64, u64) = b.notes ?? (std.u64.MAX, 0)
+        if many == std.u64.MAX { let all: Vec<(str, u32, lib.Oid, str)> = []; i.all_notes(b.root, "", "", mut all)?; many = all.len(); deep = std.u64.MAX }
+        if spread(many) != deep { i.spread_notes(b.root, many)? }
+        b.notes = .Some((many, spread(many)))
     }
     let tree: lib.Oid = i.tree(b.root)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -609,11 +643,26 @@ fn Import.commit(mut i: Import, name: str) needs { Sys } fails { lib.Pass, Stop 
     if mark is .Some(m) { i.marks.insert(m, id) }
 }
 
-/// A path at the end of a line: as it is, or in quotes.
-fn path_of(d: [u8]) -> Vec<u8> fails { Stop } {
-    let out: Vec<u8> = if d.len > 0 && d[0] == '"' { lib.unquoted(d) ?? { fail fatal("Invalid path: ${shown(d)}") } } else { d.to_vec() }
+/// A path at the end of a line: as it is, or in quotes. `what` is its part in the command.
+fn path_of(d: [u8], line: str, what: str = "path") -> Vec<u8> fails { Stop } {
+    let out: Vec<u8> = d.to_vec()
+    if d.len > 0 && d[0] == '"' {
+        let (p, end): (Vec<u8>, u64) = quoted_path(d, line, what)?
+        if end < d.len { fail fatal("Garbage after $what: $line") }
+        out = p
+    }
     sound(out)?
     out
+}
+
+/// A path in quotes, and where it ends.
+fn quoted_path(d: [u8], line: str, what: str) -> (Vec<u8>, u64) fails { Stop } {
+    let k: u64 = 1
+    while k < d.len && d[k] != '"' { k += if d[k] == '\\' { 2 } else { 1 } }
+    if k >= d.len { fail fatal("Invalid $what: $line") }
+    let p: Vec<u8> = lib.unquoted(d[0..k + 1]) ?? { fail fatal("Invalid $what: $line") }
+    if std.bytes.find_byte(p, 0, p.len(), 0u8) < p.len() { fail fatal("NUL in $what: $line") }
+    (p, k + 1)
 }
 
 fn sound(p: Vec<u8>) fails { Stop } {
@@ -631,17 +680,21 @@ fn sound(p: Vec<u8>) fails { Stop } {
 /// The first of two paths, and where the second starts.
 fn first_path(d: [u8], line: str) -> (Vec<u8>, u64) fails { Stop } {
     if d.len > 0 && d[0] == '"' {
-        let k: u64 = 1
-        while k < d.len && d[k] != '"' { k += if d[k] == '\\' { 2 } else { 1 } }
-        if k >= d.len { fail fatal("Invalid path: ${shown(d)}") }
-        let p: Vec<u8> = lib.unquoted(d[0..k + 1]) ?? { fail fatal("Invalid path: ${shown(d)}") }
+        let (p, end): (Vec<u8>, u64) = quoted_path(d, line, "source")?
+        if end >= d.len || d[end] != ' ' { fail fatal("Missing space after source: $line") }
         sound(p)?
-        return (p, k + 2)
+        return (p, end + 1)
     }
     let gap: u64 = std.bytes.find_byte(d, 0, d.len, ' ')
     if gap == d.len { fail fatal("Missing space after source: $line") }
     sound(d[0..gap].to_vec())?
     (d[0..gap].to_vec(), gap + 1)
+}
+
+/// An object by its whole name, and nothing behind it.
+fn named_id(d: [u8], line: str, what: str) -> lib.Oid fails { Stop } {
+    if d.len > 40 && lib.Oid.from_hex(d[0..40]).is_some() { fail fatal("Missing space after $what: $line") }
+    lib.Oid.from_hex(d) ?? { fail fatal("Invalid dataref: $line") }
 }
 
 fn Import.modify(mut i: Import, root: u32, w: Vec<u8>) needs { Sys } fails { lib.Pass, Stop } {
@@ -653,14 +706,17 @@ fn Import.modify(mut i: Import, root: u32, w: Vec<u8>) needs { Sys } fails { lib
     let next: u64 = std.bytes.find_byte(w, std.num.min(gap + 1, w.len()), w.len(), ' ')
     if next == w.len() { fail fatal("Missing space after ${if next > gap && w[std.num.min(gap + 1, w.len() - 1)] == ':' { "mark" } else { "SHA1" }}: M ${shown(w)}") }
     let data: Vec<u8> = w.view_of()[gap + 1..next].to_vec()
-    let path: Vec<u8> = path_of(w.view_of()[next + 1..])?
+    let path: Vec<u8> = path_of(w.view_of()[next + 1..], shown(i.line))?
     let id: lib.Oid = if std.bytes.eq(data, b"inline") {
         if mode == 0o160000u32 || mode == 0o040000u32 { fail fatal("${if mode == 0o160000u32 { "Git links" } else { "directories" }} cannot be specified 'inline': M ${shown(w)}") }
         let d: Vec<u8> = i.data()?
         i.put(3, d)?
-    } else if data[0] == ':' { i.marked(data.view_of()[1..])? } else { lib.Oid.from_hex(data) ?? { fail fatal("Invalid dataref: M ${shown(w)}") } }
+    } else if data[0] == ':' { i.marked(data.view_of()[1..], "Missing space after mark")? } else { named_id(data, shown(i.line), "SHA1")? }
     let want: u8 = if mode == 0o160000u32 { 1 } else if mode == 0o040000u32 { 2 } else { 3 }
-    if mode != 0o160000u32 {
+    if mode == 0o160000u32 {
+        if i.kind_of(id)? is .Some(kind) { if kind != 1 { fail fatal("Not a commit (actually a ${transport.hash.kind_name(kind)}): M ${shown(w)}") } }
+        if i.modules.lookup(id) is .Some(other) { id = other }
+    } else {
         let .Some(kind) = i.kind_of(id)? else { fail fatal("${if want == 2 { "Tree" } else { "Blob" }} not found: M ${shown(w)}") }
         if kind != want { fail fatal("Not a ${transport.hash.kind_name(want)} (actually a ${transport.hash.kind_name(kind)}): M ${shown(w)}") }
     }
@@ -672,7 +728,7 @@ fn Import.modify(mut i: Import, root: u32, w: Vec<u8>) needs { Sys } fails { lib
 fn Import.carry(mut i: Import, root: u32, w: Vec<u8>, away: bool) needs { Sys } fails { lib.Pass, Stop } {
     let (from, at): (Vec<u8>, u64) = first_path(w, "${if away { "R" } else { "C" }} ${shown(w)}")?
     if at > w.len() { fail fatal("Missing dest: ${if away { "R" } else { "C" }} ${shown(w)}") }
-    let to: Vec<u8> = path_of(w.view_of()[at..])?
+    let to: Vec<u8> = path_of(w.view_of()[at..], shown(i.line), "dest")?
     let .Some(n) = i.find(root, from)? else { fail fatal("Path ${shown(from)} not in branch") }
     let mode: u32 = i.twigs[n.to_u64()].mode
     let id: lib.Oid = if is_tree(mode) { i.tree(n)? } else { i.twigs[n.to_u64()].id }
@@ -680,22 +736,50 @@ fn Import.carry(mut i: Import, root: u32, w: Vec<u8>, away: bool) needs { Sys } 
     i.set(root, to, mode, id)?
 }
 
-/// A note for a commit. It goes where the notes that are there already have theirs.
-fn Import.note(mut i: Import, root: u32, w: Vec<u8>) needs { Sys } fails { lib.Pass, Stop } {
+/// A note for a commit. The more there are, the more folders they are spread over.
+fn Import.note(mut i: Import, root: u32, w: Vec<u8>, mut notes: Option<(u64, u64)>) needs { Sys } fails { lib.Pass, Stop } {
     let gap: u64 = std.bytes.find_byte(w, 0, w.len(), ' ')
     if gap == w.len() { fail fatal("Missing space after SHA1: N ${shown(w)}") }
+    let line: str = shown(i.line)
     let data: [u8] = w.view_of()[0..gap]
-    let id: lib.Oid = if std.bytes.eq(data, b"inline") { let d: Vec<u8> = i.data()?; i.put(3, d)? } else if data.len > 0 && data[0] == ':' { i.marked(data[1..])? } else { lib.Oid.from_hex(data) ?? { fail fatal("Invalid dataref: N ${shown(w)}") } }
+    let id: lib.Oid = if std.bytes.eq(data, b"inline") { let d: Vec<u8> = i.data()?; i.put(3, d)? } else if data.len > 0 && data[0] == ':' { i.marked(data[1..], "Missing space after mark")? } else { named_id(data, line, "SHA1")? }
     let named: lib.Oid = i.commitish(w.view_of()[gap + 1..].to_vec())?
     let hex: str = (i.to_commit(named, shown(w.view_of()[gap + 1..]))?).hex()
-    let ways: [str; 3] = [hex.clone(), "${hex[0..2]}/${hex[2..]}", "${hex[0..2]}/${hex[2..4]}/${hex[4..]}"]
-    let here: str = ""
-    for p in ways { if i.find(root, std.bytes.of_str(p))?.is_some() { here = p.clone() } }
+    if notes.is_none() { let all: Vec<(str, u32, lib.Oid, str)> = []; i.all_notes(root, "", "", mut all)?; notes = .Some((all.len(), spread(all.len()))) }
+    let (many, deep): (u64, u64) = notes ?? (0, 0)
+    for k in 0..19u64 { let p: str = spread_path(hex, k); if i.find(root, std.bytes.of_str(p))? is .Some(n) { if !is_tree(i.twigs[n.to_u64()].mode) { i.cut(root, std.bytes.of_str(p))?; many -= std.num.min(many, 1) } } }
     // Without a file the note goes.
-    if id == lib.NO_ID { if !here.is_empty() { i.cut(root, std.bytes.of_str(here))? }; return }
-    i.open(root)?
-    if here.is_empty() { here = if i.twigs[root.to_u64()].kids.len() < 256 && !(for k in i.twigs[root.to_u64()].kids { if is_tree(i.twigs[k.to_u64()].mode) && i.twigs[k.to_u64()].name.len() == 2 { break true } } else { false }) { ways[0].clone() } else { ways[1].clone() } }
-    i.set(root, std.bytes.of_str(here), 0o100644u32, id)?
+    if id != lib.NO_ID { i.set(root, std.bytes.of_str(spread_path(hex, deep)), 0o100644u32, id)?; many += 1 }
+    notes = .Some((many, deep))
+}
+
+/// How many folders deep so many notes lie.
+fn spread(many: u64) -> u64 { let n: u64 = many >> 8; let deep: u64 = 0; while n > 0 { deep += 1; n = n >> 8 }; deep }
+
+fn spread_path(hex: str, deep: u64) -> str {
+    let out: str = ""
+    for k in 0..deep { out.push("${hex[k * 2..k * 2 + 2]}/") }
+    "$out${hex[deep * 2..]}"
+}
+
+/// All notes below a folder: whose they are, what they are and where they lie.
+fn Import.all_notes(mut i: Import, n: u32, hex: str, path: str, mut out: Vec<(str, u32, lib.Oid, str)>) needs { Sys } fails { lib.Pass, Stop } {
+    i.open(n)?
+    for kid in i.twigs[n.to_u64()].kids.clone() {
+        let t: u64 = kid.to_u64()
+        let name: str = shown(i.twigs[t].name)
+        if !(for b in std.bytes.of_str(name) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { break false } } else { true }) { continue }
+        if is_tree(i.twigs[t].mode) { if name.len() == 2 { i.all_notes(kid, "$hex$name", "$path$name/", mut out)? } }
+        else if hex.len() + name.len() == 40 { out.push(("$hex$name", i.twigs[t].mode, i.twigs[t].id, "$path$name")) }
+    }
+}
+
+/// Lays the notes out anew when their number asks for it.
+fn Import.spread_notes(mut i: Import, root: u32, many: u64) needs { Sys } fails { lib.Pass, Stop } {
+    let all: Vec<(str, u32, lib.Oid, str)> = []
+    i.all_notes(root, "", "", mut all)?
+    let deep: u64 = spread(many)
+    for (hex, mode, id, path) in all { let to: str = spread_path(hex, deep); if to != path { i.cut(root, std.bytes.of_str(path))?; i.set(root, std.bytes.of_str(to), mode, id)? } }
 }
 
 fn Import.tag(mut i: Import, name: str) needs { Sys } fails { lib.Pass, Stop } {
@@ -760,12 +844,12 @@ fn Import.list(mut i: Import, w: Vec<u8>, root: Option<u32>) needs { Sys } fails
     if !w.is_empty() && w[0] == '"' {
         let .Some(r) = root else { fail fatal("Not in a commit: ls ${shown(w)}") }
         on = r
-        path = path_of(w)?
+        path = path_of(w, shown(i.line))?
     } else {
         let gap: u64 = std.bytes.find_byte(w, 0, w.len(), ' ')
         if gap == w.len() { fail fatal("Missing space after tree-ish: ls ${shown(w)}") }
-        let id: lib.Oid = { let d: Vec<u8> = w.view_of()[0..gap].to_vec(); if d[0] == ':' { i.marked(d.view_of()[1..])? } else { lib.Oid.from_hex(d) ?? { fail fatal("Invalid dataref: ls ${shown(w)}") } } }
-        path = path_of(w.view_of()[gap + 1..])?
+        let id: lib.Oid = { let d: Vec<u8> = w.view_of()[0..gap].to_vec(); if d[0] == ':' { i.marked(d.view_of()[1..], "Missing space after mark")? } else { named_id(d, shown(i.line), "tree-ish")? } }
+        path = path_of(w.view_of()[gap + 1..], shown(i.line))?
         let kind: u8 = i.kind_of(id)? ?? { fail fatal("object not found: ${id.hex()}") }
         if kind == 3 { fail fatal("Not a tree-ish: ls ${shown(w)}") }
         if kind != 2 { let c: lib.Oid = i.to_commit(id, shown(w))?; let (_, d): (u8, Vec<u8>) = i.object(c)?; id = lib.Oid.from_hex(lib.header_of(d, b"tree ") ?? { fail lib.Pass {} }) ?? { fail lib.Pass {} } }
@@ -807,6 +891,17 @@ fn Import.end_pack(mut i: Import) needs { Sys } fails { lib.Pass, Stop } {
             let order: Vec<u32> = i.entries.by_oid()
             for (end, bytes) in [(".rev", transport.idx.rev_bytes(i.entries, order, sum)), (".idx", transport.idx.idx_bytes(i.entries, order, sum))] { transport.land.save("${i.temp}$end", bytes)? }
             transport.land.place(i.temp, "${i.repo.common}/objects/pack", sum, .None)?
+            if !i.edges.is_empty() {
+                let base: str = "${i.repo.common}/objects/pack/pack-${transport.odb.hex(sum)}.pack"
+                let top: str = "${i.repo.root}/"
+                let line: str = if base.starts_with(top) { base[top.len()..].clone() } else { base.clone() }
+                line.push(":")
+                for n in i.names { if i.branches.lookup(n) is .Some(b) { if b.tip is .Some(t) { if i.kept.contains(t) { line.push(" ${t.hex()}") } } } }
+                for (_, t) in i.tags { if i.kept.contains(t) { line.push(" ${t.hex()}") } }
+                let old: std.bytes.Bytes = (lib.read_small(i.edges, 1 << 30) catch { lib.Pass {} => .None }) ?? std.bytes.Bytes.new()
+                old.push_str("$line\n")
+                bit.sys.write_file(i.edges, old.view_of().to_vec())?
+            }
         } catch { _ => fail fatal("cannot finish the pack '${i.temp}'") }
     } else {
         let w: bit.objects.Writer = bit.objects.Writer.at("${i.repo.common}/objects", .Sha1)
@@ -842,22 +937,42 @@ fn Import.move_refs(mut i: Import) needs { Sys } fails { lib.Pass, Stop } {
     i.tags = []
 }
 
+/// The lines of a list of marks.
+fn marks_in(file: str, must: bool) -> Vec<(u64, lib.Oid)> needs { Sys } fails { lib.Pass, Stop } {
+    let out: Vec<(u64, lib.Oid)> = []
+    let .Some(d) = lib.read_small(file, 1 << 30)? else { if must { fail fatal("cannot read '$file': No such file or directory") }; return [] }
+    for l in lib.text(d)?.lines() {
+        let gap: u64 = std.bytes.find_byte(l, 0, l.len(), ' ')
+        if !l.starts_with(":") || gap == l.len() { fail fatal("corrupt mark line: $l") }
+        let n: u64 = std.num.parse_u64(l[1..gap]) catch { _ => fail fatal("corrupt mark line: $l") }
+        let .Some(id) = lib.Oid.from_hex(l[gap + 1..]) else { fail fatal("corrupt mark line: $l") }
+        out.push((n, id))
+    }
+    out
+}
+
 fn Import.read_marks(mut i: Import) needs { Sys } fails { lib.Pass, Stop } {
     for (file, must) in i.marks_from.clone() {
-        let .Some(d) = lib.read_small(file, 1 << 30)? else { if must { fail fatal("cannot read '$file': No such file or directory") }; continue }
-        for l in lib.text(d)?.lines() {
-            let gap: u64 = std.bytes.find_byte(l, 0, l.len(), ' ')
-            if !l.starts_with(":") || gap == l.len() { fail fatal("corrupt mark line: $l") }
-            let n: u64 = std.num.parse_u64(l[1..gap]) catch { _ => fail fatal("corrupt mark line: $l") }
-            let .Some(id) = lib.Oid.from_hex(l[gap + 1..]) else { fail fatal("corrupt mark line: $l") }
-            if i.kind_of(id)?.is_none() { fail fatal("object not found: ${id.hex()}") }
-            i.marks.insert(n, id)
-        }
+        for (n, id) in marks_in(file, must)? { if i.kind_of(id)?.is_none() { fail fatal("object not found: ${id.hex()}") }; i.marks.insert(n, id) }
+    }
+    i.marks_read = true
+    // Commits of submodules that were imported themselves: two lists with the same marks say what became of each.
+    for (name, file, from) in i.moved.clone() {
+        if !from { continue }
+        let other: str = ""
+        for m in i.moved { if m.0 == name && !m.2 { other = m.1.clone() } }
+        if other.is_empty() { fail fatal("No matching marks for rewritten submodule '$name'") }
+        let now: Map<u64, lib.Oid> = Map.new()
+        for (n, id) in marks_in(other, true)? { now.insert(n, id) }
+        for (n, id) in marks_in(file, true)? { if now.lookup(n) is .Some(to) { i.modules.insert(id, to) } }
     }
 }
 
 fn Import.write_marks(i: Import) needs { Sys } fails { Stop } {
-    if i.marks_to.is_empty() { return }
+    // A list that couldn't be read is not written over.
+    if i.marks_to.is_empty() || !i.marks_read { return }
+    let folder: u64 = 0
+    while folder < i.marks_to.len() { folder = std.bytes.find_byte(i.marks_to, folder + 1, i.marks_to.len(), '/'); if folder < i.marks_to.len() { let _ = try std.os.mkdir_bytes(i.marks_to[0..folder], 0o777u32) } }
     let all: Vec<u64> = [m for m in i.marks.keys_view()]
     all.sort_by { a, b => a.cmp(b) }
     let out: Vec<u8> = []

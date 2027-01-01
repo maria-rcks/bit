@@ -321,17 +321,47 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     // git gives up on a file behind a link, and doesn't take one for deleted where an empty folder is.
     let behind: std.bytes.Bytes = std.bytes.Bytes.new()
     let folder: std.sys.CStat = std.sys.zero_stat()
-    for i in 0..gone.len() { if gone[i] && (bit.write.add.through_link(ix.path(ix.entries[i]), mut behind) || std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut folder) == 0) { fail lib.Pass {} } }
+    // What the last commit has where something untracked is now.
+    let taken: Vec<Vec<u8>> = []
+    // A folder in the place of a file: git makes a stash, in which the file is as it was.
+    let odd: bool = false
+    for i in 0..gone.len() {
+        if !gone[i] { continue }
+        let name: [u8] = ix.path(ix.entries[i])
+        if bit.write.add.through_link(name, mut behind) { let t: str = lib.text(name)?; lib.report("error: '$t' is beyond a symbolic link\nfatal: Unable to process path $t"); return 1 }
+        taken.push(name.to_vec())
+        if std.os.lstat_bytes_code(name, mut folder) != 0 { continue }
+        if !bit.write.add.is_folder(folder) || lib.named("${lib.text(name)?}/.git") { fail lib.Pass {} }
+        gone[i] = false
+        odd = true
+    }
     // What a commit left out of the index has, or the other way round, git looks at from the commit's side.
     let (added, before): (Vec<bool>, Vec<bit.index.Put>) = bit.trees.changes(ix, mut store, commit.tree)?
     for p in before {
         let st: std.sys.CStat = std.sys.zero_stat()
         if ix.at(p.path).is_some() || !lib.covers(specs, p.path) { continue }
         if bit.write.add.through_link(p.path, mut behind) { fail lib.Pass {} }
-        if std.os.lstat_bytes_code(p.path, mut st) != 0 { continue }
+        if std.os.lstat_bytes_code(p.path, mut st) != 0 { taken.push(p.path.clone()); continue }
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+        if kind == 0o040000u32 && !lib.named("${lib.text(p.path)?}/.git") { taken.push(p.path.clone()); continue }
         if kind != 0o100000u32 && kind != 0o120000u32 { fail lib.Pass {} }
         items.push(bit.write.add.Item { path: p.path.clone(), st })
+    }
+    // git would delete it when it puts back what the commit has, and it is in no stash.
+    let list_lost: Vec<str> = []
+    if !q.untracked && !q.staged && !q.aside {
+        let known: Set<Vec<u8>> = Set.new()
+        for e in ix.entries { let _ = known.insert(ix.path(e).to_vec()) }
+        for name in taken {
+            if bit.write.checkout.in_the_way(name, known) is .Some(other) { let t: str = lib.text(other)?.clone(); if !lib.ignored(repo, other, false)? && !list_lost.contains(t) { list_lost.push(t) } }
+            else if std.os.lstat_bytes_code(name, mut folder) == 0 && bit.write.add.is_folder(folder) && bit.write.checkout.holds_work(repo, lib.text(name)?, known, 0)? { list_lost.push(lib.text(name)?.clone()) }
+        }
+        if specs.is_empty() && !list_lost.is_empty() {
+            let text: str = "error: The following untracked files are where the last commit has something else, and would be lost:\n"
+            for t in list_lost { text.push("\t$t\n") }
+            lib.report("${text}Please move them, or stash them too with -u.")
+            return 1
+        }
     }
     bit.outgoing.sound(repo, ix)?
     let lost: Option<str> = .None
@@ -380,7 +410,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     w.sync = sync
     let staged: lib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
     // What was only touched is settled by now. A file of another size than it should have counts, whatever becomes of it when it is stored.
-    let changed: bool = !puts.is_empty() || gone.contains(true)
+    let changed: bool = !puts.is_empty() || gone.contains(true) || odd
     let moved: bool = if specs.is_empty() { staged.raw != commit.tree.raw } else {
         (for i in 0..added.len() { if added[i] && lib.covers(specs, ix.path(ix.entries[i])) { break true } } else { false }) || (for p in before { if lib.covers(specs, p.path) { break true } } else { false })
     }
@@ -437,7 +467,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     // From here on everything is safe in the stash.
     if lost is .Some(text) { let _ = lib.complain(text) }
     if !q.quiet { let _ = bit.sys.say("Saved working directory and index state "); let _ = bit.sys.say(title); let _ = bit.sys.say("\n") }
-    if !specs.is_empty() && !q.staged { return take_out(q, head, staged, handed) }
+    if !specs.is_empty() && !q.staged { return take_out(q, head, staged, handed, list_lost.is_empty()) }
     // With paths git takes files away one by one, and has no eye for folders.
     if specs.is_empty() { for e in empty { new.push(e.clone()) } }
     for text in bit.files.remove(new, !specs.is_empty()) { lib.report(text) }
@@ -568,7 +598,7 @@ priv fn called(repo: lib.Repo, typed: str) -> str fails { lib.Pass } {
 
 /// Takes what the stash holds of these paths out of index and files, in git's own steps: all of it is added, and what then
 /// differs from the last commit is taken back as a patch. So it also stops where git does.
-priv fn take_out(q: Ask, head: lib.Oid, staged: lib.Oid, paths: Vec<str>) -> u8
+priv fn take_out(q: Ask, head: lib.Oid, staged: lib.Oid, paths: Vec<str>, safe: bool) -> u8
     needs { transport.sys.DirSys, std.sys.Signals, transport.sys.SignalSys, transport.sys.DetachSys, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
     let adds: Vec<str> = ["add"]
@@ -586,6 +616,7 @@ priv fn take_out(q: Ask, head: lib.Oid, staged: lib.Oid, paths: Vec<str>) -> u8
     } } }
     // A patch that we can't make or read: the same paths go back to the commit without one.
     if !taken {
+        if !safe { return stuck() }
         let words: Vec<str> = ["restore", "--source=${head.hex()}", "--staged", "--worktree", "--"]
         for p in paths { words.push(p.clone()) }
         if settle(.Restore, words) != 0 { return stuck() }

@@ -2,10 +2,10 @@
 /// `read/branches.blood`.
 namespace bit.write.branch
 
-bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
+bundle Sys = { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks, std.sys.Process, std.sys.Signals }
 
 @derive(Copy, Eq)
-enum Do { Make, Delete, Move, Copy, Follow, Unfollow }
+enum Do { Make, Delete, Move, Copy, Follow, Unfollow, Describe }
 
 struct Ask { what: Do = .Make, force: bool = false, quiet: bool = false, far: bool = false, track: str = "", log: bool = false, to: str = "", words: Vec<str> = [] }
 
@@ -75,6 +75,7 @@ fn plan(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, Stop } {
             "--track" | "--track=direct" => { q.track = "direct" }, "--track=inherit" => { q.track = "inherit" }, "--no-track" => { q.track = "no" },
             "--create-reflog" => { q.log = true }, "--no-color" | "--no-column" => {},
             "--unset-upstream" => { q.take(.Unfollow)? },
+            "--edit-description" => { q.take(.Describe)? },
             "--set-upstream-to" => { q.take(.Follow)?; if k >= args.len() { fail lib.Pass {} }; q.to = lib.text(args[k])?.clone(); k += 1 },
             _ => { if !a.starts_with("--set-upstream-to=") { fail lib.Pass {} }; q.take(.Follow)?; q.to = a[18..].clone() },
         }
@@ -117,7 +118,36 @@ fn act(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8 
         .Delete => delete(q, repo, packed, mut store, who)?,
         .Move | .Copy => shift(q, repo, packed, current, who)?,
         .Follow | .Unfollow => follow(q, repo, packed, current)?,
+        .Describe => describe(q, repo, packed, current)?,
     }
+}
+
+/// `--edit-description`: some words about a branch, which `request-pull` and `format-patch` put into a cover letter.
+fn describe(q: Ask, repo: lib.Repo, packed: std.ReadMap, current: Option<str>) -> u8 needs { Sys } fails { lib.Pass, Stop } {
+    if q.words.len() > 1 { fail fatal("cannot edit description of more than one branch") }
+    if q.words.is_empty() && current.is_none() { fail fatal("cannot give description to detached HEAD") }
+    let name: str = if q.words.len() == 1 { q.words[0].clone() } else if current is .Some(c) { c.clone() } else { "" }
+    let known: bool = is_name(name)
+    if known { known = lib.read_ref(repo, packed, "refs/heads/$name")?.is_some() }
+    if !known {
+        let bare: bool = current == .Some(name.clone())
+        if !bare && is_name(name) { bare = !place_of(repo, current, name)?.is_empty() }
+        let why: str = if bare { "error: no commit on branch '$name' yet" } else { "error: no branch named '$name'" }
+        fail Stop { text: why, status: 1 }
+    }
+    bit.write.edit.check(repo.config)?
+    let file: str = "${repo.git_dir}/EDIT_DESCRIPTION"
+    let old: str = if repo.config.text("branch", .Some(name.clone()), "description")? is .Some(t) { lib.text(t)?.clone() } else { "" }
+    let shown: str = if old.ends_with("\n") { old.clone() } else { "$old\n" }
+    bit.sys.write_file(file, std.slice.to_vec(std.bytes.of_str("${shown}# Please edit the description for the branch\n#   $name\n# Lines starting with '#' will be stripped.\n"))) catch { std.os.Errno { code } => fail fatal("could not open '$file' for writing: ${std.sys.io_of(code, "").kind.message()}") }
+    if !bit.write.edit.open(repo.config, file, bit.env.index_of(repo)?, repo.prefix, b"", false)? { return 1 }
+    let .Some(d) = lib.read_small(file, 1 << 30)? else { fail fatal("could not open '$file' for reading: No such file or directory") }
+    let text: str = lib.text(bit.messages.tidy(bit.write.edit.uncommented(d)))?.clone()
+    if text == old { return 0 }
+    let key: str = "branch.$name.description"
+    let words: Vec<str> = if text.is_empty() { ["config", "--unset-all", key] } else { ["config", key, text] }
+    let _ = bit.write.pick.ask(words) catch { bit.write.pick.Stop { text, .. } => fail Stop { text, status: 128 }, _ => ? }
+    0
 }
 
 /// Changes a ref, and says why when that fails.
@@ -280,7 +310,7 @@ fn shift(q: Ask, repo: lib.Repo, packed: std.ReadMap, current: Option<str>, who:
     if !is_name(old) { fail fatal("invalid branch name: '$old'${name_hint(repo)?}") }
     let id: Option<lib.Oid> = if lib.plain_name(from) { lib.read_ref(repo, packed, from)? } else { .None }
     // A branch without a commit has only `HEAD` to change.
-    if id.is_none() && !(current == .Some(old.clone())) { fail fatal("no branch named '$old'") }
+    if id.is_none() && !(current == .Some(old.clone())) { fail fatal(if copies && !place_of(repo, current, old)?.is_empty() { "no commit on branch '$old' yet" } else { "no branch named '$old'" }) }
     if !is_name(new) { fail odd_name(repo, new)? }
     let there: Option<lib.Oid> = lib.read_ref(repo, packed, to)?
     if there.is_some() && old != new {
@@ -341,7 +371,7 @@ fn follow(q: Ask, repo: lib.Repo, packed: std.ReadMap, current: Option<str>) -> 
         bit.config.edit("${repo.common}/config", gone, bit.settings.sync_of(repo.config)?.refs) catch { bit.config.Error.Failed { text } => fail fatal(text), _ => fail lib.Pass {} }
         return 0
     }
-    if lib.read_ref(repo, packed, "refs/heads/$name")?.is_none() { fail fatal(if current == .Some(name.clone()) { "no commit on branch '$name' yet" } else { "branch '$name' does not exist" }) }
+    if lib.read_ref(repo, packed, "refs/heads/$name")?.is_none() { fail fatal(if !place_of(repo, current, name)?.is_empty() { "no commit on branch '$name' yet" } else { "branch '$name' does not exist" }) }
     let word: str = if q.to == "-" { fail lib.Pass {} } else { q.to.clone() }
     let up: Option<bit.follow.Upstream> = bit.follow.meant(repo, packed, word)?
     let .Some(u) = up else {

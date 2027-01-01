@@ -232,7 +232,7 @@ priv fn check(repo: lib.Repo) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib
 }
 
 priv fn answer(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store) -> u8
-    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
+    needs { std.sys.Signals, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
     if q.side != 0 {
         if q.command is .Checkout && q.force { lib.report("fatal: git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index."); fail Quit { status: 128 } }
@@ -350,7 +350,7 @@ priv fn odd_guess(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
 
 /// Makes a branch out of a remote's and goes there.
 priv fn follow_far(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: str, full: str) -> u8
-    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
+    needs { std.sys.Signals, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
     let mine: Ask = q.clone()
     mine.create = .Some(word.clone())
@@ -430,6 +430,12 @@ pub fn in_the_way(path: [u8], gone: Set<Vec<u8>>) -> Option<Vec<u8>> needs { std
 pub fn holds_repository(dir: str, depth: u64) -> bool needs { std.os.Libc } fails { lib.Pass } {
     if depth > 200 { fail lib.Pass {} }
     for e in lib.inside(dir)? { if e.name.eq(".git") || e.kind is .Dir && holds_repository("$dir/${std.text.from_utf8_lossy(e.name)}", depth + 1)? { return true } }
+    false
+}
+
+/// Whether a tree has something in a folder of this name.
+priv fn holds_below(ix: bit.index.Index, name: Vec<u8>) -> bool {
+    for e in ix.entries { let p: [u8] = ix.path(e); if p.len > name.len() && p[name.len()] == '/' && std.bytes.eq(p[0..name.len()], name) { return true } }
     false
 }
 
@@ -982,7 +988,7 @@ priv fn torn_away(torn: Vec<Vec<u8>>, links: Vec<Vec<u8>>, next: bit.index.Index
 
 /// Moves to a branch or commit.
 priv fn switch(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>) -> u8
-    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
+    needs { std.sys.Signals, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
     if q.joins && q.force { lib.report("fatal: '-f' cannot be used with '-m'"); return 128 }
     if q.lays { lib.report("fatal: '--[no]-overlay' cannot be used with switching branches"); return 128 }
@@ -994,7 +1000,7 @@ priv fn switch(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store
 }
 
 priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, word: Option<str>, mut list: std.bytes.Bytes) -> u8
-    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
+    needs { std.sys.Signals, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
 {
     if q.side != 0 { lib.report("fatal: '--ours/--theirs' cannot be used with switching branches"); fail Quit { status: 128 } }
     let branch: Option<str> = lib.current_branch(repo)?
@@ -1989,6 +1995,9 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     let pure: Option<bit.index.Index> = if keeps { .Some(next.clone()) } else { .None }
     let overwritten: Set<Vec<u8>> = Set.new()
     let changed: Vec<Vec<u8>> = []
+    let strange: Vec<Vec<u8>> = []
+    // What is no loss goes before the new files come.
+    let clear: Vec<Vec<u8>> = []
     let lost: Vec<Vec<u8>> = []
     let staged: Vec<(Vec<u8>, u8)> = []
     if first { if old.tree is .Some(t) {
@@ -2007,6 +2016,11 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
             let (h, i, m): (Option<u64>, Option<u64>, Option<u64>) = (was.at(name), ix.at(name), next.at(name))
             if alike(ix, i, next, m) { if i.is_none() && left_over(repo, name)? { lost.push(name.clone()) }; continue }
             if !alike(was, h, next, m) { changed.push(name.clone()); let _ = overwritten.insert(name.clone()); continue }
+            // A new file that is staged where the other commit has a folder of its name. And one in a folder that is a file there, which git loses without a word.
+            if i.is_some() && m.is_none() {
+                if holds_below(next, name) { strange.push(name.clone()); continue }
+                if for k in 1..name.len() { if name[k] == '/' && next.at(name.view_of()[0..k]).is_some() { break true } } else { false } { changed.push(name.clone()); let _ = overwritten.insert(name.clone()); continue }
+            }
             staged.push((name.clone(), if m.is_none() { 'A' } else if i.is_none() { 'D' } else if kind_at(was, h) != kind_at(ix, i) { 'T' } else { 'M' }))
             if i is .Some(k) { puts.push(bit.index.Put { path: name.clone(), mode: ix.entries[k].mode, id: ix.entries[k].id, st: std.sys.zero_stat() }) } else if m is .Some(k) { gone[k] = true }
         }
@@ -2034,7 +2048,6 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     let gone: Vec<Vec<u8>> = []
     let leaving: Set<Vec<u8>> = Set.new()
     let writes: Vec<bit.files.Write> = []
-    let strange: Vec<Vec<u8>> = []
     let full: Vec<Vec<u8>> = []
     let unused: Vec<str> = []
     for name in torn_away(torn, torn, next, mut unused)? { gone.push(name.clone()); leaving.insert(name.clone()) }
@@ -2070,7 +2083,10 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
             while m < ix.entries.len() && std.bytes.cmp(ix.path(ix.entries[m]), name) is .Less { m += 1 }
             let was: Option<u64> = if m < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[m]), name) { .Some(m) } else { .None }
             if was is .Some(i) { if ix.entries[i].mode == e.mode && ix.entries[i].id == e.id && !(bit.sparse.skips(ix.entries[i]) && come.contains(name.to_vec())) { continue } }
-            clear_way(name, mut known, leaving)?
+            if in_the_way(name, leaving) is .Some(other) {
+                if ix.at(other).is_some() && !strange.contains(other) { fail lib.Pass {} }
+                if lib.ignored(repo, other, false)? { if !clear.contains(other) { clear.push(other.clone()) } } else { if !strange.contains(other) { strange.push(other.clone()) }; continue }
+            }
             // Whatever is where a submodule comes is its own business.
             let own: bool = bit.modules.is_one(e.mode) && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32
             if was.is_none() && !own && std.os.lstat_bytes_code(name, mut st) == 0 && !torn.contains(name.to_vec()) {
@@ -2079,7 +2095,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
                 if bit.write.add.through_link(name, mut real) { fail lib.Pass {} }
                 // Something untracked is where a new file goes. Only what is ignored may be replaced.
                 let dir: bool = (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32
-                if dir { if !only_gone(lib.text(name)?, leaving, 0) && !any_below(changed, name) { if !holds_work(repo, lib.text(name)?, leaving, 0)? { fail lib.Pass {} }; full.push(name.to_vec()) } } else if !overwritten.contains(name.to_vec()) && !lib.ignored(repo, name, false)? { strange.push(name.to_vec()) }
+                if dir { if !only_gone(lib.text(name)?, leaving, 0) && !any_below(changed, name) { if holds_work(repo, lib.text(name)?, leaving, 0)? { full.push(name.to_vec()) } else { clear.push(name.to_vec()) } } } else if !overwritten.contains(name.to_vec()) && !lib.ignored(repo, name, false)? { strange.push(name.to_vec()) }
             }
             writes.push(bit.files.Write { path: name.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
         }
@@ -2116,7 +2132,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     // In a sparse checkout git looks for untracked files in the way only after everything else, and then writes over them. Here they stay.
     let late: bool = rules.is_some() && changed.len() + lost.len() > 0
     let refusal: str = refuse(repo, merging, overwritten, changed, if late { [] } else { strange }, lost, if late { [] } else { full })?
-    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: [], refusal, staged }
+    Restore { ix: move next, writes: move writes, places, gone: move gone, fresh: [], refusal, staged, clear: move clear }
 }
 
 /// A forced switch: every tracked file becomes what the new commit has.

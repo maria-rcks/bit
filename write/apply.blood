@@ -800,6 +800,9 @@ struct Now { data: Vec<u8>, mode: u32, there: bool, fresh: bool = false, sides: 
 /// Whether an old kind of patch has a single hunk that starts from nothing, without saying that the file is new.
 priv fn Part.starts_empty(p: Part) -> bool { p.bare && !p.makes && !p.drops && p.hunks.len() == 1 && p.hunks[0].old_at == 0 }
 
+/// The files that the patch takes away.
+priv fn taken_away(going: Map<Vec<u8>, u8>) -> Set<Vec<u8>> { let out: Set<Vec<u8>> = Set.new(); for n in going.keys_view() { let _ = out.insert(n.clone()) }; out }
+
 priv fn is_there(name: Vec<u8>, ix: Option<bit.index.Index>, q: Ask) -> bool needs { std.os.Libc } fails { lib.Pass } {
     if ix is .Some(x) { if x.at(name).is_some() { return true } }
     let st: std.sys.CStat = std.sys.zero_stat()
@@ -810,6 +813,8 @@ priv fn is_there(name: Vec<u8>, ix: Option<bit.index.Index>, q: Ask) -> bool nee
 priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix: Option<bit.index.Index>, parts: Vec<Part>, names: Vec<str>, mut marks: Marks, mut said: std.bytes.Bytes, mut failed: Option<u64>) -> Vec<Job> needs { std.sys.Process, Sys } fails { lib.Pass, Stop } {
     let known: Map<Vec<u8>, Now> = Map.new()
     let blocked: str = ""
+    // New files with a folder of that name on the disk, and those with a file where their folder has to be.
+    let (full, under): (Vec<(str, u32)>, Vec<(str, u32)>) = ([], [])
     let order: Vec<Vec<u8>> = []
     // Without the index only the attributes files on the disk count. Where there are some that we can't follow, a file that needs them is the original's.
     let turns: Option<bit.outgoing.Turns> = if q.cached { .None } else if repo is .Some(r) { try { .Some(bit.outgoing.turns(r, [p.old.clone() for p in parts if !p.makes], [], ix.is_none())?) } catch { lib.Pass {} => .None } } else { .None }
@@ -868,7 +873,12 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
             let taken: str = ""
             if safe.get_view(p.new) is .Some(k) { if k.there { taken = if ix.is_some() { "index" } else { "working directory" } } } else {
                 let known_link: std.bytes.Bytes = std.bytes.Bytes.new()
-                if !q.cached && bit.write.add.through_link(p.new, mut known_link) { fail lib.Pass {} }
+                let linked: bool = !q.cached && bit.write.add.through_link(p.new, mut known_link)
+                if linked {
+                    if q.reject { fail lib.Pass {} }
+                    if ix.is_none() { said.push_str("error: affected file '$name' is beyond a symbolic link\n"); bad = true; torn = true; continue }
+                    if blocked.is_empty() { blocked = "error: unable to write file '$name' mode ${mode_text(p.new_mode)}: Not a directory" }
+                }
                 let st: std.sys.CStat = std.sys.zero_stat()
                 if ix is .Some(x) {
                     if x.at(p.new) is .Some(k) {
@@ -877,12 +887,15 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
                         else if !q.cached { said.push_str("error: $name: does not match index\n"); bad = true; torn = !q.reject; continue }
                     }
                     // A link, or any file, where the patch wants a folder.
-                    for k in 0..p.new.len() { if p.new[k] == '/' && x.at(p.new.view_of()[0..k]).is_some() { fail lib.Pass {} } }
+                    for k in 0..p.new.len() { if p.new[k] == '/' && x.at(p.new.view_of()[0..k]).is_some() && !going.contains(p.new.view_of()[0..k].to_vec()) {
+                        if q.reject { fail lib.Pass {} }
+                        if blocked.is_empty() { blocked = if q.cached { "error: '$name' appears as both a file and as a directory\nerror: unable to add cache entry for $name" } else { "error: unable to write file '$name' mode ${mode_text(p.new_mode)}: Not a directory" } }
+                    } }
+                    if q.cached && blocked.is_empty() { for e in x.entries { let n: [u8] = x.path(e); if n.len > p.new.len() && n[p.new.len()] == '/' && lib.starts(n, p.new) && !going.contains(n.to_vec()) { blocked = "error: '$name' appears as both a file and as a directory\nerror: unable to add cache entry for $name"; break } } }
                 }
-                if taken.is_empty() && !q.cached { let code: i32 = std.os.lstat_bytes_code(p.new, mut st); if code == 0 { if std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o040000u32 { if !bit.modules.is_one(p.new_mode) { fail lib.Pass {} } } else { taken = "working directory" } } else if code == std.os.ENOTDIR && !q.three && !q.reject {
+                if taken.is_empty() && !q.cached { let code: i32 = std.os.lstat_bytes_code(p.new, mut st); if code == 0 { if std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o040000u32 { if !bit.modules.is_one(p.new_mode) { if q.reject { fail lib.Pass {} }; full.push((name.clone(), p.new_mode)) } } else { taken = "working directory" } } else if code == std.os.ENOTDIR && !q.reject {
                     // A file is where the patch wants a folder. Unless the patch takes it away, nothing can be written there.
-                    for k in 0..p.new.len() { if p.new[k] == '/' && going.contains(p.new.view_of()[0..k].to_vec()) { fail lib.Pass {} } }
-                    if blocked.is_empty() { blocked = "error: unable to write file '$name' mode ${mode_text(p.new_mode)}: Not a directory" }
+                    under.push((name.clone(), p.new_mode))
                 } else if code != std.os.ENOENT { fail lib.Pass {} } }
             }
             if !taken.is_empty() { if q.three { fail lib.Pass {} }; said.push_str("error: $name: already exists in $taken\n"); bad = true; torn = !q.reject; continue }
@@ -968,7 +981,12 @@ priv fn results(q: Ask, texts: Vec<std.bytes.Bytes>, repo: Option<lib.Repo>, ix:
     if bad && !q.reject && (ix.is_some() || known.len() == 0 || !q.acts()) { fail Stop { text: "", status: 1 } }
     if q.space == 'e' && marks.count > 0 && q.acts() { return [] }
     // git finds out while it writes. We do before anything has changed.
-    if !blocked.is_empty() && q.acts() && !q.cached { fail Stop { text: blocked, status: 128 } }
+    if q.acts() && blocked.is_empty() {
+        let away: Set<Vec<u8>> = taken_away(going)
+        for (n, mode) in under { if blocked.is_empty() && bit.write.checkout.in_the_way(std.bytes.of_str(n), away).is_some() { blocked = "error: unable to write file '$n' mode ${mode_text(mode)}: Not a directory" } }
+        for (n, mode) in full { if blocked.is_empty() && !lib.inside(n)?.is_empty() && !bit.write.checkout.only_gone(n, away, 0) { blocked = "error: unable to write file '$n' mode ${mode_text(mode)}: Directory not empty" } }
+    }
+    if !blocked.is_empty() && q.acts() { fail Stop { text: blocked, status: 128 } }
     let out: Vec<Job> = []
     for n in order {
         let .Some(k) = known.get_view(n) else { continue }
@@ -1353,8 +1371,17 @@ priv fn store_all(repo: lib.Repo, jobs: Vec<Job>, sync: bool) -> Vec<git.Oid> ne
 /// Every file is written beside its place and moved over the old one, so that no moment has neither.
 priv fn write_files(jobs: Vec<Job>, ends: Vec<bit.outgoing.Rule>, prefix: str) -> u8 needs { lib.StatSys, lib.ReadSys, std.os.Libc, std.sys.Stdio } {
     let gone: Vec<Vec<u8>> = []
+    // Where a file becomes a folder, or a folder a file, what is there goes first.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let (come, above): (Set<Vec<u8>>, Set<Vec<u8>>) = (Set.new(), Set.new())
+    for j in jobs { if !j.drops { let _ = come.insert(j.new.clone()); for k in 0..j.new.len() { if j.new[k] == '/' { let _ = above.insert(j.new.view_of()[0..k].to_vec()) } } } }
+    let early: Set<Vec<u8>> = Set.new()
+    for j in jobs { if j.drops && (above.contains(j.new) || for k in 0..j.new.len() { if j.new[k] == '/' && come.contains(j.new.view_of()[0..k].to_vec()) { break true } } else { false }) { let _ = early.insert(j.new.clone()) } }
+    let first: Vec<Vec<u8>> = [j.new.clone() for j in jobs if early.contains(j.new)]
+    for text in bit.files.remove(first) { lib.report(text) }
     for k in 0..jobs.len() {
         let j: Job = jobs[k]
+        if early.contains(j.new) { continue }
         if j.drops { gone.push(j.new.clone()); continue }
         if bit.files.make_way(j.new) is .Err(text) { lib.report(text); return 1 }
         if bit.modules.is_one(j.mode) { if bit.files.make_module(j.new) is .Err(text) { lib.report(text); return 1 }; continue }
@@ -1372,6 +1399,8 @@ priv fn write_files(jobs: Vec<Job>, ends: Vec<bit.outgoing.Rule>, prefix: str) -
             let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, body)
             std.os.close(move fd)?
             wrote?
+            // An empty folder gives way.
+            if std.os.lstat_bytes_code(j.new, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { let _ = try std.os.rmdir_bytes(j.new) }
             std.os.rename_bytes(side, j.new)?
         }
         if r is .Err(e) {

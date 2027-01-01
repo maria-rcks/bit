@@ -139,7 +139,10 @@ priv fn add(repo: lib.Repo, word: str, rest: str, whole: bool, mut i: Input, mut
             let .Some(plain) = lib.unquoted(rest[0..at + 1]) else { fail Stop { text: "badly quoted argument: $rest" } }
             name = lib.text(plain)?.clone()
             at += 1
+            if at < rest.len() && rest.byte(at) != ' ' { fail Stop { text: "unexpected character after quoted argument: $rest" } }
         } else { at = std.bytes.find_byte(rest, 0, rest.len(), ' '); name = rest[0..at].clone() }
+        // A space and nothing behind it is a value: nothing at all.
+        if at + 1 == rest.len() && whole && (word == "create" || word == "delete") { fail Stop { text: "$word $name: zero ${if word == "create" { "<new-oid>" } else { "<old-oid>" }}" } }
         let left: str = if at < rest.len() { rest[at + 1..].clone() } else { "" }
         while !left.is_empty() && values.len() < most {
             if left.starts_with("\"") { fail lib.Pass {} }
@@ -151,7 +154,7 @@ priv fn add(repo: lib.Repo, word: str, rest: str, whole: bool, mut i: Input, mut
     }
     if name.is_empty() { fail Stop { text: "$word: missing <ref>" } }
     if !lib.plain_name(name) { fail Stop { text: "invalid ref format: $name" } }
-    if name.contains("..") || !(name == "HEAD" || name == "ORIG_HEAD" || name.starts_with("refs/")) { fail lib.Pass {} }
+    if name.contains("..") || !(bit.refs.at_the_top(name) || name.starts_with("refs/")) { fail lib.Pass {} }
     if i.zeros {
         for _ in 0..most {
             let .Some((v, ended)) = i.next()? else { fail Stop { text: "$word $name: unexpected end of input when reading ${if values.is_empty() && (word == "update" || word == "create") { "<new-oid>" } else { "<old-oid>" }}" } }
@@ -281,12 +284,12 @@ priv fn answer(args: Vec<std.bytes.Bytes>) -> bit.Outcome
     let repo: lib.Repo = bit.env.open_bare()?
     if !gone { c.new = .Some(value(repo, c.name, words[1])?) }
     if words.len() > least {
-        // Full names only: an old value is checked, never looked up, in the forms agents use.
-        let .Some(old) = lib.Oid.from_hex(words[least]) else { fail lib.Pass {} }
-        if words[least].len() != 40 { fail lib.Pass {} }
+        // Nothing at all: it must not be there yet.
+        let old: lib.Oid = if words[least].is_empty() { bit.refs.ZERO } else if words[least].len() == 40 && lib.Oid.from_hex(words[least]) is .Some(id) { id } else { value(repo, c.name, words[least])? }
         // Deleting takes all zeros for "whatever it is".
         if !(gone && old.raw == bit.refs.ZERO.raw) { c.old = .Some(old) }
     }
+    if c.name == "FETCH_HEAD" || c.name == "MERGE_HEAD" { lib.report(if gone { "error: refusing to update pseudoref '${c.name}'" } else { "fatal: update_ref failed for ref '${c.name}': refusing to update pseudoref '${c.name}'" }); return .Done { status: if gone { 1 } else { 128 } } }
     let who: std.bytes.Bytes = bit.ident.logged(repo.config)?
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     try { bit.refs.apply(repo, mut keeper, c, who)?; bit.Outcome.Done { status: 0 } } catch {

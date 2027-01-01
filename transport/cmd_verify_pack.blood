@@ -56,7 +56,7 @@ priv fn check(base: str, shows: bool, lists: bool, mut out: std.bytes.Bytes) -> 
     let p: transport.index_pack.Parsed = transport.index_pack.parse(d, WIDTH) catch { transport.index_pack.Bad { at, why } => fail Stop { text: trouble(d, at, why) } }
     let n: u64 = p.entries.len()
     let order: Vec<u32> = p.entries.by_oid()
-    let whole: bool = std.bytes.eq(idx.view_of(), if second(idx) { transport.idx.idx_bytes(p.entries, order, p.sum) } else { first_bytes(p.entries, order, p.sum) })
+    let whole: bool = if second(idx) { agrees(idx.view_of(), p.entries, order, p.sum) } else { std.bytes.eq(idx.view_of(), first_bytes(p.entries, order, p.sum)) }
     if !whole { lib.report("fatal: sha1 file '$base.idx' validation error") }
     if !shows { return whole }
     // The deltas that lead to each object, and the object the last of them stands on.
@@ -129,6 +129,30 @@ priv fn fault(m: std.ReadMap, name: str) -> Option<str> {
     // Each object but the first may have its place among the large ones.
     if d.len < least || d.len > least + (if n > 0 { n - 1 } else { 0 }) * 8 || (d.len - least) % 8 != 0 { return .Some("wrong index v2 file size in $name") }
     .None
+}
+
+/// Whether an index says what is so. It may have any place among the large ones, which another program decides in its own way.
+priv fn agrees(d: [u8], e: transport.idx.Entries, order: Vec<u32>, sum: [u8]) -> bool {
+    let n: u64 = order.len()
+    let last: u64 = d.len - 40
+    let own: Vec<u8> = []
+    transport.hash.sum_into(WIDTH, [], d[0..last + 20], mut own)
+    if !std.bytes.eq(own, d[last + 20..]) || !std.bytes.eq(d[last..last + 20], sum) || std.bytes.load_u32_be(d, 8 + 255 * 4).to_u64() != n { return false }
+    let (names, crcs): (u64, u64) = (1032, 1032 + n * 20)
+    let (near, far): (u64, u64) = (crcs + n * 4, crcs + n * 8)
+    let at: u64 = 0
+    for b in 0..256 {
+        while at < n && e.oid(order[at].to_u64())[0].to_u64() == b { at += 1 }
+        if std.bytes.load_u32_be(d, 8 + b * 4).to_u64() != at { return false }
+    }
+    for k in 0..n {
+        let o: u64 = order[k].to_u64()
+        if !std.bytes.eq(d[names + k * 20..names + k * 20 + 20], e.oid(o)) || std.bytes.load_u32_be(d, crcs + k * 4) != e.crcs[o] { return false }
+        let place: u64 = std.bytes.load_u32_be(d, near + k * 4).to_u64()
+        if place & 0x8000_0000 != 0 { let m: u64 = far + (place & 0x7fff_ffff) * 8; if m + 8 > last { return false }; place = std.bytes.load_u64_be(d, m) }
+        if place != e.offsets[o] { return false }
+    }
+    true
 }
 
 /// An index of the first version: how many names begin with each byte, then each place and name.

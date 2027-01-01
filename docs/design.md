@@ -171,7 +171,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
   - `sparse-checkout set` with a path git turns down: git has switched the checkout to sparse by then, with no patterns. bit changes nothing.
 - **`rm` of a file seen through a link:** where a tracked folder has become a link, git deletes the files in the folder the link leads to. bit only takes them out of the index.
 - **`mv` that fails halfway:** git leaves what it moved so far in the new place, with an index that doesn't know. bit moves it back.
-- **`stash push -- PATH` or `apply` where an untracked file is in the way of a folder:** git puts back what comes before it and stops in the middle. bit says the same and changes none of the files; the stash has been made in both.
+- **A file where a folder was, or the other way round:** where `stash push -- PATH` or `apply` can't write because an untracked file is in the way, git stops in the middle; bit says the same and has changed none of the files. Plain `stash` deletes such a file in git, and it is in no stash; bit refuses, names it and points to `-u`. A staged file in a folder that is a file in the other commit is lost in git's `switch`, `checkout` and `reset --keep`; bit refuses there too.
 - **`rebase --skip` with a list that has a mistake in it:** git throws away what is staged and then says so. bit says so first and changes nothing.
 - **`--word-diff` of a line with a NUL byte:** git cuts the line off there, with its mark. bit shows all of it.
 - **`rev-list --objects` with hidden commits and paths:** in 1 or 2 of 100 random ranges bit lists some objects that the other side has already. git leaves those out.
