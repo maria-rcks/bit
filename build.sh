@@ -4,7 +4,7 @@
 #   OUT is dist/git unless given. `https` also makes `git-bit-https` beside it, the program that connects to servers for
 #   `clone`, `fetch`, `pull`, `push` and `ls-remote` over HTTP. It has AWS-LC inside, and the first such build fetches and
 #   compiles that, which takes a minute, a C++ compiler's headers, cmake and ninja. TLS_DIR names a folder that has it already.
-# Needs Blood 0.0.28, clang, lld and musl-dev. MUSL and MUSL_INCLUDE name another C library. BIT_REVISION is what
+# Needs Blood 0.0.30, clang, lld and musl-dev. MUSL and MUSL_INCLUDE name another C library. BIT_REVISION is what
 # `git --version` shows; without it that is the commit.
 set -euo pipefail
 https=; args=(); for x in "$@"; do case $x in https) https=1 ;; all) ;; *) args+=("$x") ;; esac; done
@@ -19,6 +19,16 @@ sed -i "s/^priv const REVISION: str = \"dev\"$/priv const REVISION: str = \"$rev
 cflags=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt" | sed 's/-fPIC/-fno-pic/')
 # The runtime's crash reporter costs seven system calls per start; the default signal action stays.
 sed -i '/^@llvm.global_ctors = /d' "$w"/ir/*.ll
+# A function with a loop starts a cache line. Blood did this itself up to 0.0.28, and without it `grep` takes a few per cent longer.
+align() {
+  awk 'function out(  i) { if (loop && n[1] !~ / align 64| cold[ {]/) { i = match(n[1], / (personality |![a-z]|\{$)/); n[1] = substr(n[1], 1, i - 1) " align 64" substr(n[1], i) }
+      for (i = 1; i <= k; i++) print n[i]; k = loop = 0; split("", seen) }
+    /^define / { inside = 1 } !inside { print; next } { n[++k] = $0 } /^}/ { inside = 0; out(); next }
+    /^[^ ]+:/ { seen[substr($1, 1, index($1, ":") - 1)] = 1 }
+    !loop && / label %/ { s = $0; while (match(s, /label %[^, \]]+/)) { if (substr(s, RSTART + 7, RLENGTH - 7) in seen) { loop = 1; break }; s = substr(s, RSTART + RLENGTH) } }' "$1" > "$1.a"
+  [ "$(wc -l < "$1")" = "$(wc -l < "$1.a")" ] && mv "$1.a" "$1"
+}
+for f in "$w"/ir/*.ll; do align "$f"; done
 # Blood's own block cache stays. It costs 0.1 ms per start, but without it
 # every thread waits for musl's one allocator lock: `add -A` on 20,000 files takes four times as long.
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
@@ -39,7 +49,7 @@ to=$(dirname "$out")/git-bit-https
 # Not in this folder: it holds links, and `blood` reads no package with links in it. Its name goes with its source.
 tls=${TLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bit/tls-$(cat "$top/tls/build.sh" "$top/tls/tls.c" | sha256sum | cut -c1-12)}; "$top/tls/build.sh" "$tls" & making=$!
 mkdir "$w/h" "$w/p"; cp -r "$top/https" "$w/https"; (cd "$w/https" && blood pkg fetch > /dev/null && blood build burl.main --emit ir -o "$w/hir" > /dev/null)
-sed -i '/^@llvm.global_ctors = /d' "$w"/hir/*.ll; cflags=$(sed -n 's/^cflags: //p' "$w/hir/MANIFEST.txt")
+sed -i '/^@llvm.global_ctors = /d' "$w"/hir/*.ll; for f in "$w"/hir/*.ll; do align "$f"; done; cflags=$(sed -n 's/^cflags: //p' "$w/hir/MANIFEST.txt")
 ls "$w"/hir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/h"
 sed 's/"git"}/"net"}/' "$w/mark.c" > "$w/p/mark.c"; clang -c -fPIC "$w/p/mark.c" -o "$w/h/mark.o"; wait $making
 # It lies at other addresses each time, and its tables are read-only once it runs.
