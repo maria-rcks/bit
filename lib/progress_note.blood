@@ -21,7 +21,7 @@ priv fn place_of(mut store: Store, path: str) -> str needs { std.os.Libc } fails
 }
 
 /// The steps in one of the lists of a rebase, with commits in short.
-priv fn steps_of(mut store: Store, path: str) -> Vec<str> needs { std.os.Libc } fails { Pass } {
+priv fn steps_of(repo: Repo, mut store: Store, path: str) -> Vec<str> needs { std.os.Libc, ReadSys } fails { Pass } {
     let out: Vec<str> = []
     let .Some(d) = read_small(path, 16_777_216)? else { return out }
     for l in text(d)?.lines() {
@@ -29,8 +29,13 @@ priv fn steps_of(mut store: Store, path: str) -> Vec<str> needs { std.os.Libc } 
         if line.is_empty() || line.starts_with("#") { continue }
         let words: Vec<str> = line.split(" ")
         if words.len() > 1 && words[1].len() == 40 && Oid.from_hex(words[1]).is_some() && words[0] != "exec" && words[0] != "x" {
-            let at: u64 = words[0].len() + 1
-            line = "${words[0]} ${short_of(mut store, words[1])?}${line[at + 40..]}"
+            line = "${words[0]} ${short_of(mut store, words[1])?} ${line[std.num.min(words[0].len() + 42, line.len())..]}"
+        } else if words.len() > 1 && words[1].starts_with("refs/") && words[0] != "exec" && words[0] != "x" {
+            // Git takes the name of a ref for that of a commit too.
+            let packed: std.ReadMap = map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
+            let id: Option<Oid> = read_ref(repo, packed, words[1]) catch { Pass {} => .None }
+            unmap(move packed)
+            if id is .Some(i) { line = "${words[0]} ${short_of(mut store, i.hex().clone())?} ${line[std.num.min(words[0].len() + words[1].len() + 2, line.len())..]}" }
         }
         out.push(line)
     }
@@ -38,7 +43,7 @@ priv fn steps_of(mut store: Store, path: str) -> Vec<str> needs { std.os.Libc } 
 }
 
 /// `clashes`: files in conflict; `dirty`: files that differ from the index.
-pub fn underway(repo: Repo, mut store: Store, clashes: bool, dirty: bool, head: Option<Oid>, merging: bool) -> Underway needs { std.os.Libc, StatSys } fails { Pass } {
+pub fn underway(repo: Repo, mut store: Store, clashes: bool, dirty: bool, head: Option<Oid>, merging: bool) -> Underway needs { lib.ReadSys, std.os.Libc, StatSys } fails { Pass } {
     let u: Underway = Underway { head: "", onto: "", text: "", picking: false }
     let g: str = repo.git_dir.clone()
     let apply: bool = named("$g/rebase-apply")
@@ -57,8 +62,8 @@ pub fn underway(repo: Repo, mut store: Store, clashes: bool, dirty: bool, head: 
         u.onto = place_of(mut store, "$dir/onto")?
         u.head = if steps { "interactive rebase in progress; onto " } else { "rebase in progress; onto " }
         if steps {
-            let done: Vec<str> = steps_of(mut store, "$dir/done")?
-            let left: Vec<str> = steps_of(mut store, "$dir/git-rebase-todo")?
+            let done: Vec<str> = steps_of(repo, mut store, "$dir/done")?
+            let left: Vec<str> = steps_of(repo, mut store, "$dir/git-rebase-todo")?
             if done.is_empty() { u.text.push("No commands done.\n") } else {
                 u.text.push(if done.len() == 1 { "Last command done (1 command done):\n" } else { "Last commands done (${done.len()} commands done):\n" })
                 for k in (if done.len() > 2 { done.len() - 2 } else { 0 })..done.len() { u.text.push("   ${done[k]}\n") }
@@ -89,7 +94,7 @@ pub fn underway(repo: Repo, mut store: Store, clashes: bool, dirty: bool, head: 
             let id: str = line_of("$g/$file")?
             // Between two commits only the list tells.
             if id.is_empty() {
-                let left: Vec<str> = steps_of(mut store, "$g/sequencer/todo")?
+                let left: Vec<str> = steps_of(repo, mut store, "$g/sequencer/todo")?
                 if left.is_empty() || !(left[0].starts_with("$word ") || (word == "pick" && left[0].starts_with("p "))) { continue }
             }
             if word == "pick" { u.picking = !id.is_empty() }

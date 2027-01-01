@@ -16,6 +16,12 @@ struct Ask {
     act: str = ""
     onto: str = ""
     typing: bool = false
+    /// `--root`: from the first commit on.
+    root: bool = false
+    signs: bool = false
+    /// Another branch is rebased than the one that is checked out.
+    elsewhere: bool = false
+    moves: Option<bool> = .None
     quiet: bool = false
     force: bool = false
     squash: Option<bool> = .None
@@ -36,7 +42,7 @@ struct Item { what: str, id: Option<lib.Oid>, rest: str }
 fn Item.line(i: Item) -> str { if i.id is .Some(id) { "${i.what} ${id.hex()}${if i.rest.is_empty() { "" } else { " ${i.rest}" }}" } else if i.rest.is_empty() { i.what.clone() } else { "${i.what} ${i.rest}" } }
 
 /// A rebase under way.
-struct State { q: Ask, repo: lib.Repo, dir: str, branch: str, onto: lib.Oid, orig: lib.Oid, todo: Vec<Item>, done: Vec<str>, stash: str = "", drops: bool = false, keeps: bool = false }
+struct State { q: Ask, repo: lib.Repo, dir: str, branch: str, onto: lib.Oid, orig: lib.Oid, todo: Vec<Item>, done: Vec<str>, stash: str = "", drops: bool = false, keeps: bool = false, root: Option<lib.Oid> = .None }
 
 pub fn run(args: Vec<std.bytes.Bytes>) -> bit.Outcome needs { Sys } {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
@@ -67,6 +73,8 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, bit.write.pick.Sto
             "--continue" | "--skip" | "--abort" | "--quit" | "--edit-todo" | "--show-current-patch" => { if !q.act.is_empty() && q.act != a[2..] { fail bit.write.pick.Stop { text: "error: options '$a' and '--${q.act}' cannot be used together", status: 129 } }; q.act = a[2..].clone() },
             "--onto" => { q.onto = value },
             "-i" | "--interactive" => { q.typing = true },
+            "--root" => { q.root = true }, "--signoff" => { q.signs = true; q.force = true }, "--no-signoff" => { q.signs = false },
+            "--update-refs" => { q.moves = .Some(true) }, "--no-update-refs" => { q.moves = .Some(false) },
             "-q" | "--quiet" => { q.quiet = true }, "--no-quiet" | "--no-stat" | "-n" => {},
             "-f" | "--force-rebase" | "--no-ff" => { q.force = true },
             "--autosquash" => { q.squash = .Some(true) }, "--no-autosquash" => { q.squash = .Some(false) },
@@ -78,12 +86,13 @@ fn parse(args: Vec<std.bytes.Bytes>) -> Ask fails { lib.Pass, bit.write.pick.Sto
             "--keep-empty" => { q.keep_empty = true }, "--no-keep-empty" => { q.keep_empty = false },
             "-X" | "--strategy-option" => { favor(mut q, value)? },
             "-s" | "--strategy" => { if value != "ort" && value != "recursive" { fail lib.Pass {} } },
-            "-m" | "--merge" | "--no-rebase-merges" | "--no-update-refs" | "--no-gpg-sign" | "--no-reapply-cherry-picks" | "--no-reschedule-failed-exec" => {},
+            "-m" | "--merge" | "--no-rebase-merges" | "--no-gpg-sign" | "--no-reapply-cherry-picks" | "--no-reschedule-failed-exec" => {},
             _ => { if words.contains("--continue") || words.contains("--abort") || words.contains("--skip") || words.contains("--quit") { fail bit.write.pick.Stop { text: "error: unknown ${if a.starts_with("--") { "option `${a[2..]}'" } else { "switch `${a[1..2]}'" }}\n$USAGE", status: 129 } }; fail lib.Pass {} },
         }
     }
     if !q.act.is_empty() && args.len() != 2 { fail bit.write.pick.Stop { text: USAGE, status: 129 } }
-    if q.words.len() > 2 { fail lib.Pass {} }
+    if q.root && q.words.len() > 1 || q.words.len() > 2 { fail lib.Pass {} }
+    if q.root { let all: Vec<str> = ["--root"]; for w in q.words { all.push(w.clone()) }; q.words = all }
     q
 }
 
@@ -100,9 +109,7 @@ fn answer(all: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, bit.w
     bit.signed.choose(mut repo.config, wish)?
     bit.signed.pass_on(wish)
     bit.write.pick.check(repo)?
-    for key in ["backend", "updaterefs", "forkpoint", "stat", "rebasemerges"] { if repo.config.find("rebase", .None, key).is_some() { fail lib.Pass {} } }
-    // How the list looks matters to those who see it.
-    if q.typing { for key in ["instructionformat", "abbreviatecommands"] { if repo.config.find("rebase", .None, key).is_some() { fail lib.Pass {} } } }
+    for key in ["backend", "forkpoint", "stat", "rebasemerges"] { if repo.config.find("rebase", .None, key).is_some() { fail lib.Pass {} } }
     // A command can also be in a list that somebody typed.
     if (q.typing || q.runs.len() > 0 || !q.act.is_empty()) && repo.config.find("rebase", .None, "reschedulefailedexec").is_some() { fail lib.Pass {} }
     for s in repo.config.settings { if std.bytes.eq_ignore_ascii_case(repo.config.section(s), 0, repo.config.section(s).len, "notes") && !s.has_sub && repo.config.names(s, "notes", .None, "rewriteref") { fail lib.Pass {} } }
@@ -195,8 +202,15 @@ fn read_list(repo: lib.Repo, text: str, begun: bool) -> (Vec<Item>, str) needs {
             let cut: u64 = std.bytes.find_byte(t, 0, t.len(), ' ')
             let word: str = t[0..cut].clone()
             let rest: str = t[std.num.min(cut + 1, t.len())..].trim().clone()
-            let what: str = match word { "p" | "pick" => "pick", "r" | "reword" => "reword", "e" | "edit" => "edit", "s" | "squash" => "squash", "f" | "fixup" => "fixup", "d" | "drop" => "drop", "x" | "exec" => "exec", "b" | "break" => "break", "noop" => "noop", "label" | "l" | "reset" | "t" | "merge" | "m" | "update-ref" | "u" => fail lib.Pass {}, _ => "" }
+            let what: str = match word { "p" | "pick" => "pick", "r" | "reword" => "reword", "e" | "edit" => "edit", "s" | "squash" => "squash", "f" | "fixup" => "fixup", "d" | "drop" => "drop", "x" | "exec" => "exec", "b" | "break" => "break", "u" | "update-ref" => "update-ref", "noop" => "noop", "label" | "l" | "reset" | "t" | "merge" | "m" | "update-ref" | "u" => fail lib.Pass {}, _ => "" }
             if what.is_empty() { bad.push("error: invalid command '$word'\nerror: invalid line $n: $l\n"); continue }
+            if what == "update-ref" {
+                if rest.is_empty() { bad.push("error: missing arguments for update-ref\nerror: invalid line $n: $l\n"); continue }
+                if !rest.starts_with("refs/") { bad.push("error: update-ref requires a fully qualified refname e.g. refs/heads/$rest\nerror: invalid line $n: $l\n"); continue }
+                if !lib.plain_name(rest) { bad.push("error: '$rest' is not a valid refname for update-ref command\nerror: invalid line $n: $l\n"); continue }
+                out.push(Item { what, id: .None, rest })
+                continue
+            }
             if what == "exec" || what == "break" || what == "noop" {
                 if what == "exec" && rest.is_empty() { bad.push("error: missing arguments for exec\nerror: invalid line $n: $l\n"); continue }
                 out.push(Item { what, id: .None, rest })
@@ -223,7 +237,7 @@ fn read_list(repo: lib.Repo, text: str, begun: bool) -> (Vec<Item>, str) needs {
 fn open(q: Ask, repo: lib.Repo, dir: str) -> State needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let s: State = State { q: q.clone(), repo: repo.clone(), dir: dir.clone(), branch: "", onto: lib.NO_ID, orig: lib.NO_ID, todo: [], done: [] }
     if !lib.named("$dir/interactive") { fail lib.Pass {} }
-    for odd in ["signoff", "cdate_is_adate", "ignore_date", "refs-to-delete", "update-refs", "allow_rerere_autoupdate", "reschedule-failed-exec"] { if lib.named("$dir/$odd") { fail lib.Pass {} } }
+    for odd in ["cdate_is_adate", "ignore_date", "refs-to-delete", "allow_rerere_autoupdate", "reschedule-failed-exec"] { if lib.named("$dir/$odd") { fail lib.Pass {} } }
     s.branch = (s.get("head-name")? ?? { fail lib.Pass {} }).trim().clone()
     s.onto = lib.Oid.from_hex((s.get("onto")? ?? "").trim()) ?? { fail lib.Pass {} }
     s.orig = lib.Oid.from_hex((s.get("orig-head")? ?? "").trim()) ?? { fail lib.Pass {} }
@@ -231,6 +245,9 @@ fn open(q: Ask, repo: lib.Repo, dir: str) -> State needs { Sys } fails { lib.Pas
     s.q.quiet = lib.named("$dir/quiet")
     s.drops = lib.named("$dir/drop_redundant_commits")
     s.keeps = lib.named("$dir/keep_redundant_commits")
+    s.q.signs = lib.named("$dir/signoff")
+    if s.q.signs { s.q.force = true }
+    s.root = lib.Oid.from_hex((s.get("squash-onto")? ?? "").trim())
     if s.get("strategy")? is .Some(w) { if w.trim() != "ort" && w.trim() != "recursive" { fail lib.Pass {} } }
     if s.get("strategy_opts")? is .Some(w) { for one in w.split_whitespace() { favor(mut s.q, one.replace("--", "").replace("'", "").replace("\"", "").clone())? } }
     for l in (s.get("done")? ?? "").lines() { if !l.is_empty() { s.done.push(l.clone()) } }
@@ -261,8 +278,9 @@ fn State.help(s: State, under_way: bool) -> str fails { lib.Pass } {
 
 /// What stands below the list of a new rebase.
 fn State.notes(s: State, upstream: lib.Oid) -> str needs { Sys } fails { lib.Pass } {
-    let n: u64 = s.todo.len()
-    "\n# Rebase ${bit.write.pick.short_of(s.repo, upstream)?}..${bit.write.pick.short_of(s.repo, s.orig)?} onto ${bit.write.pick.short_of(s.repo, s.onto)?} ($n command${if n == 1 { "" } else { "s" }})\n${s.help(false)?}"
+    let n: u64 = 0
+    for i in s.todo { if i.what != "#" { n += 1 } }
+    "\n# Rebase ${if s.q.root { "" } else { "${bit.write.pick.short_of(s.repo, upstream)?}.." }}${bit.write.pick.short_of(s.repo, s.orig)?} onto ${bit.write.pick.short_of(s.repo, s.onto)?} ($n command${if n == 1 { "" } else { "s" }})\n${s.help(false)?}"
 }
 
 fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } fails { lib.Pass, bit.write.pick.Stop } {
@@ -285,6 +303,8 @@ fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } 
         }
         named = full
     } else { named = if q.words[0] == "-" { "@{-1}" } else { q.words[0].clone() } }
+    let blank: Option<lib.Oid> = if q.root && q.onto.is_empty() { .Some(first_of(repo)?) } else { .None }
+    if q.root { named = if blank is .Some(id) { id.hex().clone() } else { q.onto.clone() } }
     let .Some(upstream) = commit_of(repo, packed, named)? else { fail fatal("invalid upstream '$named'") }
     let onto_name: str = if q.onto.is_empty() { named.clone() } else { q.onto.clone() }
     let onto: lib.Oid = if q.onto.is_empty() { upstream } else {
@@ -299,11 +319,14 @@ fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } 
             ("refs/heads/$w", id)
         } else { ("detached HEAD", commit_of(repo, packed, w)? ?? { fail fatal("no such branch/commit '$w'") }) }
     } else { (if here is .Some(b) { "refs/heads/$b" } else { "detached HEAD" }, head) }
+    let branch_name: str = branch.clone()
     let s: State = State { q: q.clone(), repo: repo.clone(), dir: dir.clone(), branch, onto, orig, todo: [], done: [] }
+    s.root = blank
+    s.q.elsewhere = q.words.len() > 1 && branch_name != "refs/heads/${here ?? ""}"
     s.keeps = q.empty == "keep"
     s.drops = !s.keeps && (q.empty == "drop" || (q.empty.is_empty() && !q.typing))
     if !q.runs.is_empty() && q.empty.is_empty() && !q.typing { s.drops = false; s.keeps = true }
-    if q.fork == .Some(true) && !q.words.is_empty() {
+    if q.fork == .Some(true) && !q.words.is_empty() && !q.root {
         if perhaps(["rev-parse", "--symbolic-full-name", named.clone()]).trim().is_empty() { fail fatal("No such ref: '$named'") }
         let id: str = perhaps(["rev-parse", named.clone()]).trim().clone()
         if id != upstream.hex() { lib.report("error: object $id is a tag, not a commit") }
@@ -325,6 +348,20 @@ fn start(asked: Ask, repo: lib.Repo, dir: str) -> u8 needs { std.sys.Env, Sys } 
     if !s.stash.is_empty() && !lib.named("$dir/head-name") && (refused.is_some() || begun is .Err(_)) { keep_stash(s, false)? }
     if refused is .Some(e) { fail bit.write.pick.Stop { text: e.text.clone(), status: e.status } }
     begun?
+}
+
+/// The commit without files and without a parent that `--root` puts all the others on. Nobody sees it afterwards, unless the first step stops in a conflict: then it stays, in git too.
+fn first_of(repo: lib.Repo) -> lib.Oid needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let r: Result<lib.Oid, lib.Pass> = try {
+        let tree: lib.Oid = bit.trees.short(w.put_shared(mut store, .Tree, std.bytes.Bytes.new()) catch { _ => fail lib.Pass {} })?
+        let body: std.bytes.Bytes = bit.commits.body(tree, [], bit.ident.identity(repo.config, "author")?, bit.ident.identity(repo.config, "committer")?, b"")
+        bit.trees.short(w.put_shared(mut store, .Commit, body) catch { _ => fail lib.Pass {} })?
+    }
+    lib.close_store(move store)
+    r?
 }
 
 fn commit_of(repo: lib.Repo, packed: std.ReadMap, word: str) -> Option<lib.Oid> needs { lib.ReadSys, std.os.Libc, std.tasks.Tasks } fails { lib.Pass } {
@@ -362,7 +399,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
     let repo: lib.Repo = s.repo.clone()
     let shown: str = if s.branch.starts_with("refs/heads/") { "Current branch ${s.branch[11..]}" } else { "HEAD" }
     let from: str = upstream.hex().clone()
-    if q.fork ?? q.words.is_empty() {
+    if !q.root && (q.fork ?? q.words.is_empty()) {
         // The other branch may have been rewritten since we left it.
         let forked: str = perhaps(["merge-base", "--fork-point", named.clone(), s.orig.hex().clone()])
         if !forked.trim().is_empty() { from = forked.trim().clone() }
@@ -371,7 +408,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
     let base: str = perhaps(["merge-base", s.onto.hex().clone(), s.orig.hex().clone()])
     let straight: bool = for (_, parents) in list { if parents.len() > 1 { break false } } else { true }
     let near: str = if s.onto == upstream { base.clone() } else { perhaps(["merge-base", from.clone(), s.orig.hex().clone()]) }
-    let done: bool = base.trim() == s.onto.hex() && near.trim() == s.onto.hex() && linear(s.onto, s.orig)?
+    let done: bool = !q.root && base.trim() == s.onto.hex() && near.trim() == s.onto.hex() && linear(s.onto, s.orig)?
     if done && !q.typing && q.runs.is_empty() && (q.squash ?? false) == false {
         if !q.force {
             if switches && head != s.orig || switches && s.branch != "refs/heads/${here ?? ""}" {
@@ -414,6 +451,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
         s.todo = chosen ?? { fail lib.Pass {} }
         if s.todo.is_empty() { unmake(s); fail error("nothing to do") }
     } else { folder(s)?; s.keep_list(upstream)? }
+    s.todo = [Item { what: i.what.clone(), id: i.id, rest: i.rest.clone() } for i in s.todo if i.what != "#"]
     // What already stands where it should is taken as it is.
     let to: lib.Oid = s.onto
     if !q.force {
@@ -434,6 +472,7 @@ fn set_out(mut s: State, named: str, onto_name: str, upstream: lib.Oid, head: li
         r?
     }
     write_state(s)?
+    s.note_refs(s.todo)?
     if !s.done.is_empty() && !s.todo.is_empty() && joins(s.todo[0]) { s.renamed(to)? }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     let makes: bool = for i in s.todo { if i.what != "noop" { break true } } else { false }
@@ -485,16 +524,18 @@ fn linear(from: lib.Oid, to: lib.Oid) -> bool needs { Sys } fails { lib.Pass, bi
 fn make_list(mut s: State, list: Vec<(lib.Oid, Vec<lib.Oid>)>, upstream: lib.Oid) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let store: lib.Store = lib.open_store(s.repo.common)?
     let theirs: Vec<(lib.Oid, Vec<lib.Oid>)> = commits(s.orig.hex(), upstream) catch { bit.write.pick.Stop { text, status } => { lib.close_store(move store); fail bit.write.pick.Stop { text, status } }, lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } }
+    // The empty commit below a new beginning has no change.
+    if s.root.is_some() { theirs = [] }
     let skipped: bool = false
     let r: Result<(), lib.Pass> = try {
         let known: Map<str, bool> = Map.new<str, bool>()
         let files: Set<str> = Set.new<str>()
-        for (id, parents) in theirs { if parents.len() == 1 { let _ = files.insert(touched(mut store, id)?) } }
+        for (id, parents) in theirs { if parents.len() < 2 { let _ = files.insert(touched(mut store, id)?) } }
         let full: bool = !files.is_empty()
         if full {
             let mine: Set<str> = Set.new<str>()
-            for (id, parents) in list { if parents.len() == 1 { let _ = mine.insert(touched(mut store, id)?) } }
-            for (id, parents) in theirs { if parents.len() == 1 && mine.contains(touched(mut store, id)?) { known.insert(patch_of(s.repo, mut store, id)?, true) } }
+            for (id, parents) in list { if parents.len() < 2 { let _ = mine.insert(touched(mut store, id)?) } }
+            for (id, parents) in theirs { if parents.len() < 2 && mine.contains(touched(mut store, id)?) { known.insert(patch_of(s.repo, mut store, id)?, true) } }
         }
         for (id, parents) in list {
             if parents.len() > 1 { continue }
@@ -513,17 +554,19 @@ fn make_list(mut s: State, list: Vec<(lib.Oid, Vec<lib.Oid>)>, upstream: lib.Oid
     lib.close_store(move store)
     r?
     if skipped && s.repo.config.flag("advice", .None, "skippedcherrypicks", true)? { lib.report("hint: use --reapply-cherry-picks to include skipped commits${s.repo.config.way_off("skippedCherryPicks")}") }
+    if s.q.moves ?? s.repo.config.flag("rebase", .None, "updaterefs", false)? { s.mark_refs()? }
     if s.q.squash ?? (s.q.typing && s.repo.config.flag("rebase", .None, "autosquash", false)?) { s.todo = squashed(s.todo) }
     if !s.q.runs.is_empty() {
         let out: Vec<Item> = []
         for k in 0..s.todo.len() {
             out.push(Item { what: s.todo[k].what.clone(), id: s.todo[k].id, rest: s.todo[k].rest.clone() })
             // Once for a commit and all that is joined to it.
-            if k + 1 < s.todo.len() && (s.todo[k + 1].what == "squash" || s.todo[k + 1].what == "fixup") { continue }
+            if s.todo[k].id.is_none() || k + 1 < s.todo.len() && joins(s.todo[k + 1]) { continue }
             for one in s.q.runs { out.push(Item { what: "exec", id: .None, rest: one.clone() }) }
         }
         s.todo = out
     }
+    s.word_list()?
     if s.todo.is_empty() { s.todo.push(Item { what: "noop", id: .None, rest: "" }) }
 }
 
@@ -573,7 +616,7 @@ fn squashed(list: Vec<Item>) -> Vec<Item> {
     for i in list {
         let title: str = i.rest.clone()
         let what: str = ""
-        while title.starts_with("fixup! ") || title.starts_with("squash! ") { if what.is_empty() { what = if title.starts_with("fixup! ") { "fixup" } else { "squash" } }; let lead: u64 = if title.starts_with("fixup! ") { 7 } else { 8 }; title = title[lead..].clone() }
+        while title.starts_with("fixup! ") || title.starts_with("squash! ") { if what.is_empty() { what = if title.starts_with("fixup! ") { "fixup" } else { "squash" } }; let lead: u64 = if title.starts_with("fixup! ") { 7 } else { 8 }; title = title[lead..].trim_start().clone() }
         let place: Option<u64> = .None
         if !what.is_empty() {
             let bare: str = if title.ends_with(" # empty") { title[0..title.len() - 8].clone() } else { title.clone() }
@@ -584,7 +627,7 @@ fn squashed(list: Vec<Item>) -> Vec<Item> {
         let item: Item = Item { what: if place.is_some() { what } else { i.what.clone() }, id: i.id, rest: i.rest.clone() }
         if place is .Some(k) {
             let at: u64 = k + 1
-            while at < out.len() && out[at].0.what != "pick" { at += 1 }
+            while at < out.len() && joins(out[at].0) { at += 1 }
             let next: Vec<(Item, str)> = []
             for j in 0..out.len() { if j == at { next.push((Item { what: item.what.clone(), id: item.id, rest: item.rest.clone() }, "")) }; next.push((Item { what: out[j].0.what.clone(), id: out[j].0.id, rest: out[j].0.rest.clone() }, "")) }
             if at == out.len() { next.push((Item { what: item.what.clone(), id: item.id, rest: item.rest.clone() }, "")) }
@@ -595,10 +638,96 @@ fn squashed(list: Vec<Item>) -> Vec<Item> {
     [Item { what: o.0.what.clone(), id: o.0.id, rest: o.0.rest.clone() } for o in out]
 }
 
+/// Words the commits on the list as `rebase.instructionFormat` says.
+fn State.word_list(mut s: State) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let .Some(v) = s.repo.config.text("rebase", .None, "instructionformat")? else { return }
+    if v.len() == 0 { return }
+    let words: Vec<str> = ["log", "--no-walk=unsorted", "--no-decorate", "--format=tformat:%H ${lib.text(v)?}"]
+    for i in s.todo { if i.id is .Some(id) { words.push(id.hex().clone()) } }
+    if words.len() == 4 { return }
+    let said: Map<str, str> = Map.new<str, str>()
+    for l in bit.write.pick.ask(words)?.lines() { if l.len() > 40 && lib.Oid.from_hex(l[0..40]).is_some() { said.insert(l[0..40].clone(), l[41..].clone()) } }
+    for i in mut s.todo { if i.id is .Some(id) { if said.lookup(id.hex().clone()) is .Some(t) { i.rest = "$t${if i.rest.ends_with(" # empty") { " # empty" } else { "" }}" } } }
+}
+
+/// `--update-refs`: behind each commit the other branches that are at it.
+fn State.mark_refs(mut s: State) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let at: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for l in bit.write.pick.ask(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"])?.lines() {
+        let name: str = l[41..].clone()
+        if name == s.branch && !s.q.elsewhere { continue }
+        let names: Vec<str> = at.remove(l[0..40].clone()) ?? []
+        names.push(name)
+        at.insert(l[0..40].clone(), move names)
+    }
+    let out: Vec<Item> = []
+    for i in s.todo {
+        out.push(Item { what: i.what.clone(), id: i.id, rest: i.rest.clone() })
+        let .Some(id) = i.id else { continue }
+        let names: Vec<str> = at.remove(id.hex().clone()) ?? []
+        for k in 0..names.len() {
+            let name: str = names[names.len() - 1 - k].clone()
+            let taken: str = if name == s.branch { s.repo.root.clone() } else if bit.write.checkout.in_use(s.repo, name[11..].clone())? { bit.write.checkout.used_at(s.repo, name[11..].clone())? } else { "" }
+            out.push(if taken.is_empty() { Item { what: "update-ref", id: .None, rest: name } } else { Item { what: "#", id: .None, rest: "Ref $name checked out at '$taken'" } })
+        }
+    }
+    s.todo = out
+}
+
+/// Notes the branches that wait for a place in the new history: each with where it was, and zeros for where it will be.
+fn State.note_refs(s: State, list: Vec<Item>) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let had: Vec<(str, str, str)> = s.moving()?
+    let out: str = ""
+    for i in list {
+        if i.what != "update-ref" { continue }
+        let known: Option<(str, str, str)> = .None
+        for h in had { if h.0 == i.rest { known = .Some((h.0.clone(), h.1.clone(), h.2.clone())) } }
+        if known is .Some(h) { out.push("${h.0}\n${h.1}\n${h.2}\n") } else {
+            let now: str = perhaps(["rev-parse", "--verify", "-q", i.rest.clone()]).trim().clone()
+            out.push("${i.rest}\n${if now.is_empty() { lib.NO_ID.hex() } else { now }}\n${lib.NO_ID.hex()}\n")
+        }
+    }
+    // What has been passed already waits for the end.
+    for h in had { if h.2 != lib.NO_ID.hex() && !(for i in list { if i.what == "update-ref" && i.rest == h.0 { break true } } else { false }) { out.push("${h.0}\n${h.1}\n${h.2}\n") } }
+    if out.is_empty() { s.drop("update-refs") } else { s.put("update-refs", out)? }
+}
+
+fn State.moving(s: State) -> Vec<(str, str, str)> needs { Sys } fails { lib.Pass } {
+    let lines: Vec<str> = [l.clone() for l in (s.get("update-refs")? ?? "").lines()]
+    [(lines[3 * k].clone(), lines[3 * k + 1].clone(), lines[3 * k + 2].clone()) for k in 0..lines.len() / 3]
+}
+
+/// A branch is at this place in the new history.
+fn State.reached(s: State, name: str) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
+    let here: str = bit.write.pick.head_of(s.repo)?.hex().clone()
+    let out: str = ""
+    for (n, before, after) in s.moving()? { out.push("$n\n$before\n${if n == name { here.clone() } else { after }}\n") }
+    s.put("update-refs", out)?
+}
+
+/// Moves those branches, and answers what there is to say about it.
+fn State.move_refs(s: State, mut keeper: bit.lock.Keeper, who: [u8]) -> str needs { Sys } fails { lib.Pass } {
+    let (good, bad): (str, str) = ("", "")
+    let all: Vec<(str, str, str)> = s.moving()?
+    all.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) }
+    for (name, before, after) in all {
+        let .Some(new) = lib.Oid.from_hex(after) else { continue }
+        if new == lib.NO_ID { continue }
+        let c: bit.refs.Change = bit.refs.Change { name: name.clone(), new: .Some(new), old: .Some(lib.Oid.from_hex(before) ?? lib.NO_ID), message: std.bytes.of_str("rewritten during rebase") }
+        let fine: bool = try { bit.refs.apply(s.repo, mut keeper, c, who)?; true } catch { _ => false }
+        if fine { good.push("\n\t$name") } else { bad.push("\n\t$name") }
+    }
+    "${if good.is_empty() { "" } else { "\nUpdated the following refs with --update-refs:$good" }}${if bad.is_empty() { "" } else { "\nFailed to update the following refs with --update-refs:$bad" }}"
+}
+
 /// The list as people get to see it.
 fn State.shown(s: State) -> str needs { Sys } fails { lib.Pass } {
     let out: str = ""
-    for i in s.todo { out.push("${if i.id is .Some(id) { "${i.what} ${bit.write.pick.short_of(s.repo, id)?} ${i.rest}" } else { i.line() }}\n") }
+    let brief: bool = s.repo.config.flag("rebase", .None, "abbreviatecommands", false)?
+    for i in s.todo {
+        let what: str = if !brief { i.what.clone() } else { match i.what { "exec" => "x", "reset" => "t", "noop" => "noop", _ => i.what[0..1].clone() } }
+        out.push("${if i.id is .Some(id) { "$what ${bit.write.pick.short_of(s.repo, id)?} ${i.rest}" } else if i.rest.is_empty() { what } else { "$what ${i.rest}" }}\n${if i.what == "update-ref" { "\n" } else { "" }}")
+    }
     out
 }
 
@@ -611,7 +740,7 @@ fn sequence_editor(repo: lib.Repo) -> Option<str> needs { std.sys.Env } fails { 
 /// Writes down the list as it was at first.
 fn State.keep_list(s: State, upstream: lib.Oid) needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let plain: str = ""
-    for i in s.todo { plain.push("${i.line()}\n") }
+    for i in s.todo { plain.push("${i.line()}\n${if i.what == "update-ref" { "\n" } else { "" }}") }
     s.put("git-rebase-todo.backup", "$plain${s.notes(upstream)?}")?
 }
 
@@ -641,7 +770,7 @@ fn edited(s: State) -> Vec<Item> needs { Sys } fails { lib.Pass, bit.write.pick.
         if !gone.is_empty() {
             let text: str = "Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n${gone}To avoid this message, use \"drop\" to explicitly remove a commit.\n\nUse 'git config rebase.missingCommitsCheck' to change the level of warnings.\nThe possible behaviours are: ignore, warn, error.\n\n"
             if level == "error" { fail wrong(text) }
-            lib.report(text[0..text.len() - 1])
+            lib.report(wrong(text).text)
         }
     }
     list
@@ -654,6 +783,7 @@ fn edit_todo(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop
     let out: str = ""
     for i in list { out.push("${i.line()}\n") }
     s.put("git-rebase-todo", out)?
+    s.note_refs(list)?
     0
 }
 
@@ -666,6 +796,8 @@ fn write_state(s: State) needs { Sys } fails { bit.write.pick.Stop } {
     if s.drops { s.put("drop_redundant_commits", "")? }
     if s.keeps { s.put("keep_redundant_commits", "")? }
     if s.q.quiet { s.put("quiet", "")? }
+    if s.q.signs { s.put("signoff", "--signoff\n")? }
+    if s.root is .Some(id) { s.put("squash-onto", "${id.hex()}\n")? }
     if !s.q.sign.is_empty() { s.put("gpg_sign_opt", "${s.q.sign}\n")? }
     if s.q.favor != .None { s.put("strategy", "ort\n")?; s.put("strategy_opts", "\"${if s.q.favor == .Ours { "ours" } else { "theirs" }}\"\n")? }
     if !s.stash.is_empty() { s.put("autostash", "${s.stash}\n")? }
@@ -720,6 +852,7 @@ fn work(mut s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop 
         for file in ["REBASE_HEAD", "AUTO_MERGE"] { std.os.unlink_bytes_quiet("${s.repo.git_dir}/$file") }
         match i.what {
             "noop" | "drop" => {},
+            "update-ref" => { s.reached(i.rest)? },
             "break" => { lib.report("Stopped at ${s.at()?}"); return 0 },
             "exec" => { let r: u8 = s.execute(i.rest)?; if r != 0 { return 1 }; s.heed()? },
             _ => {
@@ -786,7 +919,8 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
     let short: str = bit.write.pick.short_of(repo, id)?
     let title: str = bit.write.pick.subject(c)?
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
-    if !joins(i) && !s.q.force && c.parents.len() == 1 && c.parents[0] == head {
+    let bottom: bool = s.root == .Some(head)
+    if !joins(i) && !s.q.force && (if bottom { c.parents.is_empty() } else { c.parents.len() == 1 && c.parents[0] == head }) {
         if bit.write.checkout.bring(repo, mut keeper, mut store, head, now.tree, c.tree, [], true)? != 0 { return s.put_back(i)? }
         let ch: bit.refs.Change = bit.refs.Change { name: "HEAD", new: .Some(id), old: .Some(head), message: std.bytes.of_str("${verb()}: fast-forward") }
         bit.refs.apply(repo, mut keeper, ch, who) catch { bit.refs.Broken { text } => fail fatal(text), lib.Pass {} => fail fatal(bit.refs.trouble(repo, ch)) }
@@ -805,6 +939,7 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
     let author: std.bytes.Bytes = bit.write.commit.author_in(if joins(i) { now } else { c })?
     let text: std.bytes.Bytes = std.bytes.Bytes.new()
     text.push_bytes(bit.messages.body_of(lib.message_of(c)))
+    if s.q.signs && !joins(i) { bit.trailers.sign(mut text, who.view_range(0, std.bytes.find_byte(who, 0, who.len(), '>') + 1)) }
     // The one that is joined, and whether more follow.
     let last: bool = s.todo.is_empty() || !joins(s.todo[0])
     if joins(i) { text = s.join(i, now, c)? }
@@ -868,7 +1003,7 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
         if last { s.settle_joined()? }
         return GOES_ON
     }
-    let _ = bit.write.pick.record(repo, mut keeper, mut store, mut w, head, m.tree, [head], author, who, text, "${verb()} (${if i.what == "edit" { "edit" } else if i.what == "reword" { "reword" } else { "pick" }})", false)?
+    let _ = bit.write.pick.record(repo, mut keeper, mut store, mut w, head, m.tree, if bottom { [] } else { [head] }, author, who, text, "${verb()} (${if i.what == "edit" { "edit" } else if i.what == "reword" { "reword" } else { "pick" }})", false)?
     if i.what == "reword" { let r: u8 = bit.write.pick.commit_as("${verb()} (reword)", ["commit", "--amend", "--allow-empty", "-e"])?; if r != 0 { return s.unsaid(c)? } }
     if i.what == "edit" { return s.halt(i, c, short, title, false)? }
     s.renamed(id)?
@@ -998,10 +1133,11 @@ fn finish(s: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } 
     }
     let list: str = s.get("rewritten-list")? ?? ""
     if !list.is_empty() { let _ = try bit.hooks.run(s.repo, "post-rewrite", ["rebase"], std.bytes.of_str(list), false) }
+    let moved: str = s.move_refs(mut keeper, who)?
     if !s.stash.is_empty() { keep_stash(s, false)? }
     close(s)
     std.os.unlink_bytes_quiet("${s.repo.git_dir}/CHERRY_PICK_HEAD")
-    if !s.q.quiet { lib.report("Successfully rebased and updated ${if s.branch.starts_with("refs/heads/") { s.branch.clone() } else { "detached HEAD" }}.") }
+    if !s.q.quiet { lib.report("Successfully rebased and updated ${if s.branch.starts_with("refs/heads/") { s.branch.clone() } else { "detached HEAD" }}.$moved") }
     bit.write.commit.maintain(s.repo, s.q.quiet)
     0
 }
