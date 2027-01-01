@@ -157,7 +157,8 @@ def chain(seed):
                     else: os.utime(q, (1.6e9,) * 2)
                 except OSError: pass
             done.append((f, round(how, 2)))
-        if r.random() < .25: time.sleep(1.1); done.append('pause')
+        # The next command may fall into another second than the files, or into the same one just before it ends.
+        if r.random() < .4: q = r.choice([.3, .6, .9, 1.1, 1.2]); time.sleep(q); done.append(f'pause {q}')
         # Files and index from long ago, all as old as each other.
         if r.random() < .3:
             for t in (g, o):
@@ -167,7 +168,7 @@ def chain(seed):
         p = r.choice([['.'], ['.'], ['d'], [r.choice(names)]]); at = r.choice(['HEAD', 'v0', 'v1', 'v2'])
         a = r.choice([['restore', *p], ['restore', '--source=' + at, *p], ['restore', '--staged', *p], ['restore', '-SW', '--source=' + at, *p], ['checkout', '--', *p], ['checkout', at, '--', *p], ['checkout', '-q', '-f'], ['checkout', '-q', '-f', at], ['checkout', '-q', at], ['reset', '-q', '--hard'],
             ['reset', '-q', '--hard', at], ['reset', '-q'], ['stash', '-q'], ['stash', 'pop', '-q'], ['add', '-A'], ['add', *p], ['commit', '-qam', 'more'], ['status', '--short'], ['update-index', '-q', '--refresh'], ['rm', '-q', '--cached', p[0]], ['diff', '--stat'], ['read-tree', '-u', '--reset', at]])
-        if time.time() % 1 > .5: time.sleep(1.02 - time.time() % 1)
+        if r.random() < .7 and time.time() % 1 > .5: time.sleep(1.02 - time.time() % 1)
         with cf.ThreadPoolExecutor(2) as two: x, y = two.map(lambda z: git(*a, cwd=z[0], exe=z[1], env={'BLOOD_GIT_ORIGINAL': '/none'}), ((g, R), (o, O)))
         done.append(' '.join(a))
         if y[0] == 127: break

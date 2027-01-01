@@ -44,6 +44,8 @@ pub struct Changes {
     pub looked: Vec<str>
     /// Whether the index remembers old times of files that are as it has them.
     pub stale: bool = false
+    /// A file has other times and is the same: `diff` brings the index up to date only then.
+    pub touched: bool = false
     /// Then these are the files that were read and are the same, and those that have to be read once more to tell what the index should say.
     pub seen: Vec<ReadFile> = []
     pub again: Vec<u64> = []
@@ -588,7 +590,10 @@ pub fn settle_states(repo: Repo, index: Index, move looks: Looks, mut out: Chang
     }
     for i in 0..states.len() {
         if states[i] == SIZED || states[i] == SIZED_RUNS { let _ = out.alike.insert(std.slice.to_vec(index.name(i))); states[i] = if states[i] == SIZED { PLAIN } else { RUNS } }
+        if states[i] == TOUCHED && !out.touched && moved_since(index, i) { out.touched = true }
         if states[i] == TOUCHED || states[i] == EQUAL { out.stale = true }
+        // An entry as young as the index itself, changed or not: a newer index has to say that it can't be trusted.
+        if !out.stale && states[i] != SAME && index.mtime != 0 && std.bytes.load_u32_be(index.bytes(), index.entry(i).row + 8).to_u64() >= index.mtime & 0xFFFFFFFF { out.stale = true }
         if states[i] != SAME && states[i] != GONE && states[i] != DIRECTORY && states[i] != MODULE { out.looked.push(text(index.name(i))?) }
     }
     // What the next index can have without another look, and what has to be looked at again for it.
@@ -598,6 +603,15 @@ pub fn settle_states(repo: Repo, index: Index, move looks: Looks, mut out: Chang
     }
     for i in 0..states.len() { if states[i] == TOUCHED || states[i] == EQUAL { states[i] = SAME } }
     states
+}
+
+/// Whether a file has other facts than the index notes about it. One that had to be read because it is as young as the index may have the same.
+priv fn moved_since(index: Index, i: u64) -> bool needs { std.os.Libc, StatSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code(index.name(i), mut st) != 0 { return true }
+    let (d, at): ([u8], u64) = (index.bytes(), index.entry(i).row)
+    for (from, now) in [(0u64, (std.sys.stat_ctime(st).sec & 0xFFFFFFFF).to_u64()), (8, (std.sys.stat_mtime(st).sec & 0xFFFFFFFF).to_u64()), (20, std.sys.stat_ino(st)), (36, std.sys.stat_size(st).to_u64())] { if std.bytes.load_u32_be(d, at + from).to_u64() != now & 0xFFFFFFFF { return true } }
+    false
 }
 
 /// Compares the files that need more than a look, links and files with carriage returns, as `commit` does: by the rules

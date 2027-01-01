@@ -4,18 +4,21 @@
 namespace bit.renew
 
 pub fn quietly(repo: lib.Repo) needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } {
-    bring(repo, .None)
+    bring(repo, .None, false)
 }
+
+/// The same for a command with which git writes the index anew whatever there is to note.
+pub fn always(repo: lib.Repo) needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } { bring(repo, .None, true) }
 
 /// [[quietly]] for a command that has looked at the files of `index` already: what it read needn't be read again.
 pub fn after(repo: lib.Repo, index: lib.Index, c: lib.Changes) needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } {
-    bring(repo, .Some(Known { seen: [(s.at, index.entry(s.at).id, s.st) for s in c.seen], again: [(i, index.entry(i).id) for i in c.again], count: index.rows.count(), stamp: index.mtime, part: index.mtime_ns }))
+    bring(repo, .Some(Known { seen: [(s.at, index.entry(s.at).id, s.st) for s in c.seen], again: [(i, index.entry(i).id) for i in c.again], count: index.rows.count(), stamp: index.mtime, part: index.mtime_ns }), false)
 }
 
 /// What a command found out: files that are as the index says, and with which facts, and those to look at again. `stamp` and `part` are the time of the index.
 priv struct Known { seen: Vec<(u64, lib.Oid, std.sys.CStat)>, again: Vec<(u64, lib.Oid)>, count: u64, stamp: u64, part: u64 }
 
-priv fn bring(repo: lib.Repo, known: Option<Known>) needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } {
+priv fn bring(repo: lib.Repo, known: Option<Known>, whatever: bool) needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, lib.ReadSys, lib.StatSys, std.tasks.Tasks } {
     if !lib.locks_wanted() || std.os.env_bytes("GIT_INDEX_FILE").is_some() || std.os.env_bytes("BLOOD_GIT_INDEX").is_some() { return }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
     let path: str = "${repo.git_dir}/index"
@@ -27,7 +30,7 @@ priv fn bring(repo: lib.Repo, known: Option<Known>) needs { std.sys.Process, bit
     }
     let .Ok(l) = move taken else { return }
     // Read under the lock: what was read before it may be old.
-    let next: Option<(std.bytes.Bytes, bool)> = try { fresh(repo, path, known)? } catch { lib.Pass {} => .None }
+    let next: Option<(std.bytes.Bytes, bool)> = try { fresh(repo, path, known, whatever)? } catch { lib.Pass {} => .None }
     let .Some((bytes, sync)) = move next else { keeper.abandon(move l); return }
     let wrote: Result<(), bit.lock.Error> = try l.write(bytes)
     if wrote is .Err(_) { keeper.abandon(move l); return }
@@ -35,7 +38,7 @@ priv fn bring(repo: lib.Repo, known: Option<Known>) needs { std.sys.Process, bit
 }
 
 /// The index with the times of now, or `None` when it has them already.
-priv fn fresh(repo: lib.Repo, path: str, known: Option<Known>) -> Option<(std.bytes.Bytes, bool)> needs { std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+priv fn fresh(repo: lib.Repo, path: str, known: Option<Known>, whatever: bool) -> Option<(std.bytes.Bytes, bool)> needs { std.sys.Process, bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     let racy: bool = for e in ix.entries { if e.stage() == 0 && ix.doubtful(e) { break true } } else { false }
@@ -52,7 +55,7 @@ priv fn fresh(repo: lib.Repo, path: str, known: Option<Known>) -> Option<(std.by
             ix.fresh[i] = true
         }
     } else { changed = ix.refresh(repo)? }
-    if !changed && !racy { return .None }
+    if !changed && !racy && !whatever { return .None }
     let sync: bit.settings.Sync = bit.settings.sync_of(repo.config)?
     let racy: bit.index.Racy = ix.smudge_racy(repo.root, [])
     bit.write.add.unconverted(repo, mut ix, racy)
