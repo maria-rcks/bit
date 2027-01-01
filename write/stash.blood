@@ -179,6 +179,39 @@ priv fn person(repo: lib.Repo, role: str) -> std.bytes.Bytes needs { lib.ReadSys
     bit.ident.compose(b"git stash", b"git@stash", std.os.env_bytes("GIT_${upper}_DATE") ?? std.bytes.Bytes.new())?
 }
 
+/// What the files have that the index doesn't: which entries are gone, what comes in, and the tree of all that.
+pub struct Work { pub gone: Vec<bool>, pub puts: Vec<bit.index.Put>, pub tree: lib.Oid }
+
+/// Stores tracked files as they are now.
+pub fn work_of(repo: lib.Repo, mut store: lib.Store) -> Work
+    needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
+{
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    bit.settings.facts(repo.config, mut ix)?
+    if ix.extras.len() > 0 { fail lib.Pass {} }
+    let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
+    bit.sparse.settle(repo, mut ix)?
+    for e in ix.entries { if e.stage() != 0 || e.flags != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} } }
+    let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let items: Vec<bit.write.add.Item> = []
+    let _ = ix.refresh(repo)?
+    let same: Vec<bool> = ix.fresh.clone()
+    bit.write.add.scan_tracked(mut ix, [], mut gone, mut items, .None, rules.is_some())?
+    items.retain { i => !bit.write.add.is_folder(i.st) }
+    items.retain { t => if ix.at(t.path) is .Some(i) { !same[i] } else { true } }
+    let behind: std.bytes.Bytes = std.bytes.Bytes.new()
+    let folder: std.sys.CStat = std.sys.zero_stat()
+    for i in 0..gone.len() { if gone[i] && (bit.write.add.through_link(ix.path(ix.entries[i]), mut behind) || std.os.lstat_bytes_code(ix.path(ix.entries[i]), mut folder) == 0) { fail lib.Pass {} } }
+    bit.outgoing.sound(repo, ix)?
+    let sync: bool = bit.settings.sync_of(repo.config)?.loose
+    let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync, false, "", gone)?
+    puts.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = sync
+    if !ix.merge(gone, puts) { fail lib.Pass {} }
+    Work { gone, puts, tree: bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)? }
+}
+
 priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid>) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {

@@ -70,6 +70,13 @@ struct Ask {
     over: bool = false
     /// `--recurse-submodules`: 'y', 'n', or what the settings say.
     modules: u8 = 0
+    /// `-m`: local changes that are in the way are merged with the new files, and conflicts are marked in the style of `--conflict`.
+    joins: bool = false
+    style: str = ""
+    /// Local changes in the way are told by [[MEETS]] and nothing else.
+    tries: bool = false
+    /// What the files had, which counts as staged while they move.
+    mine: Option<bit.write.stash.Work> = .None
 }
 
 /// Where a switch leads.
@@ -132,6 +139,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
                 else if c == 'f' && !restore { q.force = true }
                 else if c == 'd' && !restore { q.detach = true }
                 else if c == 't' && !restore { q.track = "direct" }
+                else if c == 'm' && !restore { q.joins = true }
                 else if c == 'l' && checkout { q.log = true }
                 else if c == 'S' && restore { q.staged = true }
                 else if c == 'W' && restore { q.worktree = true }
@@ -158,6 +166,13 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
         else if word == "--detach" && !restore { q.detach = true }
         else if (word == "--no-track" || word == "--track" || word == "--track=direct" || word == "--track=inherit") && !restore { q.track = if word == "--no-track" { "no" } else if word == "--track=inherit" { "inherit" } else { "direct" } }
         else if word == "--guess" && !restore { q.guess = true }
+        else if word == "--merge" && !restore { q.joins = true }
+        else if word == "--discard-changes" && switch && (for w in args { if (w.to_str() ?? "") == "-m" || (w.to_str() ?? "") == "--merge" { break true } } else { false }) { std.sys.Stdio.eprintln("fatal: '--discard-changes' cannot be used with '--merge'"); fail Quit { status: 128 } }
+        else if (word == "--conflict" || word.starts_with("--conflict=")) && !restore {
+            if word == "--conflict" { if k >= args.len() { fail lib.Pass {} }; q.style = lib.text(args[k])?.clone(); k += 1 } else { q.style = word[11..].clone() }
+            if q.style != "merge" && q.style != "diff3" && q.style != "zdiff3" { std.sys.Stdio.eprintln("error: unknown conflict style '${q.style}'"); fail Quit { status: 129 } }
+            q.joins = true
+        }
         else if word == "--no-guess" && !restore { q.guess = false }
         else if (word == "--no-progress" || word == "--overwrite-ignore") && !restore { }
         else if word == "--overlay" && checkout { q.lays = true }
@@ -180,6 +195,7 @@ priv fn parse(command: Command, args: Vec<std.bytes.Bytes>) -> Ask needs { std.s
             if restore { q.source = .Some(value) } else { if q.create.is_some() { fail lib.Pass {} }; q.create = .Some(value) }
         } else { fail lib.Pass {} }
     }
+    if q.joins && q.force { std.sys.Stdio.eprintln("fatal: '-f' cannot be used with '-m'"); fail Quit { status: 128 } }
     // Without a name the new branch has that of the one it follows.
     if q.track == "direct" && q.create.is_none() && !q.detach {
         if q.words.is_empty() { std.sys.Stdio.eprintln("fatal: --track needs a branch name"); fail Quit { status: 128 } }
@@ -489,6 +505,7 @@ priv fn bring_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<l
     needs { std.sys.Fs, std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     if q.log { std.sys.Stdio.eprintln("fatal: '-l' cannot be used with updating paths"); return 128 }
+    if q.joins { fail lib.Pass {} }
     let specs: Vec<lib.Spec> = []
     for t in typed {
         let s: lib.Spec = repo.spec(t)?
@@ -972,7 +989,8 @@ priv fn switch_to(q: Ask, repo: lib.Repo, packed: std.ReadMap, mut store: lib.St
 
     if bit.refs.blocked(repo, old.branch, q.create).is_some() { fail lib.Pass {} }
     let keeper: bit.lock.Keeper = bit.lock.Keeper.new()
-    let state: u8 = if stay { 0 } else { move_all(q, repo, mut keeper, mut store, old, to, mut list)? }
+    let state: u8 = if stay { 0 } else { move_all(Ask { tries: q.joins, ..q.clone() }, repo, mut keeper, mut store, old, to, mut list)? }
+    if state == MEETS { state = join_work(q, repo, mut keeper, mut store, old, to, mut list)? }
     if list.len() > 0 && lib.ReadSys.isatty(1) != 0 { let _ = bit.sys.say(list); list.clear() }
     if state == REFUSED { return 1 }
     if state > 1 { return state }
@@ -1642,7 +1660,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
     let sync: bool = bit.settings.sync_of(repo.config)?.index
     let path: str = bit.env.index_of(repo)?
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
-    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over, q.spotless, q.reach is .Keep, [c.path.clone() for c in q.clashes], q.shows)? } }
+    let plan: Result<Restore, lib.Pass> = try { if q.force { plan_force(repo, mut store, to, path, q.fresh)? } else { plan_switch(repo, mut store, old, to, path, q.merging, q.hands_over, q.spotless, q.reach is .Keep, [c.path.clone() for c in q.clashes], q.shows, q.mine)? } }
     match move plan {
         .Err(_) => { keeper.abandon(move l); fail lib.Pass {} },
         .Ok(p) => {
@@ -1654,6 +1672,7 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
             }
             // A file where the folder is that the user is in: git refuses.
             for w in p.writes { if repo.prefix.len() > w.path.len() && std.bytes.of_str(repo.prefix)[w.path.len()] == '/' && std.bytes.eq(std.bytes.of_str(repo.prefix)[0..w.path.len()], w.path) { keeper.abandon(move l); fail lib.Pass {} } }
+            if p.refusal.len() > 0 && q.tries { keeper.abandon(move l); return MEETS }
             if p.refusal.len() > 0 && q.hands_over { keeper.abandon(move l); fail lib.Pass {} }
             if p.refusal.len() > 0 && q.opening.len() > 0 { let _ = bit.sys.say(q.opening) }
             if p.refusal.len() > 0 { keeper.abandon(move l); std.sys.Stdio.eprintln(p.refusal); return REFUSED }
@@ -1698,6 +1717,61 @@ priv fn move_all(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store:
             status
         },
     }
+}
+
+/// Merges local changes with the files of the commit that is switched to. Nothing is touched before all of it is known.
+priv fn join_work(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.Store, old: Old, to: Target, mut list: std.bytes.Bytes) -> u8
+    needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass, Quit }
+{
+    let .Some(from) = old.tree else { fail lib.Pass {} }
+    let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
+    let (was, next): (bit.index.Index, bit.index.Index) = (bit.index.Index.new(.Sha1), bit.index.Index.new(.Sha1))
+    read_whole(mut was, mut store, from, ix)?
+    read_whole(mut next, mut store, to.tree, ix)?
+    let staged: Vec<Vec<u8>> = differing(was, ix)
+    if staged.len() > 0 {
+        let text: str = "fatal: cannot continue with staged changes in the following files:\n"
+        for i in 0..staged.len() { text.push("${if i == 0 { "" } else { " " }}${std.text.from_utf8_lossy(staged[i])}") }
+        std.sys.Stdio.eprintln(text)
+        return 128
+    }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for e in next.entries {
+        let name: [u8] = next.path(e)
+        if ix.at(name).is_some() || std.os.lstat_bytes_code(name, mut st) != 0 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 || lib.ignored(repo, name, false)? { continue }
+        std.sys.Stdio.eprintln("error: Untracked working tree file '${std.text.from_utf8_lossy(name)}' would be overwritten by merge.")
+        return 128
+    }
+    let work: bit.write.stash.Work = bit.write.stash.work_of(repo, mut store)?
+    let names: bit.ort.Names = bit.ort.Names { ours: to.name.clone(), theirs: "local", old: if old.branch is .Some(b) { b.clone() } else { short(repo, old.id ?? lib.NO_ID)? } }
+    if q.style == "diff3" { names.style = .Diff3 } else if q.style == "zdiff3" { names.style = .Zealous } else if q.style.is_empty() { if bit.write.merge_file.style_of(repo.config)? is .Some(s) { names.style = s } }
+    let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
+    w.sync = bit.settings.sync_of(repo.config)?.loose
+    let all: bit.index.Index = ix.clone()
+    let m: bit.ort.Merged = bit.ort.merge(repo, mut store, mut w, mut all, from, to.tree, work.tree, names)?
+    let torn: Set<Vec<u8>> = Set.new()
+    for c in m.clashes { let _ = torn.insert(c.path.clone()) }
+    // None of it is staged afterwards.
+    let back: Vec<bit.index.Put> = []
+    let rows: Vec<(Vec<u8>, u8)> = []
+    for name in differing(next, all) {
+        let (k, n): (Option<u64>, Option<u64>) = (next.at(name), all.at(name))
+        rows.push((name.clone(), if k.is_none() { 'A' } else if n.is_none() { 'D' } else if kind_at(next, k) != kind_at(all, n) { 'T' } else { 'M' }))
+        if torn.contains(name.clone()) { continue }
+        let .Some(i) = k else { fail lib.Pass {} }
+        back.push(bit.index.Put { path: name.clone(), mode: next.entries[i].mode, id: next.entries[i].id, st: std.sys.zero_stat() })
+    }
+    // One in conflict is listed even where its file is as the new commit has it.
+    for c in m.clashes { if alike(next, next.at(c.path), all, all.at(c.path)) { rows.push((c.path.clone(), 'M')) } }
+    rows.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let before: lib.Oid = work.tree
+    let status: u8 = move_files(Ask { command: .Switch, quiet: true, merging: true, hands_over: true, mine: .Some(work), unstaged: back, clashes: [bit.index.Clash { path: c.path.clone(), old: c.old, ours: c.ours, theirs: c.theirs } for c in m.clashes] },
+        repo, mut keeper, mut store, Old { branch: .None, id: old.id, tree: .Some(before) }, Target { name: "HEAD", id: to.id, tree: m.tree, branch: .None })?
+    if status <= 1 && !q.quiet {
+        let high: bool = repo.config.flag("core", .None, "quotepath", true) ?? true
+        for (name, letter) in rows { list.push_byte(letter); list.push_byte('\t'); lib.put_name("", name, high, mut list); list.push_byte('\n') }
+    }
+    status
 }
 
 /// The empty tree, which needn't be in the repository.
@@ -1779,6 +1853,8 @@ priv fn tell_changes(repo: lib.Repo, ix: bit.index.Index, staged: Vec<(Vec<u8>, 
 
 /// What a move answers that would have cost local work. Nothing has changed then.
 pub const REFUSED: u8 = 3
+/// The same, with nothing said about it.
+priv const MEETS: u8 = 4
 
 /// git's words for files in the way, or nothing when there are none.
 priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec<Vec<u8>>, strange: Vec<Vec<u8>>, lost: Vec<Vec<u8>>, full: Vec<Vec<u8>>) -> str fails { lib.Pass } {
@@ -1812,7 +1888,7 @@ priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec
 
 /// A switch that keeps local changes: only files that differ between the two commits move, and each
 /// of them has to be as the old commit left it.
-priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool, clashing: Vec<Vec<u8>>, shows: bool) -> Restore
+priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool, clashing: Vec<Vec<u8>>, shows: bool, mine: Option<bit.write.stash.Work>) -> Restore
     needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
     let read: Option<bit.index.Index> = if old.tree is .None { try bit.index.load_torn(.Sha1, path) } else { try bit.index.load_sure(.Sha1, path) }
@@ -1821,6 +1897,7 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
     bit.sparse.settle(repo, mut ix)?
+    if mine is .Some(w) { if w.gone.len() != ix.entries.len() || !ix.merge(w.gone, w.puts) { fail lib.Pass {} } }
     // Only a reset has no old tree: the index is what it starts from, without what is in conflict.
     let torn: Vec<Vec<u8>> = if old.tree is .None { drop_torn(mut ix)? } else { [] }
     if !merging && !saves && old.tree.is_some() {
