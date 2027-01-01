@@ -5,6 +5,8 @@ namespace bit.write.unpack
 pub bundle Sys = { bit.filters.Sys, bit.sys.ProcSys, bit.lock.LockSys, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 
 pub struct Ask {
+    /// Files in conflict, which a reset settles.
+    torn: Vec<Vec<u8>> = []
     pub trees: Vec<str> = [], pub merge: bool = false, pub reset: bool = false, pub files: bool = false, pub blind: bool = false, pub dry: bool = false, pub aggressive: bool = false, pub empty: bool = false
     /// `--prefix`, where it is given.
     pub under: Option<str> = .None
@@ -25,15 +27,33 @@ fn nothing() -> Blob { Blob { mode: 0, id: git.Oid.zero(.Sha1) } }
 
 fn at(ix: bit.index.Index, path: [u8]) -> Blob { if ix.at(path) is .Some(k) { Blob { mode: ix.entries[k].mode, id: ix.entries[k].id } } else { nothing() } }
 
+/// The paths in a folder of this name.
+fn below(ix: bit.index.Index, dir: [u8]) -> Vec<Vec<u8>> {
+    let start: Vec<u8> = dir.to_vec()
+    start.push('/')
+    let (from, to): (u64, u64) = (0, ix.entries.len())
+    while from < to { let mid: u64 = (from + to) / 2; if std.bytes.cmp(ix.path(ix.entries[mid]), start) is .Less { from = mid + 1 } else { to = mid } }
+    let out: Vec<Vec<u8>> = []
+    while from < ix.entries.len() && lib.starts(ix.path(ix.entries[from]), start) { out.push(ix.path(ix.entries[from]).to_vec()); from += 1 }
+    out
+}
+
+/// Whether one of a path's folders is a file there.
+fn under_file(ix: bit.index.Index, path: [u8]) -> bool {
+    for k in 0..path.len { if path[k] == '/' && ix.at(path[0..k]).is_some() { return true } }
+    false
+}
+
 const OVER: str = "would be overwritten by merge. Cannot merge."
 
 /// One tree: the index becomes it.
 fn one(now: Blob, to: Blob) -> Fate { if to.mode == 0 { .Drop } else if now == to { .Keep } else { .Take { v: to } } }
 
-/// Two trees: from the old to the new one, with what is staged taken along.
-fn two(now: Blob, old: Blob, new: Blob) -> Fate {
+/// Two trees: from the old to the new one, with what is staged taken along. `first`: there was no index at all, so nothing is staged.
+fn two(now: Blob, old: Blob, new: Blob, first: bool) -> Fate {
     if now.mode == 0 {
         if new.mode == 0 { return .Drop }
+        if first { return .Take { v: new } }
         if old.mode == 0 { return .Take { v: new } }
         // Its deletion is staged.
         return if old == new { .Drop } else { .Refused { why: OVER } }
@@ -82,13 +102,15 @@ pub fn run(repo: lib.Repo, q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } 
 }
 
 /// The new index, or nothing for a trial. Files change only once nothing can be refused any more.
-fn work(repo: lib.Repo, q: Ask, path: str) -> Option<bit.index.Index> needs { Sys } fails { lib.Pass, Stop } {
+fn work(repo: lib.Repo, asked: Ask, path: str) -> Option<bit.index.Index> needs { Sys } fails { lib.Pass, Stop } {
+    let q: Ask = asked.clone()
     let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     for e in ix.entries { if (e.flags & 0x8000) != 0 || (e.ext & bit.index.SKIP_WORKTREE) != 0 { fail lib.Pass {} } }
     let torn: bool = for e in ix.entries { if e.stage() != 0 { break true } } else { false }
     if torn && q.merge { fail Stop { text: "fatal: You need to resolve your current index first" } }
+    for e in ix.entries { if e.stage() != 0 && !bit.modules.is_one(e.mode) && !q.torn.contains(ix.path(e).to_vec()) { q.torn.push(ix.path(e).to_vec()) } }
     if torn { let gone: Vec<bool> = [e.stage() != 0 for e in ix.entries]; if !ix.merge(gone, []) { fail lib.Pass {} } }
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let r: Result<Option<bit.index.Index>, Stop> = try { .Ok(unpack(repo, q, mut ix, mut store)?) } catch { Stop { text } => .Err(Stop { text }), lib.Pass {} => { lib.close_store(move store); fail lib.Pass {} } }
@@ -119,12 +141,13 @@ fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store)
         if q.dry { return .None }
         if q.under.is_none() && !alone { if !next.inherit(ix) { fail lib.Pass {} } }
         sure(repo, mut next)?
-        if q.files { return .Some(written(repo, mut store, ix, move next, [])?) }
+        if q.files { return .Some(written(repo, mut store, ix, move next, [], q)?) }
         return .Some(next)
     }
     if trees.is_empty() { fail Stop { text: "fatal: you must specify at least one tree to merge" } }
     if trees.len() > 3 { fail lib.Pass {} }
     if !q.blind && !repo.root.is_empty() { let _ = ix.refresh(repo)? } else { ix.fresh = Vec.filled(ix.entries.len(), true) }
+    let first: bool = !lib.named(bit.env.index_of(repo)?)
     let names: Set<Vec<u8>> = Set.new()
     for e in ix.entries { let _ = names.insert(ix.path(e).to_vec()) }
     for t in trees { for e in t.entries { let _ = names.insert(t.path(e).to_vec()) } }
@@ -137,7 +160,18 @@ fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store)
     let st: std.sys.CStat = std.sys.zero_stat()
     for name in all {
         let now: Blob = at(ix, name)
-        let fate: Fate = match trees.len() { 1 => one(now, at(trees[0], name)), 2 => two(now, at(trees[0], name), at(trees[1], name)), _ => three(now, at(trees[0], name), at(trees[1], name), at(trees[2], name), q.aggressive) }
+        let fate: Fate = match trees.len() { 1 => one(now, at(trees[0], name)), 2 => two(now, at(trees[0], name), at(trees[1], name), first), _ => three(now, at(trees[0], name), at(trees[1], name), at(trees[2], name), q.aggressive) }
+        // A file where others have a folder, or the other way round.
+        if trees.len() > 1 && now.mode == 0 && fate is .Take { .. } {
+            for p in below(ix, name) { if at(trees[trees.len() - 2], p).mode == 0 { fail Stop { text: "error: Entry '${std.text.from_utf8_lossy(p)}' $OVER" } } }
+            if trees.len() == 3 && (!below(trees[0], name).is_empty() || !below(trees[1], name).is_empty() || under_file(trees[0], name) || under_file(trees[1], name)) { fate = .Torn { sides: [at(trees[0], name), at(trees[1], name), at(trees[2], name)] } }
+        }
+        if trees.len() == 3 && now.mode != 0 {
+            // What is staged where we have a file instead of the folder, or a folder instead of the file.
+            if under_file(trees[1], name) || !below(trees[1], name).is_empty() { fate = .Refused { why: OVER } }
+            // Ours alone, and in the way of theirs.
+            else if !(fate is .Refused { .. }) && at(trees[0], name).mode == 0 && at(trees[2], name).mode == 0 && at(trees[1], name).mode != 0 && (under_file(trees[2], name) || !below(trees[2], name).is_empty()) { fate = .Torn { sides: [nothing(), at(trees[1], name), nothing()] } }
+        }
         let k: Option<u64> = ix.at(name)
         let shown: str = std.text.from_utf8_lossy(name).clone()
         match fate {
@@ -166,7 +200,7 @@ fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store)
     sure(repo, mut next)?
     let kept: Set<Vec<u8>> = Set.new()
     for c in clashes { let _ = kept.insert(c.path.clone()) }
-    if q.files { next = written(repo, mut store, ix, move next, again, kept)? }
+    if q.files { next = written(repo, mut store, ix, move next, again, q, kept)? }
     next.clash(clashes)
     .Some(next)
 }
@@ -198,7 +232,8 @@ fn moved(t: bit.index.Index, under: str) -> bit.index.Index fails { lib.Pass, St
 }
 
 /// Brings the files from one index to another, and notes how they are then. `again`: also those, though they stay the same.
-fn written(repo: lib.Repo, mut store: lib.Store, was: bit.index.Index, move next: bit.index.Index, again: Vec<Vec<u8>>, kept: Set<Vec<u8>> = Set.new()) -> bit.index.Index needs { Sys } fails { lib.Pass } {
+/// In a reset a folder where a file belongs goes with all in it, and so does a file where a folder belongs.
+fn written(repo: lib.Repo, mut store: lib.Store, was: bit.index.Index, move next: bit.index.Index, again: Vec<Vec<u8>>, q: Ask, kept: Set<Vec<u8>> = Set.new()) -> bit.index.Index needs { Sys } fails { lib.Pass } {
     let gone: Vec<Vec<u8>> = [was.path(e).to_vec() for e in was.entries if next.at(was.path(e)).is_none() && !kept.contains(was.path(e).to_vec())]
     let writes: Vec<bit.files.Write> = []
     for e in next.entries {
@@ -206,12 +241,28 @@ fn written(repo: lib.Repo, mut store: lib.Store, was: bit.index.Index, move next
         let same: bool = if was.at(p) is .Some(k) { was.entries[k].mode == e.mode && was.entries[k].id == e.id } else { false }
         if !same || again.contains(p.to_vec()) { writes.push(bit.files.Write { path: p.to_vec(), mode: e.mode, id: bit.trees.short(e.id)? }) }
     }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for name in q.torn {
+        if !q.reset || next.at(name).is_some() || std.os.lstat_bytes_code(name, mut st) != 0 { continue }
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { std.sys.Stdio.eprintln("warning: unable to unlink '${std.text.from_utf8_lossy(name)}': Is a directory") } else { gone.push(name.clone()) }
+    }
+    let leaving: Set<Vec<u8>> = Set.new()
+    for g in gone { let _ = leaving.insert(g.clone()) }
+    let clear: Vec<Vec<u8>> = []
+    for w in writes {
+        let name: str = std.text.from_utf8_lossy(w.path).clone()
+        if bit.write.checkout.in_the_way(w.path, leaving) is .Some(other) { if !q.reset { fail lib.Pass {} }; if !clear.contains(other) { clear.push(other.clone()) } }
+        if bit.modules.is_one(w.mode) || std.os.lstat_bytes_code(w.path, mut st) != 0 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 || bit.write.checkout.only_gone(name, leaving, 0) { continue }
+        if bit.write.checkout.holds_repository(name, 0)? || (!q.reset && !lib.inside(name)?.is_empty()) { fail lib.Pass {} }
+        clear.push(w.path.clone())
+    }
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
     let going: bit.outgoing.Going = bit.outgoing.check(repo, next, mut store, [w.path.clone() for w in writes], gone)?
     bit.files.prepare(repo, mut store, mut writes, going)?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
     for text in bit.files.remove(gone) { std.sys.Stdio.eprintln(text) }
+    for c in clear { if bit.files.clear_away(std.text.from_utf8_lossy(c).clone(), 0) is .Some(why) { std.sys.Stdio.eprintln("warning: unable to remove '${std.text.from_utf8_lossy(c)}': $why") } }
     let w: bit.files.Written = bit.files.write(store, writes, places)
     for k in 0..writes.len() { if next.at(writes[k].path) is .Some(i) { if std.sys.stat_ino(w.facts[k]) != 0 { next.entries[i].note(w.facts[k]) } } }
     for text in w.errors { std.sys.Stdio.eprintln(text) }

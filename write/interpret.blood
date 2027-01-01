@@ -65,6 +65,25 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop
     let start: lib.Start = lib.Start.none()
     let config: lib.Config = try { bit.env.open_bare()?.config } catch { lib.Pass {} => { let c: lib.Config = lib.user_config("")?; start.apply(mut c)?; c } }
     for key in ["commentchar", "commentstring"] { if config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+    let (usual, marks, kinds): (Way, str, Vec<Kind>) = rules_of(config)?
+    let fresh: Vec<Fresh> = made_of(q.fresh, usual, marks, kinds)?
+    if q.files.is_empty() {
+        if q.inplace { fail Stop { text: "fatal: no input file given for in-place editing", status: 128 } }
+        let d: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail Stop { text: "fatal: could not read from stdin", status: 128 } }
+        let out: std.bytes.Bytes = q.turn(d, kinds, fresh, marks)
+        return if out.len() == 0 { 0 } else { lib.write_out(out)? }
+    }
+    for f in q.files {
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.os.read_file_bytes(f, mut d) catch { std.os.Errno { code } => fail Stop { text: "fatal: could not read input file '$f': ${std.sys.io_of(code, "").kind.message()}", status: 128 } }
+        let out: std.bytes.Bytes = q.turn(d, kinds, fresh, marks)
+        if q.inplace { replace(f, out)? } else if out.len() > 0 { let wrote: u8 = lib.write_out(out)?; if wrote != 0 { return wrote } }
+    }
+    0
+}
+
+/// What the settings say about such lines: in general, what separates a key from its value, and by kind.
+fn rules_of(config: lib.Config) -> (Way, str, Vec<Kind>) needs { Sys } fails { lib.Pass } {
     let (usual, marks): (Way, str) = (Way {}, ":")
     if config.text("trailer", .None, "separators")? is .Some(v) { marks = lib.text(v)?.clone() }
     settle(config, .None, mut usual)?
@@ -80,8 +99,13 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop
         settle(config, .Some(name), mut kind.way)?
         kinds.push(kind)
     }
+    (usual, marks, kinds)
+}
+
+/// The lines that were asked for.
+fn made_of(asked: Vec<(str, Way, [bool; 3])>, usual: Way, marks: str, kinds: Vec<Kind>) -> Vec<Fresh> needs { Sys } fails { lib.Pass } {
     let fresh: Vec<Fresh> = []
-    for (typed, way, set) in q.fresh {
+    for (typed, way, set) in asked {
         let cut: u64 = 0
         while cut < typed.len() && typed.byte(cut) != '=' && std.bytes.find_byte(marks, 0, marks.len(), typed.byte(cut)) == marks.len() { cut += 1 }
         let (key, value): (str, str) = (typed[0..cut].trim().clone(), if cut < typed.len() { typed[cut + 1..].trim().clone() } else { "" })
@@ -98,19 +122,16 @@ fn answer(args: Vec<std.bytes.Bytes>) -> u8 needs { Sys } fails { lib.Pass, Stop
         if set[2] { own.missing = way.missing.clone() }
         fresh.push(Fresh { line: Line { key, value }, way: own })
     }
-    if q.files.is_empty() {
-        if q.inplace { fail Stop { text: "fatal: no input file given for in-place editing", status: 128 } }
-        let d: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail Stop { text: "fatal: could not read from stdin", status: 128 } }
-        let out: std.bytes.Bytes = q.turn(d, kinds, fresh, marks)
-        return if out.len() == 0 { 0 } else { lib.write_out(out)? }
-    }
-    for f in q.files {
-        let d: std.bytes.Bytes = std.bytes.Bytes.new()
-        std.os.read_file_bytes(f, mut d) catch { std.os.Errno { code } => fail Stop { text: "fatal: could not read input file '$f': ${std.sys.io_of(code, "").kind.message()}", status: 128 } }
-        let out: std.bytes.Bytes = q.turn(d, kinds, fresh, marks)
-        if q.inplace { replace(f, out)? } else if out.len() > 0 { let wrote: u8 = lib.write_out(out)?; if wrote != 0 { return wrote } }
-    }
-    0
+    fresh
+}
+
+/// Adds lines to the message of a commit or a tag, as the settings want it.
+pub fn extend(config: lib.Config, mut message: std.bytes.Bytes, lines: Vec<str>) needs { Sys } fails { lib.Pass } {
+    if lines.is_empty() { return }
+    let (usual, marks, kinds): (Way, str, Vec<Kind>) = rules_of(config)?
+    let fresh: Vec<Fresh> = made_of([(l.clone(), Way {}, [false; 3]) for l in lines], usual, marks, kinds)?
+    let q: Ask = Ask { divides: false }
+    message = q.turn(message, kinds, fresh, marks)
 }
 
 /// Puts the new content in the place of a file at once.
@@ -128,10 +149,12 @@ fn replace(file: str, d: [u8]) needs { Sys } fails { lib.Pass, Stop } {
     std.sys.Fs.rename(fresh, file) catch { std.sys.IoError { .. } => { std.os.unlink_bytes_quiet(fresh); fail Stop { text: "fatal: could not rename temporary file to $file", status: 128 } } }
 }
 
-fn settle(c: lib.Config, sub: Option<str>, mut w: Way) fails { lib.Pass } {
-    if c.text("trailer", sub, "where")? is .Some(v) { if among(lib.text(v)?, PLACES) is .Some(x) { w.place = x } }
-    if c.text("trailer", sub, "ifexists")? is .Some(v) { if among(lib.text(v)?, THERE) is .Some(x) { w.there = x } }
-    if c.text("trailer", sub, "ifmissing")? is .Some(v) { if among(lib.text(v)?, MISSING) is .Some(x) { w.missing = x } }
+fn odd(sub: Option<str>, key: str, v: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("warning: unknown value '$v' for key 'trailer.${if sub is .Some(s) { "$s." } else { "" }}$key'") }
+
+fn settle(c: lib.Config, sub: Option<str>, mut w: Way) needs { std.sys.Stdio } fails { lib.Pass } {
+    if c.text("trailer", sub, "where")? is .Some(v) { if among(lib.text(v)?, PLACES) is .Some(x) { w.place = x } else { odd(sub, "where", lib.text(v)?) } }
+    if c.text("trailer", sub, "ifexists")? is .Some(v) { if among(lib.text(v)?, THERE) is .Some(x) { w.there = x } else { odd(sub, "ifexists", lib.text(v)?) } }
+    if c.text("trailer", sub, "ifmissing")? is .Some(v) { if among(lib.text(v)?, MISSING) is .Some(x) { w.missing = x } else { odd(sub, "ifmissing", lib.text(v)?) } }
 }
 
 fn output_of(cmd: str, value: str) -> str needs { Sys } fails { lib.Pass } {

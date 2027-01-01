@@ -333,12 +333,15 @@ priv fn put_varint(mut out: std.bytes.Bytes, value: u64) {
 }
 
 /// Reads the index file; a missing one is an empty index.
-pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, false)? }
+pub fn load(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, false, false)? }
 
 /// [[load]] for commands that go by what is noted about each file and write files: a damaged entry leads them astray.
-pub fn load_sure(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, true)? }
+pub fn load_sure(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, true, false)? }
 
-priv fn read(fmt: git.ObjectFormat, path: str, sure: bool) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } {
+/// [[load_sure]] for commands that throw away what is in conflict, where a name can be a file on one side and a folder on the other.
+pub fn load_torn(fmt: git.ObjectFormat, path: str) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } { read(fmt, path, true, true)? }
+
+priv fn read(fmt: git.ObjectFormat, path: str, sure: bool, torn: bool) -> Index needs { std.os.Libc } fails { Error, std.os.Errno } {
     // Stat first: if the file is replaced in between, the older time only makes us more careful.
     let st: std.sys.CStat = std.sys.zero_stat()
     let missing: bool = try { st = std.os.stat_bytes(path)?; false } catch {
@@ -351,7 +354,7 @@ priv fn read(fmt: git.ObjectFormat, path: str, sure: bool) -> Index needs { std.
     match move got {
         .Err(e) => fail e,
         .Ok(ix) => {
-            if sure && !ix.is_apart() { fail Error.Corrupt { at: 0 } }
+            if sure && !ix.is_apart(torn) { fail Error.Corrupt { at: 0 } }
             let t: std.os.Timespec = std.sys.stat_mtime(st)
             ix.stamp_s = (t.sec & 0xFFFFFFFF).to_u32()
             ix.stamp_ns = t.nsec.to_u32()
@@ -360,18 +363,19 @@ priv fn read(fmt: git.ObjectFormat, path: str, sure: bool) -> Index needs { std.
     }
 }
 
-/// Whether no name is a file and a folder at once.
-priv fn Index.is_apart(ix: Index) -> bool {
+/// Whether no name is a file and a folder at once. `torn`: versions of a conflict may be.
+priv fn Index.is_apart(ix: Index, torn: bool) -> bool {
     for i in 1..ix.entries.len() {
         let one: [u8] = ix.path(ix.entries[i - 1])
         // A way out of the repository is no name for a file.
         if one[0] == '/' || lib.starts(one, b"../") || std.bytes.find(one, 0, one.len, "/../") < one.len { return false }
+        if torn && ix.entries[i - 1].stage() != 0 { continue }
         let k: u64 = i
         // What begins alike comes next: `a`, `a.b`, `a/b`.
         while k < ix.entries.len() {
             let next: [u8] = ix.path(ix.entries[k])
             if next.len <= one.len || !std.bytes.eq(next[0..one.len], one) || next[one.len] > '/' { break }
-            if next[one.len] == '/' { return false }
+            if next[one.len] == '/' && !(torn && ix.entries[k].stage() != 0) { return false }
             k += 1
         }
     }

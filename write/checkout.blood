@@ -402,7 +402,7 @@ priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit
 }
 
 /// A link or file where a folder on the way to `path` has to be, unless this very checkout removes it.
-priv fn in_the_way(path: [u8], gone: Set<Vec<u8>>) -> Option<Vec<u8>> needs { std.os.Libc } {
+pub fn in_the_way(path: [u8], gone: Set<Vec<u8>>) -> Option<Vec<u8>> needs { std.os.Libc } {
     let st: std.sys.CStat = std.sys.zero_stat()
     for k in 1..path.len {
         if path[k] != '/' { continue }
@@ -413,7 +413,7 @@ priv fn in_the_way(path: [u8], gone: Set<Vec<u8>>) -> Option<Vec<u8>> needs { st
 }
 
 /// Whether a repository is somewhere in a folder.
-priv fn holds_repository(dir: str, depth: u64) -> bool needs { std.os.Libc } fails { lib.Pass } {
+pub fn holds_repository(dir: str, depth: u64) -> bool needs { std.os.Libc } fails { lib.Pass } {
     if depth > 200 { fail lib.Pass {} }
     for e in lib.inside(dir)? { if e.name.eq(".git") || e.kind is .Dir && holds_repository("$dir/${std.text.from_utf8_lossy(e.name)}", depth + 1)? { return true } }
     false
@@ -441,7 +441,7 @@ priv fn clear_way(path: [u8], mut known: std.bytes.Bytes, gone: Set<Vec<u8>>) ne
 }
 
 /// Whether a folder holds nothing but files that are about to go.
-priv fn only_gone(dir: str, gone: Set<Vec<u8>>, depth: u64) -> bool needs { std.os.Libc } {
+pub fn only_gone(dir: str, gone: Set<Vec<u8>>, depth: u64) -> bool needs { std.os.Libc } {
     if depth > 200 { return false }
     let listing: Result<std.os.DirListing, std.os.Errno> = try std.os.list_dir_lossless(dir)
     let .Ok(l) = move listing else { return false }
@@ -865,7 +865,7 @@ priv fn drop_torn(mut ix: bit.index.Index) -> Vec<Vec<u8>> fails { lib.Pass } {
 }
 
 /// Files of `torn` that `next` doesn't have and that have to go. Raises `Pass` where one is a folder now.
-priv fn torn_away(torn: Vec<Vec<u8>>, next: bit.index.Index) -> Vec<Vec<u8>> needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
+priv fn torn_away(torn: Vec<Vec<u8>>, links: Vec<Vec<u8>>, next: bit.index.Index, mut notes: Vec<str>) -> Vec<Vec<u8>> needs { lib.StatSys, std.os.Libc } fails { lib.Pass } {
     let out: Vec<Vec<u8>> = []
     let st: std.sys.CStat = std.sys.zero_stat()
     for name in torn {
@@ -873,7 +873,8 @@ priv fn torn_away(torn: Vec<Vec<u8>>, next: bit.index.Index) -> Vec<Vec<u8>> nee
         // The folder of a submodule stays where one belongs, and otherwise goes if it can.
         if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 {
             let own: bool = lib.named("${std.text.from_utf8_lossy(name)}/.git") || next.at(name).is_some() || lib.inside(std.text.from_utf8_lossy(name).clone())?.is_empty()
-            if !own { fail lib.Pass {} }
+            // git tries to delete a file there, says that it is a folder, and goes on.
+            if !own { if links.contains(name) { fail lib.Pass {} }; notes.push("warning: unable to unlink '${std.text.from_utf8_lossy(name)}': Is a directory"); continue }
             if next.at(name) is .Some(k) { if bit.modules.is_one(next.entries[k].mode) { continue } }
         }
         if next.at(name).is_none() { out.push(name.clone()) }
@@ -1141,7 +1142,7 @@ priv fn move_refs(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, old: Old,
         let there: Result<Option<lib.Oid>, lib.Pass> = try lib.read_ref(repo, packed, "refs/heads/$b")
         lib.unmap(move packed)
         let exists: bool = there?.is_some()
-        let c: bit.refs.Change = bit.refs.Change { name: "refs/heads/$b", new: .Some(to.id), old: if q.reset { .None } else { .Some(bit.refs.ZERO) }, itself: true, message: std.bytes.of_str(if exists { "branch: Reset to ${to.name}" } else { "branch: Created from ${to.name}" }) }
+        let c: bit.refs.Change = bit.refs.Change { name: "refs/heads/$b", start_log: q.log, new: .Some(to.id), old: if q.reset { .None } else { .Some(bit.refs.ZERO) }, itself: true, message: std.bytes.of_str(if exists { "branch: Reset to ${to.name}" } else { "branch: Created from ${to.name}" }) }
         bit.refs.apply(repo, mut keeper, c, who)?
         name = b.clone()
     }
@@ -1581,7 +1582,7 @@ priv fn mix(q: Ask, repo: lib.Repo, mut keeper: bit.lock.Keeper, mut store: lib.
     let path: str = bit.env.index_of(repo)?
     let l: bit.lock.Lock = keeper.take(path, 0o666u32) catch { _ => fail lib.Pass {} }
     let plan: Result<bit.index.Index, lib.Pass> = try {
-        let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+        let ix: bit.index.Index = bit.index.load_torn(.Sha1, path) catch { _ => fail lib.Pass {} }
         bit.settings.facts(repo.config, mut ix)?
         for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
         let _ = drop_torn(mut ix)?
@@ -1792,7 +1793,8 @@ priv fn refuse(repo: lib.Repo, merging: bool, staged: Set<Vec<u8>>, changed: Vec
 priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, path: str, merging: bool, saves: bool, spotless: bool, keeps: bool, clashing: Vec<Vec<u8>>, shows: bool) -> Restore
     needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
-    let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+    let read: Option<bit.index.Index> = if old.tree is .None { try bit.index.load_torn(.Sha1, path) } else { try bit.index.load_sure(.Sha1, path) }
+    let .Some(ix) = read else { fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
@@ -1869,7 +1871,8 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
     let writes: Vec<bit.files.Write> = []
     let strange: Vec<Vec<u8>> = []
     let full: Vec<Vec<u8>> = []
-    for name in torn_away(torn, next)? { gone.push(name.clone()); leaving.insert(name.clone()) }
+    let unused: Vec<str> = []
+    for name in torn_away(torn, torn, next, mut unused)? { gone.push(name.clone()); leaving.insert(name.clone()) }
     for name in go {
         // Local work stays, with a warning.
         if ix.at(name) is .Some(i) { if !ix.fresh[i] { fail lib.Pass {} } }
@@ -1955,12 +1958,13 @@ priv fn plan_switch(repo: lib.Repo, mut store: lib.Store, old: Old, to: Target, 
 priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, first: bool) -> Restore
     needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
-    let ix: bit.index.Index = bit.index.load_sure(.Sha1, path) catch { _ => fail lib.Pass {} }
+    let ix: bit.index.Index = bit.index.load_torn(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
     for x in ix.extras { if !std.bytes.eq(x.tag, b"REUC") { fail lib.Pass {} } }
     let rules: Option<bit.sparse.Rules> = bit.sparse.of(repo)?
     bit.sparse.settle(repo, mut ix)?
     for e in ix.entries { if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} } }
+    let links: Vec<Vec<u8>> = [ix.path(e).to_vec() for e in ix.entries if e.stage() != 0 && bit.modules.is_one(e.mode)]
     let torn: Vec<Vec<u8>> = drop_torn(mut ix)?
     let next: bit.index.Index = bit.index.Index.new(.Sha1)
     next.expect(ix.entries.len() + 64)
@@ -1975,7 +1979,7 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
         let now: std.sys.CStat = std.sys.zero_stat()
         for e in ix.entries { if !bit.sparse.skips(e) && next.at(ix.path(e)).is_none() && !r.takes(ix.path(e)) && std.os.lstat_bytes_code(ix.path(e), mut now) == 0 { notes.push("error: Path '${lib.text(ix.path(e))?}' not uptodate; will not remove from working tree.") } }
     }
-    for name in torn_away(torn, next)? { gone.push(name.clone()); leaving.insert(name.clone()) }
+    for name in torn_away(torn, links, next, mut notes)? { gone.push(name.clone()); leaving.insert(name.clone()) }
     if rules is .Some(r) {
         for name in r.mark(ix, mut next, []).1 {
             gone.push(name.clone())
