@@ -141,6 +141,11 @@ fn work(q: Ask, repo: lib.Repo, prunes: bool) -> u8 needs { Sys } fails { lib.Pa
     0
 }
 
+/// How old an unused object has to be before `repack -a -d` lets it go, in seconds. Git lets all of them go at once. But whoever writes a commit or
+/// a stash stores its objects first and the ref last, and a clean-up in between may have put them in a pack already: they would be gone
+/// with that pack, and the ref would lead nowhere. `gc --prune=now` still takes everything.
+const YOUNG: u64 = 3600
+
 /// Tries until nobody else is in the way, as the clean-up does.
 fn attempt(q: Ask, repo: lib.Repo, how: u8, limit: transport.when.Limit, more: Vec<u8>, alone: bool, mut k: bit.lock.Keeper) -> transport.repack.Report needs { Sys } fails { Stop } {
     let common: str = repo.common.clone()
@@ -148,15 +153,17 @@ fn attempt(q: Ask, repo: lib.Repo, how: u8, limit: transport.when.Limit, more: V
     let start: u64 = std.perf.now_ns()
     let past_locks: bool = false
     let keeps: bool = q.cruft || q.keeps || q.steps
+    let drops: bool = how == 'a' && !keeps && q.deletes && !q.loosens
+    let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     loop {
         tries += 1
         let e: transport.repack.Error = try {
             return transport.repack.run(common, 20, "${bit.sys.pid()}", transport.repack.Options {
                 limit: transport.sys.Limit { at: 0 }, lazy: bit.gc.promisor_remote(repo.config) ?? false, window: q.window, depth: q.depth,
-                expire: match limit { .At { secs } => secs.to_u32(), _ => 0 },
-                expire_all: if how == 'p' { limit is .Now } else { !keeps && q.deletes || keeps && limit is .Now },
+                expire: if drops { (now - YOUNG).to_u32() } else { match limit { .At { secs } => secs.to_u32(), _ => 0 } },
+                expire_all: if how == 'p' { limit is .Now } else { !keeps && q.deletes && !drops || keeps && limit is .Now },
                 past_locks, late_ok: tries >= 3, logs: transport.reflog.Rules {},
-                how, deletes: q.deletes, loosens: q.loosens && !(limit is .Now), dry: q.dry, more: more.clone(), alone,
+                how, deletes: q.deletes, loosens: q.loosens && !(limit is .Now), packs_only: drops, dry: q.dry, more: more.clone(), alone,
             }, mut k)?
         } catch { e => e }
         match e {
