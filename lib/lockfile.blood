@@ -167,13 +167,44 @@ pub fn Keeper.take(mut k: Keeper, path: str, mode: u32, wait: bool = true) -> Lo
 priv fn Keeper.take_once(mut k: Keeper, path: str, mode: u32) -> Lock
     needs { LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } fails { Error }
 {
+    k.take_from(path, mode, home_of(path)) catch {
+        // Where the folder of the refs is on a disk of its own, no file can have a name on both.
+        Error.Failed { code, .. } if code == std.os.EXDEV => k.take_from(path, mode, path[0..last_slash(path)].clone())?,
+        _ => ?,
+    }
+}
+
+priv fn last_slash(path: str) -> u64 { let cut: u64 = 0; for i in 0..path.len() { if path.byte(i) == '/' { cut = i + 1 } }; cut }
+
+/// The folder for the private name of a lock: that of the file, or for a ref the one that `refs` is in. Left behind among the refs by a
+/// power cut, git would take it for a ref with a broken name.
+priv fn home_of(path: str) -> str needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let at: u64 = std.bytes.find(path, 0, path.len(), "/refs/")
+    while at < path.len() {
+        if std.os.lstat_bytes_code("${path[0..at]}/HEAD", mut st) == 0 { return path[0..at + 1].clone() }
+        at = std.bytes.find(path, at + 1, path.len(), "/refs/")
+    }
+    path[0..last_slash(path)].clone()
+}
+
+/// Whether a name is a private one of ours, as [[Keeper.take]] makes them.
+pub fn is_private(name: str) -> bool {
+    if !name.starts_with(".lock-") || !name.ends_with(".lock") || name.len() < 14 { return false }
+    let dashes: u64 = 0
+    for k in 6..name.len() - 5 {
+        let b: u8 = name.byte(k)
+        if b == '-' && k > 6 && k + 6 < name.len() { dashes += 1 } else if b < '0' || b > '9' { return false }
+    }
+    dashes == 1
+}
+
+priv fn Keeper.take_from(mut k: Keeper, path: str, mode: u32, home: str) -> Lock
+    needs { LockSys, bit.sys.ProcSys, std.os.Libc, std.sys.ProcSys } fails { Error }
+{
     let name: str = "$path.lock"
-    let cut: u64 = 0
-    let b: [u8] = path
-    for i in 0..b.len { if b[i] == '/' { cut = i + 1 } }
     k.seq += 1
-    // A leading dot and the `.lock` ending keep other gits from reading it as a ref.
-    let own: str = "${path[0..cut]}.lock-${bit.sys.pid()}-${k.seq}.lock"
+    let own: str = "$home.lock-${bit.sys.pid()}-${k.seq}.lock"
     let opened: Result<std.os.Fd, std.os.Errno> = try {
         k.start()?
         k.tell('+', 0, own)?

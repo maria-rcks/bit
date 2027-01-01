@@ -498,6 +498,7 @@ priv fn work(f: lib.Start, p: Plan, inside: bool) -> bit.Outcome
         let child: bool = try { transport.sys.detach()? } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => return .Done { status: 0 } }
         if !child { return .Done { status: 0 } }
     }
+    clear_locks(common, now)
     let k = bit.lock.Keeper.new()
     let few: Option<transport.join.Choice> = if need == .Packs { small_packs(common, l, now) } else { .None }
     if !p.maintenance {
@@ -513,6 +514,22 @@ priv fn work(f: lib.Start, p: Plan, inside: bool) -> bit.Outcome
         return .Done { status: 1 }
     }
     out
+}
+
+/// Takes away private names of locks that a power cut left. They live for a moment, so one of an hour ago is nobody's. Versions before
+/// this one had them among the refs.
+priv fn clear_locks(common: str, now: u64) needs { std.os.Libc } {
+    let open: Vec<str> = [common.clone(), "$common/logs", "$common/refs"]
+    loop {
+        let dir: str = open.pop() catch { _ => return }
+        let listing: std.os.DirListing = std.os.list_dir_lossless(dir) catch { std.os.Errno { .. } => continue }
+        for e in listing.entries {
+            let path: str = "$dir/${e.name}"
+            let st: std.sys.CStat = std.os.lstat_bytes(path) catch { std.os.Errno { .. } => continue }
+            if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { if dir.starts_with("$common/refs") { open.push(path) } }
+            else if bit.lock.is_private(e.name) && std.sys.stat_mtime(st).sec + 3600 < now.to_i64() { std.os.unlink_bytes_quiet(path) }
+        }
+    }
 }
 
 /// Starts this program for the clean-up. It goes to the background by itself, so nobody waits for long. When it can't be
