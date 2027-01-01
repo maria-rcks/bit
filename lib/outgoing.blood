@@ -152,10 +152,10 @@ priv fn line_ends(text: Word, eol: Word, auto: u8, crlf: bool) -> Rule {
     if auto == 'n' { Rule { turns: '-', crlf: false } } else { Rule { turns: 'a', crlf: auto == 'y' } }
 }
 
-/// `dropped`: attributes files that leave the index by the same command, and so don't count any more.
-pub fn turns(repo: lib.Repo, paths: Vec<Vec<u8>>, dropped: Vec<Vec<u8>> = []) -> Turns needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+/// `dropped`: attributes files that leave the index by the same command, and so don't count any more. `alone`: the index has no say at all.
+pub fn turns(repo: lib.Repo, paths: Vec<Vec<u8>>, dropped: Vec<Vec<u8>> = [], alone: bool = false) -> Turns needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
     let (auto, crlf, safe): (u8, bool, u8) = settings_of(repo.config)?
-    let s: Source = inward(repo, paths, staying(repo, dropped)?)?
+    let s: Source = inward(repo, paths, if alone { Map.new() } else { staying(repo, dropped)? })?
     judge(s, paths)?
     Turns { s, auto, crlf, safe }
 }
@@ -299,6 +299,9 @@ pub fn Turns.take(t: Turns, repo: lib.Repo, mut store: lib.Store, path: [u8], d:
     if !could_turn(repo, d) || t.none() { return .None }
     taken_by(repo, mut store, t.s.filters, t.rule(path)?, path, d, id)?
 }
+
+/// [[Turns.take]] for who has the rule. It may be changed.
+pub fn Turns.take_by(t: Turns, repo: lib.Repo, mut store: lib.Store, path: [u8], r: Rule, d: [u8], id: Option<lib.Oid>) -> Option<Vec<u8>> needs { bit.filters.Sys } fails { lib.Pass } { taken_by(repo, mut store, t.s.filters, r, path, d, id)? }
 
 /// [[taken_in]] by a rule that is known already.
 pub fn taken_by(repo: lib.Repo, mut store: lib.Store, filters: Vec<bit.filters.Filter>, r: Rule, path: [u8], d: [u8], id: Option<lib.Oid>) -> Option<Vec<u8>> needs { bit.filters.Sys } fails { lib.Pass } {
@@ -474,6 +477,96 @@ pub fn Course.rule(mut c: Course, repo: lib.Repo, path: [u8]) -> Rule needs { li
     let .Some(s) = c.now else { fail lib.Pass {} }
     judge(s, [p.clone()])?
     rule_of(s, c.auto, c.crlf, p)?
+}
+
+/// The same for a patch. Git first compares the files that have to be read for it, then takes all the files away that it changes or deletes, and
+/// then writes one after the other. An attributes file says nothing between going and coming back.
+pub struct Patching { known: Map<str, Vec<u8>>, goes: Set<Vec<u8>>, back: Map<str, Vec<u8>>, open: Vec<(Vec<u8>, u8)>, writes: bool = false, auto: u8, crlf: bool, pub filters: Vec<bit.filters.Filter>, at: Vec<u8> = [], states: Vec<u8> = [], now: Option<Source> = .None }
+
+/// `alone`: the index has no say. `names`: the files that are read before, in order. `goes`: the attributes files among them.
+pub fn Patching.new(repo: lib.Repo, names: Vec<Vec<u8>>, goes: Set<Vec<u8>>, alone: bool) -> Patching needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let (auto, crlf, _): (u8, bool, u8) = settings_of(repo.config)?
+    let p: Patching = Patching { known: if alone { Map.new() } else { lib.absent_attributes(repo)? }, goes: goes.clone(), back: Map.new(), open: [], auto, crlf, filters: [] }
+    for n in names { p.enter(n)? }
+    p.writes = true
+    p
+}
+
+/// [[Patching.new]] for a command that takes changes back as git does it with a patch, of `names`. `ix` is the index as it will be, and `now` the second
+/// in which git would have written one with the changes. What was changed in that second has to be read.
+pub fn Patching.taking_back(repo: lib.Repo, ix: bit.index.Index, names: Vec<Vec<u8>>, now: i64) -> Patching needs { lib.ReadSys, lib.StatSys, std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    let goes: Set<Vec<u8>> = Set.new()
+    for n in names { if speaks(n) { let _ = goes.insert(n.clone()) } }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let p: Patching = Patching.new(repo, [n.clone() for n in names if std.os.lstat_bytes_code(n, mut st) == 0 && std.sys.stat_mode(st).to_u32() & 0o170000u32 == 0o100000u32 && std.sys.stat_mtime(st).sec >= now], goes, true)?
+    p.known = unseen(repo, ix, Set.new())?
+    // One that is deleted here was taken out of the index before.
+    for g in goes.items_view() { let _ = p.known.remove(lib.text(g)?) }
+    p
+}
+
+/// What an attributes file is at this moment: 0 as it was, 1 away, 2 written anew.
+priv fn Patching.enter(mut p: Patching, path: [u8]) fails { lib.Pass } {
+    while !p.open.is_empty() && !lib.starts(path, p.open[p.open.len() - 1].0) { p.open.truncate(p.open.len() - 1) }
+    let end: u64 = if p.open.is_empty() { 0 } else { p.open[p.open.len() - 1].0.len() }
+    let first: bool = p.open.is_empty()
+    loop {
+        if !first { end = std.bytes.find_byte(path, end, path.len, '/') + 1; if end > path.len { return } }
+        first = false
+        let dir: Vec<u8> = path[0..end].to_vec()
+        let file: Vec<u8> = beside(dir)
+        let state: u8 = if !p.writes || !p.goes.contains(file) { 0 } else if p.back.contains(lib.text(file)?) { 2 } else { 1 }
+        p.open.push((dir, state))
+    }
+}
+
+/// The rule by which the next file is written.
+pub fn Patching.rule(mut p: Patching, repo: lib.Repo, path: [u8]) -> Rule needs { std.sys.Env, std.os.Libc } fails { lib.Pass } {
+    p.enter(path)?
+    let end: u64 = path.len
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    let states: Vec<u8> = [state for (_, state) in p.open]
+    let all: Vec<Vec<u8>> = [path.to_vec()]
+    // The files of one folder share their rules.
+    if p.now.is_none() || !std.bytes.eq(p.at, path[0..end]) || p.states != states {
+        let left: Map<str, Vec<u8>> = p.known.clone()
+        for (dir, state) in p.open {
+            if state == 0 { continue }
+            let file: str = lib.text(beside(dir))?.clone()
+            left.insert(file.clone(), if state == 2 { p.back.lookup(file) ?? [] } else { [] })
+        }
+        let s: Source = inward(repo, all, left)?
+        p.filters = s.filters.clone()
+        p.now = .Some(move s)
+        p.at = path[0..end].to_vec()
+        p.states = move states
+    }
+    let .Some(s) = p.now else { fail lib.Pass {} }
+    judge(s, all)?
+    rule_of(s, p.auto, p.crlf, path)?
+}
+
+/// [[Patching.rule]] for an object that is written. What an attributes file then says counts for the files after it.
+pub fn Patching.write(mut p: Patching, repo: lib.Repo, mut store: lib.Store, path: [u8], id: lib.Oid) -> Rule needs { bit.filters.Sys } fails { lib.Pass } {
+    let r: Rule = p.rule(repo, path)?
+    if p.goes.contains(path.to_vec()) {
+        let data: Vec<u8> = lib.read_object(mut store, id)?.data.view_of().to_vec()
+        let _ = p.fill(repo, mut store, path, r, id, data)?
+    }
+    r
+}
+
+/// Notes what an attributes file will have in it, and returns that.
+pub fn Patching.fill(mut p: Patching, repo: lib.Repo, mut store: lib.Store, path: [u8], r: Rule, id: lib.Oid, data: Vec<u8>) -> Vec<u8> needs { bit.filters.Sys } fails { lib.Pass } {
+    let body: Vec<u8> = dress(data, r, id) ?? data.clone()
+    if r.filter != 0 {
+        let alone: bit.filters.Made = bit.filters.run(p.filters, repo, mut store, [bit.filters.Job { path: path.to_vec(), filter: r.filter, out: true, source: .Bytes { data: body.clone() } }])?
+        let got: Result<Option<Vec<u8>>, lib.Pass> = try alone.of(0)
+        alone.close()
+        if got? is .Some(d) { body = d }
+    }
+    p.back.insert(lib.text(path)?.clone(), body.clone())
+    body
 }
 
 /// Leaves the folders that `path` isn't in, and reads the rules of those on the way to it.

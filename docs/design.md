@@ -159,6 +159,7 @@ If a file can't be had, because the remote is gone, no longer has it or breaks o
 
 ### Known differences
 
+- **A patch between stored versions shows what is stored.** git prints the file on the disk instead when it looks unchanged. Where an attributes file is missing or has changed since, its patch then has other line ends than the objects, and git's own `stash push -- PATH` can't take the changes out. bit prints the objects, and the stash works.
 - **Sparse checkouts** cost git some work that bit keeps:
   - A switch or merge that brings a file where an untracked one is: git writes over it, and warns that it didn't. bit refuses, as both do elsewhere.
   - `stash pop` of a change to a file that is left out: git can drop the stash without bringing the change back. bit writes the file.

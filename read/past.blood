@@ -53,8 +53,9 @@ pub fn stashed(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { lib.ReadSys
         name = w
     }
     let digits: str = if name.is_empty() { "0" } else if name.starts_with("stash@{") && name.ends_with("}") { name[7..name.len() - 1].clone() } else if name.starts_with("refs/stash@{") && name.ends_with("}") { name[12..name.len() - 1].clone() } else { name.clone() }
-    if digits.len() > 6 { fail lib.Pass {} }
-    let which: u64 = std.num.parse_u64(digits) catch { _ => fail lib.Pass {} }
+    // Anything else is a commit that looks like a stash.
+    let which: Option<u64> = if digits.len() > 6 { .None } else { try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None } }
+    if which.is_none() && name.contains("@{") { fail lib.Pass {} }
     let plain: bool = options.is_empty()
     if plain { options.push(bit.sys.words(["--stat"])[0].clone()) }
     for a in bit.sys.words(["HEAD", "HEAD"]) { options.push(a.clone()) }
@@ -64,13 +65,26 @@ pub fn stashed(args: Vec<std.bytes.Bytes>, from: u64) -> Job needs { lib.ReadSys
 }
 
 /// The changes of one stash, from the commit it was made on.
-pub fn show_stash(which: u64, name: str, move q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
+pub fn show_stash(which: Option<u64>, name: str, move q: DiffQuery, start: lib.Start) -> u8 needs { std.sys.Process, bit.sys.ProcSys, bit.lock.LockSys, std.sys.Fs, std.sys.ProcSys, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass } {
     let repo: lib.Repo = lib.open_work(start)?
     if repo.config.flag("stash", .None, "showincludeuntracked", false)? || !repo.prefix.is_empty() && repo.config.flag("diff", .None, "relative", false)? { fail lib.Pass {} }
     if q.usual {
         q.shape.stat = repo.config.flag("stash", .None, "showstat", true)?
         q.shape.patch = repo.config.flag("stash", .None, "showpatch", false)?
         if !q.shape.stat && !q.shape.patch { return 0 }
+    }
+    let .Some(which) = which else {
+        let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+        let found: Result<lib.Oid, lib.Pass> = try {
+            let id: lib.Oid = bit.names.one(repo, mut store, name)?
+            let n: u64 = lib.read_commit(mut store, id)?.parents.len()
+            if n != 2 && n != 3 { fail lib.Pass {} }
+            id
+        }
+        lib.close_store(move store)
+        let id: lib.Oid = found?
+        q.words = ["${id.hex()}^1", id.hex().clone()]
+        return diff(move q, lib.Start { at: 0, folders: [], sets: start.sets.clone() })?
     }
     let lines: Vec<lib.LogLine> = lib.read_reflog(repo, "refs/stash")? ?? []
     if lines.is_empty() {

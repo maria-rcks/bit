@@ -251,7 +251,10 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     if q.untracked {
         let list: Vec<bit.write.add.Item> = []
         for n in new { list.push(bit.write.add.Item { path: n.clone(), st: std.os.lstat_bytes(n) catch { std.os.Errno { .. } => fail lib.Pass {} } }) }
-        files = bit.write.add.store(repo, other, list, sync, false, "Cannot save the current worktree state\n")?
+        // They go into an index of their own, which has no attributes files.
+        let apart: lib.Repo = repo.clone()
+        apart.index = ""
+        files = bit.write.add.store(apart, other, list, sync, false, "Cannot save the current worktree state\n")?
         files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     }
     let puts: Vec<bit.index.Put> = bit.write.add.store(repo, ix, items, sync, false, "Cannot save the current worktree state\n", gone)?
@@ -303,11 +306,21 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     if !specs.is_empty() || q.staged {
         for i in 0..gone.len() { if (added[i] || (gone[i] && !q.staged)) && lib.covers(specs, ix.path(ix.entries[i])) { back.push(ix.path(ix.entries[i]).to_vec()) } }
         for p in before { if lib.covers(specs, p.path) { back.push(p.path.clone()) } }
-        if !q.staged { for p in puts { back.push(p.path.clone()) } }
+        // One that was only touched is no change.
+        if !q.staged { for p in puts { if !(ix.at(p.path) is .Some(i) && ix.entries[i].id == p.id && ix.entries[i].mode == p.mode) { back.push(p.path.clone()) } } }
     }
-    for i in 0..gone.len() { if added[i] { gone[i] = false } }
+    // Staged, and no longer on the disk.
+    let vanished: Set<Vec<u8>> = Set.new()
+    for i in 0..gone.len() { if added[i] && gone[i] { let _ = vanished.insert(ix.path(ix.entries[i]).to_vec()); gone[i] = false } }
     if !q.staged && !ix.merge(gone, puts) { fail lib.Pass {} }
     let work: lib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
+    // What differs from the last commit is taken back with a patch. The rest of `back` is only different in the index.
+    let patch: Set<Vec<u8>> = Set.new()
+    if !specs.is_empty() && !q.staged {
+        let (now, was): (Vec<bool>, Vec<bit.index.Put>) = bit.trees.changes(ix, mut store, commit.tree)?
+        for i in 0..now.len() { let p: Vec<u8> = ix.path(ix.entries[i]).to_vec(); if now[i] && lib.covers(specs, p) && (!vanished.contains(p.clone()) || before_has(was, p)) { let _ = patch.insert(move p) } }
+        for p in was { if lib.covers(specs, p.path) { let _ = patch.insert(p.path.clone()) } }
+    } else { for b in back { let _ = patch.insert(b.clone()) } }
     let title: std.bytes.Bytes = std.bytes.Bytes.new()
     if q.message.len() > 0 { title.push_str("On $branch: "); title.push_bytes(q.message) } else { title.push_str("WIP on "); title.push_bytes(on) }
     let id: lib.Oid = record(mut store, mut w, work, parents, author, who, b"", title, false)?
@@ -345,12 +358,16 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
     else if !back.is_empty() {
         // Files that are only in the index or only in the commit, both by their whole names.
         let words: Vec<str> = ["restore", "--source=${head.hex()}", "--staged", "--worktree", "--"]
+        let rest: Vec<str> = ["restore", "--source=${head.hex()}", "--staged", "--"]
         let seen: Set<Vec<u8>> = Set.new()
-        for b in back { if seen.insert(b.clone()) { words.push(":(top,literal)${lib.text(b)?}") } }
-        if settle(.Restore, words) != 0 { return stuck() }
+        for b in back { if seen.insert(b.clone()) { if patch.contains(b.clone()) { words.push(":(top,literal)${lib.text(b)?}") } else { rest.push(":(top,literal)${lib.text(b)?}") } } }
+        if rest.len() > 4 && settle(.Restore, rest) != 0 { return stuck() }
+        if words.len() > 5 && settle(.Restore, words, true) != 0 { return stuck() }
         // This one ends with a `reset` of nothing, which the reflog shows.
         if q.staged && settle(.Reset, ["reset", "-q"]) != 0 { return stuck() }
     }
+    // git has nothing to take back then, and says so.
+    if !specs.is_empty() && !q.staged && patch.is_empty() && new.is_empty() { std.sys.Stdio.eprintln("error: No valid patches in input (allow with \"--allow-empty\")"); return 1 }
     if !q.keep { return 0 }
     if !specs.is_empty() {
         let bad: str = unknown(repo, q, specs, tracked)?
@@ -365,10 +382,10 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
 priv fn before_has(before: Vec<bit.index.Put>, path: [u8]) -> bool { for p in before { if std.bytes.eq(p.path, path) { break true } } else { false } }
 
 /// Brings files and index to what they should be, once all is safe.
-priv fn settle(command: bit.write.checkout.Command, words: Vec<str>) -> u8
+priv fn settle(command: bit.write.checkout.Command, words: Vec<str>, back: bool = false) -> u8
     needs { bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
-    match bit.write.checkout.run(command, bit.sys.words(words)) { .Done { status } => if status == 0 { 0 } else { 1 }, .Original => if bit.write.worktree.beside(words) == 0 { 0 } else { 1 } }
+    match bit.write.checkout.run(command, bit.sys.words(words), back) { .Done { status } => if status == 0 { 0 } else { 1 }, .Original => if bit.write.worktree.beside(words) == 0 { 0 } else { 1 } }
 }
 
 /// For when the changes are in the stash, but couldn't be taken out of the files. Nobody may have to guess where they are, with `-q` neither.

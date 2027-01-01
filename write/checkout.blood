@@ -44,6 +44,8 @@ struct Ask {
     plain: bool = true
     /// Nothing is in the working tree yet: the last step of a clone.
     fresh: bool = false
+    /// `stash` takes changes back, which git does with a patch. All of the files named are changed.
+    back: bool = false
     /// It is a merge that asks.
     merging: bool = false
     /// To print before a refusal.
@@ -71,12 +73,13 @@ struct Target { name: str, id: lib.Oid, tree: lib.Oid, branch: Option<str> }
 /// Where `HEAD` was.
 struct Old { branch: Option<str>, id: Option<lib.Oid>, tree: Option<lib.Oid> }
 
-pub fn run(command: Command, args: Vec<std.bytes.Bytes>) -> bit.Outcome
+pub fn run(command: Command, args: Vec<std.bytes.Bytes>, back: bool = false) -> bit.Outcome
     needs { std.sys.Process, bit.lock.LockSys, bit.sys.ProcSys, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks }
 {
     let start: i32 = std.os.Libc.open(".", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return .Original }
     let done: bit.Outcome = try {
         let q: Ask = if command is .Reset { parse_reset(args)? } else { parse(command, args)? }
+        q.back = back
         let repo: lib.Repo = if command is .Reset && q.reach is .Soft { bit.env.open_bare()? } else { bit.env.open_shared()? }
         // Paths are seen from the top from here on.
         if repo.prefix.len() > 0 {
@@ -526,6 +529,28 @@ priv fn mark_ends(repo: lib.Repo, ix: bit.index.Index, mut store: lib.Store, mut
     bit.files.prepare(repo, mut store, mut writes, going)?
 }
 
+/// The rules by which changed files go back to what they were, see [[bit.outgoing.Patching]].
+priv fn rules_back(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, chosen: Vec<bool>, gone: Vec<Vec<u8>>, mut filters: Vec<bit.filters.Filter>) -> Map<Vec<u8>, bit.outgoing.Rule>
+    needs { bit.filters.Sys } fails { lib.Pass }
+{
+    let names: Vec<Vec<u8>> = gone.clone()
+    for i in 0..ix.entries.len() { if chosen[i] { names.push(ix.path(ix.entries[i]).to_vec()) } }
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    // Our lock on the index is as old as the index that git would have written by now.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code("${bit.env.index_of(repo)?}.lock", mut st) != 0 { fail lib.Pass {} }
+    let way: bit.outgoing.Patching = bit.outgoing.Patching.taking_back(repo, ix, names, std.sys.stat_mtime(st).sec)?
+    let out: Map<Vec<u8>, bit.outgoing.Rule> = Map.new()
+    for i in 0..ix.entries.len() {
+        if !chosen[i] { continue }
+        let e: bit.index.Entry = ix.entries[i]
+        let plain: bool = (e.mode & 0o170000u32) == 0o100000u32
+        out.insert(ix.path(e).to_vec(), if plain { way.write(repo, mut store, ix.path(e), bit.trees.short(e.id)?)? } else { bit.outgoing.Rule { turns: '-', crlf: false } })
+    }
+    filters = way.filters.clone()
+    out
+}
+
 priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<lib.Oid>, specs: Vec<lib.Spec>, path: str, to_disk: bool) -> Restore
     needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys, std.tasks.Tasks } fails { lib.Pass }
 {
@@ -616,6 +641,8 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
     let course: bit.outgoing.Course = bit.outgoing.Course.new(repo, ix, parting)?
     let rules: Vec<bit.outgoing.Rule> = []
     let passed: u64 = 0
+    let filters: Vec<bit.filters.Filter> = []
+    let taken: Map<Vec<u8>, bit.outgoing.Rule> = if q.back { rules_back(repo, mut store, ix, chosen, gone, mut filters)? } else { Map.new() }
     for i in 0..ix.entries.len() {
         if !chosen[i] { continue }
         let e: bit.index.Entry = ix.entries[i]
@@ -633,7 +660,7 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             if bit.modules.is_one(e.mode) { continue }
         }
         if in_the_way(ix.path(e), leaving) is .Some(other) { if !clear.contains(other) { clear.push(other) } }
-        if e.stage() == 0 && intact(repo, mut store, ix, e, mut raw, mut course)? { fresh.push(i); continue }
+        if !q.back && e.stage() == 0 && intact(repo, mut store, ix, e, mut raw, mut course)? { fresh.push(i); continue }
         // git would delete a whole folder to make room for a file.
         if std.os.lstat_bytes_code(ix.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !bit.modules.is_one(e.mode) {
             if holds_repository(lib.text(ix.path(e))?, 0)? { fail lib.Pass {} }
@@ -641,12 +668,13 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         }
         writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
         let plain: bool = (e.mode & 0o170000u32) == 0o100000u32
+        if q.back { rules.push(taken.lookup(ix.path(e).to_vec()) ?? { fail lib.Pass {} }); continue }
         if plain && bit.outgoing.speaks(ix.path(e)) { course.turn(ix.path(e)) }
         rules.push(if plain { course.rule(repo, ix.path(e))? } else { bit.outgoing.Rule { turns: '-', crlf: false } })
     }
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
-    let going: bit.outgoing.Going = bit.outgoing.Going { rules: move rules, filters: course.filters.clone() }
+    let going: bit.outgoing.Going = bit.outgoing.Going { rules: move rules, filters: if q.back { move filters } else { course.filters.clone() } }
     bit.files.prepare(repo, mut store, mut writes, going)?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
     Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, clear: move clear, torn }

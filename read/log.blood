@@ -5,6 +5,8 @@ namespace read
 pub enum LogKind { Log, Show, RevList }
 
 pub struct LogQuery {
+    /// A format with a name that isn't one of git's.
+    unknown: str = ""
     /// `--ancestry-path`.
     between: bool = false
     /// `--show-signature`, where it is said.
@@ -301,6 +303,15 @@ priv fn LogQuery.habits(mut q: LogQuery, c: lib.Config) fails { lib.Pass } {
     if q.merge_diffs == 'm' && c.find("log", .None, "diffmerges").is_some() { fail lib.Pass {} }
 }
 
+/// Ends the command when a format was asked for by a name that nobody knows.
+priv fn LogQuery.known(q: LogQuery, c: lib.Config) needs { std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+    if q.unknown.is_empty() { return }
+    for s in c.settings { if std.bytes.eq(lib.lower(c.section(s)), b"pretty") { fail lib.Pass {} } }
+    // The start of a name will do.
+    for one in ["oneline", "short", "medium", "full", "fuller", "raw", "reference", "email", "mboxrd"] { if one.starts_with(q.unknown) { fail lib.Pass {} } }
+    lib.die("fatal: invalid --pretty format: ${q.unknown}\n")
+}
+
 priv fn set_format(mut q: LogQuery, value: str) fails { lib.Pass } {
     q.formatted = true
     q.ends = false
@@ -316,7 +327,7 @@ priv fn set_format(mut q: LogQuery, value: str) fails { lib.Pass } {
     } else {
         custom = false
         q.layout = if value.eq("oneline") { .Oneline } else if value.eq("short") { .Short } else if value.eq("medium") { .Medium }
-            else if value.eq("full") { .Full } else if value.eq("fuller") { .Fuller } else if value.eq("raw") { .Raw } else if value.eq("reference") { .Custom } else { fail lib.Pass {} }
+            else if value.eq("full") { .Full } else if value.eq("fuller") { .Fuller } else if value.eq("raw") { .Raw } else if value.eq("reference") { .Custom } else { q.unknown = value.clone(); .Medium }
         if value.eq("reference") {
             q.format = std.bytes.of_str("%h (%s, %ad)")
             if q.dates == .Usual { q.dates = lib.parse_dates("short", mut q.pattern)? }
@@ -353,8 +364,10 @@ pub fn log(move q: LogQuery, start: lib.Start) -> u8 needs { std.sys.Signals, bi
     if q.piped { take_lines(mut q)? }
     // The plumbing listens to none of these.
     if q.kind != .RevList { q.habits(repo.config)? }
+    q.known(repo.config)?
     if q.stashes && repo.no_files() { return lib.complain("fatal: this operation must be run in a work tree\n") }
     let attributes: lib.Attributes = q.shape.attributes(repo, false)
+    attributes.alone = true
     if q.shape.any() { attributes.check_top()? }
     let packed: std.ReadMap = lib.map_file("${repo.common}/packed-refs")? ?? std.ReadMap.empty()
     defer lib.unmap(move packed)
@@ -888,6 +901,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
     // The trees of commits side by side, and files changed again and again, are built on each other.
     if finds || q.paths.len() > 0 || (q.shape.any() && q.kind == .Log && q.most > 1) { store.kept.on = true }
     let attributes: lib.Attributes = q.shape.attributes(repo, false)
+    attributes.alone = true
     let picked: Vec<u64> = []
     // What `show` was asked for that is no commit, each before the commit with this place in `picked`.
     let aside: Vec<(u64, Aside)> = []
@@ -992,6 +1006,7 @@ priv fn print_log(mut q: LogQuery, repo: lib.Repo, packed: std.ReadMap, mut stor
             let .Some((_, start)) = tip_of(q.words, .Lines, repo, packed, mut store, mut history)? else { fail lib.Pass {} }
             let at: u64 = history.load(mut store, start)?
             let kinds: lib.Attributes = lib.Attributes.new(repo, false, false)
+            kinds.alone = true
             let lines: Vec<Stretch> = asked_lines(q.lines, repo, history.commits[at].tree, mut store, mut kinds)?
             let list: Vec<u64> = []
             while walk.step(mut store, mut history)? is .Some(i) { list.push(i) }
