@@ -78,11 +78,18 @@ priv fn make(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, q: Ask) 
     }
     for t in tips { let to: lib.Oid = lib.peel(mut store, t.id)?; w.start(mut store, mut h, to, t.hidden)? }
     let list: Vec<u64> = w.whole(mut store, mut h)?
+    let limited: bool = false
+    let all: Set<lib.Oid> = Set.new()
+    for i in list { let _ = all.insert(h.commits[i].id) }
+    for k in 0..q.words.len() {
+        let one: str = if (q.words[k] == "-n" || q.words[k] == "--max-count") && k + 1 < q.words.len() { "-n${q.words[k + 1]}" } else { q.words[k].clone() }
+        if limit_of(one)? is .Some(n) { if n < list.len() { list.truncate(n); limited = true } } }
     let sent: Set<lib.Oid> = Set.new()
     for i in list { let _ = sent.insert(h.commits[i].id) }
     let edge: Vec<lib.Oid> = []
     let seen: Set<lib.Oid> = Set.new()
     for i in list { for p in h.commits[i].parents { if !sent.contains(p) && seen.insert(p) { edge.push(p) } } }
+    if limited { for e in edge { known.push(e) } }
     let head: std.bytes.Bytes = std.bytes.Bytes.new()
     head.push_str(if q.version == 3 { "# v3 git bundle\n@object-format=sha1\n" } else { "# v2 git bundle\n" })
     // The last one found comes first.
@@ -94,7 +101,8 @@ priv fn make(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, q: Ask) 
     for t in tips { if t.hidden { let _ = hidden.insert(t.id) } }
     for t in tips {
         if t.hidden || !done.insert(t.name.clone()) { continue }
-        if hidden.contains(t.id) || (lib.peel(mut store, t.id)? == t.id && !sent.contains(t.id)) { continue }
+        if hidden.contains(t.id) { continue }
+        if lib.peel(mut store, t.id)? == t.id && !sent.contains(t.id) { if all.contains(t.id) { std.sys.Stdio.eprintln("warning: ref '${t.name}' is excluded by the rev-list options") }; continue }
         // Only what has the name of a ref is listed.
         if t.name.contains("@{") || t.name == "@" { fail lib.Pass {} }
         let .Some(full) = lib.whole_name(repo, packed, t.name)? else { continue }
@@ -136,9 +144,15 @@ priv fn make(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, q: Ask) 
 }
 
 /// What the words after the file name mean: names, `A..B`, `^A`, `--not`, `--all`, `--branches`, `--tags` and `--remotes`.
+/// How many commits at most, for `-3` and the like.
+priv fn limit_of(w: str) -> Option<u64> fails { lib.Pass } {
+    let n: str = if w.starts_with("--max-count=") { w[12..].clone() } else if w.starts_with("-n") && w.len() > 2 { w[2..].clone() } else if w.len() > 1 && w.starts_with("-") && w.byte(1) >= '0' && w.byte(1) <= '9' { w[1..].clone() } else { return .None }
+    .Some(std.num.parse_u64(n) catch { _ => fail lib.Pass {} })
+}
+
 priv fn tips_of(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut h: lib.History, words: Vec<str>) -> Vec<Tip> needs { Sys } fails { lib.Pass, Stop } {
     let out: Vec<Tip> = []
-    let not: bool = false
+    let (not, counted): (bool, bool) = (false, false)
     for w in words {
         let all: str = match w { "--all" => "refs/", "--branches" => "refs/heads/", "--tags" => "refs/tags/", "--remotes" => "refs/remotes/", _ => "" }
         if !all.is_empty() {
@@ -148,6 +162,18 @@ priv fn tips_of(repo: lib.Repo, packed: std.ReadMap, mut store: lib.Store, mut h
             continue
         }
         if w == "--not" { not = !not; continue }
+        if counted { counted = false; continue }
+        if w == "-n" || w == "--max-count" { counted = true; continue }
+        if limit_of(w)? is .Some(_) { continue }
+        if w.ends_with("^!") && w.len() > 2 && !w.starts_with("^") {
+            // One commit without those before it.
+            let name: str = w[0..w.len() - 2].clone()
+            if bit.names.doubtful(repo, name)? { fail lib.Pass {} }
+            let id: lib.Oid = lib.name_rev(repo, packed, mut store, mut h, name)?.id catch { _ => fail lib.Pass {} }
+            out.push(Tip { name, id, hidden: not })
+            for p in lib.read_commit(mut store, lib.peel(mut store, id)?)?.parents { out.push(Tip { name: p.hex(), id: p, hidden: !not }) }
+            continue
+        }
         if w.starts_with("-") || w.contains("...") || w.is_empty() { fail lib.Pass {} }
         let dots: u64 = std.bytes.find(w, 0, w.len(), "..")
         let parts: Vec<(str, bool)> = if dots < w.len() { [(w[0..dots].clone(), !not), (w[dots + 2..].clone(), not)] } else if w.starts_with("^") { [(w[1..].clone(), !not)] } else { [(w.clone(), not)] }
