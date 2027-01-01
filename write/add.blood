@@ -789,7 +789,7 @@ pub fn load(path: [u8], st: std.sys.CStat, link: Option<view std.bytes.Bytes>, m
 
 /// Raises `Pass` when a filter could make one of these files differ from its object without having changed. Those whose line ends a rule
 /// converts are marked to be looked at again.
-pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) needs { std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
     if r.odd.len() + r.same.len() == 0 { return }
     // An attributes file that only the index has counts too.
     if std.os.env_bytes("GIT_INDEX_FILE").is_some() { fail lib.Pass {} }
@@ -799,5 +799,25 @@ pub fn unconverted(repo: lib.Repo, mut ix: bit.index.Index, r: bit.index.Racy) n
     bit.outgoing.entering(repo, paths)?
     let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, paths)?
     if turns.none() { return }
-    for p in paths { if !turns.rule(p)?.idle() { if ix.at(p) is .Some(i) { ix.entries[i].size = 0 } } }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let done: Result<(), lib.Pass> = try {
+        for p in paths {
+            if turns.rule(p)?.idle() { continue }
+            let .Some(i) = ix.at(p) else { continue }
+            // Its size was the noted one a moment ago. It stays noted when the file is stored as what the index has.
+            let name: std.bytes.Bytes = std.bytes.Bytes.new()
+            name.push_str("${repo.root}/")
+            name.push_bytes(p)
+            ix.entries[i].size = 0
+            let st: std.sys.CStat = std.os.lstat_bytes(name) catch { std.os.Errno { .. } => continue }
+            if !load(name, st, .None, mut raw) { continue }
+            let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+            let turned: Option<Vec<u8>> = bit.outgoing.taken_in(repo, mut store, p, raw.view_of()[from..], .Some(bit.trees.short(ix.entries[i].id)?))?
+            let same: bool = if turned is .Some(d) { git.Oid.hash_object(.Sha1, .Blob, d) == ix.entries[i].id } else { git.Oid.from_sha1(std.crypto.sha1(raw)) == ix.entries[i].id }
+            if same { ix.entries[i].size = (std.sys.stat_size(st) & 0xFFFFFFFF).to_u32() }
+        }
+    }
+    lib.close_store(move store)
+    done?
 }

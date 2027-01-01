@@ -56,6 +56,8 @@ pub struct Changes {
     pub modules: Map<Vec<u8>, bit.modules.State> = Map.new()
     /// Files that nobody knows don't count in submodules either.
     pub known_only: bool = false
+    /// Files that count as changed by their size and have the very bytes of the object.
+    pub alike: Set<Vec<u8>> = Set.new()
     /// What is said about one instead of a patch, where that was asked for.
     pub told: Map<Vec<u8>, std.bytes.Bytes> = Map.new()
 }
@@ -71,6 +73,18 @@ pub fn Changes.disk(c: Changes, name: [u8]) -> Vec<u8> needs { lib.StatSys, std.
     if link_on_disk(name) is .Some(to) { return to }
     let .Some(data) = read_small(text(name)?, 268435456)? else { fail Pass {} }
     std.bytes.Bytes.into_vec(move data)
+}
+
+/// Leaves out the files on disk that are stored as what they were. `diff` has nothing to say about them.
+pub fn Changes.drop_same(mut c: Changes) {
+    let same: Set<Vec<u8>> = Set.new()
+    for i in 0..c.list.len() {
+        let e: Changed = c.list[i]
+        if !e.new.on_disk || e.old.mode != e.new.mode { continue }
+        let name: Vec<u8> = std.slice.to_vec(c.name(i))
+        if c.alike.contains(name) || (if c.turned.lookup(name) is .Some(d) { hash_blob(d) == e.old.id } else { false }) { let _ = same.insert(name) }
+    }
+    if same.len() > 0 { c.leave_out(same) }
 }
 
 /// Where a link leads, or nothing when it is none.
@@ -297,6 +311,12 @@ pub fn disk_by_times(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Change
         for i in 0..states.len() { if states[i] == MODULE { states[i] = asked[i] } }
     }
     let st: std.sys.CStat = std.sys.zero_stat()
+    // What looks unchanged and is as new as the index is read, and a filter may make the same of it.
+    let close: Vec<u8> = [if (states[i] == PLAIN || states[i] == RUNS || states[i] == DOUBT) && std.os.lstat_bytes_code(index.name(i), mut st) == 0 && index.rows.same_seconds(index.bytes(), index.entry(i), st) { DOUBT } else { SAME } for i in 0..states.len()]
+    if close.contains(DOUBT) {
+        settle_doubt(repo, index, mut close)?
+        for i in 0..states.len() { if close[i] == TOUCHED { states[i] = SAME } else if close[i] != SAME { states[i] = close[i] } }
+    }
     for i in 0..states.len() {
         if states[i] == SAME || states[i] == EQUAL { continue }
         let e: IndexEntry = index.entry(i)
@@ -442,6 +462,9 @@ priv const EQUAL: u8 = 7
 pub const MODULE: u8 = 8
 /// A link that is new or leads somewhere else.
 pub const LINK: u8 = 9
+/// The bytes of the object, in a file that should have another size.
+priv const SIZED: u8 = 10
+priv const SIZED_RUNS: u8 = 11
 
 /// Looks at every entry's file. An entry whose file has other facts than the index remembers is
 /// compared by content.
@@ -480,7 +503,7 @@ pub fn same_on_disk(index: Index) -> bool needs { std.os.Libc, StatSys, std.task
 /// What is left to say about the files [[look_at_disk]] had to read.
 pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Changes) -> Vec<u8> needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     // A filter or `ident` can make another file of what was read.
-    let some: Vec<u64> = [i for i in 0..states.len() if states[i] == PLAIN || states[i] == RUNS || states[i] == TOUCHED || states[i] == EQUAL]
+    let some: Vec<u64> = [i for i in 0..states.len() if states[i] == PLAIN || states[i] == RUNS || states[i] == TOUCHED || states[i] == EQUAL || states[i] == SIZED || states[i] == SIZED_RUNS]
     if !some.is_empty() {
         let turns: bit.outgoing.Turns = bit.outgoing.turns(repo, [std.slice.to_vec(index.name(i)) for i in some])?
         if !turns.none() { for i in some { let r: bit.outgoing.Rule = turns.rule(index.name(i))?; if r.filter != 0 || r.ident { states[i] = DOUBT } } }
@@ -509,6 +532,7 @@ pub fn settle_states(repo: Repo, index: Index, move states: Vec<u8>, mut out: Ch
         }
     }
     for i in 0..states.len() {
+        if states[i] == SIZED || states[i] == SIZED_RUNS { let _ = out.alike.insert(std.slice.to_vec(index.name(i))); states[i] = if states[i] == SIZED { PLAIN } else { RUNS } }
         if states[i] == TOUCHED || states[i] == EQUAL { out.stale = true }
         if states[i] != SAME && states[i] != GONE && states[i] != DIRECTORY && states[i] != MODULE { out.looked.push(text(index.name(i))?) }
         if states[i] == TOUCHED || states[i] == EQUAL { states[i] = SAME }
@@ -605,6 +629,8 @@ priv fn disk_state(rows: Rows, d: [u8], specs: Vec<Spec>, i: u64, mut folder: st
             && rows.fact(d, e, 0) == (std.sys.stat_ctime(st).sec.to_u64() & 0xFFFFFFFF) { return DOUBT }
         return changed
     }
+    // Where line ends are converted the bytes of the object aren't those a file should have. git goes by the size it remembers.
+    if rows.fact(d, e, 36) != 0 && rows.fact(d, e, 36) != data.len() { return if runs { SIZED_RUNS } else { SIZED } }
     if rows.same_facts(d, e, st) { EQUAL } else { TOUCHED }
 }
 
