@@ -44,6 +44,19 @@ fn under_file(ix: bit.index.Index, path: [u8]) -> bool {
     false
 }
 
+/// Refuses where a folder that nobody knows all of is in the place of a file.
+fn full_folder(repo: lib.Repo, ix: bit.index.Index, name: Vec<u8>) needs { Sys } fails { lib.Pass, Stop } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_bytes_code(name, mut st) != 0 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { return }
+    let known: Set<Vec<u8>> = Set.new()
+    for p in below(ix, name) { let _ = known.insert(p.clone()) }
+    let shown: str = lib.text(name)?
+    if bit.write.checkout.holds_work(repo, shown, known, 0)? { fail Stop { text: "error: Updating '$shown' would lose untracked files in it" } }
+}
+
+/// Whether a path is a folder of other files there, or lies below one.
+pub fn tangled(ix: bit.index.Index, path: [u8]) -> bool { under_file(ix, path) || !below(ix, path).is_empty() }
+
 const OVER: str = "would be overwritten by merge. Cannot merge."
 
 /// One tree: the index becomes it.
@@ -154,23 +167,41 @@ fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store)
     let all: Vec<Vec<u8>> = [n.clone() for n in names.items_view()]
     all.sort_by { a, b => std.bytes.cmp(a, b) }
     let gone: Vec<bool> = Vec.filled(ix.entries.len(), false)
+    let cleared: Set<Vec<u8>> = Set.new()
     let puts: Vec<bit.index.Put> = []
     let clashes: Vec<bit.index.Clash> = []
     let again: Vec<Vec<u8>> = []
     let st: std.sys.CStat = std.sys.zero_stat()
     for name in all {
-        let now: Blob = at(ix, name)
+        // Gone with the folder it was in.
+        let now: Blob = if ix.at(name) is .Some(i) && !gone[i] { at(ix, name) } else { nothing() }
         let fate: Fate = match trees.len() { 1 => one(now, at(trees[0], name)), 2 => two(now, at(trees[0], name), at(trees[1], name), first), _ => three(now, at(trees[0], name), at(trees[1], name), at(trees[2], name), q.aggressive) }
-        // A file where others have a folder, or the other way round.
-        if trees.len() > 1 && now.mode == 0 && fate is .Take { .. } {
-            for p in below(ix, name) { if at(trees[trees.len() - 2], p).mode == 0 { fail Stop { text: "error: Entry '${std.text.from_utf8_lossy(p)}' $OVER" } } }
-            if trees.len() == 3 && (!below(trees[0], name).is_empty() || !below(trees[1], name).is_empty() || under_file(trees[0], name) || under_file(trees[1], name)) { fate = .Torn { sides: [at(trees[0], name), at(trees[1], name), at(trees[2], name)] } }
+        let n: u64 = trees.len()
+        // A path that only one side has is taken, unless a file is in the place of its folder, or a folder in its own, in the base or on the other side.
+        if n == 3 {
+            let (base, ours, theirs): (Blob, Blob, Blob) = (at(trees[0], name), at(trees[1], name), at(trees[2], name))
+            if base.mode == 0 && (ours.mode == 0) != (theirs.mode == 0) && (tangled(trees[0], name) || tangled(trees[if ours.mode == 0 { 1 } else { 2 }], name)) {
+                fate = if now.mode != 0 && now != ours { .Refused { why: OVER } } else { .Torn { sides: [base, ours, theirs] } }
+            }
+            // What is staged where we have it the other way round.
+            if now.mode != 0 && ours.mode == 0 && tangled(trees[1], name) { fate = .Refused { why: OVER } }
         }
-        if trees.len() == 3 && now.mode != 0 {
-            // What is staged where we have a file instead of the folder, or a folder instead of the file.
-            if under_file(trees[1], name) || !below(trees[1], name).is_empty() { fate = .Refused { why: OVER } }
-            // Ours alone, and in the way of theirs.
-            else if !(fate is .Refused { .. }) && at(trees[0], name).mode == 0 && at(trees[2], name).mode == 0 && at(trees[1], name).mode != 0 && (under_file(trees[2], name) || !below(trees[2], name).is_empty()) { fate = .Torn { sides: [nothing(), at(trees[1], name), nothing()] } }
+        // What is staged below a name that becomes a file, or was one. With `-u` it goes where the files are as the index says.
+        if n > 1 && now.mode == 0 && (fate is .Take { .. } || fate is .Drop && at(trees[n - 2], name).mode != 0 && (n == 3 || at(trees[1], name).mode == 0)) {
+            let brings: bool = fate is .Take { .. }
+            // Without the folder on the disk git doesn't look at what the index has in it.
+            let clears: bool = q.files && !q.reset && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32
+            for p in below(ix, name) {
+                let i: u64 = ix.at(p) ?? { continue }
+                if clears { if ix.fresh[i] || std.os.lstat_bytes_code(p, mut st) == std.os.ENOENT { gone[i] = true; let _ = cleared.insert(p.clone()) } else { fail Stop { text: "error: Entry '${std.text.from_utf8_lossy(p)}' $OVER" } }; continue }
+                if !brings || at(trees[n - 2], p).mode != 0 || at(trees[n - 1], p).mode != 0 { continue }
+                // A file that nobody knows is in the way first, which is said below.
+                if n == 2 && q.files && !q.reset && std.os.lstat_bytes_code(name, mut st) == 0 { continue }
+                if n == 2 { fate = .Drop } else { fail Stop { text: "error: Entry '${std.text.from_utf8_lossy(p)}' $OVER" } }
+            }
+        }
+        if fate is .Drop && now.mode == 0 && n == 2 && q.files && !q.reset && at(trees[0], name).mode != 0 && at(trees[1], name).mode == 0 {
+            if bit.write.checkout.in_the_way(name, Set.new()) is .Some(other) { fail Stop { text: "error: Untracked working tree file '${std.text.from_utf8_lossy(other)}' would be removed by merge." } }
         }
         let k: Option<u64> = ix.at(name)
         let shown: str = std.text.from_utf8_lossy(name).clone()
@@ -179,8 +210,9 @@ fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store)
             .Keep => { if q.reset && q.files && trees.len() == 1 { if k is .Some(i) { if !ix.fresh[i] { again.push(name.clone()) } } } },
             _ => {
                 // What is changed on disk would be lost, and so would a file that nobody knows.
-                if k is .Some(i) { if !q.reset && !ix.fresh[i] && std.os.lstat_bytes_code(name, mut st) == 0 { fail Stop { text: "error: Entry '$shown' not uptodate. Cannot merge." } }; gone[i] = true }
+                if k is .Some(i) { if !q.reset && !ix.fresh[i] && std.os.lstat_bytes_code(name, mut st) != std.os.ENOENT { if q.files && fate is .Drop { full_folder(repo, ix, name)? }; fail Stop { text: "error: Entry '$shown' not uptodate. Cannot merge." } }; gone[i] = true }
                 else if q.files && !q.reset && fate is .Take { .. } && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 && !lib.ignored(repo, name, false)? { fail Stop { text: "error: Untracked working tree file '$shown' would be overwritten by merge." } }
+                if k.is_none() && q.files && !q.reset && n > 1 && (fate is .Take { .. } || n == 2 && at(trees[0], name).mode != 0 && at(trees[1], name).mode == 0) { full_folder(repo, ix, name)? }
                 // The old tree had it, and by the rules it goes: but this one was made since.
                 if fate is .Drop && k.is_none() && q.files && !q.reset && (trees.len() == 2 && at(trees[1], name).mode == 0 || trees.len() == 3 && at(trees[1], name).mode != 0) && std.os.lstat_bytes_code(name, mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 && !lib.ignored(repo, name, false)? { fail Stop { text: "error: Untracked working tree file '$shown' would be removed by merge." } }
                 if fate is .Take { v } { puts.push(bit.index.Put { path: name.clone(), mode: v.mode, id: v.id, st: std.sys.zero_stat() }) }
@@ -199,7 +231,7 @@ fn unpack(repo: lib.Repo, q: Ask, mut ix: bit.index.Index, mut store: lib.Store)
     if trees.len() == 1 { next.tree = trees[0].tree.clone() }
     sure(repo, mut next)?
     let kept: Set<Vec<u8>> = Set.new()
-    for c in clashes { let _ = kept.insert(c.path.clone()) }
+    for c in clashes { if !cleared.contains(c.path) { let _ = kept.insert(c.path.clone()) } }
     if q.files { next = written(repo, mut store, ix, move next, again, q, kept)? }
     next.clash(clashes)
     .Some(next)

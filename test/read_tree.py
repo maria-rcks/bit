@@ -1,4 +1,4 @@
-"""read-tree TREE and update-index: ours against real git, byte for byte, on fixed and random trees and states. `speed` times the first."""
+"""read-tree TREE and update-index: ours against real git, byte for byte, on fixed and random trees and states. Also every way a path can be a file in one tree and a folder in another. `speed` times the first."""
 import os, random, re, shutil, subprocess, sys, tempfile
 home = os.path.expanduser('~'); R = os.environ.get('GIT', '/opt/git-2.47.3/bin/git'); O = os.environ.get('BIT', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/dist/git')
 d = tempfile.mkdtemp(prefix='rt-', dir='/dev/shm'); hand = d + '/handoff'; open(hand, 'w').close()
@@ -113,4 +113,40 @@ with cf.ThreadPoolExecutor(14) as pool: wrong = [x for y in pool.map(lambda k: r
 bad += len(wrong); print('\n'.join(x[:900] for x in wrong[:int(os.environ.get('SHOW', 5))])); n += 700
 print(f'update-index: {len(wrong)} differ, {len([l for l in open(hand, "rb").read().splitlines()[handed_before:] if l.split()[0] == b"update-index"])} handed to the original')
 print(f'--reset: 500 states, {len(again)} differ, {handed_before - seen_before} handed to the original')
+# A path and one below it, in every combination over one, two and three trees: nothing, two contents of the file, two of the folder. With no index, each
+# of them in the index, and files that aren't as the index has them. Then the commands that merge, over the same trees.
+import itertools
+KINDS = {'-': {}, 'x': {'p': 'x\n'}, 'y': {'p': 'y\n'}, 'X': {'p/p': 'x\n'}, 'Y': {'p/p': 'y\n'}, 'Z': {'p/p': 'x\n', 'p/q': 'z\n'}}; few = '-xyXY'; store = d + '/kinds'; os.mkdir(store); git('init', '-q', cwd=store)
+def lay(w, k):
+    for n_ in os.listdir(w):
+        if n_ != '.git': (shutil.rmtree if os.path.isdir(f'{w}/{n_}') else os.unlink)(f'{w}/{n_}')
+    for n_, text in {**KINDS[k], 'keep': 'k\n'}.items(): os.makedirs(os.path.dirname(f'{w}/{n_}'), exist_ok=True); open(f'{w}/{n_}', 'w').write(text)
+tree_of = {}
+for k in KINDS: lay(store, k); git('add', '-A', cwd=store); tree_of[k] = git('write-tree', cwd=store)[1].decode().strip()
+made = lambda k, *up: git('commit-tree', tree_of[k], '-m', k, *[x for u in up for x in ('-p', u)], cwd=store)[1].decode().strip()
+roots = {k: made(k) for k in few}; tips = {(o, k): made(k, roots[o]) for o in few for k in few}
+def clash(job):
+    what, ks, state, files = job; got = []
+    for exe in (R, O):
+        w = tempfile.mkdtemp(dir=d); ran = lambda *a: git(*a, cwd=w); ran('init', '-q', '-b', 'main'); open(w + '/.git/objects/info/alternates', 'w').write(store + '/.git/objects\n')
+        if what[0] == 'read-tree':
+            if state != 'none': lay(w, files); ran('read-tree', tree_of[state]); ran('update-index', '-q', '--refresh')
+            a = [*what, *[tree_of[k] for k in ks]]
+        else:
+            for n_, c_ in (('main', tips[ks[0], ks[1]]), ('b', tips[ks[0], ks[2]]), ('o', roots[ks[0]])): ran('update-ref', 'refs/heads/' + n_, c_)
+            ran('reset', '-q', '--hard'); a = what
+            if what[0] == 'stash': ran('checkout', '-qf', roots[ks[0]]); lay(w, ks[2]); ran('add', '-A'); ran('stash', '-q'); ran('checkout', '-qf', 'main')
+            if '-m' in what: ran('checkout', '-qf', 'o'); lay(w, ks[1]); state == 'staged' and ran('add', '-A')
+        r = git(*a, cwd=w, exe=exe); there = sorted((os.path.relpath(f'{x}/{n_}', w), open(f'{x}/{n_}').read()) for x, _, ns in os.walk(w) if '/.git' not in x for n_ in ns)
+        got.append((r[0], r[1] if what[0] == 'merge-tree' else b'', ran('ls-files', '-s')[1], there, ran('log', '--format=%s %T', '-3')[1], ran('stash', 'list')[1])); shutil.rmtree(w)
+    return [] if got[0] == got[1] else [f'DIFF {what} {"".join(ks)} index {state} files {files}: {got[0]} / {got[1]}']
+jobs = []
+for k in (1, 2, 3):
+    for ks in itertools.product(few + 'Z' * (k < 3), repeat=k):
+        for a in (['-m'], ['-m', '-u'], ['-m', '--aggressive'], ['-m', '-i'], ['--reset'], ['--reset', '-u'], ['-m', '-u', '--aggressive'], ['-n', '-m']): jobs += [(['read-tree', *a], ks, s_, s_) for s_ in ['none', *few]]
+        for a in (['-m'], ['-m', '-u'], ['--reset', '-u']): jobs += [(['read-tree', *a], ks, ks[max(k - 2, 0)], w) for w in few if w != ks[max(k - 2, 0)]]
+for ks in itertools.product(few, repeat=3):
+    jobs += [(a, ks, '', '') for a in (['merge', '-q', '--no-edit', 'b'], ['merge', '-q', '--squash', 'b'], ['cherry-pick', 'b'], ['revert', '--no-edit', 'b'], ['rebase', '-q', 'b'], ['stash', 'apply', '-q'], ['stash', 'pop', '-q', '--index'], ['merge-tree', '--write-tree', 'main', 'b'], ['reset', '-q', '--keep', 'b'], ['checkout', '-q', 'b'], ['checkout', '-q', '-m', 'b'])] + [(['checkout', '-q', '-m', 'b'], ks, 'staged', '')]
+with cf.ThreadPoolExecutor(14) as pool: wrong = [x for y in pool.map(clash, jobs) for x in y]
+bad += len(wrong); n += len(jobs); print('\n'.join(x[:900] for x in wrong[:int(os.environ.get('SHOW', 5))])); print(f'a file here and a folder there: {len(jobs)} calls, {len(wrong)} differ')
 print(f'same: {n + 1} trees, {bad} differences; {len(handed)} of {len(words)} handed to the original, {sum(w in odd for w in [h.split()[-1] for h in handed])} of them for odd names'); subprocess.run(['rm', '-rf', d])
