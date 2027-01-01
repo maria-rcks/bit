@@ -64,10 +64,10 @@ fn ask(args: Vec<std.bytes.Bytes>, mut q: Ask) fails { lib.Pass, Stop } {
 }
 
 /// One file to write: the entry, and where it goes.
-struct Job { i: u64, to: Vec<u8> }
+struct Job { i: u64, to: Vec<u8>, rule: bit.outgoing.Rule = bit.outgoing.Rule { turns: '-', crlf: false } }
 
 /// What has been found out so far. `status` is 1 once a file that was asked for stays as it is.
-struct Plan { jobs: Vec<Job> = [], status: u8 = 0, looked: Option<bit.index.Index> = .None, rows: Vec<(Vec<Option<u64>>, str)> = [] }
+struct Plan { jobs: Vec<Job> = [], status: u8 = 0, course: bit.outgoing.Course, rows: Vec<(Vec<Option<u64>>, str)> = [] }
 
 fn work(repo: lib.Repo, mut q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop } {
     lib.ReadSys.chdir(lib.c_path(repo.root)) catch { std.os.Errno { .. } => fail lib.Pass {} }
@@ -93,7 +93,7 @@ fn work(repo: lib.Repo, mut q: Ask) -> u8 needs { Sys } fails { lib.Pass, Stop }
 fn written(repo: lib.Repo, mut q: Ask, path: str, notes: bool) -> (u8, Option<std.bytes.Bytes>) needs { Sys } fails { lib.Pass, Stop } {
     let ix: bit.index.Index = bit.index.load(.Sha1, path) catch { _ => fail lib.Pass {} }
     bit.settings.facts(repo.config, mut ix)?
-    let p: Plan = Plan {}
+    let p: Plan = Plan { course: bit.outgoing.Course.new(repo, ix, [])? }
     // What was asked for before a mistake is still done.
     let wrong: Option<Stop> = .None
     if q.all {
@@ -160,15 +160,15 @@ fn one(repo: lib.Repo, ix: bit.index.Index, q: Ask, from: u64, end: u64, mut p: 
         let sides: Vec<Option<u64>> = [.None, .None, .None]
         for i in from..end { let s: u16 = ix.entries[i].stage(); if s == 0 { return true }; sides[s.to_u64() - 1] = .Some(i) }
         p.rows.push((sides.clone(), lib.text(name)?.clone()))
-        for s in sides { if s is .Some(i) { p.jobs.push(Job { i, to: [] }) } }
+        for s in sides { if s is .Some(i) { plan(repo, ix, i, [], false, mut p)? } }
         return true
     }
     let i: u64 = for k in from..end { if ix.entries[k].stage() == q.stage { break k } } else { return false }
-    if q.temp { p.rows.push(([.Some(i)], lib.text(name)?.clone())); p.jobs.push(Job { i, to: [] }); return true }
+    if q.temp { p.rows.push(([.Some(i)], lib.text(name)?.clone())); plan(repo, ix, i, [], false, mut p)?; return true }
     let to: Vec<u8> = std.slice.to_vec(std.bytes.of_str(q.under))
     to.push_bytes(name)
     let st: std.sys.CStat = std.sys.zero_stat()
-    if std.os.lstat_bytes_code(to, mut st) != 0 { if !q.old { p.jobs.push(Job { i, to }) }; return true }
+    if std.os.lstat_bytes_code(to, mut st) != 0 { if !q.old { plan(repo, ix, i, move to, q.under.is_empty(), mut p)? }; return true }
     let e: bit.index.Entry = ix.entries[i]
     let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
     // The folder of a submodule is left alone.
@@ -177,18 +177,41 @@ fn one(repo: lib.Repo, ix: bit.index.Index, q: Ask, from: u64, end: u64, mut p: 
     if q.stage == 0 && same && !ix.doubtful(e) { return true }
     // Git looks at whole seconds only, and then at the content.
     if q.stage == 0 && q.under.is_empty() && (same || std.sys.stat_mtime(st).sec.to_u64() == e.mtime_s.to_u64() && (std.sys.stat_ino(st) & 0xFFFFFFFF) == e.ino.to_u64() && (std.sys.stat_size(st).to_u64() & 0xFFFFFFFF) == e.size.to_u64()) {
-        if p.looked.is_none() {
-            let now: bit.index.Index = ix.clone()
-            let sides: Vec<bool> = [x.stage() != 0 for x in ix.entries]
-            if !now.merge(sides, []) { fail lib.Pass {} }
-            let _ = now.refresh(repo)?
-            p.looked = .Some(now)
-        }
-        if p.looked is .Some(now) { if now.at(name) is .Some(k) { if now.fresh[k] { return true } } }
+        if holds(repo, ix, e, name, st, mut p)? { return true }
     }
     if !q.force { say(q, "${std.text.from_utf8_lossy(to)} already exists, no checkout"); p.status = 1; return true }
-    p.jobs.push(Job { i, to })
+    plan(repo, ix, i, move to, q.under.is_empty(), mut p)?
     true
+}
+
+/// Notes a file to write, with the rules that count by now. `here`: it goes to its own place.
+fn plan(repo: lib.Repo, ix: bit.index.Index, i: u64, move to: Vec<u8>, here: bool, mut p: Plan) needs { Sys } fails { lib.Pass } {
+    let e: bit.index.Entry = ix.entries[i]
+    let job: Job = Job { i, to }
+    if (e.mode & 0o170000u32) == 0o100000u32 {
+        if here && bit.outgoing.speaks(ix.path(e)) { p.course.turn(ix.path(e)) }
+        job.rule = p.course.rule(repo, ix.path(e))?
+    }
+    p.jobs.push(job)
+}
+
+/// Whether a file that could have changed within the second of the index still is what the index has.
+fn holds(repo: lib.Repo, ix: bit.index.Index, e: bit.index.Entry, name: [u8], st: std.sys.CStat, mut p: Plan) -> bool needs { Sys } fails { lib.Pass } {
+    if (e.mode & 0o170000u32) == 0o120000u32 {
+        let to: Result<std.bytes.Bytes, std.os.Errno> = try bit.sys.read_link(name)
+        return if to is .Ok(t) { git.Oid.hash_object(.Sha1, .Blob, t) == e.id } else { false }
+    }
+    if (e.mode & 0o170000u32) != 0o100000u32 || (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o100000u32 { return false }
+    if ix.mode_for(name, st) != e.mode { return false }
+    let rule: bit.outgoing.Rule = p.course.rule(repo, name)?
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !bit.write.add.load(name, st, .None, mut raw) { return false }
+    let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
+    let id: lib.Oid = bit.trees.short(e.id)?
+    let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
+    let turned: Result<Option<Vec<u8>>, lib.Pass> = try bit.outgoing.taken_by(repo, mut store, p.course.filters, rule, name, raw.view_of()[from..], .Some(id))
+    lib.close_store(move store)
+    if turned? is .Some(d) { git.Oid.hash_object(.Sha1, .Blob, d) == e.id } else { git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id }
 }
 
 /// A name for a file that isn't there yet.
@@ -208,7 +231,7 @@ fn put(repo: lib.Repo, mut ix: bit.index.Index, q: Ask, mut p: Plan, notes: bool
     let store: lib.Store = lib.open_store(repo.common, repo.swaps())?
     let done: Result<(), Stop> = try {
         // The rules go by the name in the index, wherever the file ends up.
-        let going: bit.outgoing.Going = bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes], !q.under.is_empty() || q.temp)?
+        let going: bit.outgoing.Going = bit.outgoing.Going { rules: [j.rule for j in p.jobs], filters: p.course.filters.clone() }
         bit.files.prepare(repo, mut store, mut writes, going)?
         let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
         let called: Map<u64, str> = Map.new()

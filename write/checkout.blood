@@ -359,24 +359,24 @@ priv fn phantom(mut store: lib.Store, w: bit.files.Write) -> bool needs { std.os
     if o is .Ok(one) { std.bytes.find(one.data, 0, one.data.len(), "\r\n") < one.data.len() } else { false }
 }
 
-/// Whether a file is as the index has it, also when only its line ends are others, as they should be.
-priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes) -> bool needs { bit.sys.ProcSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
+/// Whether a file is as the index has it, also when only its line ends are others, as they should be. `course`: where git is when it
+/// compares the two, which is only needed for a file that could have changed within the second of the index.
+priv fn intact(repo: lib.Repo, mut store: lib.Store, ix: bit.index.Index, e: bit.index.Entry, mut raw: std.bytes.Bytes, mut course: bit.outgoing.Course) -> bool needs { bit.sys.ProcSys, lib.StatSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys } fails { lib.Pass } {
     let st: std.sys.CStat = std.sys.zero_stat()
     let name: [u8] = ix.path(e)
     if std.os.lstat_bytes_code(name, mut st) != 0 { return false }
     if bit.modules.is_one(e.mode) { return (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 }
-    // An entry of size 0 has been marked to be looked at again, so the size says nothing.
-    let as_marked: bit.index.Entry = e
-    if e.size == 0 { as_marked.size = (std.sys.stat_size(st) & 0xFFFFFFFF).to_u32() }
-    if !ix.same_facts(as_marked, st) { return false }
-    if e.size != 0 && !ix.doubtful(e) { return true }
+    // One of size 0 that isn't empty has been marked as changed, and git leaves it at that.
+    if !ix.same_facts(e, st) { return false }
+    if !ix.doubtful(e) { return true }
     if (e.mode & 0o170000u32) == 0o120000u32 {
         let to: Result<std.bytes.Bytes, std.os.Errno> = try bit.sys.read_link(name)
         return if to is .Ok(t) { git.Oid.hash_object(.Sha1, .Blob, t) == e.id } else { false }
     }
+    let rule: bit.outgoing.Rule = course.rule(repo, name)?
     if !bit.write.add.load(name, st, .None, mut raw) { return false }
     let from: u64 = std.bytes.find_byte(raw, 0, raw.len(), 0u8) + 1
-    if bit.outgoing.taken_in(repo, mut store, name, raw.view_of()[from..], .Some(bit.trees.short(e.id)?))? is .Some(d) { return git.Oid.hash_object(.Sha1, .Blob, d) == e.id }
+    if bit.outgoing.taken_by(repo, mut store, course.filters, rule, name, raw.view_of()[from..], .Some(bit.trees.short(e.id)?))? is .Some(d) { return git.Oid.hash_object(.Sha1, .Blob, d) == e.id }
     git.Oid.from_sha1(std.crypto.sha1(raw)) == e.id
 }
 
@@ -539,6 +539,8 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         if (e.flags & 0x8000) != 0 || bit.sparse.odd(e, rules.is_some()) { fail lib.Pass {} }
     }
     let gone: Vec<Vec<u8>> = []
+    // Attributes files that go, in order.
+    let parting: Vec<(Vec<u8>, lib.Oid)> = []
     let missed: Vec<u64> = []
     let chosen: Vec<bool> = []
     if tree is .Some(id) {
@@ -568,6 +570,7 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
                 if ix.entries[i].stage() != 0 { if q.over { fail lib.Pass {} }; if open.is_empty() || open[open.len() - 1] != "path '${lib.text(name)?}' is unmerged" { open.push("path '${lib.text(name)?}' is unmerged") }; continue }
                 if bit.sparse.skips(ix.entries[i]) { fail lib.Pass {} }
                 drop[i] = true
+                if bit.outgoing.speaks(name) && (name.len == 14 || name[name.len - 15] == '/') && (ix.entries[i].mode & 0o170000u32) == 0o100000u32 { parting.push((name.to_vec(), bit.trees.short(ix.entries[i].id)?)) }
                 if gone.len() == 0 || !std.bytes.eq(gone[gone.len() - 1], name) { gone.push(name.to_vec()) }
             }
         }
@@ -610,9 +613,13 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
         }
     }
     let clear: Vec<Vec<u8>> = []
+    let course: bit.outgoing.Course = bit.outgoing.Course.new(repo, ix, parting)?
+    let rules: Vec<bit.outgoing.Rule> = []
+    let passed: u64 = 0
     for i in 0..ix.entries.len() {
         if !chosen[i] { continue }
         let e: bit.index.Entry = ix.entries[i]
+        while passed < parting.len() && std.bytes.cmp(parting[passed].0, ix.path(e)) is .Less { course.turn(parting[passed].0); passed += 1 }
         if e.stage() != 0 {
             let first: bool = i == 0 || !std.bytes.eq(ix.path(ix.entries[i - 1]), ix.path(e))
             if q.side == 0 || q.force || q.over { if first { torn.push("path '${lib.text(ix.path(e))?}' is unmerged") }; continue }
@@ -626,18 +633,20 @@ priv fn plan_paths(q: Ask, repo: lib.Repo, mut store: lib.Store, tree: Option<li
             if bit.modules.is_one(e.mode) { continue }
         }
         if in_the_way(ix.path(e), leaving) is .Some(other) { if !clear.contains(other) { clear.push(other) } }
-        if e.stage() == 0 && intact(repo, mut store, ix, e, mut raw)? { fresh.push(i); continue }
+        if e.stage() == 0 && intact(repo, mut store, ix, e, mut raw, mut course)? { fresh.push(i); continue }
         // git would delete a whole folder to make room for a file.
         if std.os.lstat_bytes_code(ix.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !bit.modules.is_one(e.mode) {
             if holds_repository(lib.text(ix.path(e))?, 0)? { fail lib.Pass {} }
             clear.push(ix.path(e).to_vec())
         }
         writes.push(bit.files.Write { path: ix.path(e).to_vec(), mode: e.mode, id: bit.trees.short(e.id)? })
+        let plain: bool = (e.mode & 0o170000u32) == 0o100000u32
+        if plain && bit.outgoing.speaks(ix.path(e)) { course.turn(ix.path(e)) }
+        rules.push(if plain { course.rule(repo, ix.path(e))? } else { bit.outgoing.Rule { turns: '-', crlf: false } })
     }
-    // Files that go are removed after the others are written, so their rules still count.
     bit.files.open_to(gone)?
     bit.files.open_to([w.path.clone() for w in writes])?
-    let going: bit.outgoing.Going = bit.outgoing.restoring(repo, ix, [w.path.clone() for w in writes])?
+    let going: bit.outgoing.Going = bit.outgoing.Going { rules: move rules, filters: course.filters.clone() }
     bit.files.prepare(repo, mut store, mut writes, going)?
     let places: Vec<lib.Place> = bit.files.find(mut store, writes)?
     Restore { ix: move ix, writes: move writes, places, gone: move gone, fresh: move fresh, clear: move clear, torn }
@@ -1928,6 +1937,7 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
     // What has taken the place of a folder or file, and goes with all that is in it.
     let clear: Vec<Vec<u8>> = []
     let st: std.sys.CStat = std.sys.zero_stat()
+    let course: bit.outgoing.Course = bit.outgoing.Course.new(repo, next, [])?
     for i in 0..next.entries.len() {
         let e: bit.index.Entry = next.entries[i]
         if bit.sparse.skips(e) { continue }
@@ -1940,7 +1950,7 @@ priv fn plan_force(repo: lib.Repo, mut store: lib.Store, to: Target, path: str, 
             modules.push(i)
             continue
         }
-        if good[i] || intact(repo, mut store, next, e, mut raw)? { fresh.push(i); continue }
+        if good[i] || intact(repo, mut store, next, e, mut raw, mut course)? { fresh.push(i); continue }
         // git deletes a whole folder that is in the way, whatever is in it.
         if std.os.lstat_bytes_code(next.path(e), mut st) == 0 && (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 && !only_gone(lib.text(next.path(e))?, leaving, 0) {
             if holds_repository(lib.text(next.path(e))?, 0)? { fail lib.Pass {} }
