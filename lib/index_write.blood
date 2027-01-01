@@ -58,6 +58,9 @@ pub struct Index {
     /// The cached tree in depth-first order; empty when there is none.
     pub tree: Vec<Node>
     pub extras: Vec<Extra>
+    /// What git remembers of untracked files, with the [[names]] it holds for. Empty when there is nothing.
+    unseen: Vec<u8> = []
+    unseen_by: u64 = 0
     /// `index.skipHash`: zeros stand where the sum of the file would.
     pub unsummed: bool = false
     /// When the file read was last written; 0 seconds when there was none. Entries changed at or
@@ -198,8 +201,11 @@ pub fn parse(fmt: git.ObjectFormat, d: [u8]) -> Index fails { Error } {
             if !read_node(fmt, data, mut pos, 0, mut ix.tree) || pos != data.len { ix.tree.clear() }
         } else if std.bytes.eq(tag, b"EOIE") || std.bytes.eq(tag, b"IEOT") {
             // Offsets into the old file; git leaves them out by default.
-        } else if std.bytes.eq(tag, b"UNTR") || std.bytes.eq(tag, b"FSMN") {
-            // What git remembers of untracked files and from a monitor would be wrong after a change. It finds both out again.
+        } else if std.bytes.eq(tag, b"UNTR") {
+            ix.unseen = data.to_vec()
+            ix.unseen_by = names(ix)
+        } else if std.bytes.eq(tag, b"FSMN") {
+            // What git remembers from a monitor would be wrong after a change. It finds it out again.
         } else if tag[0] < 'A' || tag[0] > 'Z' {
             fail Error.Unsupported
         } else {
@@ -209,6 +215,17 @@ pub fn parse(fmt: git.ObjectFormat, d: [u8]) -> Index fails { Error } {
     }
     ix
 }
+
+/// A number for the names of all entries.
+@overflow(wrap)
+priv fn names(ix: Index) -> u64 {
+    let h: u64 = ix.entries.len()
+    for e in ix.entries { h = (h ^ line_sum(ix.path(e))) * 0x9E3779B97F4A7C15; h ^= h >> 29 }
+    h
+}
+
+@overflow(wrap)
+priv fn line_sum(d: [u8]) -> u64 { let h: u64 = 0xCBF29CE484222325; for b in d { h = (h ^ b.to_u64()) * 0x100000001B3 }; h }
 
 priv fn number(d: [u8], mut pos: u64, stop: u8) -> Option<i64> {
     let to: u64 = std.bytes.find_byte(d, pos, d.len, stop)
@@ -314,6 +331,11 @@ pub fn Index.to_bytes(ix: Index) -> std.bytes.Bytes {
         out.push_bytes(x.tag)
         out.push_u32_be(x.data.len().to_u32())
         out.push_bytes(x.data)
+    }
+    if ix.unseen.len() > 0 && ix.unseen_by == names(ix) {
+        out.push_str("UNTR")
+        out.push_u32_be(ix.unseen.len().to_u32())
+        out.push_bytes(ix.unseen)
     }
     let sum: Vec<u8> = if ix.unsummed { Vec.filled(ix.fmt.hash_len(), 0u8) } else { digest(ix.fmt, out) }
     out.push_bytes(sum)
