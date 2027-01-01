@@ -836,6 +836,17 @@ fn take(mut s: State, i: Item, mut store: lib.Store) -> u8 needs { Sys } fails {
     }
     if joins(i) {
         let action: str = "${verb()} (${i.what})"
+        let under: lib.Oid = if now.parents.is_empty() { bit.trees.short(git.Oid.hash_object(.Sha1, .Tree, b""))? } else { lib.read_commit(mut store, now.parents[0])?.tree }
+        if now.parents.len() < 2 && m.tree == under && ch.old != ch.new {
+            // Nothing is left of the commit it joins, and only somebody can say whether that is meant.
+            bit.sys.write_file(file, text.view_of().to_vec()) catch { std.os.Errno { .. } => fail error("could not write '$file'", 128) }
+            if i.what == "squash" { let _ = bit.write.pick.commit_as(action, ["commit", "--amend", "-n", "-F", file.clone()])? } else {
+                std.sys.Stdio.eprintln(bit.write.commit.ALL_GONE)
+                let _ = try std.sys.Stdio.write_err_bytes(bit.write.commit.unchanged(bit.write.edit.status(repo, .None, if now.parents.is_empty() { "none" } else { now.parents[0].hex() }, [], false)?))
+            }
+            s.put("amend", "${head.hex()}\n")?
+            return s.halt(i, c, short, title, true)?
+        }
         if last && !lib.named("${s.dir}/message-fixup") {
             // Somebody has to make one message out of all.
             let _ = try bit.sys.write_file("${repo.git_dir}/REBASE_HEAD", std.bytes.of_str("${id.hex()}\n"))
@@ -1012,6 +1023,32 @@ fn keep_stash(s: State, store: bool) needs { Sys } fails { lib.Pass, bit.write.p
 
 // Going on, and not
 
+const STAGED: str = "you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend \n\nIf they are meant to go into a new commit, run:\n\n  git commit \n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
+
+/// Who the commit in the middle of which it stopped is by, or what is wrong with the file that says so.
+fn read_author(s: State) -> (Vec<(str, str)>, Vec<str>) needs { std.os.Libc } fails { lib.Pass } {
+    let (out, odd): (Vec<(str, str)>, Vec<str>) = ([], [])
+    let shown: str = if s.dir == "${s.repo.root}/.git/rebase-merge" { ".git/rebase-merge" } else { s.dir }
+    let .Some(script) = s.get("author-script")? else { return (out, ["could not open '$shown/author-script' for reading: No such file or directory"]) }
+    let seen: Set<str> = Set.new()
+    for raw in script.lines() {
+        let line: str = raw.clone()
+        let cut: u64 = std.bytes.find_byte(line, 0, line.len(), '=')
+        if cut == line.len() { return (out, ["no key present in '$line'"]) }
+        let name: str = "${line[0..cut]}"
+        let value: str = "${line[cut + 1..]}"
+        let inner: str = if value.len() > 1 { "${value[1..value.len() - 1]}" } else { "'" }
+        let bare: str = inner.replace("'\\''", "")
+        if !value.starts_with("'") || !value.ends_with("'") || bare.contains("'") { return (out, ["unable to dequote value of '$name'"]) }
+        if name != "GIT_AUTHOR_NAME" && name != "GIT_AUTHOR_EMAIL" && name != "GIT_AUTHOR_DATE" { odd.push("unknown variable '$name'"); continue }
+        if seen.contains(name) { odd.push("'$name' already given"); continue }
+        let _ = seen.insert(name.clone())
+        out.push((name, inner.replace("'\\''", "'")))
+    }
+    for name in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"] { if !(seen.contains(name)) { odd.push("missing '$name'") } }
+    (out, odd)
+}
+
 fn go_on(asked: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let s: State = asked.clone()
     let repo: lib.Repo = s.repo.clone()
@@ -1029,29 +1066,25 @@ fn go_on(asked: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop
     let joined: bool = lib.named("${s.dir}/current-fixups") && !s.done.is_empty() && (s.done[s.done.len() - 1].starts_with("squash ") || s.done[s.done.len() - 1].starts_with("fixup "))
     let again: bool = !s.todo.is_empty() && joins(s.todo[0])
     if !state.is_empty() {
+        // Somebody has made a commit here since: what is staged belongs to none that we know.
+        if !amends && lib.named("${s.dir}/amend") { fail error("\nYou have uncommitted changes in your working tree. Please, commit them\nfirst and then run 'git rebase --continue' again.") }
         let file: str = "${s.dir}/message"
-        let words: Vec<str> = ["commit", "-n", "--cleanup=strip"]
+        let (author, odd): (Vec<(str, str)>, Vec<str>) = read_author(s)?
+        if !odd.is_empty() { for o in odd { std.sys.Stdio.eprintln("error: $o") }; std.sys.Stdio.eprintln("error: $STAGED"); fail error("could not commit staged changes.") }
+        let words: Vec<str> = ["commit", "-n", "--allow-empty", "--cleanup=strip"]
         if joined {
-            if !amends { fail lib.Pass {} }
             words.push("--amend")
             words.push("-F")
             words.push(file)
             words.push("-e")
-        } else if amends { words = ["commit", "-n", "--amend", "-e"] }
-        else { if !lib.named(file) { fail error("you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend \n\nIf they are meant to go into a new commit, run:\n\n  git commit \n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n") }; words.push("-e"); words.push("-F"); words.push(file) }
+        } else if amends { words = ["commit", "-n", "--allow-empty", "--amend", "-e"] }
+        else { if !lib.named(file) { fail error(STAGED) }; words.push("-e"); words.push("-F"); words.push(file) }
         let old: Vec<(str, Option<std.bytes.Bytes>)> = []
         if !amends && !joined {
-            let script: str = s.get("author-script")? ?? ""
-            for l in script.lines() {
-                let line: str = l.clone()
-                let cut: u64 = std.bytes.find_byte(line, 0, line.len(), '=')
-                if cut + 2 >= line.len() || line.byte(cut + 1) != '\'' { fail lib.Pass {} }
-                let name: str = "${line[0..cut]}"
+            for (name, value) in author {
                 let was: Option<std.bytes.Bytes> = std.os.env_bytes(name)
-                let inner: str = "${line[cut + 2..line.len() - 1]}"
-                let value: str = inner.replace("'\\''", "'")
                 let _ = lib.ReadSys.setenv(lib.c_path(name), lib.c_path(value), 1)
-                old.push((name, was))
+                old.push((name.clone(), was))
             }
         }
         let r: Result<u8, lib.Pass> = try bit.write.pick.commit_as("${verb()} (continue)", words)
@@ -1080,11 +1113,14 @@ fn clear_to(repo: lib.Repo, to: lib.Oid) needs { Sys } fails { lib.Pass, bit.wri
 fn skip(asked: State) -> u8 needs { Sys } fails { lib.Pass, bit.write.pick.Stop } {
     let s: State = asked.clone()
     // In the middle of commits that are joined the messages have to be sorted out again.
-    if lib.named("${s.dir}/current-fixups") { fail lib.Pass {} }
+    let joined: bool = lib.named("${s.dir}/current-fixups")
+    if joined && (s.get("current-fixups")? ?? "").trim().contains("\n") { fail lib.Pass {} }
     bit.rerere.clear(s.repo)
     clear_to(s.repo, bit.write.pick.head_of(s.repo)?)?
     bit.write.checkout.forget_all(s.repo)
     if lib.Oid.from_hex((s.get("stopped-sha")? ?? "").trim()) is .Some(id) { s.renamed(id)? }
+    // It was the first to be joined, so the commit before it stays as it is, and the next one starts anew.
+    if joined { if !s.todo.is_empty() && joins(s.todo[0]) { for file in ["message-squash", "message-fixup", "current-fixups"] { s.drop(file) } } else { s.settle_joined()? } }
     s.q.act = ""
     work(mut s)?
 }
