@@ -62,6 +62,8 @@ pub linear struct Store {
     wanted: Option<u64>
     /// How many files on each side are compared with all others to find renames.
     pub most_files: u64
+    /// There is no git to ask when something can't be told.
+    pub alone: bool = false
     pub graph: Graph
     common: str
     /// Where a shallow clone ends: git knows of no parents for these commits, whatever is stored in them. Read when
@@ -344,6 +346,7 @@ pub fn open_store_of(repo: Repo) -> Store needs { std.os.Libc } fails { Pass } {
     let wanted: Option<u64> = repo.config.short_names()?
     let store: Store = open_store(repo.common)?
     store.wanted = wanted
+    store.alone = repo.config.alone
     let limit: Option<std.bytes.Bytes> = repo.config.text("diff", .None, "renamelimit") catch { Pass {} => .None }
     if limit is .Some(raw) { store.most_files = std.num.parse_u64(raw.to_str() ?? "0") catch { _ => 0 } }
     // For git nothing is no limit.
@@ -1375,8 +1378,10 @@ priv fn padded(hex: [u8], fill: u8) -> Oid fails { Pass } {
 ///
 /// Git 2.47 counts the packs of a multi-pack index again once it has opened them, which depends on what it
 /// did before. Raises [[Pass]] when that could change the answer.
-pub fn Store.usual_length(mut store: Store) -> u64 needs { std.os.Libc } fails { Pass } {
+pub fn Store.usual_length(mut store: Store, alone: bool = false) -> u64 needs { std.os.Libc } fails { Pass } {
     if store.wanted is .Some(n) { return n }
+    if alone { store.alone = true }
+    if store.multi.len() > 0 && store.alone { return store.name_length()? }
     let count: u64 = 0
     let from: u64 = 0
     let again: u64 = 0
@@ -1408,7 +1413,8 @@ pub fn Store.name_length(mut store: Store) -> u64 needs { std.os.Libc } fails { 
     if store.wanted is .Some(n) { return n }
     if store.length is .Some(known) { return known }
     let digits: u64 = if store.multi.len() == 0 { store.usual_length()? } else {
-        let least: u64 = objects_once(mut store)?
+        let once: u64 = objects_once(mut store)?
+        let least: u64 = once
         let most: u64 = least
         for i in 0..be32(store.multi.view_of(), 8)? {
             if !store.packs[i].used { continue }
@@ -1417,8 +1423,9 @@ pub fn Store.name_length(mut store: Store) -> u64 needs { std.os.Libc } fails { 
             most += more
             if store.packs[i].sure { least += more }
         }
-        if digits_for(least) != digits_for(most) { fail Pass {} }
-        digits_for(least)
+        if digits_for(least) != digits_for(most) && !store.alone { fail Pass {} }
+        // With no git to ask, what git has surely read is the best guess. Where nobody noted that, it is what was read here.
+        digits_for(if least > once { least } else { most })
     }
     store.length = .Some(digits)
     digits
