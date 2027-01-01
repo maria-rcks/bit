@@ -130,9 +130,61 @@ def case(seed):
         elif os.environ.get('WHY'): out.append('WHY ' + ('error ' if x_[0] else 'ok ') + ('handed ' if git(*a, cwd=m, exe=O, env={**e, 'BLOOD_GIT_SLOW': os.environ.get('SLOW', '1'), 'BLOOD_GIT_ORIGINAL': '/bin/false'})[0] else 'ours ') + ' '.join(k if k.startswith('-') or k in ('checkout', 'switch', 'restore', 'reset') else 'X' for k in a))
         shutil.rmtree(m); os.rename(g, m); os.path.exists(m + '/.git/MERGE_HEAD') and git('merge', '--abort', cwd=m)
     shutil.rmtree(w); return out
+def chain(seed):
+    """Four to eight commands in a row, each side on what it left behind itself, with pauses and with rules that are for the files with the rules too."""
+    r = random.Random(f'chain {seed}'); w = f'{d}/c{seed}-{time.time_ns()}'; g, o = w + '/g', w + '/o'; os.makedirs(g); git('init', '-q', '-b', 'main', cwd=g); names = ['a', 'd/x', 'd/-y', 'd/z.dat', 'e/f']; done = []
+    for k, v in (('filter.up.smudge', "sed 's/^/L:/'"), ('filter.up.clean', "sed 's/^L://'")): git('config', k, v, cwd=g)
+    rules = [b'* filter=up\n', b'*.dat filter=up\n', b'x filter=up\n', b'* text eol=crlf\n', b'* ident\n', b'# none\n', b'*.dat -text\n']; top = r.choice(['', '', 'd/', 'd/', 'e/'])
+    for k in range(3):
+        for n in r.sample(names, r.randint(2, 5)): os.makedirs(os.path.dirname(f'{g}/{n}') or g, exist_ok=True); open(f'{g}/{n}', 'wb').write(r.choice([b'one\n', b'two\n', b'$Id$\n', b'', b'long\n' * 9]))
+        if k == 0 or r.random() < .4: os.makedirs(f'{g}/{top}', exist_ok=True); open(f'{g}/{top}.gitattributes', 'wb').write(r.choice(rules))
+        git('add', '-A', cwd=g); git('commit', '-qm', f'c{k}', '--allow-empty', cwd=g); git('tag', f'v{k}', cwd=g)
+    shutil.copytree(g, o, symlinks=True)
+    # A copy has files of its own, so both start with everything settled, and long enough ago.
+    for t in (g, o):
+        for x, *_ in files(t): not os.path.isdir(t + x) and os.utime(t + x, (1.65e9,) * 2)
+        git('add', '-A', cwd=t); git('update-index', '-q', '--really-refresh', cwd=t); os.utime(t + '/.git/index', (1.66e9,) * 2)
+    for step in range(r.randint(4, 8)):
+        # The same happens to both, by the same dice.
+        for n in range(r.choice([0, 0, 1, 2])):
+            f = r.choice(names + [top + '.gitattributes']); how = r.random(); data = r.choice(rules) if 'attributes' in f else r.choice([b'one\n', b'L:one\n', b'new\n'])
+            for t in (g, o):
+                q = f'{t}/{f}'
+                try:
+                    if how < .35: os.unlink(q)
+                    elif how < .45: shutil.rmtree(os.path.dirname(q)) if os.path.dirname(f) else os.unlink(q)
+                    elif how < .7: os.makedirs(os.path.dirname(q), exist_ok=True); open(q, 'wb').write(data)
+                    else: os.utime(q, (1.6e9,) * 2)
+                except OSError: pass
+            done.append((f, round(how, 2)))
+        if r.random() < .25: time.sleep(1.1); done.append('pause')
+        # Files and index from long ago, all as old as each other.
+        if r.random() < .3:
+            for t in (g, o):
+                for x, *_ in files(t): not os.path.isdir(t + x) and os.utime(t + x, (1.7e9,) * 2)
+            for t, exe in (g, R), (o, O): git('update-index', '-q', '--refresh', cwd=t, exe=exe); os.utime(t + '/.git/index', (1.7e9,) * 2)
+            done.append('old')
+        p = r.choice([['.'], ['.'], ['d'], [r.choice(names)]]); at = r.choice(['HEAD', 'v0', 'v1', 'v2'])
+        a = r.choice([['restore', *p], ['restore', '--source=' + at, *p], ['restore', '--staged', *p], ['restore', '-SW', '--source=' + at, *p], ['checkout', '--', *p], ['checkout', at, '--', *p], ['checkout', '-q', '-f'], ['checkout', '-q', '-f', at], ['checkout', '-q', at], ['reset', '-q', '--hard'],
+            ['reset', '-q', '--hard', at], ['reset', '-q'], ['stash', '-q'], ['stash', 'pop', '-q'], ['add', '-A'], ['add', *p], ['commit', '-qam', 'more'], ['status', '--short'], ['update-index', '-q', '--refresh'], ['rm', '-q', '--cached', p[0]], ['diff', '--stat'], ['read-tree', '-u', '--reset', at]])
+        if time.time() % 1 > .5: time.sleep(1.02 - time.time() % 1)
+        with cf.ThreadPoolExecutor(2) as two: x, y = two.map(lambda z: git(*a, cwd=z[0], exe=z[1], env={'BLOOD_GIT_ORIGINAL': '/none'}), ((g, R), (o, O)))
+        done.append(' '.join(a))
+        if y[0] == 127: break
+        # What `status` shows must not write the index of either. Which folders the cached trees still know is no matter of right or wrong.
+        s, t = ({'files': files(z), 'index': [e for e in entries(z) if e[0] != 'TREE'], 'status': git('--no-optional-locks', 'status', '--porcelain', cwd=z)[1]} for z in (g, o))
+        if x[0] != y[0] or s != t: shutil.rmtree(w); return [tell(f'DIFF chain {seed} step {step} {done}:', x[0], y[0], s, t)]
+    shutil.rmtree(w); return []
+def sure(seed):
+    """Of a difference that depends on the clock nothing is left the second or third time."""
+    for _ in range(3):
+        bad = chain(seed)
+        if not bad: return []
+    return bad
 if __name__ == '__main__':
     n = int(sys.argv[1]) if sys.argv[1:] else 300
-    with cf.ProcessPoolExecutor(16) as pool: bad = [b for out in pool.map(case, range(n)) for b in out]
+    with cf.ProcessPoolExecutor(16) as pool: bad = [b for out in pool.map(case, [] if os.environ.get('CHAINS') else range(n)) for b in out]; rows = [b for out in pool.map(sure, range(int(os.environ.get('CHAINS', n // 2)))) for b in out]
+    print('\n'.join(rows[:int(os.environ.get('SHOW', 7))])); print(f'chains: {len(rows)} differ')
     why = collections.Counter(b for b in bad if b.startswith('WHY')); bad = [b for b in bad if not b.startswith('WHY')]
     for k, v in sorted(why.items(), key=lambda x: -x[1])[:45]: print(v, k)
     seeds = sorted({int(b.split()[2]) for b in bad}); ticks = [x for x in seeds if not [y for y in case(x) if y[0] == 'D'] or not [y for y in again(x) if y[0] == 'D']]; bad = [b for b in bad if int(b.split()[2]) not in ticks]
