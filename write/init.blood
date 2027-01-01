@@ -54,6 +54,7 @@ priv fn answer(q: Ask) -> u8
         if section.len == 10 && std.bytes.eq_ignore_ascii_case(section, 0, 10, "extensions") && !s.idle { fail lib.Pass {} }
     }
     for key in ["sharedrepository", "bare", "worktree", "logallrefupdates", "repositoryformatversion", "symlinks", "filemode", "ignorecase"] { if config.find("core", .None, key).is_some() { fail lib.Pass {} } }
+    lib.warn_of_flushing(config)?
     if there { return again(q, home)? }
     let hint: bool = false
     let branch: str = match q.branch {
@@ -63,7 +64,8 @@ priv fn answer(q: Ask) -> u8
     if !lib.plain_name("refs/heads/$branch") || branch.starts_with("-") { fail lib.Pass {} }
     let t: Templates = templates()?
     if q.folder.is_some() && !exists(top) { if !make_all(top) { fail lib.Pass {} } }
-    let made: Result<(), std.os.Errno> = try { fill(q.bare, home, branch, t)? }
+    let sync: bool = bit.settings.sync_of(config)?.refs
+    let made: Result<(), std.os.Errno> = try { fill(q.bare, home, branch, t, sync)? }
     if made is .Err(e) { std.sys.Stdio.eprintln("fatal: cannot create a repository in '$home': ${std.sys.io_of(e.code, "").kind.message()}"); return 128 }
     if hint { advise(branch) }
     if !q.quiet { if !bit.sys.say("Initialized empty Git repository in $home/\n") { return 128 } }
@@ -107,10 +109,10 @@ priv fn again(q: Ask, home: str) -> u8
 /// path whose parent exists; for a bare one it exists too and is empty. `branch` is what `HEAD` names, and
 /// may not exist yet. Raises `Pass` before anything is created, or fails halfway like any program that
 /// writes files; whoever calls cleans up then.
-pub fn create(home: str, bare: bool, branch: str) needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { lib.Pass, std.os.Errno } {
+pub fn create(home: str, bare: bool, branch: str, sync: bool) needs { bit.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { lib.Pass, std.os.Errno } {
     if std.os.target() is .MacOs || !lib.plain_name("refs/heads/$branch") { fail lib.Pass {} }
     let t: Templates = templates()?
-    fill(bare, home, branch, t)?
+    fill(bare, home, branch, t, sync)?
 }
 
 /// The folder typed, as a full path without links.
@@ -206,15 +208,21 @@ priv fn collect(dir: str, below: str, depth: u64, mut t: Templates) needs { std.
     }
 }
 
-priv fn put(path: str, mode: u32, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn put(path: str, mode: u32, data: [u8], sync: bool = false) needs { std.os.Libc } fails { std.os.Errno } {
     let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, mode)?
-    let r: Result<(), std.os.Errno> = try std.os.write_all(fd, data)
+    let r: Result<(), std.os.Errno> = try { std.os.write_all(fd, data)?; if sync { std.os.sync(fd)? } }
     std.os.close(move fd)?
     r?
 }
 
+/// [[put]] for what a repository can't do without.
+priv fn put_safe(path: str, data: str, sync: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    put(path, 0o666u32, std.bytes.of_str(data), sync)?
+    if sync { bit.lock.keep_name(path)? }
+}
+
 /// `HEAD` comes last: only with it is a folder a repository, so one cut short is none.
-priv fn fill(bare: bool, home: str, branch: str, t: Templates) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn fill(bare: bool, home: str, branch: str, t: Templates, sync: bool) needs { std.os.Libc } fails { std.os.Errno } {
     if !bare { std.os.mkdir_bytes(home, 0o777u32)? }
     furnish(home, t)?
     let modes: bool = trusts_modes("$home/config")
@@ -223,8 +231,8 @@ priv fn fill(bare: bool, home: str, branch: str, t: Templates) needs { std.os.Li
     if !bare { c = "$c\tlogallrefupdates = true\n" }
     if !links { c = "$c\tsymlinks = false\n" }
     if exists("$home/InFo") { c = "$c\tignorecase = true\n" }
-    put("$home/config", 0o666u32, std.bytes.of_str(c))?
-    put("$home/HEAD", 0o666u32, std.bytes.of_str("ref: refs/heads/$branch\n"))?
+    put_safe("$home/config", c, sync)?
+    put_safe("$home/HEAD", "ref: refs/heads/$branch\n", sync)?
 }
 
 /// The templates and git's own folders, as far as they are missing.

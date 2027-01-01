@@ -221,14 +221,25 @@ pub fn Lock.flush(l: Lock) needs { std.os.Libc } fails { Error } {
     try { std.os.sync(l.fd)? } catch { std.os.Errno { code } => fail Error.Failed { path: "${l.path}.lock", code } }
 }
 
-/// Puts the written file in place of the old one. With `sync`, its bytes reach the disk first.
+/// Makes sure that a file's new name is on the disk as well. git leaves that to the file system, which may take seconds.
+pub fn keep_name(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let cut: u64 = path.len()
+    while cut > 0 && !path[0..cut].ends_with("/") { cut -= 1 }
+    let fd: std.os.Fd = std.os.open_bytes(if cut == 0 { "." } else { path[0..cut] }, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    let kept: Result<(), std.os.Errno> = try std.os.sync(fd)
+    std.os.close_quiet(move fd)
+    // Some file systems can't do this for a folder, and say so.
+    if kept is .Err(e) { if e.code != std.os.EINVAL { fail std.os.Errno { code: e.code } } }
+}
+
+/// Puts the written file in place of the old one. With `sync`, its bytes reach the disk first, and then its name.
 pub fn Keeper.commit(k: Keeper, move l: Lock, sync: bool) needs { std.os.Libc } fails { Error } {
     let Lock { fd, path, inode, .. } = move l
     let name: str = "$path.lock"
     let synced: Result<(), std.os.Errno> = try { if sync { std.os.sync(fd)? } }
     let closed: Result<(), std.os.Errno> = try std.os.close(move fd)
     let code: i32 = if synced is .Err(e) { e.code } else if closed is .Err(e) { e.code } else {
-        try { std.os.rename_bytes(name, path)?; 0 } catch { std.os.Errno { code } => code }
+        try { std.os.rename_bytes(name, path)?; if sync { keep_name(path)? }; 0 } catch { std.os.Errno { code } => code }
     }
     if code != 0 { std.os.unlink_bytes_quiet(name) }
     let _ = try k.tell('-', inode, name)
@@ -273,7 +284,7 @@ priv fn Keeper.fill_and_move(k: Keeper, move fd: std.os.Fd, path: str, side: str
     }
     let closed: Result<(), std.os.Errno> = try std.os.close(move fd)
     let code: i32 = if wrote is .Err(e) { e.code } else if closed is .Err(e) { e.code } else {
-        try { std.os.rename_bytes(side, path)?; 0 } catch { std.os.Errno { code } => code }
+        try { std.os.rename_bytes(side, path)?; if sync { keep_name(path)? }; 0 } catch { std.os.Errno { code } => code }
     }
     if code != 0 { std.os.unlink_bytes_quiet(side) }
     let _ = try k.tell('-', 0, side)

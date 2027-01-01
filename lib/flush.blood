@@ -1,0 +1,69 @@
+/// `core.fsync` and what belongs to it: which files have to reach the disk before they get their names.
+namespace lib
+
+/// The parts `core.fsync` can name: loose objects 1, packs 2, what belongs to packs 4, commit graphs 8, the index 16, refs 32.
+priv const PARTS: [(str, u8); 11] = [
+    ("loose-object", 1), ("pack", 2), ("pack-metadata", 4), ("commit-graph", 8), ("index", 16), ("objects", 3),
+    ("reference", 32), ("derived-metadata", 12), ("committed", 35), ("added", 51), ("all", 63),
+]
+
+/// Without a word about it, git flushes packs and what belongs to them, and the commit graph.
+priv const FLUSHED: u8 = 2 | 4 | 8
+
+/// The parts to flush. What git warns about goes to `odd`. A name also stands for longer ones it begins, a `-` takes a part out of
+/// the usual ones, and `none` at the end of the list means that none of them is usual. An empty name after `-` ends the list.
+pub fn flush_parts(c: Config, mut odd: Vec<str>) -> u8 fails { Pass } {
+    let parts: u8 = FLUSHED
+    // The old setting for loose objects adds to whatever the new one says.
+    let loose: u8 = 0
+    let told: bool = false
+    for s in c.settings {
+        if s.has_sub { continue }
+        let key: [u8] = c.key(s)
+        if key.len < 5 || !std.bytes.eq_ignore_ascii_case(key, 0, 5, "fsync") { continue }
+        if c.names(s, "core", .None, "fsyncobjectfiles") {
+            if !told { odd.push("core.fsyncObjectFiles is deprecated; use core.fsync instead") }
+            told = true
+            loose = if c.truth(s)? { 1 } else { 0 }
+        } else if c.names(s, "core", .None, "fsyncmethod") {
+            // Whatever the way, we wait until the disk has it: each of the others promises less.
+            let way: std.bytes.Bytes = c.value(s) ?? { fail Pass {} }
+            let known: bool = for one in ["fsync", "writeout-only", "batch"] { if std.bytes.eq(way, std.bytes.of_str(one)) { break true } } else { false }
+            if !known { odd.push("ignoring unknown core.fsyncMethod value '${std.text.from_utf8_lossy(way.view_of())}'") }
+        } else if c.names(s, "core", .None, "fsync") {
+            let list: std.bytes.Bytes = c.value(s) ?? { fail Pass {} }
+            parts = parts_in(list, mut odd)
+        }
+    }
+    parts | loose
+}
+
+priv fn parts_in(d: [u8], mut odd: Vec<str>) -> u8 {
+    let usual: u8 = FLUSHED
+    let more: u8 = 0
+    let less: u8 = 0
+    let at: u64 = 0
+    while at < d.len {
+        while at < d.len && (d[at] == ',' || d[at] == ' ' || (d[at] >= 9 && d[at] <= 13)) { at += 1 }
+        if at >= d.len { break }
+        let end: u64 = std.bytes.find_byte(d, at, d.len, ',')
+        if std.bytes.eq(d[at..], b"none") { usual = 0; break }
+        let minus: bool = d[at] == '-'
+        let word: [u8] = d[(if minus { at + 1 } else { at })..end]
+        if word.len == 0 { odd.push("invalid value for variable core.fsync"); break }
+        let hit: u8 = 0
+        for (name, bit) in PARTS { if name.len() >= word.len && std.bytes.eq(std.bytes.of_str(name).view_of()[0..word.len], word) { hit |= bit } }
+        if hit == 0 { odd.push("ignoring unknown core.fsync component '${std.text.from_utf8_lossy(word)}'") }
+        if minus { less |= hit } else { more |= hit }
+        at = end
+    }
+    (usual & ~less) | more
+}
+
+/// Says what is odd about these settings, as git does whenever it reads them. A second attempt at the same call has said it already.
+pub fn warn_of_flushing(c: Config) needs { std.sys.Env, std.os.Libc } fails { Pass } {
+    let odd: Vec<str> = []
+    let _ = flush_parts(c, mut odd)?
+    if odd.is_empty() || std.os.env_bytes("BLOOD_GIT_SLOW").is_some() { return }
+    for one in odd { let _ = complain("warning: $one\n") }
+}

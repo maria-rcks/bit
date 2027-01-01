@@ -28,6 +28,7 @@ One program. It answers a command itself or hands the whole call to the git that
 1. Take git's own lock, read again under it, write, rename. Never write a live file in place. The lock of a ref, `packed-refs` or `shallow` is waited for, up to a second, because a clean-up holds those for a moment. That of the index isn't.
 2. Objects first, then the index, then refs with their reflogs. A crash may leave objects nobody needs, and nothing else.
 3. A lock goes away on every way out. A forked guardian removes it even after `SIGKILL`.
+4. `core.fsync` says what reaches the disk before it gets its name, with git's usual parts: packs, their indexes and the commit graph, but not loose objects, the index or refs. `core.fsync=committed` adds loose objects and refs, for a machine that may lose power. With refs, the folder is flushed after the rename too, and `init` flushes `config` and `HEAD`; git does neither. `core.fsyncMethod` is read, but we always wait for the disk, which is more than `writeout-only` and `batch` promise. Packs are flushed even with `none`.
 
 ## What it answers
 
