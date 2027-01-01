@@ -221,7 +221,9 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
     let states: lib.Looks = lib.Looks.none()
     look_all(repo, mut store, base, index, index.rows, index.bytes(), hunt, specs, q.renames ?? true, mut staged, mut states, mut unknown)?
     // A file that a folder replaced is gone. The search doesn't list a folder by the name of a tracked file, only what is in it.
-    let _ = disk.add_disk(index, lib.settle_states(repo, index, move states, mut disk)?)
+    let _ = disk.add_disk(index, lib.settle_states(repo, index, move states, mut disk)?, specs)
+    // Only what is announced can be new here, and so a file by another name.
+    if index.rows.intents && (q.renames ?? true) { rename_on_disk(repo, mut store, index, mut disk)? }
     lib.check_missing_attributes(index)?
     attributes.check(disk.looked)?
     let rows: Vec<Row> = []
@@ -238,6 +240,12 @@ priv fn print_status(q: StatusQuery, paint: lib.Paint, repo: lib.Repo, packed: s
         let code: u8 = disk.list[i].letter()
         let now: lib.Version = disk.list[i].new
         let mode: u32 = now.mode
+        if disk.list[i].score > 0 {
+            if known.lookup(name).is_some() { fail lib.Pass {} }
+            let was: lib.Version = disk.list[i].old
+            rows.push(Row { name, from: .Some(std.slice.to_vec(disk.old_name(i))), staged: ' ', disk: code, clash: 0, head: was, index: was, mode, score: disk.list[i].score })
+            continue
+        }
         if known.lookup(name) is .Some(at) { rows[at].disk = code; rows[at].mode = mode; rows[at].moved = now.moved; rows[at].dirt = now.dirt } else { rows.push(Row { name, from: .None, staged: ' ', disk: code, clash: 0, head: disk.list[i].old, index: disk.list[i].old, mode, moved: now.moved, dirt: now.dirt }) }
     }
     if index.rows.unmerged { add_clashes(index, mut rows) }
@@ -353,6 +361,16 @@ priv fn compare_staged(repo: lib.Repo, mut store: lib.Store, index: lib.Index, h
         staged.ask(mut kinds)?
     }
     if renames { lib.find_renames(mut store, mut staged)? }
+}
+
+/// Files that were moved, and announced by their new names.
+priv fn rename_on_disk(repo: lib.Repo, mut store: lib.Store, index: lib.Index, mut disk: lib.Changes) needs { std.tasks.Tasks, bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, lib.ReadSys, lib.StatSys } fails { lib.Pass } {
+    let fresh: Vec<Vec<u8>> = [std.slice.to_vec(disk.name(k)) for k in 0..disk.list.len() if disk.list[k].old.mode == 0]
+    if fresh.is_empty() || !(for e in disk.list { if e.new.mode == 0 { break true } } else { false }) { return }
+    disk.turn_disk(repo, mut store, index, fresh)?
+    let kinds: lib.Attributes = lib.Attributes.new(repo, false, false)
+    disk.ask(mut kinds)?
+    lib.find_renames(mut store, mut disk)?
 }
 
 /// Whether the index remembers being equal to the commit's tree, which saves reading that.
@@ -536,6 +554,10 @@ priv fn put_long(q: StatusQuery, paint: lib.Paint, rows: Vec<Row>, unknown: Vec<
             if row.disk == ' ' || row.clash != 0 { continue }
             let line: std.bytes.Bytes = std.bytes.Bytes.new()
             put_label(row.disk, mut line)
+            if row.disk == 'R' { if row.from is .Some(from) {
+                lib.put_name("", lib.relative(from, prefix), paint.high, mut line)
+                line.push_str(" -> ")
+            } }
             lib.put_name("", lib.relative(row.name, prefix), paint.high, mut line)
             out.push_byte('\t')
             put_mark(paint, "status.changed", line, mut out)

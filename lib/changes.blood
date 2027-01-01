@@ -57,6 +57,8 @@ pub struct Changes {
     pub asked: str = ""
     pub usual: str = "none"
     pub modules: Map<Vec<u8>, bit.modules.State> = Map.new()
+    /// Files that are only announced, with `add -N`, count as empty ones in the index. Otherwise it doesn't have them yet.
+    pub intents: bool = false
     /// Files that nobody knows don't count in submodules either.
     pub known_only: bool = false
     /// Files that count as changed by their size and have the very bytes of the object.
@@ -321,17 +323,19 @@ pub fn disk_by_times(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Change
         for i in 0..states.len() { if close[i] == TOUCHED { states[i] = SAME } else if close[i] != SAME { states[i] = close[i] } }
     }
     for i in 0..states.len() {
-        if states[i] == SAME || states[i] == EQUAL { continue }
+        if (states[i] == SAME || states[i] == EQUAL) && !index.rows.intents { continue }
         let e: IndexEntry = index.entry(i)
-        let old: Version = Version { mode: e.mode, id: e.id, on_disk: false }
+        let fresh: bool = e.intent_to_add && !out.intents
+        if (states[i] == SAME || states[i] == EQUAL) && (!fresh || !covers(specs, index.name(i))) { continue }
+        let old: Version = if fresh && states[i] != GONE && states[i] != DIRECTORY { NOTHING } else { Version { mode: e.mode, id: e.id, on_disk: false } }
         if states[i] == GONE || states[i] == DIRECTORY { out.add(index.name(i), old, NOTHING); continue }
         if states[i] == MODULE { if out.modules.lookup(std.slice.to_vec(index.name(i))) is .Some(s) { out.add(index.name(i), old, Version { mode: 0xE000, id: s.head, on_disk: false, moved: s.head != e.id, dirt: s.dirt }) }; continue }
         if std.os.lstat_bytes_code(index.name(i), mut st) != 0 { fail Pass {} }
         let kind: u32 = std.sys.stat_mode(st).to_u32() & 0xF000
         if kind != 0x8000 && kind != 0xA000 || e.mode & 0xF000 == 0xE000 { fail Pass {} }
-        if states[i] == TOUCHED && index.rows.same_seconds(index.bytes(), e, st) { continue }
+        if !fresh && states[i] == TOUCHED && index.rows.same_seconds(index.bytes(), e, st) { continue }
         // One with carriage returns and the old times could still be the same.
-        if states[i] == DOUBT && index.rows.same_facts(index.bytes(), e, st) { fail Pass {} }
+        if !fresh && states[i] == DOUBT && index.rows.same_facts(index.bytes(), e, st) { fail Pass {} }
         out.add(index.name(i), old, Version { mode: if kind == 0xA000 { 0xA000 } else if index.rows.runs(e, st) { 0x81ED } else { 0x81A4 }, id: NOTHING.id, on_disk: true })
     }
 }
@@ -421,16 +425,22 @@ priv fn version_of(e: Option<Entry>) -> Version fails { Pass } {
 /// Compares the index with the working tree in the current folder, on a few threads.
 pub fn compare_disk(repo: Repo, index: Index, specs: Vec<Spec>, mut out: Changes) needs { bit.sys.ProcSys, std.sys.Process, std.sys.Env, std.os.Libc, ReadSys, StatSys, std.tasks.Tasks } fails { Pass } {
     let states: Vec<u8> = disk_states(repo, index, specs, mut out)?
-    let _ = out.add_disk(index, states)
+    let _ = out.add_disk(index, states, specs)
 }
 
 /// Adds what [[disk_states]] found. A file with a folder in its place counts as deleted, and then the answer is `true`:
 /// `status` has to look for untracked files below that name too.
-pub fn Changes.add_disk(mut out: Changes, index: Index, states: Vec<u8>) -> bool {
+pub fn Changes.add_disk(mut out: Changes, index: Index, states: Vec<u8>, specs: Vec<Spec>) -> bool {
     let replaced: bool = false
     for i in 0..states.len() {
         let e: IndexEntry = index.entry(i)
         let old: Version = Version { mode: e.mode, id: e.id, on_disk: false }
+        if e.intent_to_add && !out.intents && states[i] != GONE && states[i] != DIRECTORY {
+            // One that is as empty as the index has it is new all the same.
+            if states[i] == SAME && !covers(specs, index.name(i)) { continue }
+            out.add(index.name(i), NOTHING, Version { mode: match states[i] { SAME => e.mode, RUNS => 0x81ED, LINK => 0xA000, _ => 0x81A4 }, id: NOTHING.id, on_disk: true })
+            continue
+        }
         if states[i] == SAME { continue }
         if states[i] == MODULE {
             let s: bit.modules.State = out.modules.lookup(std.slice.to_vec(index.name(i))) ?? { continue }
@@ -768,9 +778,14 @@ pub fn compare_index(mut store: Store, tree: Object, index: Index, specs: Vec<Sp
         }
         let side: std.Ordering = if i >= files.list.len() { .Greater } else if j >= index.count() { .Less }
             else { std.bytes.cmp(files.name(i), index.name(j)) }
+        if !(side is .Less) && index.entry(j).intent_to_add && index.entry(j).stage == 0 && !out.intents {
+            if side is .Equal { out.add(files.name(i), Version { mode: files.list[i].rev.to_u32(), id: files.list[i].id, on_disk: false }, NOTHING); i += 1 }
+            j += 1
+            continue
+        }
         let old: Version = if side is .Greater { NOTHING } else { Version { mode: files.list[i].rev.to_u32(), id: files.list[i].id, on_disk: false } }
         let new: Version = if side is .Less { NOTHING } else { Version { mode: index.entry(j).mode, id: index.entry(j).id, on_disk: false } }
-        if !(side is .Less) && (index.entry(j).stage != 0 || index.entry(j).intent_to_add) { fail Pass {} }
+        if !(side is .Less) && index.entry(j).stage != 0 { fail Pass {} }
         if old.mode != new.mode || old.id != new.id {
             if side is .Greater { out.add(index.name(j), old, new) } else { out.add(files.name(i), old, new) }
         }

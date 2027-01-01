@@ -283,6 +283,7 @@ priv fn push(q: Ask, repo: lib.Repo, mut store: lib.Store, mut made: Vec<lib.Oid
         if !q.quiet { let _ = bit.sys.say("No local changes to save\n") }
         return 0
     }
+    if !q.staged { let why: str = unready(ix)?; if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 } }
     let there: bool = lib.named("${repo.common}/logs/refs/stash")
     if !there { if stash_ref(repo)?.is_some() { fail lib.Pass {} } }
     let author: std.bytes.Bytes = person(repo, "author")?
@@ -480,6 +481,15 @@ pub fn aside(repo: lib.Repo) -> lib.Oid needs { bit.lock.LockSys, bit.sys.ProcSy
     made[0]
 }
 
+/// git's words where it can't put the files away: one is there that the index only announces.
+pub fn unready(ix: bit.index.Index) -> str needs { std.os.Libc } fails { lib.Pass } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    for e in ix.entries {
+        if (e.ext & bit.index.INTENT_TO_ADD) != 0 && std.os.lstat_bytes_code(ix.path(e), mut st) == 0 { return "error: Entry '${lib.text(ix.path(e))?}' not uptodate. Cannot merge.\nCannot save the current worktree state" }
+    }
+    ""
+}
+
 /// Stores one of the commits.
 priv fn record(mut store: lib.Store, mut w: bit.objects.Writer, tree: lib.Oid, parents: Vec<lib.Oid>, author: [u8], who: [u8], before: [u8], on: std.bytes.Bytes, close: bool) -> lib.Oid needs { std.sys.Fs, std.os.Libc } fails { lib.Pass } {
     let text: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -537,6 +547,16 @@ priv fn apply(q: Ask, repo: lib.Repo, mut store: lib.Store) -> u8
     let ix: bit.index.Index = bit.index.load_sure(.Sha1, bit.env.index_of(repo)?) catch { _ => fail lib.Pass {} }
     let sparse: bool = repo.is_sparse()?
     for e in ix.entries { if e.stage() != 0 || e.flags != 0 || bit.sparse.odd(e, sparse) { fail lib.Pass {} } }
+    if ix.announces() {
+        // Nothing can be merged into an index that has more than a commit would.
+        let list: str = ""
+        for e in ix.entries { if (e.ext & bit.index.INTENT_TO_ADD) != 0 { list.push("${if list.is_empty() { "" } else { " " }}${lib.text(ix.path(e))?}") } }
+        std.sys.Stdio.eprintln("error: Your local changes to the following files would be overwritten by merge:\n  $list")
+        if q.index { std.sys.Stdio.eprintln("Index was not unstashed.") }
+        if !q.quiet { show(repo) }
+        if q.deed is .Pop { let _ = bit.sys.say("The stash entry is kept in case you need it again.\n") }
+        return 1
+    }
     let w: bit.objects.Writer = bit.objects.Writer.at("${repo.common}/objects", .Sha1)
     w.sync = bit.settings.sync_of(repo.config)?.loose
     let now: lib.Oid = bit.trees.short(bit.trees.store_shared(mut ix, mut store, mut w)?)?
